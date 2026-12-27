@@ -1,0 +1,126 @@
+/// An opt-in v6 sync may overlap one more group of provisional submissions.
+/// The socket owner still stages every write and publishes every receipt.
+namespace server
+
+priv struct Window {
+    priv keys: u64
+    priv bytes: u64
+    priv next_by: u64 = 0
+    priv confirmed: Option<(u64, Answer)> = .None
+}
+
+priv fn can_overlap(s: Server) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if !s.async_seals || s.stopping || s.pending_api.is_empty() || s.receipt_error { return false }
+    let .Some(api) = s.config.api else { return false }
+    if !api.async_pipeline || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 { return false }
+    // Keep room for another group without crossing the existing byte or
+    // key limits. Early byte-triggered syncs stall appenders on Btrfs.
+    if api.async_group < 4 || s.pending_api.len() * 2 < api.async_group ||
+        s.engine.staged_bytes() >= HTTP_BODY_LIMIT / 2 { return false }
+    std.sys.Clock.now() / 1_000_000 < s.pending_by && now_ms() < s.next_tidy_ms && s.engine.can_pipeline()
+}
+
+priv fn independent(s: Server, r: HttpRequest) -> bool {
+    r.authorized && r.prefer_async && r.method == "POST" && r.path == "/v1/submissions" &&
+        !s.pending_api.contains(r.key)
+}
+
+/// A 201 built here stays on the loop until both barriers have succeeded.
+/// Keep the entire first group charged to capacity and quota during the sync.
+priv fn stage_tail(mut s: Server, pending: mta.Pending, mut window: Window, request: HttpRequest, now: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock } {
+    let .Some(api) = s.config.api else { return unknown() }
+    let intent = prepare_request(mut s, request, now) catch { answer => return answer }
+    let ids = stage_journal(mut s, intent, seconds(now)) catch { answer => return answer }
+    if !intent.incoming.sign_on_delivery || s.pending_api.len() + 1 >= api.async_group ||
+        window.bytes + s.engine.staged_bytes() >= HTTP_BODY_LIMIT {
+        return queued(201, ids, intent.hash)
+    }
+    if (try s.engine.write_tail(pending)) is .Err(_) {
+        // complete_sync owns the failed descriptor and emits DiskTrouble.
+        s.receipt_error = true
+        return unknown()
+    }
+    if s.pending_api.len() == window.keys { window.next_by = std.sys.Clock.now() / 1_000_000 + api.async_delay_ms }
+    s.pending_api.push(request.key.clone())
+    provisional(intent.hash)
+}
+
+/// Never skip over a barrier. Leave it on the ready queue for route_api,
+/// which also commits the second group before reading its receipt index.
+priv fn serve_tail(mut s: Server, pending: mta.Pending, mut window: Window, now: u64) -> bool needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.sys.Clock } {
+    let w = s.api_ready[0]
+    let i = w.at
+    let c = s.api_clients[i]
+    if !c.link.live || c.link.serial != w.serial || now >= c.link.deadline_ms { return false }
+    if !(c.request is .Some(r) && independent(s, r)) { return false }
+    let _ = s.api_ready.remove(0) catch { NotFound { .. } => return false }
+    let .Some(request) = std.mem.replace(mut s.api_clients[i].request, .None) else { return false }
+    let answer = stage_tail(mut s, pending, mut window, request, now)
+    if answer.status == 201 {
+        window.confirmed = .Some((i, move answer))
+        return false
+    }
+    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+    reply_api(mut s, i, answer)
+    !s.receipt_error
+}
+
+priv fn drive_tail(mut s: Server, pending: mta.Pending, mut window: Window, finished: std.sync.Atomic<bool>, jobs: Crew, done: std.sync.Channel<Sealed>, armed: std.sync.Atomic<bool>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers } fails { std.sys.IoError } {
+    while !finished.load(.Acquire) && std.sys.Clock.now() / 1_000_000 < s.pending_by {
+        let wait = if !s.api_ready.is_empty() { 0u64 } else { seal_wait(done, armed, 1) }
+        let _ = poll_once(mut s, wait)?
+        armed.store(false, .Release)
+        let now = now_ms()
+        while done.try_recv() is .Ok(answer) { finish_seal(mut s, move answer, now, true) }
+        resume_paused(mut s, now)
+        dispatch_seals(mut s, jobs)?
+        if finished.load(.Acquire) || now >= s.next_tidy_ms || std.sys.Clock.now() / 1_000_000 >= s.pending_by { break }
+        if !s.api_ready.is_empty() && !serve_tail(mut s, pending, mut window, now) { break }
+    }
+}
+
+priv fn fail_window(mut s: Server) {
+    s.pending_api.clear()
+    s.receipt_error = true
+    s.disk_error = true
+}
+
+priv fn publish_window(mut s: Server, move pending: mta.Pending, move window: Window, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    s.last_commit_ms = now
+    let safe = (try s.engine.complete_sync(move pending, seconds(now))) is .Ok(_) && !s.receipt_error
+    if safe {
+        s.disk_error = false
+        s.receipt_count = s.engine.receipt_count()
+        let count = s.pending_api.len() - window.keys
+        for i in 0..count { s.pending_api[i] = std.mem.replace(mut s.pending_api[window.keys + i], "") }
+        s.pending_api.truncate(count)
+        s.pending_by = window.next_by
+    } else { fail_window(mut s) }
+    if window.confirmed is .Some((i, answer)) {
+        let reply = if safe && commit_journal(mut s, now) { answer } else { unknown() }
+        s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+        reply_api(mut s, i, reply)
+    }
+}
+
+priv fn pipeline(mut s: Server, jobs: Crew, done: std.sync.Channel<Sealed>, armed: std.sync.Atomic<bool>, signal: std.sys.Waker) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers } fails { std.sys.IoError } {
+    if !can_overlap(s) { return }
+    let window = Window { keys: s.pending_api.len(), bytes: s.engine.staged_bytes() }
+    let .Ok(pending) = try s.engine.begin_pipeline(seconds(now_ms())) else { fail_window(mut s); return }
+    let finished = std.sync.Atomic.new(false)
+    let writer = pending.writer()
+    let serviced: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let task = fork {
+            writer.sync()
+            finished.store(true, .Release)
+            signal.wake()
+        }
+        serviced = try drive_tail(mut s, pending, mut window, finished, jobs, done, armed)
+        std.tasks.Task.join_ok(move task)
+    }
+    // A poll error cannot undo a successful sync, or strand the writer.
+    publish_window(mut s, move pending, move window, now_ms())
+    if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
+    serviced?
+}

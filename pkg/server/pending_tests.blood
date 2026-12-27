@@ -1,0 +1,177 @@
+namespace server
+
+priv fn pending_config(limit: u64, quota: u32) -> Config {
+    let c = delivery_config()
+    c.api = .Some(ApiConfig {
+        port: 8000, login: quota_login("agent", quota, 60_000), max_receipts: limit,
+        journal_receipts: true, sign_on_delivery: true, async_submissions: true,
+    })
+    c
+}
+
+priv fn pending_post(key: str) -> HttpRequest { HttpRequest { prefer_async: true, ..submit_request(key) } }
+
+priv layer NoPendingLookups: Lookup {
+    fn start(_queue: u32, _domain: str) { assert false }
+    fn finished() -> Vec<Found> { [] }
+}
+
+test "pending submissions cannot start delivery until a timer, maintenance or shutdown commits them" {
+    provide { SigningEnv, CaptureJournal, NoPendingLookups, dkim.Ed25519Signer([7u8; 32]) } {
+        for trigger in ["timer", "tidy", "stop"] {
+            let (s, _) = Server.start(pending_config(2, 0), "/$trigger", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let now = now_ms()
+            s.next_second_ms = now + 1000
+            assert route_api(mut s, pending_post("a"), now).status == 202
+            assert route_api(mut s, pending_post("b"), now).status == 202
+            assert route_api(mut s, pending_post("c"), now).status == 503
+            assert s.pending_api.len() == 2 && s.receipt_count == 0 && !s.is_idle()
+            assert s.engine.receipt(receipt_name("agent", "a")) is .None
+            settle(mut s, now)?
+            assert s.engine.unresolved() is .None && s.engine.take_events().is_empty()
+            assert time_to_wait(s, now) == ASYNC_DELAY_MS
+            if trigger == "tidy" {
+                s.next_tidy_ms = now
+                s.turn(0)?
+                assert s.next_tidy_ms > now
+            } else {
+                if trigger == "stop" { s.stop() }
+                else { std.sim.ClockCtrl.advance(ASYNC_DELAY_MS * 1_000_000) }
+                assert time_to_wait(s, now) == 0
+                settle(mut s, now)?
+            }
+            assert s.pending_api.is_empty() && s.receipt_count == 2
+            assert s.engine.unresolved() is .Some(_)
+            assert s.engine.receipt(receipt_name("agent", "a")) is .Some(a) && a.first == 1
+            assert s.engine.receipt(receipt_name("agent", "b")) is .Some(b) && b.first == 2
+        }
+    }
+}
+
+test "a pending response reserves quota and a full group returns confirmed IDs" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(pending_config(2, 1), "/quota", mta.Settings { hostname: "mx.test" })?
+        assert route_api(mut s, pending_post("a"), 1000).status == 202
+        assert route_api(mut s, pending_post("b"), 1000).status == 429
+        assert route_api(mut s, pending_post("a"), 1000).status == 200
+        assert s.held() == 1 && s.quotas[0].credit == 0
+        s.stop_now()
+        let (many, _) = Server.start(pending_config(ASYNC_GROUP, 0), "/many", mta.Settings { hostname: "mx.test" })?
+        defer many.stop_now()
+        for i in 0..ASYNC_GROUP {
+            let answer = route_api(mut many, pending_post("key$i"), 1000)
+            assert answer.status == if i + 1 == ASYNC_GROUP { 201 } else { 202 }
+        }
+        assert many.receipt_count == ASYNC_GROUP && many.pending_api.is_empty() && !many.engine.has_pending()
+    }
+}
+
+test "a failed later write or final sync freezes unconfirmed keys and preserves older receipts" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]) } {
+        let failed_write = false
+        let failed_sync = false
+        let completed = false
+        let line = "x".repeat(900)
+        let tail = "$line\r\n".repeat(22)
+        let body = raw_message("From: a@example.org\r\n\r\n$tail")
+        let first = HttpRequest { body: body.clone(), ..pending_post("a") }
+        let last = HttpRequest { body: body.clone(), ..pending_post("b") }
+        let read = HttpRequest { method: "GET", path: "/v1/submissions/a", authorized: true }
+        for at in 0..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(pending_config(4, 0), "/q", mta.Settings { hostname: "mx.test" })?
+            let old = route_api(mut s, submit_request("old"), 1000)
+            assert old.status == 201
+            assert route_api(mut s, first, 1000).status == 202
+            assert s.receipt_count == 1
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            let answer = route_api(mut s, last, 1000)
+            assert s.receipt_count == 1
+            let lookup = route_api(mut s, read, 1000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert s.pending_api.is_empty()
+            if s.disk_error {
+                if answer.status == 202 { failed_sync = true }
+                else { failed_write = true; assert answer.body == unknown().body }
+                assert s.receipt_error && s.held() == 1 && lookup.body == unknown().body
+                assert route_api(mut s, pending_post("unused"), 1000).body == unknown().body
+                assert route_api(mut s, last, 1000).body == unknown().body
+            } else {
+                completed = true
+                assert answer.status == 202 && lookup.status == 200 && s.receipt_count == 3
+            }
+            assert route_api(mut s, submit_request("old"), 1000).body == old.body
+            s.stop_now()
+            std.sim.Disk.crash(90 + at)
+            let (again, _) = Server.start(pending_config(4, 0), "/q", mta.Settings { hostname: "mx.test" })?
+            defer again.stop_now()
+            assert route_api(mut again, submit_request("old"), 2000).body == old.body
+            let present = 1u64
+            for key in ["a", "b"] {
+                let proof = route_api(mut again, HttpRequest { path: "/v1/submissions/$key", ..read.clone() }, 2000)
+                if proof.status == 200 { present += 1 }
+                else { assert proof.status == 404 || proof.body == unknown().body }
+                if lookup.status == 200 {
+                    assert proof.status == 200
+                    if key == "a" { assert proof.body == lookup.body }
+                }
+            }
+            assert again.held() == present
+        }
+        assert failed_write && failed_sync && completed
+    }
+}
+
+test "oversized pending groups force a commit and an ordinary post cannot inherit a preference" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let c = pending_config(4, 0)
+        c.max_message = HTTP_BODY_LIMIT
+        let (s, _) = Server.start(move c, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let row = "x".repeat(900)
+        let lines = "$row\r\n".repeat(640)
+        for key in ["a", "b"] {
+            let payload = raw_message("From: a@example.org\r\n\r\n$key\r\n$lines")
+            assert payload.len() < HTTP_BODY_LIMIT
+            let posted = route_api(mut s, HttpRequest { body: payload, ..pending_post(key) }, 1000)
+            assert posted.status == if key == "a" { 202 } else { 201 }
+        }
+        assert s.pending_api.is_empty() && s.receipt_count == 2
+        assert route_api(mut s, pending_post("next"), 1000).status == 202
+        assert route_api(mut s, submit_request("strict"), 1000).status == 201
+        assert s.pending_api.is_empty() && s.receipt_count == 4
+    }
+}
+
+test "longer async groups sync on the configured key and never move the first deadline" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let c = delivery_config()
+        c.api = .Some(ApiConfig {
+            port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 66,
+            journal_receipts: true, sign_on_delivery: true, async_submissions: true,
+            async_group: 64, async_delay_ms: 10,
+        })
+        let (s, _) = Server.start(move c, "/large", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        s.next_second_ms = now + 1000
+        assert route_api(mut s, pending_post("first"), now).status == 202
+        std.sim.ClockCtrl.advance(9_000_000)
+        assert route_api(mut s, pending_post("second"), now + 9).status == 202
+        settle(mut s, now + 9)?
+        assert time_to_wait(s, now + 9) == 1 && s.receipt_count == 0
+        std.sim.ClockCtrl.advance(1_000_000)
+        settle(mut s, now + 10)?
+        assert s.pending_api.is_empty() && s.receipt_count == 2
+        for i in 0..63u64 {
+            assert route_api(mut s, pending_post("key$i"), now + 10).status == 202
+        }
+        assert s.pending_api.len() == 63 && s.receipt_count == 2
+        assert route_api(mut s, pending_post("last"), now + 10).status == 201
+        assert s.pending_api.is_empty() && s.receipt_count == 66
+        for i in 0..63u64 {
+            assert s.engine.receipt(receipt_name("agent", "key$i")) is .Some(r) && r.first == i + 3
+        }
+    }
+}

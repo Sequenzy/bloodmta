@@ -1,0 +1,138 @@
+namespace mta
+
+priv fn pipeline_mail(key: str) -> Incoming {
+    let binding = spool.Binding { name: key.repeat(64), hash: "d".repeat(64) }
+    Incoming { binding: .Some(binding), tenant: "owner", ..signed_submission() }
+}
+
+priv fn pipeline_body(key: str) -> str {
+    "From: a@x.test\r\nMessage-ID: <$key@x.test>\r\n\r\nbody $key\r\n"
+}
+
+test "a journal pipeline schedules signing only for the published group even if its cache slot was reused" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, dkim.Ed25519Signer([7u8; 32]) } {
+        let keys: Vec<dkim.Setup> = [dkim.Setup { key: "key", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }]
+        let (e, _) = Engine.open("/q", signing_settings(), 23, START)?
+        defer e.abandon()
+        e.accept(pipeline_mail("a"), b"", std.bytes.of_str(pipeline_body("a")), START)?
+        e.write_pending(START)?
+        assert e.can_pipeline() && e.recent[0] is .Some(item) && item.ref.id == 1
+        let pending = e.begin_pipeline(START)?
+        let later = try e.accept_with_ids(pipeline_mail("b"), b"", std.bytes.of_str(pipeline_body("b")), START)
+        let written = try e.write_tail(pending)
+        pending.sync()
+        assert !e.can_pipeline() && e.has_pending() && e.receipt_count() == 0
+        assert e.take_events().is_empty() && signing_attempt(mut e, START) is .None
+        assert (try e.commit(START)) is .Err(.BatchFull)
+        e.complete_sync(move pending, START)?
+        written?
+        let ids = later?
+        let slots = e.arrival_slots(ids)
+        assert slots.len() == 1 && e.queue_snapshot("owner", ids, slots)?.messages[0] is .None
+        assert e.receipt_count() == 1 && e.receipt("a".repeat(64)) is .Some(p) && p.first == 1
+        assert e.receipt("b".repeat(64)) is .None
+        let accepted = e.take_events()
+        assert accepted.len() == 1 && accepted[0] is .Accepted { id: 1, .. }
+        let .Some((site, job)) = signing_attempt(mut e, START) else { assert false; return }
+        let .Ok(first) = job.sign(keys, "a".repeat(64)) else { assert false; return }
+        assert first.id == 1 && text_of(first).ends_with(pipeline_body("a"))
+        assert e.recent[0] is .Some(item) && item.ref.id == 2
+        e.delivered(move first, reply(250, "ok"))
+        e.closed(site)
+        assert signing_attempt(mut e, START) is .None
+        e.commit(START)?
+        let events = e.take_events()
+        assert events.len() == 2 && events[0] is .Delivered { id: 1, .. } && events[1] is .Accepted { id: 2, .. }
+        assert e.receipt_count() == 2 && e.queue_snapshot("owner", ids, slots)?.messages[0] is .Some(_)
+        let .Some((second_site, second_job)) = signing_attempt(mut e, START) else { assert false; return }
+        let .Ok(second) = second_job.sign(keys, "a".repeat(64)) else { assert false; return }
+        assert second.id == 2 && text_of(second).ends_with(pipeline_body("b"))
+        assert e.recent[0] is .None
+        e.delivered(move second, reply(250, "ok"))
+        e.closed(second_site)
+        e.commit(START)?
+        assert e.held() == 0 && !e.has_pending() && e.receipt_count() == 2
+    }
+}
+
+test "a failed pipeline write withdraws both cached groups and requeues the original of a pending bounce" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", Settings { recent_slots: 8, ..signing_settings() }, 23, START)?
+        defer e.abandon()
+        e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: original\r\n\r\n", START)?
+        e.commit(START)?
+        let _ = e.take_events()
+        let .Some((site, original)) = next_out(mut e, START) else { assert false; return }
+        e.accept(pipeline_mail("a"), b"", std.bytes.of_str(pipeline_body("a")), START)?
+        e.write_pending(START)?
+        let pending = e.begin_pipeline(START)?
+        let later = try e.accept(pipeline_mail("b"), b"", std.bytes.of_str(pipeline_body("b")), START)
+        e.refused(original, "mx.y.test", reply(550, "no"), START)
+        e.closed(site)
+        assert e.recent[2] is .Some(_) && e.recent[3] is .Some(_) && e.closing.len() == 1
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        let written = try e.write_tail(pending)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let result = try e.complete_sync(move pending, START)
+        later?
+        assert written is .Err(.Io { .. }) && result is .Err(.Io { .. })
+        assert e.held() == 1 && e.receipt_count() == 0
+        assert e.recent.all { entry => entry is .None }
+        assert e.arriving.is_empty() && e.closing.is_empty()
+        let events = e.take_events()
+        assert events.len() == 1 && events[0] is .DiskTrouble { .. }
+        assert next_out(mut e, START) is .None
+        let .Some((_, retry)) = next_out(mut e, START + 60) else { assert false; return }
+        assert retry.id == 1 && text_of(retry).contains("Subject: original")
+    }
+}
+
+test "a failed ordinary sync of a pipeline tail keeps the published cache and withdraws later arrivals" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let failures = 0u64
+        for at in 1..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (e, _) = Engine.open("/q", Settings { recent_slots: 8, ..signing_settings() }, 23, START)?
+            defer e.abandon()
+            e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: original\r\n\r\n", START)?
+            e.commit(START)?
+            let .Some((site, original)) = next_out(mut e, START) else { assert false; return }
+            e.accept(pipeline_mail("a"), b"", std.bytes.of_str(pipeline_body("a")), START)?
+            e.write_pending(START)?
+            let first = e.begin_pipeline(START)?
+            let later = try e.accept(pipeline_mail("b"), b"", std.bytes.of_str(pipeline_body("b")), START)
+            let written = try e.write_tail(first)
+            e.complete_sync(move first, START)?
+            later?
+            written?
+            let _ = e.take_events()
+            // An ordinary commit may drain a prewritten group at rollover.
+            // Even here the engine and spool must agree on what was dropped.
+            let second = e.begin_sync(START)?
+            let staged = try e.accept(incoming("a@x.test", ["late@z.test"]), b"", b"Subject: later\r\n\r\n", START)
+            e.refused(original, "mx.y.test", reply(550, "no"), START)
+            e.closed(site)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            second.sync()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let result = try e.complete_sync(move second, START)
+            staged?
+            if result is .Ok(_) { continue }
+            failures += 1
+            assert result is .Err(.Io { .. })
+            assert e.held() == 2 && e.receipt_count() == 1
+            assert e.receipt("a".repeat(64)) is .Some(p) && p.first == 2
+            assert e.recent[2] is .Some(item) && item.ref.id == 2
+            assert e.recent[3] is .None && e.recent[4] is .None
+            assert e.arriving.is_empty() && e.closing.is_empty()
+            let events = e.take_events()
+            assert events.len() == 1 && events[0] is .DiskTrouble { .. }
+            let .Some((signing_site, job)) = signing_attempt(mut e, START) else { assert false; return }
+            assert job.message.id == 2 && text_of(job.message).ends_with(pipeline_body("a"))
+            e.closed(signing_site)
+            let .Some((_, retry)) = next_out(mut e, START + 60) else { assert false; return }
+            assert retry.id == 1
+        }
+        assert failures == 1
+    }
+}

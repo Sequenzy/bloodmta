@@ -1,0 +1,184 @@
+/// The program.
+///
+///     bloodmta serve CONFIG    take mail and deliver it
+///     bloodmta check CONFIG    only check the configuration
+///     bloodmta sink ADDRESS    a test server that takes everything and throws it away
+namespace bloodmta
+
+/// Sends all domains to one fixed address.
+priv struct Pending { priv found: Vec<server.Found> }
+
+priv layer SmartHost(address: dns.Address): server.Lookup {
+    let pending: std.sync.Shared<std.sync.Mutex<Pending>> = std.sync.Shared.new_mutex<Pending>(Pending { found: [] })
+    fn start(queue: u32, _domain: str) {
+        std.sync.Shared.with_mutex(pending, { mut p => p.found.push(fixed_route(queue, address)) })
+    }
+    fn finished() -> Vec<server.Found> {
+        let out = Vec.new<server.Found>()
+        std.sync.Shared.with_mutex(pending, { mut p => out = std.mem.replace(mut p.found, Vec.new<server.Found>()) })
+        out
+    }
+}
+
+priv fn fixed_route(queue: u32, address: dns.Address) -> server.Found {
+    server.Found { queue, result: .Ok(dns.Route { hosts: [dns.Host { name: "smart-host", addresses: [address] }], site: "smart-host" }) }
+}
+
+priv layer StdoutJournal: server.Journal needs { std.sys.Stdio } {
+    fn write(lines: [u8]) {
+        if (try std.sys.Stdio.write_out_no_sigpipe(lines)) is .Err(_) {
+            let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(b"BloodMTA: event log write failed\n")
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("BloodMTA: $line") }
+
+/// How long connections may take to finish after a stop signal.
+priv const PATIENCE_MS: u64 = 10_000
+
+/// Runs until a signal arrives at `watcher`.
+priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
+    if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
+        settings.server.reuse_relay = true
+    }
+    let reserved: u64 = if settings.smart_host is .Some(_) { 0 } else { lookup_width() }
+    let Settings { server: config, engine, spool: dir, .. } = move settings
+    let listen = std.text.join(config.listen, ", ")
+    if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
+    let placed = server.delivery_plan(config, reserved)
+    if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
+        let signers = placed.len() - 1
+        say("CPU ${placed[0]} for the queue, $signers more for delivery signers. Set api.delivery_cpus = [] for ordinary scheduling")
+    }
+    let (s, report) = server.Server.start(move config, dir, move engine) catch {
+        why => { say("cannot start: $why"); return 1 }
+    }
+    if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
+    if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
+    for d in report.damage { say("spool damage: $d") }
+    let stop_at: u64 = 0
+    let code: u8 = 0
+    // Check signals at least every 200 ms when the sockets are idle.
+    s.run_ready(200, reserved, { => say("listening on $listen, ${report.messages} messages in the spool") }, { mut server =>
+        if stop_at == 0 {
+            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
+                say("stopping")
+                server.stop()
+                stop_at = std.sys.Clock.now() / 1_000_000 + PATIENCE_MS
+                return server.is_idle()
+            }
+            false
+        } else { server.is_idle() || std.sys.Clock.now() / 1_000_000 >= stop_at }
+    }) catch {
+        std.sys.IoError { kind, path } => {
+            if path == "api.delivery_cpus" { say("cannot apply api.delivery_cpus") }
+            else if path == "restore CPU affinity" { say("cannot restore CPU affinity") }
+            else { say("the socket queue failed: ${kind.message()}") }
+            code = 1
+        }
+    }
+    let left = s.finish() catch { why => { say("stopped, but the last results could not be saved, some mail may be sent twice: $why"); return 1 } }
+    say("stopped, $left messages stay in the spool")
+    code
+}
+
+/// Serves with MX lookups on background tasks.
+priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Journal, std.tasks.Tasks } {
+    let width = lookup_width()
+    if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
+    let jobs = std.sync.Channel.new<Job>(0)
+    let answers = std.sync.Channel.new<server.Found>(0)
+    let config = settings.resolver.clone()
+    let allow_local = settings.allow_local
+    let code: u8 = provide { SocketTransport(stop) } {
+        scope {
+            // Not `par_for`: that runs only as many at once as there are CPUs.
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..width { workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local) }) }
+            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher) }
+            std.sync.Channel.close(jobs)
+            // A lookup in progress could take many seconds more, and nobody waits for it now.
+            stop.store(true, .Relaxed)
+            std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+            code
+        }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "sink" { return sink(args[1]) }
+    if args.len() == 2 && args[0] == "init" && args[1] != "--api" { return init_local(args[1], false) }
+    if args.len() == 3 && args[0] == "init" && args[1] != "--api" && args[2] == "--api" { return init_local(args[1], true) }
+    let json = args.len() == 3 && args[0] == "check" && args[2] == "--json"
+    if !json && (args.len() != 2 || !(args[0] == "serve" || args[0] == "check")) {
+        std.sys.Stdio.eprintln("usage: bloodmta init CONFIG [--api] | check CONFIG [--json] | serve CONFIG | sink ADDRESS")
+        return 2
+    }
+    let source = std.sys.Fs.read_text(args[1]) catch {
+        std.sys.IoError { kind, .. } => {
+            if json { return diagnostic(false, "config_read", "Cannot read the configuration file") }
+            say("cannot read ${args[1]}: ${kind.message()}"); return 1
+        }
+        std.Malformed { .. } => {
+            if json { return diagnostic(false, "config_utf8", "Configuration must be UTF-8") }
+            say("${args[1]} is not UTF-8 text"); return 1
+        }
+    }
+    let settings = parse_config(source) catch {
+        ConfigError { why } => {
+            if json { return diagnostic(false, "config_invalid", "Invalid configuration") }
+            say("${args[1]}: $why"); return 1
+        }
+    }
+    let only_check = args[0] == "check"
+    let keys = std.mem.replace(mut settings.keys, Vec.new<ossl.NamedKey>())
+    let identity = std.mem.replace(mut settings.identity, .None)
+    let host = settings.smart_host
+    let stop = std.sync.Atomic.new(false)
+    try {
+        provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
+            let reserved: u64 = if host is .Some(_) { 0 } else { lookup_width() }
+            if server.placement_problem(settings.server.api, reserved) is .Some(problem) {
+                if json { return diagnostic(false, "config_invalid", problem) }
+                say(problem)
+                return 1
+            }
+            if only_check {
+                provide { ossl.Tls(move identity) } {
+                    if json { return diagnostic(true, "ok", "Configuration is valid") }
+                    say("the configuration is fine")
+                    return 0
+                }
+            }
+            // Before any other thread starts: each thread takes over which signals are blocked, and
+            // one that does not block them would let a stop signal kill the process.
+            let watcher = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { .. } => { say("cannot watch for signals"); return 1 } }
+            defer { watcher.close() catch { std.sys.IoError { .. } => say("the signal watcher did not close") } }
+            if settings.workers > 1 && host is .Some(address) {
+                settings.identity = move identity
+                serve_workers(settings, address, watcher, stop)
+            } else {
+                provide { ossl.Tls(move identity) } {
+                    match host {
+                        .Some(address) => provide { SmartHost(address) } { serve(move settings, watcher) }
+                        .None => serve_with_lookups(move settings, watcher, stop)
+                    }
+                }
+            }
+        }
+    } catch {
+        secure.Failed { why } => {
+            if json { return diagnostic(false, "tls_identity", "Cannot load TLS credentials") }
+            say("the TLS certificate or key cannot be used: $why"); 1
+        }
+        why => {
+            if json { return diagnostic(false, "dkim_key", "Cannot load DKIM key") }
+            say("a DKIM key cannot be used: $why"); 1
+        }
+    }
+}

@@ -1,0 +1,137 @@
+/// Asking name servers.
+namespace dns
+
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    TimedOut,
+    /// The server could not be reached, or hung up.
+    Failed,
+}
+
+/// How queries travel. The caller provides it, with real sockets or a script.
+pub shareable service Transport {
+    /// Sends `query` to `server` and returns the response.
+    ///
+    /// - `server` is an entry of [[ResolverConfig]]: an IPv4 or IPv6 address without brackets, for
+    ///   port 53, or an address with a port such as `127.0.0.1:5353`.
+    /// - `timeout_ms` is for the whole call, however many packets arrive.
+    /// - UDP: use a connected socket on a fresh random port and a buffer of at least
+    ///   [[UDP_SIZE]] bytes. Drop packets for which [[is_response_to]] is false, and go on waiting.
+    /// - TCP: both directions carry a two-byte big-endian length before the message. `query` and
+    ///   the result are without it.
+    fn exchange(server: str, query: [u8], question: Question, tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { TransportError };
+    /// A clock that never goes back.
+    fn now_ms() -> u64;
+    /// An unpredictable query id.
+    fn fresh_id() -> u16;
+}
+
+@derive(Eq, Show)
+pub struct Question {
+    pub id: u16
+    pub name: str
+    pub kind: Kind
+}
+
+/// Which servers to ask, and how patiently.
+@derive(Eq, Show)
+pub struct ResolverConfig {
+    pub servers: Vec<str>
+    /// For each try.
+    pub timeout_ms: u32 = 3000
+    /// Rounds through all servers.
+    pub attempts: u32 = 2
+    /// For the whole lookup.
+    pub deadline_ms: u32 = 15_000
+}
+
+/// No answer this time. Mail must wait and be tried again, never bounce, because of this.
+@derive(Eq, Show)
+pub struct Unavailable { pub why: str }
+
+/// Reads the parts of `resolv.conf` that matter here. Search domains are ignored: mail domains
+/// are always complete. Unknown lines are skipped. Without a server, the local one is used.
+pub fn parse_resolv_conf(text: str) -> ResolverConfig {
+    let config = ResolverConfig { servers: [] }
+    for raw in text.lines() {
+        // Many resolvers forgive a comment after a value, so people write them.
+        let line = raw.split("#")[0].split(";")[0].trim().replace("\t", " ")
+        if line.starts_with("nameserver ") {
+            let server = line[11..line.len()].trim()
+            if !server.is_empty() && config.servers.len() < 3 { config.servers.push(server) }
+        }
+        if line.starts_with("options ") {
+            for option in line.split(" ") {
+                if option.starts_with("timeout:") {
+                    let n = std.num.parse_u64(option[8..option.len()]) ?? 0
+                    if n > 0 { config.timeout_ms = (std.num.clamp(n, 1, 30) * 1000).to_u32() }
+                }
+                if option.starts_with("attempts:") {
+                    let n = std.num.parse_u64(option[9..option.len()]) ?? 0
+                    if n > 0 { config.attempts = std.num.clamp(n, 1, 5).to_u32() }
+                }
+            }
+        }
+    }
+    if config.servers.is_empty() { config.servers.push("127.0.0.1") }
+    config
+}
+
+/// Looks a name up, from the cache if possible. `now` is in Unix seconds.
+///
+/// A missing name or an empty answer is an answer. Timeouts, server failures and unreadable
+/// packets are not: after every server has had its tries, the lookup is [[Unavailable]].
+pub fn resolve(mut cache: Cache, config: ResolverConfig, name: str, kind: Kind, now: u32) -> Answer needs { Transport } fails { Unavailable } {
+    if !is_host_name(name) { return .NoName }
+    if cache.get(name, kind, now) is .Some(known) { return known }
+    let started = Transport.now_ms()
+    let why = "no name server is configured"
+    for _ in 0..config.attempts {
+        for server in config.servers {
+            if time_left(config, started) == 0 { fail Unavailable { why } }
+            match try ask(server, name, kind, config, started) {
+                .Err(e) => why = "$server: ${e.why}"
+                .Ok(r) => {
+                    let answer: Answer = if r.status == .NoName { .NoName }
+                        else if r.data.is_empty() { .NoData }
+                        else { .Found { data: r.data.clone(), authenticated: r.authenticated } }
+                    // Without an SOA record a missing name must not be remembered for long.
+                    let ttl = if answer is .Found { .. } { r.ttl } else { std.num.min(r.ttl, r.negative_ttl ?? 0) }
+                    cache.put(name, kind, answer, ttl, now)
+                    return answer
+                }
+            }
+        }
+    }
+    fail Unavailable { why }
+}
+
+/// Milliseconds for the next exchange, or 0 when the lookup's time is up.
+priv fn time_left(config: ResolverConfig, started: u64) -> u32 needs { Transport } {
+    let spent = Transport.now_ms().saturating_sub(started)
+    std.num.min(config.deadline_ms.to_u64().saturating_sub(spent), config.timeout_ms.to_u64()).to_u32()
+}
+
+/// One server, over UDP and then TCP if the answer did not fit.
+priv fn ask(server: str, name: str, kind: Kind, config: ResolverConfig, started: u64) -> Response needs { Transport } fails { Unavailable } {
+    for tcp in [false, true] {
+        let timeout_ms = time_left(config, started)
+        if timeout_ms == 0 { fail Unavailable { why: "timed out" } }
+        let question = Question { id: Transport.fresh_id(), name: to_lower(name), kind }
+        let query = std.bytes.Bytes.new()
+        push_query(mut query, question.id, name, kind) catch { _ => fail Unavailable { why: "bad name" } }
+        let packet = Transport.exchange(server, query.view_of(), question, tcp, timeout_ms) catch {
+            TransportError.TimedOut => fail Unavailable { why: "timed out" }
+            TransportError.Failed => fail Unavailable { why: "unreachable" }
+        }
+        let r = read_response(packet.view_of(), question.id, name, kind) catch { _ => fail Unavailable { why: "unreadable answer" } }
+        if r.truncated {
+            if tcp { fail Unavailable { why: "truncated answer over TCP" } }
+            continue
+        }
+        if r.status is .Failed { code } { fail Unavailable { why: "server failure, code ${code.to_u64()}" } }
+        if r.incomplete { fail Unavailable { why: "incomplete answer" } }
+        return r
+    }
+    fail Unavailable { why: "truncated answer" }
+}

@@ -1,0 +1,298 @@
+# Architecture
+
+**The one promise:** once BloodMTA answers `250 OK` to a message, that message is
+delivered, bounced or expired with a record. It is never silently lost. A crash may
+cause a duplicate delivery attempt, never a missing one.
+
+Throughput goals are 2× KumoMTA across workloads and 4× its default mode for
+50 KB messages, with lower server CPU per delivery and peak resident memory.
+[The benchmark guide](bench/mta/RUN.md) describes the trials and gates.
+
+## Packages
+
+Protocol code does no I/O. It takes bytes and returns actions, so it can be fuzzed and
+simulated. Only `pkg/server` and `app` touch
+real sockets.
+
+| Package | Does | `caps` |
+|---|---|---|
+| `pkg/smtp` | SMTP parser, server session, client session | `[]` |
+| `pkg/mail` | stored envelope, trace headers, bounce messages | `[]` |
+| `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[]` |
+| `pkg/dkim` | canonicalization and signing, behind a `Signer` service | `[]` |
+| `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
+| `pkg/queue` | scheduling, retry, throttles; time is an argument | `[]` |
+| `pkg/server` | SMTP and loopback HTTP, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random]` |
+| `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
+| `pkg/secure` | what the server needs from a TLS library | `[]` |
+| `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer` and `secure.Tls` | FFI |
+| `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
+| `app` | the program: configuration, signals, logs, a test sink | what it needs |
+
+## Rules
+
+- Time and randomness are arguments or services, never read inside library code.
+- Untrusted input never traps: a parser returns an error. Check lengths and arithmetic
+  before indexing.
+- Every buffer that a peer can grow has a limit.
+- Use `std.SecureMap` for keys that come from the network.
+- Bodies are byte slices, not `str`: mail is not always UTF-8.
+- A package may depend on another only through its public API. Library packages do not
+  depend on each other, except that `ossl` implements services of the pure packages: Blood
+  lets a program use a native layer only from the package that declares the native code.
+- Tests sit beside the code in `*_tests.blood`. Parsers get property tests as well as
+  examples from the RFCs.
+
+## Message flow
+
+    client -> smtp server session -> spool.append -> fsync (group commit) -> 250 OK
+                                          |
+                                          v
+                   queue (due time, site limits) -> dns MX plan -> smtp client session
+                                          |                              |
+                                          +-- retry later <-- 4xx -------+
+                                          +-- spool.finish <-- 2xx / 5xx + DSN
+
+A message's source address follows from its id and the pools alone, so it needs no storage and
+every retry comes from the same address. Each pair of source and MX site has its own
+connections, limits and pauses. Sites of one provider, such as the many of Microsoft 365, also
+form a group in the scheduler: together they stay within the provider's limits.
+
+A failed message's bounce is committed before the message is finished. In one commit, a crash
+could keep the finish and lose the bounce.
+
+`spool.finish` is written after the remote server accepts the message. A crash between
+the two repeats the delivery, which is the safe direction.
+
+## Parallel smart-host relay
+
+A dispatcher hands accepted sockets from all SMTP listeners to bounded worker
+inboxes in round-robin order. It counts handoffs minus published releases to skip
+full workers. The worker enforces its own share of the connection cap. All queues
+recover before the dispatcher binds any listener. A bind failure closes every
+listener. Shutdown also closes the listeners before draining the workers.
+Each worker owns one poller, its client and server TLS contexts, a scheduler and
+a spool. Source selection includes the worker number and local message ID so that
+equal local IDs can take different routes while retries keep the same route. Its disk
+task syncs one written batch at a time and wakes the poller. The socket loop can
+read the next messages and deliver previously committed mail during that sync.
+Once the write returns, the loop reuses its buffer to stage a second batch.
+Each batch has its own list of senders. Only the completed batch receives replies
+and becomes eligible for delivery. If a sync fails, its senders receive 452 and
+the loop prepends pending retry and finish records to the next batch. It leaves
+a clean boundary between batches when compaction is due. On shutdown or a poll
+error it resolves both batches while the client sockets are still open.
+
+Workers keep an idle smart-host connection for up to 50 ms across brief gaps.
+When the peer advertises PIPELINING on a plaintext connection and there is a
+backlog, a worker can send a DATA terminator and the next envelope in one write.
+This path requires an unstuffed body ending in CRLF that fits the write buffer.
+The worker tracks the two deliveries separately. It waits for the first verdict
+and a successful second envelope including 354 before sending the second body.
+On disconnect it returns an unstarted second message to the queue. A lost
+verdict can still cause the first delivery to be repeated.
+
+The root marker `LOCK/workers-N` records the fixed count. Setup publishes it
+after syncing every child. New queues use `LOCK/v4`. Existing `LOCK/v3` queues
+keep the original format. All children must agree on the version.
+
+Both formats support lossless packing of complete canonical Base64 bodies from
+24 KiB through 32 MiB with 76-character lines, CRLF endings and a final CRLF.
+The v4 layout also supports multiple such runs inside a bounded multipart body.
+A matching delimiter pair and explicit Base64 transfer header identify a candidate.
+The decoder validates every line and padding bit. A count and length pairs describe
+the binary runs and intervening literal bytes. Boundaries, headers, other parts
+and the epilogue stay byte-exact. Unsupported input stays in ordinary storage.
+The spool checksums stored bytes. Rebuilding a packed body also checks the original
+length and CRC32C. On Linux Btrfs, new worker segments request no second compression
+pass when the file has no explicit compression setting. Copy-on-write, filesystem
+checksums and the commit sync remain enabled.
+
+Each worker retains up to 256 KiB of initialized packing space. Only the valid
+prefix returned by the decoder enters the batch. Shorter or malformed inputs
+cannot publish leftover bytes. After a successful sync, a worker crossing an
+8 MiB boundary can advise Linux to release an older 8 MiB block of the
+current segment when its previously committed live records total less than
+8 MiB. This hint affects only the page cache. Disk reclamation still requires
+the usual checks for live messages. When more than two segments accumulate,
+a worker can reclaim one empty oldest segment every 100 ms between full cleanup
+passes. After removing or quarantining a file, the spool retries a failed directory
+sync before removing any newer segment. This preserves the order recovery needs.
+
+A bounded, single-use cache can serve immediate delivery of a single-recipient
+message up to 64 KiB from the original bytes. Only a committed, scheduled reference
+can consume a matching slot. A miss, restart or retry goes through the checksummed
+disk reader. This cache can delay discovery of disk damage until the next disk read.
+
+## Storage and recovery
+
+In single-loop mode, the event loop writes the batch, then can transfer ownership of the writer and directory
+lock to a sync task. Up to eight nonblocking polls can serve other sockets while it runs.
+Only the written prefix gets a verdict. New arrivals, retries, finishes and bounces stay
+separate. On failure the server abandons the active segment, withdraws unacknowledged
+arrivals and retains the later work. It answers senders before reporting a concurrent
+poll failure.
+
+A new default server spool uses a `LOCK/v2` file. Opening `LOCK` as a writable file fails on
+older servers. A pre-existing file at `LOCK` selects the old format. The same reader can
+recover both layouts. Do not change the lock layout by hand.
+
+For a new-format spool the engine separates private headers from content. The spool
+remembers at most 32 ordinary payload spans in the staging buffer. For suffixes of at
+least 16 KiB, a sampled word selects a candidate. The same account and **all bytes** must
+match before sharing across submissions. For unauthenticated IP-based relay, the
+trusted source IP and exact envelope sender must both match. An IP-based relay
+implicitly trusts senders behind that address. Use distinct logins for separate
+customers. Unknown peers and null senders can share only within one submission. Each recipient still gets a separate ID, envelope, trace,
+headers and retry history. A shared record stores its own prefix and a checked backward
+reference to bytes in that same commit. References never chain or cross segments.
+Finishing a source recipient leaves its segment in place for all surviving copies.
+Damage to shared content can affect multiple recipients. Delivery checks both the
+record and the referenced bytes. Recovery also verifies those spans when scanning
+a potentially torn commit. Compaction estimates the full expanded size, then rewrites
+survivors as standalone records.
+
+## Submission boundaries
+
+Each socket loop owns admission, its scheduler and its waiting sessions. Workers
+share a mutex around login quota checks, in-memory staging and successful debits.
+Signing and disk sync happen outside that lock. The process reserves a dispatcher
+and two carriers per loop before dividing the remaining signing capacity. A loop
+without a signing slot prepares mail inline. Worker-generated message and bounce
+IDs include the one-based worker number. Journal workers are numbered from zero.
+
+A signing worker owns a message body only while preparing its headers.
+The body stays charged against the SMTP buffer budget after disconnect until the
+worker returns. Socket serials prevent a replacement client receiving an old result.
+
+When carriers are available, the loop can lend workers distinct plaintext sockets.
+It reserves receive capacity up front and restores every session before processing
+commands. A repeated event for the same socket stays in poll order. TLS, SMTP AUTH
+and small bursts use the serial receive path. Outbound workers can start a large
+write only after the SMTP client accepts the envelope replies. A premature final
+reply during an unfinished write still fails the connection. DNS, signing and disk
+tasks count against the worker budget.
+
+The default local HTTP writer creates a durable pending intent before staging,
+commits all recipients and then records their IDs. An uncertain intent blocks automatic
+resubmission. This is separate from delivery history. See [the API contract](API.md).
+SMTP authentication requires TLS and authorizes the envelope sender. Unauthenticated
+relay by IP is configured independently. Both interfaces are for trusted test senders.
+
+### HTTP journal
+
+An opt-in `LOCK/v5` spool uses the same segment chain and ordered group commit.
+Record kind 6 binds two 64-byte hex digests to the first recipient ID and count.
+Byte 5 in each corresponding message header marks it as requiring this preceding
+receipt. The marker and recipients occupy one batch. Recovery verifies membership,
+contiguous IDs and batch offsets. A partial set cannot enter delivery. Compaction
+moves already committed live messages without their membership flag. The original
+receipt stays indexed even when every recipient finishes.
+
+The in-memory index stores both complete SHA-256 digests as 32-byte
+values. An append-only Blood `Map` keeps its insertion order, so each
+segment can archive its contiguous range of keys and values together.
+An ordinary receipt keeps one slot hint inline. A receipt with several
+recipients points into a shared vector of hints. The queue checks the full
+message ID before using any slot. Restart rebuilds the hints for live mail
+and keeps all original receipts, including ambiguous keys. The disk and
+HTTP encodings still use lowercase hex.
+
+Reclaim first publishes a durable archive with the segment ID, predecessor ID,
+fixed-size receipt rows and checksum. An empty archive preserves the chain through
+a segment without submissions. The oldest remaining segment identifies the needed
+archives. A crash before unlink leaves an extra copy that recovery ignores.
+No lookup or delivery relies on a stale slot without verifying the full message ID.
+
+For an unmetered API-only sender, the socket loop can hand signed submission work
+to a bounded pool. Only the loop stages mail. It keeps keys reserved while a task
+syncs the queue. The loop can still serve earlier committed mail and hand off
+independent requests. See [the operating contract](API.md#inline-receipt-journal).
+
+### Signing after the journal commit
+
+The optional [v6 queue](API.md#sign-on-delivery) uses the same receipt records,
+recovery and archive chain. Envelope flag 4 adds a length-prefixed 64-character
+SHA-256 fingerprint and a 32-bit trace length before any packing metadata. Both
+are covered by the envelope checksum. The fingerprint covers the signing format,
+header selection, ordered domains and selectors, and digest of each PEM. The
+trace length excludes the locally added Received field from the signing input.
+Compaction copies the envelope. Neither a cache hit nor a restart can remove
+its signing requirement.
+
+In this mode the server reserves the worker budget for delivery signing.
+After commit, the scheduler returns an opaque unsigned job. Only a successful
+signer can turn it into an outbound message. The socket loop owns the SMTP
+session and checks the slot and connection serial before emitting MAIL.
+The signed size includes every signature. A stale completion puts the message
+back. A failed signer schedules a retry. The loop limits queued, active and
+completed jobs together to 16. Without spare carriers it signs inline. A stop
+joins the workers and returns any unsent mail to the queue.
+
+The loop dispatches jobs for already committed messages before it handles the
+next journal sync. It arms one shared wake flag before waiting for a completion
+and checks the result queue again after arming. Only the first returning worker
+claims the wake. When the loop is already busy, workers can just enqueue their
+results. A relay at the 16-job limit can resume when a slot opens without
+repeated one-millisecond polls.
+
+### Pending v6 HTTP writes
+
+[Pending responses](API.md#pending-responses) require opt-in by the operator
+and by the caller on each request. The loop retains an ordered list of pending
+keys. It charges receipt capacity and quota before replying. The spool keeps
+the staged bytes and an index of the first unwritten record. Each append writes
+only the new suffix at the same batch origin. Shared-body offsets and prepared
+checksums stay valid across writes. Rollover happens between commits, including
+when a growing group crosses the usual segment size.
+
+Only a successful sync publishes receipts, schedules delivery or releases IDs
+to clients. A failed write withdraws all unconfirmed arrivals. A failed sync
+follows the same recovery path. Both preserve previously staged delivery results
+for a later commit and freeze unrecognized keys. The recovery scan can restore
+a complete written tail after process loss. Machine failure can erase those
+bytes before sync. No receipt format or SMTP acknowledgement changed.
+
+An authenticated observation, duplicate key or ordinary submission forces the
+loop to settle the group first. One authenticated receipt lookup can read up to
+128 distinct keys in request order. All keys use the same tenant and read
+barrier. An uncertain result aborts the entire response.
+
+The first pending write starts a monotonic timer. Neither later writes nor
+a busy loop reset its deadline. The default thresholds are eight keys and
+two milliseconds, adjustable up to 64 keys and ten milliseconds. Staging
+1 MiB still forces a sync. The loop also settles before compaction so steady traffic
+cannot defer cleanup forever. Shorter maintenance intervals retire at most one
+empty sealed segment at a time. Clean, older pages are eligible for eviction
+when little live mail remains in the current segment.
+
+### Overlapping provisional writes
+
+`async_pipeline` defaults to false. In a v6 server with asynchronous signing
+and a spare carrier, the loop can start a sync before the group fills. It
+requires at least four allowed keys, at least half the key limit pending,
+less than 512 KiB staged, and time left before the oldest deadline and
+maintenance. This avoids starting extra syncs for large attachments.
+
+The socket loop owns both groups. A scoped Blood task borrows the first
+group's writer and records the sync result once in a mutex. The loop can
+append an independent provisional request after that prefix through the
+same descriptor. It keeps both sets of keys and bytes charged and stops
+at the first ordering barrier. A request that fills the combined group
+gets a 201 only after both syncs succeed. Committed mail can continue
+through SMTP while the task runs.
+
+Joining the task returns exclusive ownership. A successful first sync
+publishes only its own receipts, arrivals and delivery results. The
+remaining writes keep their own timer, proof indices and offsets. While
+the sync is outstanding their headers certify only the previous durable
+length. The next header after success records the new boundary. When
+there is no such header before the next sync, an empty Finish for
+reserved ID zero carries the boundary. This uses the existing v6 format.
+Recovery can trust the boundary in a checksummed header even if the
+following payload tore.
+
+An overlapping write or sync error withdraws unconfirmed arrivals, keeps
+earlier confirmed receipts, and prevents further use of that writer. The
+server stops with the segment unsealed so recovery can examine both
+groups. A later error syncing a prewritten suffix follows the same rule.

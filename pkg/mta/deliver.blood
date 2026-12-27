@@ -1,0 +1,317 @@
+/// Sending: from "what is due" to "what became of it".
+namespace mta
+
+@derive(Copy)
+priv struct Unreadable {}
+
+priv struct Loaded { priv envelope: mail.Envelope, priv bytes: std.bytes.Bytes, priv body_from: u64 }
+
+/// Reads a message. Damaged ones are set aside and never leave.
+priv fn load(mut e: Engine, ref: spool.Ref, move bytes: std.bytes.Bytes) -> Loaded needs { spool.Hardware, std.sys.Fs } fails { Unreadable } {
+    if !e.recent.is_empty() && forget(mut e, ref) is .Some(fresh) { return move fresh }
+    // Store.load appends. Neither an old message nor a failed read is part of this one.
+    bytes.clear()
+    let at = e.store.load(ref, mut bytes) catch {
+        spool.Error.Corrupt => { set_aside(mut e, ref); fail Unreadable {} }
+        why => { e.events.push(.DiskTrouble { why: "$why" }); fail Unreadable {} }
+    }
+    let envelope = mail.Envelope.decode(bytes.view_range(at.env_from, at.body_from)) catch {
+        mail.BadEnvelope {} => { set_aside(mut e, ref); fail Unreadable {} }
+    }
+    if envelope.packed is .Some(p) {
+        let stored = bytes.view_range(at.body_from, at.body_to)
+        let unpacked = if p.parts == 0 { spool.unpack_body(stored, p.prefix.to_u64(), p.original.to_u64(), p.crc) }
+            else { spool.unpack_parts(stored, p.prefix.to_u64(), p.original.to_u64(), p.crc, p.parts) }
+        let .Some(wire) = unpacked else {
+            set_aside(mut e, ref)
+            fail Unreadable {}
+        }
+        envelope.packed = .None
+        return Loaded { envelope, bytes: move wire, body_from: 0 }
+    }
+    Loaded { envelope, bytes, body_from: at.body_from }
+}
+
+/// Reads only who a message is from and for.
+priv fn load_envelope(mut e: Engine, ref: spool.Ref) -> mail.Envelope needs { std.sys.Fs } fails { Unreadable } {
+    let bytes = std.bytes.Bytes.new()
+    e.store.load_envelope(ref, mut bytes) catch {
+        spool.Error.Corrupt => { set_aside(mut e, ref); fail Unreadable {} }
+        why => { e.events.push(.DiskTrouble { why: "$why" }); fail Unreadable {} }
+    }
+    mail.Envelope.decode(bytes.view_of()) catch { mail.BadEnvelope {} => { set_aside(mut e, ref); fail Unreadable {} } }
+}
+
+priv fn set_aside(mut e: Engine, ref: spool.Ref) {
+    e.store.quarantine(ref) catch {
+        // It stays held, so the caller schedules it again.
+        why => { e.events.push(.DiskTrouble { why: "setting message ${ref.id} aside: $why" }); return }
+    }
+    e.events.push(.Damaged { id: ref.id })
+}
+
+/// Moves time forward: messages that are due become ready.
+pub fn Engine.advance(mut e: Engine, now: u32) { e.scheduler.advance(now) }
+
+/// By when to run the loop again, in Unix milliseconds. See [[queue.Scheduler.wake_ms]].
+pub fn Engine.wake_ms(e: Engine) -> Option<u64> { e.scheduler.wake_ms() }
+
+/// A domain whose mail servers must be looked up. Each is returned once: answer with
+/// [[Engine.routed]] or [[Engine.unroutable]], however long it takes.
+pub fn Engine.unresolved(mut e: Engine) -> Option<(u32, str)> {
+    let id = e.scheduler.unresolved()?
+    .Some((id, e.lanes[id.to_u64()].domain.clone()))
+}
+
+pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) {
+    // Servers judge each address by itself, so each source has its own limits and pauses.
+    let source = e.lanes[queue.to_u64()].source.clone()
+    let until = now.saturating_add(e.settings.route_ttl)
+    let per_connection = e.settings.per_connection
+    let site: u32 = if provider_for(e.settings.providers, e.lanes[queue.to_u64()].domain, route.hosts) is .Some(i) {
+        let p = e.settings.providers[i]
+        per_connection = p.per_connection
+        // The provider's name keeps this site apart from the same servers outside the provider.
+        let own = queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..p.limits }
+        let id = e.scheduler.bind(queue, "$source\n${p.name}\n${route.site}", own, until)
+        e.scheduler.share(id, "$source\n${p.name}", p.limits)
+        id
+    } else { e.scheduler.bind(queue, "$source\n\n${route.site}", e.settings.limits, until) }
+    e.routes.insert(site, Way { route: route.clone(), source, per_connection })
+}
+
+pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) needs { spool.Hardware, std.sys.Fs } {
+    let domain = e.lanes[queue.to_u64()].domain.clone()
+    for token in e.scheduler.drain(queue) {
+        let .Some(ref) = e.store.by_token(token) else { continue }
+        match why {
+            .Temporary { why: text } => defer_unread(mut e, ref, queue, "4.4.3", text, now)
+            .NoDomain => give_up_unread(mut e, ref, queue, "5.1.2", "The domain $domain does not exist", now)
+            .NullMx => give_up_unread(mut e, ref, queue, "5.1.10", "The domain $domain does not take mail", now)
+            .NoAddress => give_up_unread(mut e, ref, queue, "5.4.4", "The mail servers of $domain have no address", now)
+        }
+    }
+}
+
+/// A site to open one connection to, and how. Report with [[Engine.connected]] or
+/// [[Engine.connect_failed]], and later [[Engine.closed]].
+pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
+    let site = e.scheduler.connect(now_ms)?
+    if e.routes.lookup(site) is .Some(way) { .Some((site, way)) } else { .None }
+}
+
+pub fn Engine.connected(mut e: Engine, site: u32) { e.scheduler.connected(site) }
+
+/// None of the site's servers could be reached. All its ready mail waits for another try.
+pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) needs { spool.Hardware, std.sys.Fs } {
+    e.scheduler.connect_failed(site, now_ms)
+    for d in e.scheduler.drain_site(site) {
+        if e.store.by_token(d.token) is .Some(ref) { defer_unread(mut e, ref, d.queue, "4.4.1", why, (now_ms / 1000).to_u32()) }
+    }
+}
+
+pub fn Engine.closed(mut e: Engine, site: u32) { e.scheduler.closed(site) }
+
+/// Only a successfully signed message can enter the SMTP client.
+pub struct Unsigned { priv message: Outbound }
+
+pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) -> Result<Outbound, Unsigned> needs { dkim.Signer } {
+    let .Some(s) = job.message.envelope.signing else { return .Err(move job) }
+    let start = job.message.body_from + s.trace_bytes.to_u64()
+    if s.policy != policy || start >= job.message.bytes.len() { return .Err(move job) }
+    let body = job.message.bytes.view_range(start, job.message.bytes.len())
+    let domain = smtp.domain_of(job.message.envelope.sender)
+    let .Ok(top) = try dkim.sign_domain(body, domain, signing, job.message.envelope.received) else { return .Err(move job) }
+    if top.is_empty() { return .Err(move job) }
+    if top.len() <= job.message.body_from {
+        // Keep the entire MIME payload in place. Move just the trace into
+        // the unused prefix, then install the complete signature set.
+        let from = job.message.body_from
+        job.message.bytes.copy_within(from - top.len(), from, start - from)
+        job.message.bytes.copy_from_slice(start - top.len(), top.view_of(), 0, top.len())
+        job.message.body_from = from - top.len()
+    } else {
+        let bytes = std.bytes.Bytes.with_capacity(job.message.message.size + top.len())
+        bytes.push_bytes(job.message.bytes.view_range(job.message.body_from, start))
+        bytes.push_bytes(top.view_of())
+        bytes.push_bytes(body)
+        job.message.bytes = move bytes
+        job.message.body_from = 0
+    }
+    job.message.message.size = job.message.bytes.len() - job.message.body_from
+    .Ok(move job.message)
+}
+
+pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) {
+    let m = job.message
+    let .Some(ref) = held_ref(e, m) else { return }
+    retry_later(mut e, ref, m.queue, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", "4.3.0", "DKIM signing failed", now)
+}
+
+pub enum Next {
+    Sign { job: Unsigned },
+    Send { message: Outbound },
+    /// The site's rate is used up until this time, in Unix milliseconds.
+    Wait { until_ms: u64 },
+    /// Nothing for this site.
+    Empty,
+}
+
+/// The next message for a connection to `site`. Report what became of it with
+/// [[Engine.delivered]], [[Engine.refused]] or [[Engine.interrupted]].
+pub fn Engine.take(mut e: Engine, site: u32, now_ms: u64) -> Next needs { spool.Hardware, std.sys.Fs } {
+    e.take_reusing(site, now_ms, std.bytes.Bytes.new())
+}
+
+/// Like [[Engine.take]], reusing a previous read allocation on a cache miss.
+pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: std.bytes.Bytes) -> Next needs { spool.Hardware, std.sys.Fs } {
+    loop {
+        match e.scheduler.take(site, now_ms) {
+            .Empty => return .Empty
+            .Wait { until_ms } => return .Wait { until_ms }
+            .Message { token, queue } => {
+                let .Some(ref) = e.store.by_token(token) else { continue }
+                let got = load(mut e, ref, std.mem.replace(mut spare, std.bytes.Bytes.new())) catch {
+                    Unreadable {} => {
+                        // Still held if the disk only had a bad moment.
+                        if (try e.store.info(ref)) is .Ok(_) { e.scheduler.add(queue, token, (now_ms / 1000).to_u32().saturating_add(60)) }
+                        continue
+                    }
+                }
+                let Loaded { envelope, bytes, body_from } = move got
+                let message = smtp.Outgoing { sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
+                let item = Outbound { token, queue, id: ref.id, message, envelope, bytes, body_from }
+                if item.envelope.signing is .Some(_) { return .Sign { job: Unsigned { message: move item } } }
+                return .Send { message: move item }
+            }
+        }
+    }
+}
+
+/// The held message that `m` is about. Its place may have gone to another message if `m` is out
+/// of date, so the id is what counts.
+priv fn held_ref(e: Engine, m: Outbound) -> Option<spool.Ref> {
+    let ref = e.store.by_token(m.token)?
+    if ref.id == m.id { .Some(ref) } else { .None }
+}
+
+/// The remote server took the message.
+pub fn Engine.delivered(mut e: Engine, move m: Outbound, reply: smtp.Reply) {
+    let _ = e.delivered_buffer(move m, reply)
+}
+
+/// Finish a successful delivery and release a small read buffer for the next
+/// message. A stale completion must not retire another message or supply data.
+pub fn Engine.delivered_buffer(mut e: Engine, move m: Outbound, reply: smtp.Reply) -> std.bytes.Bytes {
+    let .Some(ref) = held_ref(e, m) else { return std.bytes.Bytes.new() }
+    finish(mut e, ref)
+    e.events.push(.Delivered { id: m.id, recipient: move m.message.recipient, reply: reply.summary(), source: e.lanes[m.queue.to_u64()].source.clone() })
+    if m.bytes.cap() > 65_536 { return std.bytes.Bytes.new() }
+    m.bytes.clear()
+    move m.bytes
+}
+
+/// The remote server refused it, for now or for good. `server` is its name.
+pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.Reply, now: u32) {
+    let .Some(ref) = held_ref(e, m) else { return }
+    let status = if !reply.enhanced.is_empty() { reply.enhanced.clone() } else if reply.is_temporary() { "4.0.0" } else { "5.0.0" }
+    let content = m.bytes.view_range(m.body_from, m.bytes.len())
+    if reply.is_temporary() {
+        retry_later(mut e, ref, m.queue, m.envelope, content, server, status, reply.summary(), now)
+    } else {
+        close_message(mut e, ref, m.queue, m.envelope, content, server, status, reply.summary(), false, now)
+    }
+}
+
+/// The connection broke before the server answered. It may have the message, but nobody knows,
+/// so it is sent again.
+pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str, now: u32) {
+    let .Some(ref) = held_ref(e, m) else { return }
+    retry_later(mut e, ref, m.queue, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, "4.4.2", why, now)
+}
+
+/// [[retry_later]] for a message that is still on disk. Most of these only wait for a server to
+/// come back, so the content is read only when the message has expired and must bounce.
+priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
+    if !e.recent.is_empty() { let _ = forget(mut e, ref) }
+    let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
+    if next_try(e, ref, envelope, now) is .Some(_) {
+        retry_later(mut e, ref, queue, envelope, b"", "", status, why, now)
+        return
+    }
+    let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
+    retry_later(mut e, ref, queue, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, now)
+}
+
+priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
+    let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
+    close_message(mut e, ref, queue, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, false, now)
+}
+
+/// Schedules a message again in a minute, unless it was set aside.
+priv fn keep(mut e: Engine, ref: spool.Ref, queue: u32, now: u32) {
+    if (try e.store.info(ref)) is .Ok(_) { e.scheduler.add(queue, ref.token(), now.saturating_add(60)) }
+}
+
+priv fn attempts_after(e: Engine, ref: spool.Ref) -> u16 {
+    if (try e.store.info(ref)) is .Ok(i) { i.attempts.saturating_add(1) } else { 1 }
+}
+
+/// When to try again after one more failure, or `.None` when the message is too old.
+priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -> Option<u32> {
+    let attempts = attempts_after(e, ref)
+    let random = std.hash.mix64(ref.id.wrapping_mul(31).wrapping_add(attempts.to_u64()))
+    e.settings.retry.next(attempts, envelope.received, now, random)
+}
+
+/// Schedules another try, or expires the message.
+priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, now: u32) {
+    let .Some(due) = next_try(e, ref, envelope, now) else {
+        close_message(mut e, ref, queue, envelope, content, server, "4.4.7", "Too old to try again. The last problem was: $why", true, now)
+        return
+    }
+    let attempts = attempts_after(e, ref)
+    // Not noted on disk, it would only be tried too early after a restart.
+    e.store.retry(ref, due, attempts) catch { trouble => e.events.push(.DiskTrouble { why: "deferring message ${ref.id}: $trouble" }) }
+    e.scheduler.add(queue, ref.token(), due)
+    e.events.push(.Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone() })
+}
+
+/// Ends a message without delivery. Its sender gets a bounce, unless it was a bounce itself.
+priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, expired: bool, now: u32) {
+    let recipient = envelope.recipient.clone()
+    let failure = mail.Failure {
+        our_name: e.settings.hostname.clone(), id: ref.id, worker_id: e.settings.worker_id, now,
+        remote: server.clone(), status: status.clone(), reason: why.clone(),
+    }
+    let .Some(bounce) = mail.bounce(envelope, content, failure) else {
+        finish(mut e, ref)
+        e.events.push(.Dropped { id: ref.id, recipient, why: why.clone() })
+        return
+    }
+    let wide = mail.bounce_is_utf8(envelope)
+    let back = mail.Envelope { sender: "", recipient: envelope.sender.clone(), received: now, eight_bit: wide, utf8: wide, tenant: envelope.tenant.clone(), campaign: envelope.campaign.clone() }
+    stage(mut e, [back], b"", bounce.view_of(), bounce.len(), "", now, .None) catch {
+        // No room for the bounce: keep the message, or its sender would never know.
+        problem => {
+            e.events.push(.DiskTrouble { why: "no room for the bounce of message ${ref.id}: $problem" })
+            keep(mut e, ref, queue, now)
+            return
+        }
+    }
+    // Finished only after the commit that makes the bounce safe.
+    let event: Event = if expired { .Expired { id: ref.id, recipient, why: why.clone() } } else { .Bounced { id: ref.id, recipient, why: why.clone() } }
+    e.closing.push(Closing { ref, queue, event: .Some(event) })
+}
+
+/// A connection closed before the preceding DATA had its verdict. The
+/// next envelope never sent any content and gets a fresh connection.
+pub fn Engine.put_back(mut e: Engine, move m: Outbound, now: u32) {
+    let .Some(ref) = held_ref(e, m) else { return }
+    e.scheduler.add(m.queue, ref.token(), now)
+}
+
+/// Reserve work for free connections before pipelining another envelope.
+pub fn Engine.backlogged(e: Engine, site: u32, idle: u64) -> bool {
+    e.scheduler.backlogged(site, idle)
+}

@@ -1,0 +1,94 @@
+namespace server
+
+test "parallel outbound handles each ready socket once and sends only after successful replies" {
+    provide { SigningEnv } {
+        let config = Config { hostname: "mx.test", listen: [], relay_from: [] }
+        let settings = mta.Settings { hostname: "mx.test", limits: queue.Limits { max_connections: 20 } }
+        let (s, _) = Server.start(move config, "/q", move settings)?
+        defer s.stop_now()
+        let now = now_ms()
+        let block = std.text.repeat("x", 50_000)
+        for i in 0..16u64 {
+            let m = mta.Incoming { sender: "", recipients: ["u$i@one.test"], eight_bit: false, helo: "test", client_ip: "127.0.0.1", protocol: "ESMTP" }
+            s.engine.accept(m, b"", std.bytes.of_str("Subject: $i\r\n\r\n.$block\r\n"), seconds(now))?
+        }
+        s.engine.commit(seconds(now))?
+        s.engine.advance(seconds(now))
+        let .Some((q, domain)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let remote = Vec.new<i32>()
+        let events = Vec.new<std.sys.PollEvent>()
+        for i in 0..16u64 {
+            let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+            let (fd, other) = std.sim.SimNet.pair()?
+            assert (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_)
+            let serial = i.to_u32() + 1
+            let link = new_link(std.os.into_raw(move fd), serial, now + REPLY_MS)
+            let t = token(OUTBOUND, i, serial)
+            assert (try std.sys.Poll.register(mut s.poller, link.fd, t, std.sys.Interest.of(.Readable))) is .Ok(_)
+            let client = smtp.Client.new("mx.test", .Off, false)
+            client.feed(b"220 hi\r\n")
+            assert client.step(mut link.out) is .NeedInput
+            link.out.clear()
+            if i == 5 { client.feed(b"250-test\r\n250 PIPELINING\r\n") }
+            else { client.feed(b"250-test\r\n250-PIPELINING\r\n250 CHUNKING\r\n") }
+            assert client.step(mut link.out) is .Ready
+            s.outbound.push(Outbound {
+                link, client, ehlo: "mx.test", site, targets: [], at: 0, dialing: false,
+                ready: false, plain: true, flight: .None, carried: 0, most: 1, resume_ms: 0, trouble: "",
+            })
+            assert next_message(mut s, i, now, std.bytes.Bytes.new())
+            s.outbound[i].link.out.clear()
+            let sent = try { match i {
+                0 => std.sys.Net.send(other, b"250 good\r\n550 refused\r\n")?
+                1 => std.sys.Net.send(other, b"250 good\r\n250 rec")?
+                2 => std.sys.Net.send(other, b"250 good\r\n250 recipient\r\n250 early\r\n")?
+                3 => std.sys.Net.shutdown_write(other)?
+                4 => {}
+                5 => std.sys.Net.send(other, b"250 good\r\n250 recipient\r\n354 send\r\n")?
+                _ => std.sys.Net.send(other, b"250 good\r\n250 recipient\r\n")?
+            } }
+            remote.push(std.os.into_raw(move other))
+            assert sent is .Ok(_)
+            events.push(std.sys.PollEvent { token: t, readable: true, writable: false, hangup: false, error: false })
+        }
+        defer { for raw in remote { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+        events.push(events[13])
+        events[14].token = token(OUTBOUND, 14, 0)
+        events[15].writable = true
+        assert send_ready(mut s, events).is_empty()
+        let doubled = Vec.new<std.sys.PollEvent>()
+        for i in 0..13u64 { doubled.push(events[i]); doubled.push(events[i]) }
+        assert send_batch(mut s, doubled).is_empty()
+        let handled = send_batch(mut s, events)
+        assert handled.len() == events.len()
+        for i in 0..events.len() { assert handled[i] == (i < 13) }
+        assert s.outbound[0].client.waiting_for() == .Reset && s.outbound[0].flight is .None
+        assert s.outbound[1].client.waiting_for() == .Rcpt
+        assert !s.outbound[2].link.live && !s.outbound[3].link.live
+        assert s.outbound[4].client.waiting_for() == .Mail
+        assert is_flushed(s.outbound[5].link) && s.outbound[5].link.reading
+        for i in 5..13u64 {
+            let c = s.outbound[i]
+            assert c.client.waiting_for() == .Accept && !c.client.needs_body()
+            assert c.link.deadline_ms == now + ACCEPT_MS && is_flushed(c.link)
+            let .Some(m) = c.flight else { assert false; return }
+            let expected = std.bytes.Bytes.new()
+            if i == 5 {
+                smtp.push_data(mut expected, m.bytes.view_range(m.body_from, m.bytes.len()))
+            } else {
+                expected.push_str("BDAT ")
+                expected.push_u64(m.message.size)
+                expected.push_str(" LAST\r\n")
+                expected.push_bytes(m.bytes.view_range(m.body_from, m.bytes.len()))
+            }
+            let got = std.bytes.Bytes.new()
+            let fd = std.os.from_raw(remote[i])
+            let result = try std.sys.Net.recv_upto(fd, mut got, READ_SIZE)
+            let _ = std.os.into_raw(move fd)
+            assert result is .Ok(n) && n == expected.len() && std.bytes.eq(got.view_of(), expected.view_of())
+        }
+        for i in 13..16u64 { assert s.outbound[i].client.waiting_for() == .Mail }
+        assert !s.engine.take_events().any { event => event is .Delivered { .. } }
+    }
+}

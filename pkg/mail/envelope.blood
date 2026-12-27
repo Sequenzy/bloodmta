@@ -1,0 +1,140 @@
+/// `mail`: the stored envelope, trace headers and bounce messages. No I/O.
+namespace mail
+
+/// What the MTA must remember about a message besides its content. Stored in front of the
+/// body in the spool. Each stored message has exactly one recipient, so each recipient is
+/// retried and bounced alone.
+@derive(Eq, Show)
+pub struct Envelope {
+    /// Empty for a bounce, which must never cause another bounce.
+    pub sender: str
+    pub recipient: str
+    /// When the message was accepted, in Unix seconds. Expiry counts from here.
+    pub received: u32
+    /// The body has bytes above 127.
+    pub eight_bit: bool
+    /// Addresses or headers need SMTPUTF8.
+    pub utf8: bool
+    /// Who is sending, for fair turns and limits. Both may be empty.
+    pub tenant: str
+    pub campaign: str
+    /// Present only on disk when all or part of the body is stored in binary form.
+    pub packed: Option<PackedBody> = .None
+    /// v6 only. The generated Received field precedes the bytes to sign.
+    pub signing: Option<Signing> = .None
+}
+
+@derive(Eq, Show)
+pub struct Signing { pub policy: str, pub trace_bytes: u32 }
+
+/// Versions 2 and 3 append three little-endian words to the envelope.
+/// Prefix counts all header bytes, including trace, signatures and blank
+/// line. V3 uses the unused high half of the prefix word for a nonzero
+/// part count. The checksum covers the complete original wire body.
+@derive(Copy, Eq, Show)
+pub struct PackedBody {
+    pub prefix: u32
+    pub original: u32
+    pub crc: u32
+    pub parts: u16 = 0
+}
+
+priv fn valid_packing(p: PackedBody) -> bool {
+    if p.prefix < 2 || p.prefix > 65535 || p.original < 24 * 1024 || p.original > 32 * 1024 * 1024 { return false }
+    if p.parts > 0 { return p.parts.to_u32() <= p.original / (24 * 1024) }
+    let last = (p.original - 1) % 78 + 1
+    last >= 6 && (last - 2) % 4 == 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadEnvelope {}
+
+priv const VERSION: u8 = 1
+priv const PACKED_VERSION: u8 = 2
+priv const PARTS_VERSION: u8 = 3
+pub const PACKING_BYTES: u64 = 12
+/// Longer than any legal address, name or label.
+priv const MAX_FIELD: u64 = 1024
+pub const MAX_ENVELOPE: u64 = 6 + 4 * (2 + MAX_FIELD) + PACKING_BYTES + 70
+
+priv fn push_field(mut out: std.bytes.Bytes, text: str) fails { BadEnvelope } {
+    if text.len() > MAX_FIELD { fail BadEnvelope {} }
+    out.push_u16_le(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn read_field(bytes: [u8], mut at: u64) -> str fails { BadEnvelope } {
+    if bytes.len - at < 2 { fail BadEnvelope {} }
+    let len = std.bytes.load_u16_le(bytes, at).to_u64()
+    if len > MAX_FIELD || bytes.len - at - 2 < len { fail BadEnvelope {} }
+    let text = std.text.from_utf8_slice(bytes[at + 2..at + 2 + len]) catch { _ => fail BadEnvelope {} }
+    at += 2 + len
+    text
+}
+
+/// The stored form. Fails when a field is longer than 1024 bytes.
+pub fn Envelope.encode(e: Envelope) -> std.bytes.Bytes fails { BadEnvelope } {
+    let size = 14 + e.sender.len() + e.recipient.len() + e.tenant.len() + e.campaign.len()
+    if e.signing is .Some(_) { size += 70 }
+    if e.packed is .Some(_) { size += PACKING_BYTES }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(size, MAX_ENVELOPE))
+    out.push_byte(if e.packed is .Some(meta) { if meta.parts > 0 { PARTS_VERSION } else { PACKED_VERSION } } else { VERSION })
+    out.push_byte((if e.eight_bit { 1u8 } else { 0 }) | (if e.utf8 { 2u8 } else { 0 }) | (if e.signing is .Some(_) { 4u8 } else { 0 }))
+    out.push_u32_le(e.received)
+    push_field(mut out, e.sender)?
+    push_field(mut out, e.recipient)?
+    push_field(mut out, e.tenant)?
+    push_field(mut out, e.campaign)?
+    if e.signing is .Some(s) {
+        if s.policy.len() != 64 || s.trace_bytes == 0 { fail BadEnvelope {} }
+        push_field(mut out, s.policy)?
+        out.push_u32_le(s.trace_bytes)
+    }
+    if e.packed is .Some(p) {
+        if !valid_packing(p) { fail BadEnvelope {} }
+        out.push_u32_le(p.prefix | (p.parts.to_u32() << 16))
+        out.push_u32_le(p.original)
+        out.push_u32_le(p.crc)
+    }
+    out
+}
+
+/// Reads [[Envelope.encode]]'s output. Never traps, whatever the bytes are.
+pub fn Envelope.decode(bytes: [u8]) -> Envelope fails { BadEnvelope } {
+    if bytes.len < 6 || (bytes[0] != VERSION && bytes[0] != PACKED_VERSION && bytes[0] != PARTS_VERSION) || bytes[1] > 7 { fail BadEnvelope {} }
+    let at: u64 = 6
+    let sender = read_field(bytes, mut at)?
+    let recipient = read_field(bytes, mut at)?
+    let tenant = read_field(bytes, mut at)?
+    let campaign = read_field(bytes, mut at)?
+    let signing: Option<Signing> = .None
+    if bytes[1] & 4 != 0 {
+        let policy = read_field(bytes, mut at)?
+        if policy.len() != 64 || bytes.len - at < 4 { fail BadEnvelope {} }
+        let trace_bytes = std.bytes.load_u32_le(bytes, at)
+        if trace_bytes == 0 { fail BadEnvelope {} }
+        signing = .Some(Signing { policy, trace_bytes })
+        at += 4
+    }
+    let packed: Option<PackedBody> = .None
+    if bytes[0] != VERSION {
+        if bytes.len - at != PACKING_BYTES { fail BadEnvelope {} }
+        let first = std.bytes.load_u32_le(bytes, at)
+        let parts = (first >> 16).to_u16()
+        if (parts > 0) != (bytes[0] == PARTS_VERSION) { fail BadEnvelope {} }
+        let p = PackedBody {
+            prefix: first & 65535, parts, original: std.bytes.load_u32_le(bytes, at + 4),
+            crc: std.bytes.load_u32_le(bytes, at + 8),
+        }
+        if !valid_packing(p) { fail BadEnvelope {} }
+        packed = .Some(p)
+        at += PACKING_BYTES
+    }
+    if at != bytes.len { fail BadEnvelope {} }
+    Envelope {
+        sender, recipient, tenant, campaign, packed, signing,
+        received: std.bytes.load_u32_le(bytes, 2),
+        eight_bit: bytes[1] & 1 != 0,
+        utf8: bytes[1] & 2 != 0,
+    }
+}

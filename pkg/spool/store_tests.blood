@@ -1,0 +1,268 @@
+namespace spool
+
+priv fn small() -> Options { Options { segment_bytes: 4096, salt: 0x5EED } }
+
+priv fn body_of(s: Store, r: Ref) -> str needs { Hardware, std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let got = s.load(r, mut out)?
+    std.text.from_utf8_slice(out.view_range(got.body_from, got.body_to)) ?? "?"
+}
+
+/// The bodies of all live messages, sorted.
+priv fn bodies(s: Store) -> Vec<str> needs { Hardware, std.sys.Fs } fails { Error } {
+    let out = Vec.new<str>()
+    for r in s.refs() { out.push(body_of(s, r)?) }
+    out.sort()
+    out
+}
+
+test "a committed message survives a restart with its envelope and state" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", small()) { mut s, first => try {
+            assert first.messages == 0
+            let r = s.append(b"env", b"body", 100)?
+            s.commit()?
+            s.retry(r, 500, 3)?
+        } }?
+        with_store("/q", small()) { mut s, report => try {
+            assert report.messages == 1 && report.damage.is_empty()
+            let r = s.refs()[0]
+            assert r.id == 1
+            assert s.info(r)? == Info { due: 500, attempts: 3, env_len: 3, body_len: 4 }
+            let out = std.bytes.Bytes.new()
+            let got = s.load(r, mut out)?
+            assert std.bytes.eq(out.view_range(got.env_from, got.body_from), b"env")
+            assert std.bytes.eq(out.view_range(got.body_from, got.body_to), b"body")
+        } }?
+    }
+}
+
+priv fn envelope(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+
+test "several envelopes share a body, all or none" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", Options { max_message: 20, ..small() }) { mut s, _ => try {
+            let good = s.append_all([envelope("a"), envelope("bcd")], b"body", 5)?
+            assert (try s.append_all([envelope("a"), envelope("0123456789abcdefg")], b"body", 5)) is .Err(.TooLarge)
+            assert s.len() == 2
+            s.commit()?
+            for (at, want) in [(0u64, "a"), (1, "bcd")] {
+                let out = std.bytes.Bytes.new()
+                s.load_envelope(good[at], mut out)?
+                assert (out.to_str() ?? "") == want && body_of(s, good[at])? == "body"
+            }
+        } }?
+        // A decayed envelope is noticed without reading the body, a decayed body is not.
+        let path = segment_path("/q", 1)
+        let clean = std.sys.Fs.read(path)?
+        for (at, noticed) in [(SEGMENT_HEADER + RECORD_HEADER, true), (SEGMENT_HEADER + RECORD_HEADER + 2, false)] {
+            let bad = clean.clone()
+            bad[at] = bad[at] ^ 1
+            std.sys.Fs.write(path, bad)?
+            let _ = try with_store("/q", small()) { mut s, _ =>
+                for r in s.refs() { if r.id == 1 { assert (try s.load_envelope(r, mut std.bytes.Bytes.new())).is_err() == noticed } }
+                .Err(.BadOption)
+            }
+        }
+    }
+}
+
+test "a staged message cannot be loaded, and is gone without a commit" {
+    provide { Hardware, std.sys.MemFs } {
+        let stopped = try with_store("/q", small()) { mut s, _ => try {
+            let r = s.append(b"", b"x", 0)?
+            assert (try body_of(s, r)) is .Err(.BadRef)
+            assert (try s.info(r)) is .Err(.BadRef)
+            fail Error.BadOption
+        } }
+        assert stopped is .Err(.BadOption)
+        with_store("/q", small()) { mut s, report =>
+            assert report.messages == 0 && s.len() == 0
+            .Ok(())
+        }?
+    }
+}
+
+test "a finished message stays finished, and its ref is dead" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", small()) { mut s, _ => try {
+            let a = s.append(b"", b"a", 0)?
+            let _ = s.append(b"", b"b", 0)?
+            s.commit()?
+            s.finish(a)?
+            assert (try s.finish(a)) is .Err(.BadRef)
+            s.commit()?
+            assert (try s.info(a)) is .Err(.BadRef)
+            let c = s.append(b"", b"c", 0)?
+            assert c.slot == a.slot && c.id != a.id
+            assert (try s.info(a)) is .Err(.BadRef)
+        } }?
+        with_store("/q", small()) { mut s, _ => try { assert bodies(s)? == ["b", "c"] } }?
+    }
+}
+
+test "size limits hold at their edge" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", Options { max_message: 10, ..small() }) { mut s, _ => try {
+            let _ = s.append(b"12345", b"67890", 0)?
+            assert (try s.append(b"12345", b"678901", 0)) is .Err(.TooLarge)
+            assert (try s.append(b"12345678901", b"", 0)) is .Err(.TooLarge)
+        } }?
+        assert (try with_store("/p", Options { segment_bytes: 1, ..small() }) { mut s, _ => try { s.commit()? } }) is .Err(.BadOption)
+    }
+}
+
+test "segments roll, and reclaim frees only a finished prefix" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", small()) { mut s, _ => try {
+            let refs = Vec.new<Ref>()
+            let body = std.bytes.Bytes.zeroed(1500)
+            for _ in 0..8 {
+                refs.push(s.append(b"", body.view_of(), 0)?)
+                s.commit()?
+            }
+            assert s.segment_count() == 4
+            s.finish(refs[2])?
+            s.finish(refs[3])?
+            s.commit()?
+            assert s.reclaim()? == 0
+            s.finish(refs[0])?
+            s.finish(refs[1])?
+            s.commit()?
+            assert s.reclaim()? == 2
+        } }?
+        with_store("/q", small()) { mut s, report =>
+            assert report.messages == 4 && s.len() == 4 && !report.lost_data()
+            .Ok(())
+        }?
+    }
+}
+
+test "compaction moves the live rest forward and keeps its state" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", small()) { mut s, _ => try {
+            let keep = s.append(b"e", b"keep", 0)?
+            let filler = std.bytes.Bytes.zeroed(1500)
+            let dead = Vec.new<Ref>()
+            for _ in 0..4 { dead.push(s.append(b"", filler.view_of(), 0)?); s.commit()? }
+            s.retry(keep, 77, 2)?
+            for r in dead { s.finish(r)? }
+            let before = s.segment_count()
+            assert s.compact(50)?
+            assert s.segment_count() < before
+            assert body_of(s, keep)? == "keep"
+            assert s.info(keep)?.due == 77
+        } }?
+        with_store("/q", small()) { mut s, report => try {
+            assert report.messages == 1 && !report.lost_data()
+            assert s.info(s.refs()[0])?.attempts == 2
+        } }?
+    }
+}
+
+test "message ids never repeat, even after everything is reclaimed" {
+    provide { Hardware, std.sys.MemFs } {
+        let last: u64 = 0
+        for _ in 0..4 {
+            with_store("/q", small()) { mut s, _ => try {
+                for _ in 0..3 {
+                    let r = s.append(b"", b"x", 0)?
+                    assert r.id > last
+                    last = r.id
+                    s.commit()?
+                    s.finish(r)?
+                    s.commit()?
+                }
+                let _ = s.reclaim()?
+            } }?
+        }
+    }
+}
+
+test "the index entry stays at 32 bytes" { assert std.mem.size_of<Entry>() == 32 }
+
+test "a flush publishes only its own batch and preserves later work after a sync error" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        // A new segment has its own durable header even if the first batch fails.
+        for before_body in ["before", std.text.repeat("x", 4096)] {
+            let failures: u64 = 0
+            let successes: u64 = 0
+            // Find the sync operation without depending on the number of setup writes.
+            for fail_at in 0..32u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let ran = try with_store("/q", small()) { mut s, _ => try {
+                    let one = s.append(b"env", b"first", 1)?
+                    let two = s.append(b"env", b"second", 1)?
+                    s.commit()?
+                    let before = s.append(b"env", std.bytes.of_str(before_body), 2)?
+                    s.retry(one, 3, 1)?
+                    let pending = s.begin_sync()?
+                    assert s.segment_count() == if before_body.len() > 4095 { 2 } else { 1 }
+                    assert (try s.commit()) is .Err(.BatchFull)
+                    assert (try s.reclaim()) is .Err(.BatchFull)
+                    assert (try s.info(before)) is .Err(.BadRef)
+                    assert (try body_of(s, one)) is .Ok("first")
+                    let later = try s.append(b"env", b"after", 3)
+                    let finished = try s.finish(two)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fail_at, space: 0, drop_dirty_on_sync_eio: true })
+                    pending.sync()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    // A failed sync cannot be made successful by a second request.
+                    pending.sync()
+                    let result = try s.complete_sync(move pending)
+                    let after = later?
+                    finished?
+                    assert (try s.info(after)) is .Err(.BadRef)
+                    if result is .Ok(_) {
+                        successes += 1
+                        assert body_of(s, before)? == before_body
+                    } else {
+                        failures += 1
+                        assert (try s.info(before)) is .Err(.BadRef)
+                    }
+                    s.commit()?
+                    assert body_of(s, after)? == "after" && (try s.info(two)) is .Err(.BadRef)
+                    assert s.info(one)?.due == 3
+                } }
+                assert ran is .Ok(_)
+                std.sim.Disk.crash(fail_at)
+                with_store("/q", small()) { mut s, report => try {
+                    assert !report.lost_data()
+                    let got = bodies(s)?
+                    assert got.contains("first") && got.contains("after") && !got.contains("second")
+                    for r in s.refs() { if r.id == 1 { assert s.info(r)?.due == 3 } }
+                } }?
+            }
+            // The single sync fails on the active segment and again in the roll case.
+            assert failures == 1 && successes > 0
+        }
+    }
+}
+
+test "large prefixed bodies read back from active, sealed and recovered segments" {
+    provide { Hardware, std.sys.MemFs } {
+        let data = std.bytes.Bytes.new()
+        for i in 0..9000u64 { data.push_u64_le(std.hash.mix64(i)) }
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(b"trace\r\n")
+        expected.push_bytes(data.view_of())
+        for pass in 0..2 {
+            with_store("/big", small()) { mut s, report => try {
+                assert report.damage.is_empty()
+                if pass == 0 {
+                    let refs = s.append_prefixed([envelope("a")], b"trace\r\n", data.view_of(), 1)?
+                    s.commit()?
+                    let out = std.bytes.Bytes.new()
+                    let got = s.load(refs[0], mut out)?
+                    assert std.bytes.eq(out.view_range(got.body_from, got.body_to), expected.view_of())
+                    let _ = s.append(b"b", b"roll", 1)?
+                    s.commit()?
+                    assert s.segment_count() == 2
+                }
+                let out = std.bytes.Bytes.new()
+                let got = s.load(s.refs()[0], mut out)?
+                assert std.bytes.eq(out.view_range(got.body_from, got.body_to), expected.view_of())
+            } }?
+        }
+    }
+}

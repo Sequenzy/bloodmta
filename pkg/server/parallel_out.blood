@@ -1,0 +1,127 @@
+/// Batch plain, nonblocking sockets whose entire message fits one direct
+/// write. The loop retains all queue, poller, timeout and connection ownership.
+namespace server
+
+priv const SEND_BATCH: u64 = 8
+
+priv enum SendResult {
+    Nothing,
+    Closed,
+    Pump,
+    Refused { reply: smtp.Reply },
+    Blocked,
+    Buffered,
+    Sent,
+}
+
+priv struct SendJob {
+    priv at: u64
+    priv client: smtp.Client
+    priv out: std.bytes.Bytes
+    priv result: SendResult = .Nothing
+}
+
+priv fn can_batch(c: Outbound, ev: std.sys.PollEvent) -> bool {
+    if !ev.readable || ev.writable || ev.hangup || ev.error || !c.ready || c.dialing || c.resume_ms != 0 { return false }
+    if c.link.tls is .Some(_) || c.link.closing || !c.link.reading || c.link.writing || !is_flushed(c.link) { return false }
+    let stage = c.client.waiting_for()
+    if stage != .Mail && stage != .Rcpt && stage != .Data { return false }
+    c.flight is .Some(m) && m.message.size > 32_768 && m.message.size <= 65_504
+}
+
+/// Read exactly once, with the usual read limit. Only the SMTP client can
+/// authorize sending. In particular a premature final reply cannot get here
+/// as a SendBody event.
+priv fn send_one(mut job: SendJob, c: Outbound, mut input: std.bytes.Bytes) -> SendResult needs { std.sys.Net } {
+    input.clear()
+    match receive(c.link, mut input) {
+        .Nothing => return .Nothing
+        .Bytes => job.client.feed(input.view_of())
+        _ => return .Closed
+    }
+    match job.client.step(mut job.out) {
+        .NeedInput | .Down { .. } => return .Pump
+        .Refused { reply } => return .Refused { reply }
+        .SendBody => {}
+        // Impossible before the message has been sent. Fail closed if
+        // the client's state machine changes.
+        _ => return .Closed
+    }
+    let .Some(m) = c.flight else { return .Closed }
+    let body = m.bytes.view_range(m.body_from, m.bytes.len())
+    let fd = c.link.fd
+    if job.client.write_plain_body(body, mut job.out, { a, b => send_plain(fd, a, b) }) { return .Blocked }
+    // Buffered DATA (dot stuffing), like a partial write, must drain before
+    // resuming. A failed direct write puts the client in Down.
+    if !job.out.is_empty() { return .Buffered }
+    if job.client.waiting_for() == .Accept && !job.client.needs_body() { .Sent } else { .Pump }
+}
+
+/// Returns either no mask, or one flag per event consumed by this batch.
+/// A split read/write notification for one token stays in normal poll order.
+priv fn send_ready(mut s: Server, events: Vec<std.sys.PollEvent>) -> Vec<bool> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, spool.Hardware, std.sys.Fs, secure.Tls, peer.Peers } {
+    let slots = s.outbound.len()
+    if events.len() < SEND_BATCH || slots < SEND_BATCH || parallel_width(s) < 2 { return [] }
+    send_batch(mut s, events)
+}
+
+priv fn send_batch(mut s: Server, events: Vec<std.sys.PollEvent>) -> Vec<bool> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, spool.Hardware, std.sys.Fs, secure.Tls, peer.Peers } {
+    let slots = s.outbound.len()
+    let seen = event_counts(s, events, OUTBOUND)
+    let ready = Vec.new<u64>()
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.token.raw >> 56 != OUTBOUND { continue }
+        let at = ev.token.raw >> 32 & 0xFF_FFFF
+        if at >= slots { continue }
+        let c = s.outbound[at]
+        if !c.link.live || c.link.serial != (ev.token.raw & 0xFFFF_FFFF).to_u32() { continue }
+        if seen[at % seen.len()] == 1 && can_batch(c, ev) { ready.push(i) }
+    }
+    if ready.len() < SEND_BATCH { return [] }
+    let mask = Vec.filled<bool>(events.len(), false)
+    let jobs = Vec.with_capacity<SendJob>(ready.len())
+    for i in ready {
+        let at = events[i].token.raw >> 32 & 0xFF_FFFF
+        mask[i] = true
+        jobs.push(SendJob {
+            at, client: std.mem.replace(mut s.outbound[at].client, smtp.Client.new("", .Off, false)),
+            out: std.mem.replace(mut s.outbound[at].link.out, std.bytes.Bytes.new()),
+        })
+    }
+    let now = now_ms()
+    let sockets = s.outbound.view_of()
+    let width = parallel_width(s)
+    let grain = std.num.max(4, (jobs.len() + width - 1) / width)
+    let work = jobs.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut work, grain) { _, mut batch =>
+        let input = std.bytes.Bytes.new()
+        for job in mut batch { job.result = send_one(mut job, sockets[job.at], mut input) }
+    }
+    for job in move jobs {
+        let SendJob { at, client, out, result } = move job
+        s.outbound[at].client = move client
+        s.outbound[at].link.out = move out
+        match move result {
+            .Nothing => {}
+            .Closed => lose_outbound(mut s, at, "the server closed the connection", now)
+            .Pump => pump_outbound(mut s, at, now)
+            .Refused { reply } => {
+                if std.mem.replace(mut s.outbound[at].flight, .None) is .Some(m) { s.engine.refused(m, server_name(s, at), reply, seconds(now)) }
+                pump_outbound(mut s, at, now)
+            }
+            .Buffered => {
+                s.outbound[at].link.deadline_ms = now + (if s.outbound[at].client.needs_body() { REPLY_MS } else { ACCEPT_MS })
+                if !flush_link(mut s.outbound[at].link, mut s.poller, OUTBOUND, at) { lose_outbound(mut s, at, "connection lost", now) }
+                else if is_flushed(s.outbound[at].link) && s.outbound[at].client.needs_body() { pump_outbound(mut s, at, now) }
+            }
+            .Blocked => {
+                // This was the first write after a positive envelope reply.
+                s.outbound[at].link.deadline_ms = now + (if s.outbound[at].client.needs_body() { REPLY_MS } else { ACCEPT_MS })
+                if !wait_for_write(mut s.outbound[at].link, mut s.poller, at) { lose_outbound(mut s, at, "connection lost", now) }
+            }
+            .Sent => s.outbound[at].link.deadline_ms = now + ACCEPT_MS
+        }
+    }
+    mask
+}

@@ -1,0 +1,123 @@
+namespace server
+
+priv fn pipeline_config(group: u64, limit: u64, quota: u32) -> Config {
+    let c = delivery_config()
+    c.api = .Some(ApiConfig {
+        port: 8000, login: quota_login("agent", quota, 60_000), max_receipts: limit,
+        journal_receipts: true, sign_on_delivery: true, async_submissions: true,
+        async_pipeline: true, async_group: group, async_delay_ms: 10,
+    })
+    c
+}
+
+test "pipeline keeps both groups charged and preserves the second group's own deadline" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        for quota in [0u32, 3u32] {
+            let config = pipeline_config(8, if quota == 0 { 3 } else { 6 }, quota)
+            let (s, _) = Server.start(move config, "/q$quota", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            assert route_api(mut s, pending_post("first"), 1000).status == 202
+            let window = Window { keys: 1, bytes: s.engine.staged_bytes() }
+            let pending = s.engine.begin_pipeline(1)?
+            let first_by = s.pending_by
+            std.sim.ClockCtrl.advance(3_000_000)
+            let a = pending_post("a")
+            let b = pending_post("b")
+            let buffered = stage_tail(mut s, pending, mut window, a, 1003)
+            assert buffered.status == 202 && buffered.body == provisional(fingerprint(a.body)).body
+            assert window.next_by == first_by + 3 && s.pending_by == first_by
+            pending.sync()
+            std.sim.ClockCtrl.advance(2_000_000)
+            assert stage_tail(mut s, pending, mut window, b, 1005).status == 202
+            assert s.pending_by == first_by && window.next_by == first_by + 3
+            assert stage_tail(mut s, pending, mut window, pending_post("c"), 1005).status == if quota == 0 { 503 } else { 429 }
+            assert s.engine.receipt_count() == 0 && s.engine.take_events().is_empty()
+            let read = HttpRequest { method: "GET", path: "/v1/submissions/a", authorized: true, prefer_async: true }
+            for barrier in [pending_post("first"), a.clone(), b.clone(), submit_request("strict"), read.clone(),
+                HttpRequest { authorized: false, ..pending_post("denied") },
+                HttpRequest { path: "/v1/receipts/lookup", ..pending_post("lookup") }] {
+                assert !independent(s, barrier)
+            }
+            assert independent(s, pending_post("new"))
+            publish_window(mut s, move pending, move window, 1005)
+            assert s.receipt_count == 1 && s.pending_api == ["a", "b"] && s.pending_by == first_by + 3
+            assert s.engine.receipt(receipt_name("agent", "a")) is .None
+            assert route_api(mut s, read, 1006).body == queued(200, [2], fingerprint(a.body)).body
+            assert route_api(mut s, b, 1006).status == 200
+            assert route_api(mut s, HttpRequest { body: "${b.body} ", ..pending_post("b") }, 1006).status == 409
+            assert s.held() == 3 && s.receipt_count == 3 && s.pending_api.is_empty()
+        }
+    }
+}
+
+test "pipeline applies the byte trigger across both groups even when each fits alone" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let config = pipeline_config(4, 5, 0)
+        config.max_message = HTTP_BODY_LIMIT
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let row = "x".repeat(900)
+        let lines = "$row\r\n".repeat(200)
+        for key in ["a", "b"] {
+            let body = raw_message("From: a@example.org\r\n\r\n$key\r\n$lines")
+            assert route_api(mut s, HttpRequest { body, ..pending_post(key) }, 1000).status == 202
+        }
+        let window = Window { keys: s.pending_api.len(), bytes: s.engine.staged_bytes() }
+        assert window.keys == 2 && window.bytes < HTTP_BODY_LIMIT / 2
+        let pending = s.engine.begin_pipeline(1)?
+        let body = raw_message("From: a@example.org\r\n\r\nc\r\n$lines$lines$lines$lines")
+        let post = HttpRequest { body, ..pending_post("c") }
+        let reply = stage_tail(mut s, pending, mut window, post, 1000)
+        assert s.engine.staged_bytes() < HTTP_BODY_LIMIT && s.engine.staged_bytes() + window.bytes >= HTTP_BODY_LIMIT
+        assert reply.status == 201 && s.receipt_count == 0 && s.pending_api == ["a", "b"]
+        publish_window(mut s, move pending, move window, 1000)
+        assert s.receipt_count == 2 && s.engine.receipt(receipt_name("agent", "c")) is .None
+        assert commit_journal(mut s, 1000) && s.receipt_count == 3
+        assert route_api(mut s, post, 1001).body == queued(200, [3], fingerprint(post.body)).body
+    }
+}
+
+test "pipeline holds a full group's 201 on its socket until both syncs succeed" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]) } {
+        let failures = 0u64
+        let lost_first = false
+        let lost_second = false
+        let success = 0u64
+        for at in 0..40u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(pipeline_config(3, 5, 0), "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let (client, socket) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move client)
+            ready_post(mut s, pending_post("last"))
+            s.api_clients[0].link.fd = std.os.into_raw(move socket)
+            std.sys.Net.set_nonblocking(client, true)?
+            assert route_api(mut s, pending_post("a"), 1000).status == 202
+            let window = Window { keys: 1, bytes: s.engine.staged_bytes() }
+            let pending = s.engine.begin_pipeline(1)?
+            assert stage_tail(mut s, pending, mut window, pending_post("b"), 1000).status == 202
+            assert !serve_tail(mut s, pending, mut window, 1000)
+            assert window.confirmed is .Some(_) && s.api_ready.is_empty()
+            let before = try read_replies(client)
+            assert before is .Err(why) && why.kind == .WouldBlock
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            publish_window(mut s, move pending, move window, 1001)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let response = read_replies(client)?
+            if s.disk_error {
+                failures += 1
+                if s.receipt_count == 0 { lost_first = true }
+                if s.receipt_count == 1 { lost_second = true }
+                assert s.receipt_error && response.starts_with("HTTP/1.1 409 ") && response.ends_with(unknown().body)
+                assert s.receipt_count <= 1 && s.engine.receipt(receipt_name("agent", "last")) is .None
+                assert route_api(mut s, pending_post("last"), 1002).body == unknown().body
+            } else {
+                success += 1
+                assert response.starts_with("HTTP/1.1 201 ") && response.ends_with(queued(201, [3], fingerprint(pending_post("last").body)).body)
+                assert s.receipt_count == 3 && s.held() == 3
+            }
+            assert s.pending_api.is_empty()
+        }
+        assert failures >= 3 && success > 0 && lost_first && lost_second
+    }
+}

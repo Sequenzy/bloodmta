@@ -1,0 +1,373 @@
+openapi: 3.1.0
+info:
+  title: BloodMTA local submission API
+  version: 1.0.0
+  description: |
+    Experimental loopback API. HTTP/1.1 serves one request per connection by default.
+    With keep_alive enabled, authenticate each request and wait for its complete response before the next.
+    Send UTF-8 JSON with Content-Length. The body limit is 1 MiB and the header limit is 8 KiB.
+    Receipt keys are scoped to a spool and account. A queued receipt records acceptance.
+    Final delivery is reported separately in the event log.
+servers:
+  - url: http://127.0.0.1:8000
+security:
+  - localToken: []
+paths:
+  /v1/capabilities:
+    get:
+      operationId: getCapabilities
+      summary: Discover the active limits and input formats
+      responses:
+        '200':
+          description: Active submission settings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, max_request_bytes, max_message_bytes, max_recipients, max_receipt_lookup_keys, max_fanout_bytes, idempotency_key_required, content]
+                properties:
+                  version: {type: string, const: v1}
+                  max_request_bytes: {type: integer, const: 1048576}
+                  max_message_bytes: {type: integer, minimum: 1024}
+                  max_recipients: {type: integer, minimum: 1, maximum: 100}
+                  max_receipt_lookup_keys:
+                    type: integer
+                    enum: [0, 128]
+                    description: Maximum keys per receipt lookup. Zero disables batch lookup.
+                  max_fanout_bytes: {type: integer, const: 33554432}
+                  idempotency_key_required: {type: boolean, const: true}
+                  content:
+                    type: array
+                    items: {type: string, enum: [raw, text]}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/validate:
+    post:
+      operationId: validateSubmission
+      summary: Check the entire request without enqueueing mail
+      requestBody: {$ref: '#/components/requestBodies/Submission'}
+      responses:
+        '200':
+          description: Passed parsing, policy, content checks and configured signing
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, recipient_count]
+                properties:
+                  state: {type: string, const: valid}
+                  recipient_count: {type: integer, minimum: 1, maximum: 100}
+        '403': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/submissions:
+    post:
+      operationId: queueSubmission
+      summary: Queue one message for every recipient under a unique key
+      description: |
+        Persist one key for each immutable request. Replays require the exact original bytes.
+        With sign_on_delivery enabled, acceptance can precede DKIM signing.
+        A signing failure defers delivery and does not invalidate the receipt.
+        On a lost response look up the receipt and verify the SHA-256 digest.
+        Stop on outcome_unknown and reconcile manually. Never invent a replacement key.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: {$ref: '#/components/schemas/Key'}
+        - name: Prefer
+          in: header
+          required: false
+          description: |
+            Send a single respond-async preference only if the caller can retain
+            every request until confirmed. Requires async_submissions on a v6
+            journal. A durable 201 or replayed 200 can still be returned.
+          schema: {type: string, const: respond-async}
+      requestBody: {$ref: '#/components/requestBodies/Submission'}
+      responses:
+        '201':
+          description: Durable acceptance and receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Receipt'}
+        '202':
+          description: |
+            Written to the journal and awaiting sync. Power loss can erase this
+            submission. Retain the key and exact request bytes. Look up this key
+            after the burst, verify the confirmed hash and reconcile any 409.
+            Retry a missing submission only with the same key and exact bytes.
+          headers:
+            Preference-Applied:
+              required: true
+              schema: {type: string, const: respond-async}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [state, request_sha256]
+                properties:
+                  state: {type: string, const: pending}
+                  request_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '200': {$ref: '#/components/responses/Existing'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Error'}
+        '429':
+          description: The account has insufficient recipient quota for this entire submission
+          headers:
+            Retry-After:
+              required: true
+              description: Seconds to wait before retrying the same key and bytes
+              schema: {type: integer, minimum: 1}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/submissions/{key}:
+    get:
+      operationId: getSubmission
+      summary: Look up a receipt without sending mail
+      description: This lookup completes a pending journal group before reading the receipt.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/Key'}
+      responses:
+        '200': {$ref: '#/components/responses/Existing'}
+        '404':
+          description: No receipt yet. An original request may still be in flight.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/receipts/lookup:
+    post:
+      operationId: lookupReceipts
+      summary: Read a batch of durable receipts for the authenticated journal account
+      description: |
+        This read finishes the pending journal group before looking up keys.
+        Omit the Idempotency-Key header. Check every returned key and receipt digest.
+        A null receipt means the key has no record yet. A submission can still be in flight.
+        Retain the same key and exact request bytes until confirmed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              maxItems: 128
+              uniqueItems: true
+              items: {$ref: '#/components/schemas/Key'}
+            example: [invoice-31, invoice-32]
+      responses:
+        '200':
+          description: One entry per requested key in request order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipts]
+                properties:
+                  receipts:
+                    type: array
+                    minItems: 1
+                    maxItems: 128
+                    items:
+                      type: object
+                      required: [key, receipt]
+                      properties:
+                        key: {$ref: '#/components/schemas/Key'}
+                        receipt:
+                          oneOf:
+                            - {$ref: '#/components/schemas/Receipt'}
+                            - {type: 'null'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404':
+          description: Batch lookup is unavailable for file-based receipts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '409':
+          description: At least one outcome is unknown. No partial results. Stop automatic retries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/submissions/{key}/queue:
+    get:
+      operationId: getSubmissionQueue
+      summary: Inspect live queue entries for one authenticated submission
+      description: |
+        Read-only. The account-scoped receipt supplies all message IDs.
+        No missing entry proves delivery. Consult the event log for outcomes.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/Key'}
+      responses:
+        '200':
+          description: Snapshot in the request's original recipient order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/QueueSnapshot'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409':
+          description: Pending or damaged receipt, inconsistent message IDs or unverifiable ownership
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/health:
+    get:
+      operationId: getHealth
+      summary: Check liveness and readiness for new API submissions
+      responses:
+        '200': {$ref: '#/components/responses/Health'}
+        '503': {$ref: '#/components/responses/Health'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/metrics:
+    get:
+      operationId: getMetrics
+      summary: Read Prometheus gauges for the spool, receipts and SMTP connections and buffers
+      responses:
+        '200':
+          description: Prometheus text format 0.0.4
+          content:
+            text/plain:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    localToken:
+      type: http
+      scheme: bearer
+      description: Use the generated bm1_ token. Keep it out of query strings and logs.
+  requestBodies:
+    Submission:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Submission'}
+          example:
+            envelope_sender: ann@example.org
+            recipients:
+              - email: bob@example.net
+            content:
+              subject: Local test
+              text: Hello from the test sink.
+  responses:
+    Existing:
+      description: Stored receipt. No new submission.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Receipt'}
+    Error:
+      description: Use the code and field to decide how to recover.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: Key used with different bytes, or outcome unknown. Stop automatic retries.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Health:
+      description: HTTP 200 when ready and 503 when unavailable
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [live, ready]
+            properties:
+              live: {type: boolean}
+              ready: {type: boolean}
+  schemas:
+    Key:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,128}$'
+    Submission:
+      type: object
+      additionalProperties: false
+      required: [envelope_sender, recipients, content]
+      properties:
+        envelope_sender:
+          type: string
+          description: Bare SMTP address on an allowed envelope sender domain
+        recipients:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: object
+            required: [email]
+            additionalProperties: false
+            properties:
+              email: {type: string, description: Bare SMTP recipient address}
+        content:
+          oneOf:
+            - type: string
+              description: Raw UTF-8 message with exactly one nonempty From header and a blank line before the body
+            - type: object
+              additionalProperties: false
+              required: [subject, text]
+              properties:
+                subject: {type: string, maxLength: 989, description: Up to 989 UTF-8 bytes without control characters}
+                text: {type: string, description: Plain text with LF or CRLF and at most 998 bytes per line}
+    Receipt:
+      type: object
+      required: [state, request_sha256, message_ids]
+      properties:
+        state: {type: string, const: queued}
+        request_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        message_ids:
+          type: array
+          description: Queue IDs in recipient order, also used in JSON event logs
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+    QueueSnapshot:
+      type: object
+      required: [request_sha256, lookup_limited, messages]
+      properties:
+        request_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        lookup_limited:
+          type: boolean
+          description: The 4096-slot fallback budget ended with unresolved IDs
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required: [recipient_index, message_id, state, attempts, due_unix]
+            properties:
+              recipient_index: {type: integer, minimum: 0, maximum: 99}
+              message_id: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+            oneOf:
+              - properties:
+                  state: {type: string, const: queued}
+                  attempts: {type: integer, minimum: 0, maximum: 65535, description: Recorded deferrals}
+                  due_unix: {type: integer, minimum: 0, maximum: 4294967295, description: Stored due time in Unix seconds}
+              - properties:
+                  state: {type: string, const: no_longer_queued_or_unknown}
+                  attempts: {type: 'null'}
+                  due_unix: {type: 'null'}
+    Error:
+      type: object
+      required: [code, field, retryable]
+      properties:
+        code: {type: string, example: idempotency_conflict}
+        field: {type: string, example: idempotency_key}
+        retryable: {type: boolean, description: If true keep the same key and bytes for a bounded retry.}

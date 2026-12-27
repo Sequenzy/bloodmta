@@ -1,0 +1,184 @@
+namespace queue
+
+priv const NOW: u32 = 1_000_000
+priv const NOW_MS: u64 = 1_000_000_000
+
+/// A scheduler with queues for `names`, all bound to one site.
+priv fn one_site(names: [str], limits: Limits) -> Scheduler needs { std.sys.Random } fails { std.sys.IoError } {
+    let s = Scheduler.new(NOW)?
+    for n in names {
+        let q = s.queue(n)
+        let _ = s.bind(q, "mx", limits, std.u32.MAX)
+    }
+    s
+}
+
+priv fn token_of(t: Take) -> u32 { match t { .Message { token, .. } => token, _ => NIL } }
+
+test "a message waits for its time, a lookup and a connection" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        let q = s.queue("c:t@example.com")
+        assert s.queue("c:t@example.com") == q
+        s.add(q, 7, NOW + 5)
+        s.advance(NOW + 4)
+        assert s.unresolved() is .None && s.counts() == (1, 0)
+        s.advance(NOW + 5)
+        assert s.connect(NOW_MS + 5000) is .None
+        assert s.unresolved() == .Some(q)
+        assert s.unresolved() is .None
+        s.add(q, 8, NOW)
+        assert s.unresolved() is .None
+        let _ = s.bind(q, "mx.example.com", Limits {}, NOW + 60)
+        let site = s.connect(NOW_MS + 5000) ?? NIL
+        assert site != NIL
+        s.connected(site)
+        assert s.take(site, NOW_MS + 5000) == .Message { token: 7, queue: q }
+        assert s.take(site, NOW_MS + 5000) == .Message { token: 8, queue: q }
+        assert s.take(site, NOW_MS + 5000) is .Empty
+        s.closed(site)
+        assert s.counts() == (0, 0)
+    }
+}
+
+test "an old binding is looked up again" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        let q = s.queue("a")
+        let _ = s.bind(q, "mx", Limits {}, NOW + 60)
+        s.add(q, 1, NOW)
+        assert s.unresolved() is .None
+        assert s.drain_site(1).len() == 1
+        s.add(q, 2, NOW + 60)
+        s.advance(NOW + 60)
+        assert s.unresolved() == .Some(q)
+        assert s.drain(q) == [2]
+        assert s.counts() == (0, 0)
+        s.add(q, 3, NOW)
+        assert s.unresolved() == .Some(q)
+    }
+}
+
+test "senders take turns, whatever their backlog" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["big", "small"], Limits {})?
+        for t in 0..100u32 { s.add(0, t, NOW) }
+        s.add(1, 500, NOW)
+        s.add(1, 501, NOW)
+        let got = Vec.new<u32>()
+        for _ in 0..5 { got.push(token_of(s.take(1, NOW_MS))) }
+        assert got == [0, 500, 1, 501, 2]
+    }
+}
+
+test "connections stop at the site's limit and at the mail there is" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["a"], Limits { max_connections: 3 })?
+        s.add(0, 0, NOW)
+        s.add(0, 1, NOW)
+        assert s.connect(NOW_MS) is .Some(_)
+        assert s.connect(NOW_MS) is .Some(_)
+        assert s.connect(NOW_MS) is .None
+        for t in 2..20u32 { s.add(0, t, NOW) }
+        assert s.connect(NOW_MS) is .Some(_)
+        assert s.connect(NOW_MS) is .None
+        s.connected(1)
+        s.closed(1)
+        assert s.connect(NOW_MS) is .Some(_)
+        assert s.connect(NOW_MS) is .None
+    }
+}
+
+test "a failing site rests longer each time, and success resets it" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["a"], Limits { backoff_ms: 1000, longest_backoff_ms: 3000 })?
+        for t in 0..5u32 { s.add(0, t, NOW) }
+        let now = NOW_MS
+        for pause in [1000u64, 2000, 3000, 3000] {
+            assert s.connect(now) is .Some(_)
+            s.connect_failed(1, now)
+            assert s.connect(now + pause - 1) is .None
+            assert (s.wake_ms() ?? 0) <= now + pause
+            now += pause
+        }
+        assert s.connect(now) is .Some(_)
+        s.connected(1)
+        s.closed(1)
+        assert s.connect(now) is .Some(_)
+        s.connect_failed(1, now)
+        assert s.connect(now + 1000) is .Some(_)
+    }
+}
+
+test "a message rate makes connections wait" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["a"], Limits { message_rate: Rate { count: 2, per_ms: 1000 } })?
+        for t in 0..5u32 { s.add(0, t, NOW) }
+        assert s.take(1, NOW_MS) is .Message { .. }
+        assert s.take(1, NOW_MS) == .Wait { until_ms: NOW_MS + 500 }
+        assert s.take(1, NOW_MS + 500) is .Message { .. }
+        assert s.counts() == (0, 3)
+    }
+}
+
+/// Runs random work and checks that each message comes back exactly once, never early, and
+/// that no site passes its connection limit.
+test "random histories neither lose, repeat nor rush a message" (seed: u64) {
+    provide { std.sys.Random.Fixed } {
+        let r = std.hash.mix64(seed + 77)
+        let s = Scheduler.new(NOW)?
+        let due_of = Vec.new<u32>()
+        let seen = Vec.new<bool>()
+        let up = Vec.filled<u32>(8, 0)
+        let now = NOW
+        let done: u64 = 0
+        for step in 0..3000u64 {
+            r = std.hash.mix64(r)
+            let now_ms = now.to_u64() * 1000
+            let site: u32 = 1 + (r >> 40 & 3).to_u32()
+            let given = Vec.new<u32>()
+            match if step < 2000 { r % 8 } else { 3 + r % 5 } {
+                0 | 1 | 2 => {
+                    let q = s.queue("q${r >> 8 & 15}")
+                    let due = now + (r >> 16 & 1023).to_u32()
+                    s.add(q, due_of.len().to_u32(), due)
+                    due_of.push(due)
+                    seen.push(false)
+                }
+                3 => { now += (r >> 16 & 127).to_u32(); s.advance(now) }
+                4 => while s.unresolved() is .Some(q) {
+                    if r >> 50 & 7 == 0 { given = s.drain(q); break }
+                    let limits = Limits { max_connections: 2, backoff_ms: 5000 }
+                    let _ = s.bind(q, "site${q % 4}", limits, now + 300)
+                }
+                5 => while s.connect(now_ms) is .Some(at) {
+                    if r >> 50 & 3 == 0 {
+                        s.connect_failed(at, now_ms)
+                        for d in s.drain_site(at) { given.push(d.token) }
+                    } else {
+                        s.connected(at)
+                        up[at.to_u64()] += 1
+                        assert up[at.to_u64()] <= 2
+                    }
+                }
+                6 => if up[site.to_u64()] > 0 {
+                    for _ in 0..4 { if s.take(site, now_ms) is .Message { token, .. } { given.push(token) } }
+                }
+                _ => if up[site.to_u64()] > 0 { s.closed(site); up[site.to_u64()] -= 1 }
+            }
+            for t in given {
+                assert !seen[t.to_u64()] && due_of[t.to_u64()] <= now
+                seen[t.to_u64()] = true
+                done += 1
+            }
+            let (waiting, ready) = s.counts()
+            assert waiting + ready + done == due_of.len()
+        }
+        // Everything left must still be reachable.
+        now += 5000
+        s.advance(now)
+        while s.unresolved() is .Some(q) { done += s.drain(q).len() }
+        for site in 1..s.sites.len() { done += s.drain_site(site.to_u32()).len() }
+        assert done == due_of.len() && s.counts() == (0, 0)
+    }
+}

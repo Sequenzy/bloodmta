@@ -1,0 +1,116 @@
+/// Admission per configured login. Each account starts with a full period's
+/// allowance. The state belongs to this server process and resets on restart.
+namespace server
+
+priv struct Quota {
+    priv username: str
+    priv rate: queue.Rate
+    /// One recipient costs per_ms credits. Add count credits per elapsed
+    /// millisecond, preserving fractional recipients without floating point.
+    priv credit: u64
+    priv at_ms: u64 = 0
+}
+
+@derive(Copy)
+priv struct Debit { priv index: u64, priv credit: u64, priv at_ms: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum OverQuota {
+    Wait { seconds: u64 },
+    Split { max: u32 },
+}
+
+priv fn add_quota(mut quotas: Vec<Quota>, login: Login) {
+    let rate = login.message_rate
+    if rate.count == 0 { return }
+    let credit = rate.count.to_u64() * rate.per_ms.to_u64()
+    quotas.push(Quota { username: login.username.clone(), rate, credit })
+}
+
+priv fn login_quotas(config: Config) -> Vec<Quota> {
+    let quotas = Vec.new<Quota>()
+    for login in config.auth { add_quota(mut quotas, login) }
+    if config.api is .Some(api) { add_quota(mut quotas, api.login) }
+    quotas
+}
+
+/// Check all recipients before staging anything. The single server loop stages
+/// one submission at a time, so no other debit can intervene before charge_quota.
+priv fn check_quota(quotas: Vec<Quota>, username: str, recipients: u64, now_ms: u64) -> Option<Debit> fails { OverQuota } {
+    for index in 0..quotas.len() {
+        let q = quotas[index]
+        if q.username != username { continue }
+        let count = q.rate.count.to_u64()
+        if recipients > count { fail .Split { max: q.rate.count } }
+        let period = q.rate.per_ms.to_u64()
+        let cost = recipients * period
+        // Use monotonic ticks and tolerate out-of-order observations.
+        let elapsed = std.num.min(now_ms.saturating_sub(q.at_ms), period)
+        let available = std.num.min(q.credit.saturating_add(elapsed * count), period * count)
+        if available < cost {
+            let refill_ms = (cost - available - 1) / count + 1
+            let wait_ms = q.at_ms.saturating_sub(now_ms).saturating_add(refill_ms)
+            fail .Wait { seconds: (wait_ms - 1) / 1000 + 1 }
+        }
+        return .Some(Debit { index, credit: available - cost, at_ms: std.num.max(now_ms, q.at_ms) })
+    }
+    .None
+}
+
+/// Charge only after staging succeeds. A later disk failure may leave the
+/// outcome uncertain, so it cannot safely refund a staged submission.
+priv fn charge_quota(mut quotas: Vec<Quota>, debit: Option<Debit>) {
+    if debit is .Some(d) {
+        quotas[d.index].credit = d.credit
+        quotas[d.index].at_ms = d.at_ms
+    }
+}
+
+/// The dispatcher creates one allowance per login for the entire process.
+/// Only authenticated submissions with configured quotas take this lock.
+pub struct LoginBudget { priv quotas: Vec<Quota> }
+
+pub fn LoginBudget.new(config: Config) -> LoginBudget {
+    LoginBudget { quotas: login_quotas(config) }
+}
+
+/// Attach the budget before accepting any SMTP connections. API receipts
+/// and their separate quota remain confined to a standalone server.
+pub fn Server.use_login_budget(mut s: Server, budget: std.sync.Shared<std.sync.Mutex<LoginBudget>>) {
+    if s.config.worker == 0 || s.quotas.is_empty() || s.worker_quotas is .Some(_) { return }
+    let old = std.mem.replace(mut s.worker_quotas, .Some(budget.share()))
+    match move old { .Some(previous) => std.sync.Shared.release_mutex(move previous), .None => {} }
+}
+
+priv fn store_for_login(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock } {
+    if s.quotas.is_empty() || !s.inbound[i].session.authenticated() {
+        if store_message(mut s, i, top, now) is .Err(why) { return .Err(refusal_for(why)) }
+        return .Ok(())
+    }
+    if s.worker_quotas is .Some(budget) {
+        // Keep the check, in-memory stage and debit indivisible. Neither
+        // signing nor disk I/O runs in this critical section.
+        return std.sync.Shared.with_mutex(budget, { mut shared =>
+            stage_metered(mut s.engine, s.inbound[i], mut shared.quotas, top, now)
+        })
+    }
+    stage_metered(mut s.engine, s.inbound[i], mut s.quotas, top, now)
+}
+
+priv fn stage_metered(mut engine: mta.Engine, client: Inbound, mut quotas: Vec<Quota>, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock } {
+    let session = client.session
+    let debit = check_quota(quotas, session.identity(), session.recipients().len, std.sys.Clock.now() / 1_000_000) catch {
+        OverQuota.Wait { seconds } => return .Err(smtp.Refusal { code: 452, enhanced: "4.7.0", text: "Recipient rate limited, retry after $seconds seconds" })
+        OverQuota.Split { max } => return .Err(smtp.Refusal { code: 452, enhanced: "4.5.3", text: "Split into groups of at most $max recipients" })
+    }
+    if stage_client(mut engine, client, top, now) is .Err(why) { return .Err(refusal_for(why)) }
+    charge_quota(mut quotas, debit)
+    .Ok(())
+}
+
+priv fn quota_answer(over: OverQuota) -> Answer {
+    match over {
+        .Split { .. } => problem(422, "recipient_batch_too_large", "recipients", false)
+        .Wait { seconds } => Answer { retry_after: seconds, ..problem(429, "rate_limited", "recipients", true) }
+    }
+}

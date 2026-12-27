@@ -1,0 +1,212 @@
+namespace smtp
+
+priv fn limited(limit: u64) -> Run {
+    let r = start(ServerConfig { max_message: 100_000, ..config() })
+    r.session.set_buffer_limit(limit)
+    feed(mut r, b"EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\n")
+    r.out.clear()
+    r
+}
+
+test "shared input and body limit holds for fragmented DATA, even after the budget returns" {
+    let r = limited(96)
+    feed(mut r, b"DATA\r\n")
+    let at = r.session.input.cap()
+    assert at == 64
+    for _ in 0..32 {
+        feed(mut r, b"x")
+        assert r.session.buffer_bytes() <= 96
+    }
+    assert r.session.buffer_bytes() == 96
+    feed(mut r, b"x")
+    assert r.session.buffer_bytes() == at
+    r.session.set_buffer_limit(2048)
+    feed(mut r, b"\r\nMAIL FROM:<evil@b.c>\r\n.\r\nNOOP\r\n")
+    assert codes(r) == "354 452 250 " && r.stored.is_empty() && !r.closed
+    feed(mut r, b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n")
+    assert r.stored == ["a@b.c|d@e.f,|x\r\n"]
+    assert r.session.buffer_bytes() == r.session.input.cap()
+}
+
+test "pressure drains just the rejected BDAT payload including hidden commands" {
+    let r = limited(96)
+    feed(mut r, b"BDAT 30\r\n123456789012345678901234567890")
+    assert codes(r) == "250 " && r.session.buffer_bytes() == 96
+    feed(mut r, b"BDAT 6 LAST\r\nQU")
+    assert codes(r) == "250 " && r.session.buffer_bytes() == r.session.input.cap()
+    r.session.set_buffer_limit(2048)
+    feed(mut r, b"IT\r\nNOOP\r\n")
+    assert codes(r) == "250 452 250 " && r.stored.is_empty() && !r.closed
+    feed(mut r, b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nBDAT 3 LAST\r\nx\r\n")
+    assert r.stored == ["a@b.c|d@e.f,|x\r\n"]
+}
+
+test "BDAT final CRLF and DATA terminator are accounted for separately" {
+    for n in [30u64, 31u64, 32u64] {
+        let r = limited(96)
+        let content = std.text.repeat("x", n)
+        feed(mut r, std.bytes.of_str("BDAT $n LAST\r\n$content"))
+        assert r.session.buffer_bytes() <= 96
+        if n == 30 { assert codes(r) == "250 " && r.stored.len() == 1 }
+        else { assert codes(r) == "452 " && r.stored.is_empty() }
+    }
+    let r = limited(96)
+    feed(mut r, b"DATA\r\n123456789012345678901234567890\r\n.\r\n")
+    assert codes(r) == "354 250 " && r.stored.len() == 1
+}
+
+test "when even the incoming read does not fit, close before interpreting its contents" {
+    let r = limited(128)
+    feed(mut r, b"BDAT 64\r\n123456789012345678901234567890")
+    assert r.session.buffer_bytes() == 128
+    feed(mut r, b"1234567890123456789012345678901234BDAT 0 LAST\r\nNOOP\r\nNOOP\r\nNOOP\r\n")
+    assert r.closed && codes(r) == "421 " && r.session.buffer_bytes() == 0 && r.stored.is_empty()
+}
+
+test "retained capacity stays charged through reset and larger idle buffers are released" {
+    let r = limited(200_000)
+    feed(mut r, b"BDAT 3\r\nabc")
+    assert r.session.buffer_bytes() > r.session.input.cap()
+    feed(mut r, b"RSET\r\n")
+    assert r.session.buffer_bytes() == r.session.input.cap() && r.session.buffer_bytes() > 0
+    let body = std.text.repeat("a", 17_000)
+    feed(mut r, std.bytes.of_str("MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nBDAT 17000 LAST\r\n$body"))
+    assert r.stored.len() == 1 && r.session.buffer_bytes() == 0
+    feed(mut r, b"NOOP\r\n")
+    assert !r.closed && codes(r).ends_with("250 ")
+}
+
+test "growing a buffer never charges more than the available capacity" (seed: u64) {
+    let random = std.hash.mix64(seed)
+    let room = std.bytes.Bytes.zeroed(1024)
+    for _ in 0..200 {
+        random = std.hash.mix64(random)
+        let allowance = random % 80_000
+        let b = std.bytes.Bytes.new()
+        for _ in 0..256 {
+            random = std.hash.mix64(random)
+            let n = random % 1025
+            let need = b.len() + n
+            if !make_room(mut b, n, allowance) { assert need > allowance; break }
+            assert b.cap() >= need
+            b.push_bytes(room.view_range(0, n))
+            assert b.cap() <= allowance && b.len() == need
+        }
+    }
+}
+
+/// Returns true only if ownership of the socket block actually changed.
+priv fn give_read(mut r: Run, data: str, capacity: u64) -> bool {
+    let wire = std.bytes.Bytes.with_capacity(capacity)
+    wire.push_str(data)
+    r.session.feed_buffer(mut wire)
+    wire.cap() == 0
+}
+
+test "a clean DATA block moves through signing and is fully released after commit" {
+    let r = limited(262_144)
+    feed(mut r, b"DATA\r\n")
+    let before = r.session.buffer_bytes()
+    let content = std.text.repeat("Aaé\r\n", 8400)
+    assert give_read(mut r, "$content.\r\n", 65_536)
+    assert r.session.step(mut r.out) == .Message && r.session.body_is_eight_bit()
+    assert r.session.buffer_bytes() == before + 65_536 && std.bytes.eq(r.session.body(), content)
+    let signing = r.session.exchange_body(std.bytes.Bytes.new())
+    assert r.session.buffer_bytes() == before && signing.cap() == 65_536
+    assert std.bytes.eq(signing.view_of(), content)
+    let empty = r.session.exchange_body(move signing)
+    assert empty.is_empty() && r.session.buffer_bytes() == before + 65_536
+    r.session.accept(mut r.out, "")
+    assert r.session.buffer_bytes() == before && r.session.step(mut r.out) == .NeedInput
+    feed(mut r, b"NOOP\r\n")
+    assert codes(r) == "354 250 250 "
+}
+
+test "DATA fallback preserves stuffing and pipelined input even if a read ends in another terminator" {
+    let content = std.text.repeat("z", 50_000)
+    for begin in [".", "..", "\r\n..", "\r\n.abc"] {
+        let r = limited(262_144)
+        feed(mut r, b"DATA\r\n")
+        let wire = "$begin$content\r\n.\r\n"
+        assert !give_read(mut r, wire, 65_536)
+        assert r.session.step(mut r.out) == .Message
+        let reference = read_data(wire, 100_000)
+        assert std.bytes.eq(r.session.body(), reference.body.view_of())
+    }
+    let r = limited(262_144)
+    feed(mut r, b"DATA\r\n")
+    let more = "MAIL FROM:<new@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nhi\r\n.\r\n"
+    assert !give_read(mut r, "$content\r\n.\r\n$more", 65_536)
+    assert r.session.step(mut r.out) == .Message && std.bytes.eq(r.session.body(), "$content\r\n")
+    r.session.accept(mut r.out, "")
+    assert r.session.step(mut r.out) == .Mail && r.session.sender().address == "new@b.c"
+    r.session.accept(mut r.out, "")
+    assert r.session.step(mut r.out) is .Rcpt { .. }
+    r.session.accept(mut r.out, "")
+    assert r.session.step(mut r.out) == .Message && std.bytes.eq(r.session.body(), b"hi\r\n")
+}
+
+test "a large read cannot restart a partial DATA frame or conceal bare newlines" {
+    let content = std.text.repeat("x", 50_000)
+    for prior in [".", ".\r", "x", "x\r", "x\r\n"] {
+        let r = limited(262_144)
+        feed(mut r, b"DATA\r\n")
+        feed(mut r, prior)
+        let wire = "$content\r\n.\r\n"
+        assert !give_read(mut r, wire, 65_536)
+        let reference = read_data("$prior$wire", 100_000)
+        if reference.reader.bare_newline {
+            assert r.session.step(mut r.out) == .NeedInput && codes(r) == "354 550 "
+        } else {
+            assert r.session.step(mut r.out) == .Message
+            assert std.bytes.eq(r.session.body(), reference.body.view_of())
+        }
+    }
+    let r = limited(262_144)
+    feed(mut r, b"DATA\r\n")
+    assert !give_read(mut r, "$content\n.\nMAIL FROM:<injected@b.c>\r\n.\r\n", 65_536)
+    assert r.session.step(mut r.out) == .NeedInput && codes(r) == "354 550 "
+}
+
+test "sparse and budget constrained socket blocks never become DATA bodies" {
+    let wire = std.text.repeat("Z", 50_000)
+    for (limit, cap) in [(262_144u64, 131_072u64), (105_000, 65_536), (80_000, 65_536), (40_000, 65_536)] {
+        let r = limited(limit)
+        feed(mut r, b"DATA\r\n")
+        assert !give_read(mut r, "$wire\r\n.\r\n", cap)
+        let result = r.session.step(mut r.out)
+        assert r.session.buffer_bytes() <= limit
+        if limit >= 105_000 {
+            assert result == .Message && r.session.body().len == wire.len() + 2
+        } else if limit == 80_000 {
+            assert result == .NeedInput && codes(r) == "354 452 "
+        } else {
+            assert result == .Close && codes(r) == "354 421 "
+        }
+    }
+}
+
+test "BDAT LAST moves an exact standalone block but still validates and supplies CRLF" {
+    let body = std.text.repeat("b", 50_000)
+    for ending in ["\r\n", "\r\n.\r\n", "é", "bare\n"] {
+        let r = limited(262_144)
+        let wire = "$body$ending"
+        feed(mut r, std.bytes.of_str("BDAT ${wire.len()} LAST\r\n"))
+        assert give_read(mut r, wire, 65_536)
+        if ending == "bare\n" {
+            assert r.session.step(mut r.out) == .NeedInput && codes(r) == "550 "
+        } else {
+            assert r.session.step(mut r.out) == .Message && r.session.body_is_eight_bit() == (ending == "é")
+            let want = if ending == "é" { "$wire\r\n" } else { wire.clone() }
+            assert std.bytes.eq(r.session.body(), want)
+            r.session.accept(mut r.out, "")
+        }
+        assert r.session.buffer_bytes() < 1024
+    }
+    let r = limited(262_144)
+    feed(mut r, b"BDAT 50000 LAST\r\n")
+    assert !give_read(mut r, "${body}NOOP\r\n", 65_536)
+    assert r.session.step(mut r.out) == .Message && std.bytes.eq(r.session.body(), "$body\r\n")
+    r.session.accept(mut r.out, "")
+    assert r.session.step(mut r.out) == .NeedInput && codes(r) == "250 250 "
+}

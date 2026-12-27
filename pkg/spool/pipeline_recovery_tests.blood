@@ -1,0 +1,193 @@
+namespace spool
+
+/// Write the next pair while the previous group is still unpublished.
+/// Exercise both possible orders of the sync and the concurrent write.
+priv fn overlap_pair(mut s: Store, key: str, sync_first: bool) -> Vec<Ref> needs { Hardware, std.sys.Fs } fails { Error } {
+    let pending = s.begin_pipeline()?
+    let next = try append_pair(mut s, key)
+    if sync_first { pending.sync() }
+    let written = try s.write_tail(pending)
+    s.complete_sync(move pending)?
+    written?
+    next?
+}
+
+priv layer PipelineRecoverySweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } { Witness.reset() }
+    fn run() fails { std.sys.IoError } {
+        with_store("/q", pipeline_options()) { mut s, _ => try {
+            let a = append_pair(mut s, "a")?
+            let b = overlap_pair(mut s, "b", false)?
+            for r in a { Witness.acked(r.id) }
+            let c = overlap_pair(mut s, "c", true)?
+            for r in b { Witness.acked(r.id) }
+            commit_and_ack(mut s, c)?
+        } } catch { e => fail as_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ok = true
+        with_store("/q", pipeline_options()) { mut s, report => try {
+            let refs = s.refs()
+            ok = !report.lost_data()
+            for id in Witness.owed() { ok = ok && refs.any({ r => r.id == id }) }
+            let visible = 0u64
+            let first = 1u64
+            for key in ["a", "b", "c"] {
+                if s.proof(test_key(key).name) is .Some(p) {
+                    ok = ok && p.first == first && p.binding.hash == test_key(key).hash
+                    if p.count != 0 {
+                        check_published(s, key, first)?
+                        visible += 2
+                    }
+                }
+                first += 2
+            }
+            ok = ok && visible == refs.len()
+        } } catch { e => fail as_io(e) }
+        ok
+    }
+}
+
+test "v6 pipeline keeps every acknowledged group across power cuts in successive flushes" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, PipelineRecoverySweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 10
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+/// Write A and B in the same segment. B was entirely written while
+/// A was outstanding, so B needs an extra header certifying A.
+priv fn overlapping_groups() -> u64 needs { Hardware, std.sys.Fs } fails { Error } {
+    let boundary = 0u64
+    with_store("/q", pipeline_options()) { mut s, _ => try {
+        let _ = append_pair(mut s, "a")?
+        let _ = overlap_pair(mut s, "b", false)?
+        boundary = s.segments[0].len
+        s.commit()?
+        assert s.segment_count() == 1
+    } }?
+    boundary
+}
+
+test "v6 pipeline distinguishes an unconfirmed prefix from decay before a confirmed boundary" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let boundary = overlapping_groups()?
+        let path = path_of(1)
+        let clean = std.sys.Fs.read(path)?
+        let salt = std.bytes.load_u64_le(clean.view_of(), 16)
+        let marker = clean.len() - RECORD_HEADER
+        for at in [SEGMENT_HEADER, boundary] {
+            assert decode_record_header(clean.view_of()[at..marker], salt) is .Some(r)
+                && r.kind == .Receipt && r.batch.to_u64() == SEGMENT_HEADER
+        }
+        assert decode_record_header(clean.view_of()[marker..clean.len()], salt) is .Some(m)
+            && m.kind == .Finish && m.id == 0 && m.batch.to_u64() == boundary && m.crc == std.hash.crc32c(b"")
+        flip(path, clean.len() - 1)?
+        with_store("/q", pipeline_options()) { mut s, report => try {
+            assert has(report.damage, .Torn, 1) && !report.lost_data() && !report.receipts_uncertain
+            check_published(s, "a", 1)?
+            check_published(s, "b", 3)?
+        } }?
+        std.sys.Fs.write(path, clean)?
+        let member = SEGMENT_HEADER + RECORD_HEADER + PROOF_BYTES + RECORD_HEADER
+        flip(path, member)?
+        assert (try with_store("/q", pipeline_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+        for cut in [marker, clean.len() - 1] {
+            // B alone cannot prove A was ever synced. A missing or
+            // partial boundary marker must not discard a complete B.
+            std.sys.Fs.write(path, clean.slice(0, cut))?
+            with_store("/q", pipeline_options()) { mut s, report => try {
+                assert !report.lost_data() && s.len() == 4 && s.proof_count() == 2
+                check_published(s, "a", 1)?
+                check_published(s, "b", 3)?
+            } }?
+            flip(path, member)?
+            with_store("/q", pipeline_options()) { mut s, report => try {
+                assert !report.lost_data() && has(report.damage, .Torn, 1)
+                assert s.len() == 2 && s.proof(test_key("a").name) is .Some(p) && p.count == 0
+                assert (try append_pair(mut s, "a")) is .Err(.BatchFull)
+                check_published(s, "b", 3)?
+            } }?
+        }
+    }
+}
+
+test "v5 and v6 recognize an intact sync boundary even when the next receipt payload tears" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for mode in ["v5", "v6", "pipeline"] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let options = Options { sign_on_delivery: mode != "v5", ..pipeline_options() }
+            let at = 0u64
+            with_store("/q", options) { mut s, _ => try {
+                let _ = append_pair(mut s, "a")?
+                if mode == "pipeline" { let _ = overlap_pair(mut s, "b", false)? }
+                else { s.commit()? }
+                // This post-sync receipt certifies A in every mode. In
+                // the pipeline it follows B's prewritten records.
+                at = s.segments[0].len + s.staged_bytes()
+                let _ = append_pair(mut s, "c")?
+                let end = s.segments[0].len + s.staged_bytes()
+                s.commit()?
+                assert s.segments[0].len == end
+            } }?
+            let path = path_of(1)
+            let clean = std.sys.Fs.read(path)?
+            for cut in [at + RECORD_HEADER - 1, at + RECORD_HEADER, at + RECORD_HEADER + PROOF_BYTES - 1] {
+                std.sys.Fs.write(path, clean.slice(0, cut))?
+                with_store("/q", options) { mut s, report => try {
+                    assert !report.lost_data() && s.proof(test_key("c").name) is .None
+                    check_published(s, "a", 1)?
+                    if mode == "pipeline" { check_published(s, "b", 3)? }
+                } }?
+                flip(path, SEGMENT_HEADER + RECORD_HEADER + PROOF_BYTES + RECORD_HEADER)?
+                if cut < at + RECORD_HEADER {
+                    with_store("/q", options) { mut s, report =>
+                        assert !report.lost_data() && s.proof(test_key("a").name) is .Some(p) && p.count == 0
+                        .Ok(())
+                    }?
+                } else {
+                    assert (try with_store("/q", options, { mut _s, _ => .Ok(()) })) is .Err(_)
+                }
+            }
+        }
+    }
+}
+
+test "v6 pipeline keeps the latest boundary and a torn key through sealing and compaction" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let boundary = overlapping_groups()?
+        let path = path_of(1)
+        // The orphan recipients of an unreadable marker cannot become
+        // deliverable or free the key for reuse.
+        flip(path, boundary)?
+        assert (try with_store("/q", pipeline_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+        flip(path, boundary)?
+        flip(path, boundary + RECORD_HEADER + PROOF_BYTES + RECORD_HEADER)?
+        with_store("/q", pipeline_options()) { mut s, report => try {
+            assert !report.lost_data() && has(report.damage, .Torn, 1)
+            assert s.segments[0].torn == boundary && s.len() == 2
+            check_published(s, "a", 1)?
+            assert s.proof(test_key("b").name) is .Some(p) && p.count == 0
+            let _ = append_pair(mut s, "c")?
+            s.commit()?
+        } }?
+        for pass in 0..2 {
+            with_store("/q", pipeline_options()) { mut s, report => try {
+                assert !report.lost_data() && !report.receipts_uncertain
+                assert s.proof_count() == 3 && s.len() == 4
+                check_published(s, "a", 1)?
+                check_published(s, "c", 5)?
+                assert s.proof(test_key("b").name) is .Some(p) && p.first == 3 && p.count == 0
+                assert (try append_pair(mut s, "b")) is .Err(.BatchFull)
+                if pass == 0 {
+                    assert s.segments[0].torn == boundary
+                    assert s.compact(100)?
+                }
+            } }?
+        }
+    }
+}

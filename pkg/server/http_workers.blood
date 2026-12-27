@@ -1,0 +1,167 @@
+/// A signing task owns only a request copy. The loop retains every live
+/// socket and the sole authority to assign IDs and publish submissions.
+namespace server
+
+priv struct HttpJob {
+    priv client: Waiting
+    priv request: HttpRequest
+    priv known: Option<Receipt>
+    priv counted: u64
+    priv round: u64
+    priv now: u32
+}
+
+priv struct HttpResult { priv client: Waiting, priv result: Result<Intent, Answer> }
+
+priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        // Only an unmetered journal account can reach this pool. Its
+        // receipt lookup already happened on the loop, under the spool lock.
+        let result = try prepare_submit(config, "", job.counted, [], job.request, job.known, job.round, job.now, 0)
+        if done.try_send(HttpResult { client: job.client, result: move result }) is .Err(_) { return }
+        if wake is .Some(signal) { signal.wake() }
+    }
+}
+
+@inline priv fn with_http(mut s: Server, width: u64, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, dkim.Signer } fails { std.sys.IoError } {
+    let wake: Option<std.sys.Waker> = if width > 0 { .Some(s.waker()?) } else { .None }
+    let config = s.config.clone()
+    let jobs = std.sync.Channel.new<HttpJob>(0)
+    let done = std.sync.Channel.new<HttpResult>(0)
+    let result: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if width > 0 {
+            for _ in 0..width { workers.push_linear(fork { http_worker(config, jobs, done, wake) }) }
+        }
+        result = run(mut s, jobs, done, wake)
+        std.sync.Channel.close(jobs)
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    match move wake { .Some(w) => w.release(), .None => {} }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    // An early return can resume with Server.turn. No job in either
+    // channel has staged anything, so the original requests remain valid.
+    s.api_active = false
+    for c in mut s.api_clients { c.working = false; c.prepared = .None }
+    result?
+}
+
+/// Extend only a prefix of independent requests. An observation, duplicate
+/// key, quota, or capacity barrier waits until all earlier work resolves.
+priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) fails { std.sys.IoError } {
+    let count = submission_count(s, now)
+    for i in 0..count {
+        let w = s.api_ready[i]
+        if s.api_clients[w.at].working { continue }
+        let .Some(req) = s.api_clients[w.at].request else { break }
+        s.rounds = s.rounds.wrapping_add(1)
+        let job = HttpJob {
+            client: w, request: req.clone(), known: journal_lookup(s, req, ""), counted: s.receipt_count,
+            round: s.rounds, now: seconds(now),
+        }
+        if jobs.try_send(move job) is .Err(_) { fail std.sys.io(.Invalid, "submission worker") }
+        s.api_clients[w.at].working = true
+    }
+}
+
+priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, now: u64) needs { spool.Hardware, peer.Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, secure.Tls } fails { std.sys.IoError } {
+    if s.api_ready.is_empty() { s.api_active = false; return }
+    start_http(mut s, jobs, now)?
+    while done.try_recv() is .Ok(answer) {
+        let HttpResult { client: w, result } = move answer
+        if s.api_clients[w.at].link.serial == w.serial && s.api_clients[w.at].working {
+            s.api_clients[w.at].prepared = .Some(move result)
+        }
+    }
+    let group = 0u64
+    let ready = 0u64
+    for w in s.api_ready {
+        let c = s.api_clients[w.at]
+        if !c.working || c.link.serial != w.serial { break }
+        group += 1
+        if c.prepared is .Some(_) { ready += 1 }
+    }
+    s.api_active = group > 0
+    if ready < std.num.min(6, group) || ready == 0 { return }
+    let clients = Vec.with_capacity<Waiting>(ready)
+    let items = Vec.with_capacity<Result<Intent, Answer>>(ready)
+    for w in s.api_ready {
+        if s.api_clients[w.at].link.serial == w.serial && s.api_clients[w.at].working {
+            if std.mem.replace(mut s.api_clients[w.at].prepared, .None) is .Some(value) {
+                clients.push(w)
+                items.push(move value)
+            }
+        }
+    }
+    // Keep these senders in the admission prefix during the sync. Concurrent
+    // reads still see their keys, request byte charges and receipt reservations.
+    let (answers, pending) = stage_journal_tail(mut s, move items, now)
+    let problem: Option<std.sys.IoError> = .None
+    if pending is .Some(first) {
+        let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len())
+        problem = move error
+        if !safe {
+            for i in first..answers.len() { if answers[i].status == 201 { answers[i] = unknown() } }
+        }
+    }
+    let until = now_ms() + API_TIMEOUT_MS
+    for i in 0..clients.len() {
+        let w = clients[i]
+        s.api_clients[w.at].working = false
+        s.api_clients[w.at].request = .None
+        s.api_clients[w.at].link.deadline_ms = until
+        reply_api(mut s, w.at, answers[i])
+    }
+    let left = Vec.new<Waiting>()
+    s.api_active = false
+    for w in s.api_ready {
+        if clients.any({ done_client => done_client.at == w.at && done_client.serial == w.serial }) { continue }
+        left.push(w)
+        if s.api_clients[w.at].working { s.api_active = true }
+    }
+    s.api_ready = move left
+    if problem is .Some(why) { fail why }
+}
+
+/// Keep the queue writer on one carrier until completion. Only complete
+/// earlier deliveries and prepare requests while it runs. The caller
+/// publishes this batch's exact replies even on a concurrent poll error.
+priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks } {
+    if count < 3 || wake is .None || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
+        return (commit_journal(mut s, now), .None)
+    }
+    s.last_commit_ms = now
+    let .Ok(pending) = try s.engine.begin_sync(seconds(now)) else {
+        s.receipt_error = true
+        s.disk_error = true
+        return (false, .None)
+    }
+    let writer = std.sync.Mutex.new(move pending)
+    let finished = std.sync.Atomic.new(false)
+    let problem: Option<std.sys.IoError> = .None
+    scope {
+        let task = fork {
+            writer.with { mut batch => batch.sync() }
+            finished.store(true, .Release)
+            if wake is .Some(signal) { signal.wake() }
+        }
+        let wait = 0u64
+        while !finished.load(.Acquire) {
+            let before = s.api_ready.len()
+            let got = poll_once(mut s, wait) catch { why => { problem = .Some(why.clone()); break } }
+            if s.api_ready.len() > before {
+                start_http(mut s, jobs, now_ms()) catch { why => { problem = .Some(why.clone()); break } }
+            }
+            if !got { wait = 1 }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    let batch = std.sync.Mutex.into_inner(move writer)
+    let ok = (try s.engine.complete_sync(move batch, seconds(now_ms()))) is .Ok(_)
+    s.disk_error = !ok
+    if ok { s.receipt_count = s.engine.receipt_count() } else { s.receipt_error = true }
+    (ok, move problem)
+}

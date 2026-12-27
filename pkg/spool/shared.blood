@@ -1,0 +1,81 @@
+/// Repeated content in a single batch. Only a complete, ordinary message
+/// supplies bytes. Each reference stays inside the same file, points back,
+/// cannot chain, and remains valid after the source recipient finishes.
+namespace spool
+
+priv const MIN_SUFFIX: u64 = 16_384
+priv const SOURCE_LIMIT: u64 = 32
+
+priv struct Source {
+    priv tenant: str
+    priv start: u64
+    priv len: u64
+    priv sample: u64
+    priv checksum_at: u32 = 0
+}
+
+priv fn envelope_length(e: Entry) -> u32 {
+    if e.shared { e.env_len & 65535 } else { e.env_len }
+}
+
+priv fn suffix_length(e: Entry) -> u64 { e.body_len.to_u64() - (e.env_len >> 16).to_u64() }
+priv fn shared_size(lengths: u32) -> u64 { (lengths & 65535).to_u64() + (lengths >> 16).to_u64() + 8 }
+
+/// Match a body once, independent of the number of recipients. The empty
+/// scope is deliberately private to a single append_bulk call.
+priv fn find_source(s: Store, tail: [u8], tenant: str, sample: u64) -> Option<u64> {
+    if tenant.is_empty() { return .None }
+    for i in 0..s.sources.len() {
+        let src = s.sources[i]
+        if src.sample != sample || src.len != tail.len || src.tenant != tenant { continue }
+        // A sample selects at most one comparison, never a trusted match.
+        if std.bytes.eq(s.buf.view_range(src.start, src.start + tail.len), tail) { return .Some(i) }
+        break
+    }
+    .None
+}
+
+priv fn append_shared(mut s: Store, env: [u8], prefix: [u8], body: [u8], split: u64, due: u32, start: u64, mut prior: u32) -> Ref fails { Error } {
+    let at = s.buf.len()
+    let id = s.next_id
+    let lengths = env.len.to_u32() | ((prefix.len + split).to_u32() << 16)
+    if at + RECORD_HEADER + shared_size(lengths) > batch_limit(s) { fail .BatchFull }
+    let slot = add_entry(mut s, Entry {
+        id, offset: 0, env_len: lengths, body_len: (prefix.len + body.len).to_u32(),
+        segment: 0, due, attempts: 0, shared: true, state: .Fresh,
+    })
+    s.next_id += 1
+    stage(mut s, .Shared, slot, env, prefix, body[0..split], false)?
+    s.buf.push_u32_le((at - start).to_u32())
+    let position = s.buf.len().to_u32()
+    // Both references stay relative if an earlier commit fails and its
+    // pending finish records have to be inserted before this batch.
+    s.buf.push_u32_le(if prior == 0 { 0 } else { position - prior })
+    if prior == 0 { prior = position }
+    Ref { slot, id }
+}
+
+/// Validate the bounds before issuing any read, even for torn or damaged data.
+priv fn suffix_at(r: Record, offset: u64, back: u64) -> Option<(u64, u64)> {
+    let private_len = (r.env_len >> 16).to_u64()
+    let batch = r.batch.to_u64()
+    if batch < SEGMENT_HEADER || r.body_len.to_u64() < private_len + MIN_SUFFIX || back > offset { return .None }
+    let len = r.body_len.to_u64() - private_len
+    if back < len || offset - back < batch + RECORD_HEADER { return .None }
+    .Some((offset - back, len))
+}
+
+/// Check every referenced span once during recovery. The tuple fits in u64
+/// because both file offsets and individual body lengths fit in u32.
+priv fn suffix_sound(mut w: Window, fd: std.os.Fd, r: Record, offset: u64, end: u64, mut tails: Map<u64, u32>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (a, b) = fill(mut w, fd, end - 8, 8, end)?
+    if b - a != 8 { return false }
+    let back = std.bytes.load_u32_le(w.bytes.view_of(), a).to_u64()
+    let expected = std.bytes.load_u32_le(w.bytes.view_of(), a + 4)
+    let .Some((from, len)) = suffix_at(r, offset, back) else { return false }
+    let key = (from << 32) | len
+    if tails.lookup(key) is .Some(sum) { return sum == expected }
+    let sum = payload_crc(mut w, fd, from, from + len)?
+    tails.insert(key, sum)
+    sum == expected
+}

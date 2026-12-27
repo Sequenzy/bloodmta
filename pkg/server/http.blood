@@ -1,0 +1,230 @@
+/// The loopback API parses one HTTP/1.1 request at a time. Never interpret
+/// leftover input as another request, including after an error.
+namespace server
+
+priv const HTTP_HEADER_LIMIT: u64 = 8192
+priv const HTTP_BODY_LIMIT: u64 = 1_048_576
+
+priv struct HttpRequest {
+    priv method: str
+    priv path: str
+    priv authorized: bool = false
+    priv prefer_async: bool = false
+    priv close: bool = false
+    priv key: str = ""
+    priv body: str = ""
+}
+
+/// Only fixed codes leave this parser. Raw input can contain credentials.
+@derive(Eq, Show)
+priv struct HttpError { priv status: i32, priv code: str }
+
+priv struct HttpHead {
+    priv request: HttpRequest
+    priv host: bool = false
+    priv json: bool = false
+    priv has_auth: bool = false
+    priv connection: bool = false
+    priv prefer: bool = false
+    priv length: Option<u64> = .None
+}
+
+/// One per connection. Offsets refer to its append-only input buffer.
+priv struct HttpParser {
+    priv checked: u64 = 0
+    priv start: u64 = 0
+    priv length: u64 = 0
+    priv request: Option<HttpRequest> = .None
+}
+
+priv fn bad_http() -> HttpError { HttpError { status: 400, code: "bad_request" } }
+
+/// The offset of the body, including both CRLFs in the header limit.
+priv fn http_body_start(input: [u8], mut checked: u64) -> Option<u64> fails { HttpError } {
+    let end = std.num.min(input.len, HTTP_HEADER_LIMIT)
+    while checked < end {
+        let cr = std.bytes.find_byte2(input, checked, end, '\r', '\n')
+        checked = cr
+        if cr == end { break }
+        if cr == 0 || input[cr] != '\r' { fail bad_http() }
+        if cr + 1 == end { break }
+        if input[cr + 1] != '\n' { fail bad_http() }
+        checked = cr + 2
+        if input[cr - 1] == '\n' { return .Some(checked) }
+    }
+    if end == HTTP_HEADER_LIMIT { fail HttpError { status: 431, code: "headers_too_large" } }
+    .None
+}
+
+/// Pass the entire buffer after each append. Scan new bytes only, parse the
+/// headers once, and check the number of body bytes before decoding UTF-8.
+priv fn parse_verified_http(mut p: HttpParser, input: [u8], verify: |[u8]| -> bool) -> Option<HttpRequest> fails { HttpError } {
+    if input.len < p.checked { fail bad_http() }
+    if p.start == 0 {
+        let .Some(start) = http_body_start(input, mut p.checked)? else { return .None }
+        let head = http_head(input[0..start], verify)?
+        if !head.request.authorized { fail HttpError { status: 401, code: "unauthorized" } }
+        p.start = start
+        p.length = head.length ?? 0
+        p.request = .Some(head.request)
+    }
+    if input.len - p.start > p.length { fail bad_http() }
+    if input.len - p.start < p.length { return .None }
+    let .Some(request) = std.mem.replace(mut p.request, .None) else { fail bad_http() }
+    request.body = std.text.from_utf8_slice(input[p.start..input.len]) catch { _ => fail HttpError { status: 400, code: "invalid_utf8" } }
+    .Some(request)
+}
+
+priv fn http_head(input: [u8], verify: |[u8]| -> bool) -> HttpHead fails { HttpError } {
+    let start = input.len
+    let first = std.bytes.find_byte(input, 0, start, '\r')
+    let head = HttpHead { request: http_request_line(input[0..first])? }
+    let at = first + 2
+    while at < start - 2 {
+        let end = std.bytes.find_byte(input, at, start, '\r')
+        http_field(mut head, input[at..end], verify)?
+        at = end + 2
+    }
+    if !head.host { fail bad_http() }
+    if head.request.method == "POST" {
+        if head.length is .None { fail HttpError { status: 411, code: "length_required" } }
+        if !head.json { fail HttpError { status: 415, code: "unsupported_media_type" } }
+    }
+    if head.request.method == "GET" && (head.length ?? 0) != 0 { fail bad_http() }
+    head
+}
+
+priv fn http_request_line(line: [u8]) -> HttpRequest fails { HttpError } {
+    let space = std.bytes.find_byte(line, 0, line.len, ' ')
+    if space == 0 || space == line.len { fail bad_http() }
+    let end = std.bytes.find_byte(line, space + 1, line.len, ' ')
+    if end == line.len || !std.bytes.eq(line[end + 1..line.len], b"HTTP/1.1") { fail bad_http() }
+    let target = line[space + 1..end]
+    if target.len == 0 || target[0] != '/' { fail bad_http() }
+    for c in target { if c <= 32 || c >= 127 || c == '#' || c == '\\' { fail bad_http() } }
+    let verb = line[0..space]
+    for c in verb { if !http_tchar(c) { fail bad_http() } }
+    let method = if std.bytes.eq(verb, b"GET") { "GET" }
+        else if std.bytes.eq(verb, b"POST") { "POST" }
+        else { fail HttpError { status: 405, code: "method_not_allowed" } }
+    let path = std.text.from_utf8_slice(target) catch { _ => fail bad_http() }
+    HttpRequest { method, path }
+}
+
+priv fn http_key_byte(c: u8) -> bool {
+    c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    for c in std.bytes.of_str(key) { if !http_key_byte(c) { return false } }
+    true
+}
+
+priv fn http_tchar(c: u8) -> bool {
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '.' | '^' | '~' | '|' | '`' => true
+        _ => http_key_byte(c)
+    }
+}
+
+priv fn http_is(bytes: [u8], name: str) -> bool { std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len, name) }
+
+priv fn http_field(mut head: HttpHead, line: [u8], verify: |[u8]| -> bool) fails { HttpError } {
+    let colon = std.bytes.find_byte(line, 0, line.len, ':')
+    if colon == 0 || colon == line.len { fail bad_http() }
+    let name = line[0..colon]
+    for c in name { if !http_tchar(c) { fail bad_http() } }
+    let raw = line[colon + 1..line.len]
+    for c in raw { if (c < 32 && c != '\t') || c >= 127 { fail bad_http() } }
+    let value = std.bytes.trim_ascii(raw)
+    if http_is(name, "host") {
+        if head.host || !http_host(value) { fail bad_http() }
+        head.host = true
+    } else if http_is(name, "content-length") {
+        if head.length is .Some(_) || value.len == 0 { fail bad_http() }
+        let length: u64 = 0
+        for c in value {
+            if c < '0' || c > '9' { fail bad_http() }
+            length = length * 10 + (c - '0').to_u64()
+            if length > HTTP_BODY_LIMIT { fail HttpError { status: 413, code: "body_too_large" } }
+        }
+        head.length = .Some(length)
+    } else if http_is(name, "transfer-encoding") || http_is(name, "trailer") {
+        fail bad_http()
+    } else if http_is(name, "expect") {
+        fail HttpError { status: 417, code: "expectation_failed" }
+    } else if http_is(name, "content-type") {
+        if head.json { fail bad_http() }
+        if head.request.method == "POST" && !http_json(value) { fail HttpError { status: 415, code: "unsupported_media_type" } }
+        head.json = true
+    } else if http_is(name, "prefer") {
+        // Only one unambiguous opt-in changes the response contract.
+        head.request.prefer_async = !head.prefer && http_is(value, "respond-async")
+        head.prefer = true
+    } else if http_is(name, "connection") {
+        // Only the default or a single explicit keep-alive permits reuse.
+        if head.connection || !http_is(value, "keep-alive") { head.request.close = true }
+        head.connection = true
+    } else if http_is(name, "upgrade") {
+        head.request.close = true
+    } else if http_is(name, "authorization") {
+        if head.has_auth { fail bad_http() }
+        head.has_auth = true
+        let first = http_bearer(value) catch { _ => fail HttpError { status: 401, code: "unauthorized" } }
+        head.request.authorized = verify(value[first..value.len])
+    } else if http_is(name, "idempotency-key") {
+        if !head.request.key.is_empty() { fail bad_http() }
+        head.request.key = std.text.from_utf8_slice(value) catch { _ => fail bad_http() }
+        if !valid_key(head.request.key) { fail bad_http() }
+    }
+}
+
+/// A host name, IPv4 address or bracketed IPv6 address, with an optional port.
+priv fn http_host(value: [u8]) -> bool {
+    if value.len == 0 { return false }
+    let end = std.bytes.find_byte(value, 0, value.len, ':')
+    if value[0] == '[' {
+        let right = std.bytes.find_byte(value, 1, value.len, ']')
+        if right == value.len { return false }
+        let ip = std.text.from_utf8_slice(value[1..right]) catch { std.Malformed { .. } => return false }
+        if (try std.sys.Ipv6Addr.parse(ip)) is .Err(_) { return false }
+        end = right + 1
+    } else {
+        let n = if end > 0 && value[end - 1] == '.' { end - 1 } else { end }
+        let name = std.text.from_utf8_slice(value[0..n]) catch { std.Malformed { .. } => return false }
+        if !dns.is_host_name(name) { return false }
+    }
+    if end == value.len { return true }
+    if value[end] != ':' || end + 1 == value.len { return false }
+    let port: u64 = 0
+    for c in value[end + 1..value.len] {
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+        if port > 65_535 { return false }
+    }
+    true
+}
+
+priv fn http_json(value: [u8]) -> bool {
+    let semi = std.bytes.find_byte(value, 0, value.len, ';')
+    if !http_is(std.bytes.trim_ascii(value[0..semi]), "application/json") { return false }
+    if semi == value.len { return true }
+    let eq = std.bytes.find_byte(value, semi + 1, value.len, '=')
+    if eq == value.len || !http_is(std.bytes.trim_ascii(value[semi + 1..eq]), "charset") { return false }
+    let charset = std.bytes.trim_ascii(value[eq + 1..value.len])
+    http_is(charset, "utf-8") || http_is(charset, "\"utf-8\"")
+}
+
+priv fn http_bearer(value: [u8]) -> u64 fails { HttpError } {
+    if value.len < 8 || !http_is(value[0..6], "bearer") || value[6] != ' ' { fail bad_http() }
+    let at: u64 = 7
+    while at < value.len && value[at] == ' ' { at += 1 }
+    if at == value.len || value[at] == '=' { fail bad_http() }
+    let padding = false
+    for c in value[at..value.len] {
+        if c == '=' { padding = true; continue }
+        if padding || !(http_key_byte(c) || c == '.' || c == '~' || c == '+' || c == '/') { fail bad_http() }
+    }
+    at
+}

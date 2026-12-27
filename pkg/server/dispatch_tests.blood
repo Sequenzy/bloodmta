@@ -1,0 +1,112 @@
+namespace server
+
+test "a failed worker sync answers only its own senders, then the next batch can commit" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls } {
+        let saw_error = false
+        let saw_success = false
+        for at in 0..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let config = Config { hostname: "mx.test", listen: [], relay_from: [], worker: 1 }
+            let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test", recent_slots: 2 })?
+            defer s.stop_now()
+            let senders = Vec.new<i32>()
+            for i in 0..5 { senders.push(waiting_sender(mut s, i)?) }
+            for i in 0..4 {
+                assert store_message(mut s, i, b"", 1000) is .Ok(_)
+                s.waiting.push(Waiting { at: i, serial: s.inbound[i].link.serial })
+            }
+            let pending = s.engine.begin_sync(1)?
+            assert s.engine.has_pending() && s.engine.staged_bytes() == 0
+            let active = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
+            assert store_message(mut s, 4, b"", 2000) is .Ok(_)
+            s.waiting.push(Waiting { at: 4, serial: s.inbound[4].link.serial })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            pending.sync()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let error = std.sys.io(.Invalid, "poll")
+            assert (try finish_dispatch(mut s, mut active, move pending, .Some(error.clone()))) is .Err(why) && why == error
+            assert active.is_empty() && s.waiting.len() == 1 && s.waiting[0].at == 4 && s.inbound[4].waiting
+            let failed = s.disk_error
+            if failed { saw_error = true } else { saw_success = true }
+            assert s.held() == if failed { 1 } else { 5 }
+            assert s.engine.has_pending()
+            for i in 0..4 {
+                let client = std.os.from_raw(senders[i])
+                defer std.sys.Net.close_quiet(move client)
+                assert read_replies(client)?.starts_with(if failed { "452 " } else { "250 " })
+            }
+            let last = std.os.from_raw(senders[4])
+            defer std.sys.Net.close_quiet(move last)
+            std.sys.Net.set_nonblocking(last, true)?
+            assert (try read_replies(last)) is .Err(e) && e.kind == .WouldBlock
+            s.engine.commit(2)?
+            settle_batch(mut s, 2000, true, .None)?
+            assert read_replies(last)? == "250 2.0.0 Queued\r\n"
+            assert s.waiting.is_empty() && !s.disk_error && !s.engine.has_pending()
+        }
+        assert saw_success && saw_error
+    }
+}
+
+test "a worker whose result queue closes returns the synced batch for a final verdict" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls } {
+        let config = Config { hostname: "mx.test", listen: [], relay_from: [], worker: 1 }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let client = std.os.from_raw(waiting_sender(mut s, 0)?)
+        defer std.sys.Net.close_quiet(move client)
+        assert store_message(mut s, 0, b"", 1000) is .Ok(_)
+        s.waiting.push(Waiting { at: 0, serial: s.inbound[0].link.serial })
+        let active = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
+        let wake = s.waker()?
+        defer wake.release()
+        let jobs = std.sync.Channel.new<mta.Pending>(1)
+        let done = std.sync.Channel.new<mta.Pending>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move pending => complete_batch(mut s, mut active, move pending) }
+        defer std.sync.Channel.close_drain(move done) { move pending => complete_batch(mut s, mut active, move pending) }
+        std.sync.Channel.close(done)
+        match jobs.try_send(s.engine.begin_sync(1)?) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { complete_batch(mut s, mut active, move item); assert false; return }
+        }
+        std.sync.Channel.close(jobs)
+        let .Some(batch) = sync_batches(jobs, done, wake) else { assert false; return }
+        complete_batch(mut s, mut active, move batch)
+        assert read_replies(client)? == "250 2.0.0 Queued\r\n"
+        assert !s.inbound[0].waiting && s.waiting.is_empty() && !s.engine.has_pending()
+    }
+}
+
+test "the same spool ID bouncing in the same second on two workers has distinct Message-IDs" {
+    provide { SigningEnv } {
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        for worker in [0u64, 1, 2] {
+            let config = Config { hostname: "mx.test", listen: [], relay_from: [], worker }
+            let dir = if worker == 0 { "/single" } else { "/q/worker-${worker - 1}" }
+            let settings = mta.Settings { hostname: "mx.test", worker: worker != 0 }
+            let (s, _) = Server.start(move config, dir, move settings)?
+            defer s.stop_now()
+            let submission = mta.Incoming {
+                sender: "a@x.test", recipients: ["b@y.test"], eight_bit: false,
+                helo: "test", client_ip: "127.0.0.1", protocol: "ESMTP",
+            }
+            s.engine.accept(submission, b"", b"Subject: same\r\n\r\nbody\r\n", 100)?
+            s.engine.commit(100)?
+            s.engine.advance(100)
+            let .Some((q, _)) = s.engine.unresolved() else { assert false; return }
+            s.engine.unroutable(q, .NoDomain, 100)
+            s.engine.commit(100)?
+            s.engine.commit(100)?
+            s.engine.advance(100)
+            let .Some((back, domain)) = s.engine.unresolved() else { assert false; return }
+            s.engine.routed(back, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, 100)
+            let .Some((site, _)) = s.engine.connect(100_000) else { assert false; return }
+            s.engine.connected(site)
+            let .Send { message } = s.engine.take(site, 100_000) else { assert false; return }
+            let body = std.text.from_utf8_slice(message.bytes.view_range(message.body_from, message.bytes.len())) ?? ""
+            let suffix = if worker == 0 { "" } else { ".$worker" }
+            assert body.contains("\r\nMessage-ID: <bounce.0000000000000001.100$suffix@mx.test>\r\n")
+        }
+    }
+}

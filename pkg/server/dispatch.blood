@@ -1,0 +1,144 @@
+/// Hand off accepted sockets to a worker that owns their entire session.
+namespace server
+
+pub fn Server.waker(mut s: Server) -> std.sys.Waker fails { std.sys.IoError } {
+    s.poller.waker(std.sys.WAKE_TOKEN)?
+}
+
+pub fn Server.adopt(mut s: Server, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
+    s.adopted += 1
+    if s.stopping { std.sys.Net.close_quiet(move fd); return }
+    add_client(mut s, std.os.into_raw(move fd))
+}
+
+/// On a worker with no listeners, every inbound socket came from its inbox.
+/// Include failed registrations and refusals as well as normal disconnects.
+pub fn Server.released_clients(s: Server) -> u64 {
+    s.adopted.saturating_sub(s.connections().0)
+}
+
+/// Exactly one writer per worker. Only the descriptor and its pending
+/// batch cross threads. No delivery or acceptance is published by the writer.
+priv fn sync_batches(jobs: std.sync.Channel<mta.Pending>, done: std.sync.Channel<mta.Pending>, wake: std.sys.Waker) -> Option<mta.Pending> needs { std.sys.Fs } {
+    // A cancelled receiver must release a loop waiting for its result.
+    defer { std.sync.Channel.close(done); wake.wake() }
+    loop {
+        let batch = jobs.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+        batch.sync()
+        match done.try_send(move batch) {
+            .Ok(_) => wake.wake()
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                return .Some(move item)
+            }
+        }
+    }
+}
+
+priv fn finish_dispatch(mut s: Server, mut active: Vec<Waiting>, move pending: mta.Pending, move problem: Option<std.sys.IoError>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } fails { std.sys.IoError } {
+    complete_batch(mut s, mut active, move pending)
+    if problem is .Some(why) { fail why }
+}
+
+/// Also used when draining the writer on an exceptional exit. Complete the
+/// commit and send its verdict while the sockets are still owned by the loop.
+priv fn complete_batch(mut s: Server, mut active: Vec<Waiting>, move pending: mta.Pending) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    let now = now_ms()
+    let ok = (try s.engine.complete_sync(move pending, seconds(now))) is .Ok(_)
+    let answered = std.mem.replace(mut active, Vec.new<Waiting>())
+    answer_senders(mut s, move answered, now, ok)
+}
+
+/// The active senders belong only to the outstanding sync. While that
+/// runs, fill the next batch and put its senders in the usual waiting list.
+priv fn settle_dispatch(mut s: Server, mut active: Vec<Waiting>, now: u64, jobs: std.sync.Channel<mta.Pending>, done: std.sync.Channel<mta.Pending>, work: std.sync.Channel<Work>, signed: std.sync.Channel<Prepared>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.tasks.Tasks, std.sys.Clock, peer.Peers, dkim.Signer } fails { std.sys.IoError } {
+    if s.waiting.is_empty() || s.stopping { settle(mut s, now)?; return }
+    // Take a bounded burst of sockets already ready, without sleeping to
+    // fill a batch. Keep sparse senders and other work moving.
+    let stop = std.sys.Clock.now() + 1_500_000
+    for _ in 0..12 {
+        if s.waiting.len() >= 64 || s.engine.batch_full() || std.sys.Clock.now() >= stop { break }
+        if !poll_once(mut s, 0)? { break }
+        if !s.arrived.is_empty() { prepare_arrivals(mut s, work, signed, now) }
+    }
+    s.last_commit_ms = now
+    let .Ok(batch) = try s.engine.begin_sync(seconds(now)) else { settle_batch(mut s, now, false, .None)?; return }
+    active = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
+    match jobs.try_send(move batch) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => { complete_batch(mut s, mut active, move item); return }
+    }
+    let failure: Option<std.sys.IoError> = .None
+    let wait = 0u64
+    loop {
+        match done.try_recv() {
+            .Ok(pending) => { finish_dispatch(mut s, mut active, move pending, move failure)?; return }
+            .Err(.Closed) => fail std.sys.io(.Invalid, "disk worker")
+            .Err(.Empty) => {}
+        }
+        let got = poll_once(mut s, wait) catch { why => { failure = .Some(why.clone()); break } }
+        // Leave the next group unstaged for one turn when maintenance
+        // is due. Compaction needs a clean boundary between two commits.
+        if !s.arrived.is_empty() && !s.engine.batch_full() {
+            let at = now_ms()
+            if at < s.next_tidy_ms { prepare_arrivals(mut s, work, signed, at) }
+        }
+        if !got { wait = 10 }
+    }
+    let batch = done.recv() catch { std.sync.ChannelClosed { .. } => fail std.sys.io(.Invalid, "disk worker") }
+    finish_dispatch(mut s, mut active, move batch, move failure)?
+}
+
+@inline pub fn Server.run_dispatch(mut s: Server, incoming: std.sync.Channel<std.os.Fd>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+    if s.config.worker == 0 || s.config.api is .Some(_) { fail std.sys.io(.Invalid, "dispatch requires an SMTP-only worker") }
+    let budget = std.num.min(std.num.min(s.config.worker_signers, std.tasks.Tasks.width()), std.tasks.Tasks.carrier_limit().saturating_sub(2))
+    with_signers(mut s, budget, 0, { mut server, work, signed, threshold =>
+        try dispatch_turns(mut server, incoming, work, signed, threshold, { mut current => finished(mut current) })
+    })?
+}
+
+@inline priv fn dispatch_turns(mut s: Server, incoming: std.sync.Channel<std.os.Fd>, work: std.sync.Channel<Work>, signed: std.sync.Channel<Prepared>, threshold: std.sync.Atomic<u64>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+    let wake = s.waker()?
+    let jobs = std.sync.Channel.new<mta.Pending>(1)
+    let done = std.sync.Channel.new<mta.Pending>(1)
+    let result: Result<(), std.sys.IoError> = .Ok(())
+    let active = Vec.new<Waiting>()
+    scope {
+        // The pending descriptor now contains its own sync-result mutex.
+        // Keep this linear value out of the task return slot, which Blood
+        // 0.0.23 tries to copy when joining the writer.
+        let leftover = std.sync.Mutex.new(Vec.new_linear<mta.Pending>())
+        let disk = fork {
+            match move sync_batches(jobs, done, wake) {
+                .None => {}
+                .Some(item) => leftover.with { mut slot => slot.push_linear(move item) }
+            }
+        }
+        while !finished(mut s) {
+            // Once stopping, adopt closes any queued connections immediately.
+            for _ in 0..64 {
+                let .Ok(fd) = incoming.try_recv() else { break }
+                s.adopt(move fd)
+            }
+            let wait: u64 = if !s.stopping && incoming.len() > 0 { 0 } else { signing_wait(s, signed, threshold, 200) }
+            result = try turn_body(mut s, wait, { mut server, now =>
+                prepare_arrivals(mut server, work, signed, now)
+                try settle_dispatch(mut server, mut active, now, jobs, done, work, signed)
+            })
+            if result is .Err(_) { break }
+        }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move disk)
+        std.Vec.drain_with(move std.sync.Mutex.into_inner(move leftover)) { move pending => complete_batch(mut s, mut active, move pending) }
+    }
+    std.sync.Channel.close_drain(move jobs) { move pending => complete_batch(mut s, mut active, move pending) }
+    std.sync.Channel.close_drain(move done) { move pending => complete_batch(mut s, mut active, move pending) }
+    // A fatal poll error or the shutdown deadline may leave the next
+    // batch ready. Resolve it before the caller closes any client sockets.
+    if !s.waiting.is_empty() {
+        let now = now_ms()
+        let ok = (try s.engine.commit(seconds(now))) is .Ok(_)
+        answer_batch(mut s, now, ok)
+    }
+    wake.release()
+    result?
+}

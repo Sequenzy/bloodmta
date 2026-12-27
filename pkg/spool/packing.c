@@ -1,0 +1,174 @@
+/* Reversible storage of canonical MIME Base64 bodies. The source and
+ * destination are disjoint. Only a nonnegative return publishes output.
+ * Every line ends in CRLF, including the last. Empty data maps to CRLF. */
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(BLODMTA_PACK_SCALAR)
+#include <arm_neon.h>
+#define PACK_NEON 1
+#endif
+
+static const uint8_t alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* ASCII '+' through 'z'. Zero marks a hole. Subtracting one also maps
+ * out-of-range NEON table lookups (zero) to the invalid value 255. */
+static const uint8_t sextet_plus_one[80] = {
+    63, 0, 0, 0, 64, 53,54,55,56,57,58,59,60,61,62, 0,
+    0,0,0,0,0,0, 1,2,3,4,5,6,7,8,9,10,
+    11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,
+    0,0,0,0,0,0, 27,28,29,30,31,32,33,34,35,36,
+    37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52
+};
+
+static inline unsigned digit(uint8_t c) {
+    unsigned i = (unsigned)c - '+';
+    return i < sizeof(sextet_plus_one) ? (unsigned)sextet_plus_one[i] - 1 : 255;
+}
+
+static inline int decode_quad(const uint8_t *p, uint8_t *out, unsigned pad) {
+    unsigned a = digit(p[0]), b = digit(p[1]);
+    unsigned c = pad == 2 ? 0 : digit(p[2]), d = pad ? 0 : digit(p[3]);
+    if ((a | b | c | d) > 63) return -1;
+    if ((pad == 2 && (b & 15)) || (pad == 1 && (c & 3))) return -1;
+    out[0] = (uint8_t)((a << 2) | (b >> 4));
+    if (pad < 2) out[1] = (uint8_t)((b << 4) | (c >> 2));
+    if (!pad) out[2] = (uint8_t)((c << 6) | d);
+    return 0;
+}
+
+static inline void encode_triple(const uint8_t *p, uint8_t *out, size_t count) {
+    unsigned a = p[0], b = count > 1 ? p[1] : 0, c = count > 2 ? p[2] : 0;
+    out[0] = alphabet[a >> 2];
+    out[1] = alphabet[((a & 3) << 4) | (b >> 4)];
+    out[2] = count > 1 ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+    out[3] = count > 2 ? alphabet[c & 63] : '=';
+}
+
+#ifdef PACK_NEON
+/* Each full line has 19 quads. Decode the first 16 in parallel and
+ * the last four with one more 16-byte load. The overlapping quad
+ * produces identical bytes, all within the 57-byte payload. */
+static inline uint8x16_t lookup16(uint8x16_t c, uint8x16x4_t lo, uint8x16_t hi) {
+    uint8x16_t extra = vqtbl1q_u8(hi, vsubq_u8(c, vdupq_n_u8('+' + 64)));
+    return vsubq_u8(vqtbx4q_u8(extra, lo, vsubq_u8(c, vdupq_n_u8('+'))), vdupq_n_u8(1));
+}
+
+static inline uint8x16_t decode16(const uint8_t *p, uint8_t *out, uint8x16x4_t lo, uint8x16_t hi) {
+    uint8x16x4_t t = vld4q_u8(p);
+    uint8x16_t a = lookup16(t.val[0], lo, hi), b = lookup16(t.val[1], lo, hi);
+    uint8x16_t c = lookup16(t.val[2], lo, hi), d = lookup16(t.val[3], lo, hi);
+    uint8x16x3_t r = {{ vsliq_n_u8(vshrq_n_u8(b, 4), a, 2),
+                       vsliq_n_u8(vshrq_n_u8(c, 2), b, 4),
+                       vsliq_n_u8(d, c, 6) }};
+    vst3q_u8(out, r);
+    return vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
+}
+
+/* Within each quad, combine adjacent sextets with shifts (2,-4),
+ * (4,-2), (6,0). Discard every fourth lane before the exact-sized store. */
+static inline uint8x16_t decode_tail(const uint8_t *p, uint8_t *out, uint8x16x4_t lo, uint8x16_t hi) {
+    const int8x16_t shifts = {2,4,6,0, 2,4,6,0, 2,4,6,0, 2,4,6,0};
+    const uint8x16_t keep = {0,1,2, 4,5,6, 8,9,10, 12,13,14, 255,255,255,255};
+    uint8x16_t digits = lookup16(vld1q_u8(p), lo, hi);
+    uint8x16_t a = vshlq_u8(digits, shifts);
+    uint8x16_t b = vshlq_u8(vextq_u8(digits, digits, 1), vsubq_s8(shifts, vdupq_n_s8(6)));
+    uint8x16_t bytes = vqtbl1q_u8(vorrq_u8(a, b), keep);
+    memcpy(out, &bytes, 12);
+    return digits;
+}
+
+static inline void encode16(const uint8_t *p, uint8_t *out, uint8x16x4_t table) {
+    uint8x16x3_t t = vld3q_u8(p);
+    uint8x16_t a = t.val[0], b = t.val[1], c = t.val[2], mask = vdupq_n_u8(63);
+    uint8x16x4_t r = {{ vqtbl4q_u8(table, vshrq_n_u8(a, 2)),
+                       vqtbl4q_u8(table, vandq_u8(mask, vsliq_n_u8(vshrq_n_u8(b, 4), a, 4))),
+                       vqtbl4q_u8(table, vandq_u8(mask, vsliq_n_u8(vshrq_n_u8(c, 6), b, 2))),
+                       vqtbl4q_u8(table, vandq_u8(mask, c)) }};
+    vst4q_u8(out, r);
+}
+
+static inline void encode8(const uint8_t *p, uint8_t *out, uint8x16x4_t table) {
+    uint8x8x3_t t = vld3_u8(p);
+    uint8x8_t a = t.val[0], b = t.val[1], c = t.val[2], mask = vdup_n_u8(63);
+    uint8x8x4_t r = {{ vqtbl4_u8(table, vshr_n_u8(a, 2)),
+                      vqtbl4_u8(table, vand_u8(mask, vsli_n_u8(vshr_n_u8(b, 4), a, 4))),
+                      vqtbl4_u8(table, vand_u8(mask, vsli_n_u8(vshr_n_u8(c, 6), b, 2))),
+                      vqtbl4_u8(table, vand_u8(mask, c)) }};
+    vst4_u8(out, r);
+}
+#endif
+
+int64_t blodmta_pack(const uint8_t *src, size_t n, uint8_t *out, size_t cap) {
+    if (!src || n < 2) return -1;
+#if SIZE_MAX > INT64_MAX
+    if (n > INT64_MAX) return -1;
+#endif
+    if (n == 2) return src[0] == '\r' && src[1] == '\n' ? 0 : -1;
+    size_t lines = (n - 1) / 78;
+    size_t tail = n - lines * 78;
+    if (tail < 6 || (tail - 2) % 4) return -1;
+    size_t bytes = lines * 57 + (tail - 2) / 4 * 3;
+    if (!out || cap < bytes - 2) return -1;
+    /* Reject ordinary text before scanning the entire input. */
+    if (lines && (src[76] != '\r' || src[77] != '\n')) return -1;
+    if (src[n - 2] != '\r' || src[n - 1] != '\n') return -1;
+    unsigned pad = src[n - 3] == '=' ? 1u + (src[n - 4] == '=') : 0;
+    bytes -= pad;
+    if (cap < bytes) return -1;
+#ifdef PACK_NEON
+    uint8x16x4_t lo = vld1q_u8_x4(sextet_plus_one);
+    uint8x16_t hi = vld1q_u8(sextet_plus_one + 64);
+    uint8x16_t flags = vdupq_n_u8(0);
+    uint8x16_t more = vdupq_n_u8(0);
+    unsigned endings = 0;
+    for (size_t i = 0; i < lines; ++i, src += 78, out += 57) {
+        endings |= (src[76] ^ '\r') | (src[77] ^ '\n');
+        flags = vorrq_u8(flags, decode16(src, out, lo, hi));
+        more = vorrq_u8(more, decode_tail(src + 60, out + 45, lo, hi));
+    }
+    if (endings || vmaxvq_u8(flags) > 63 || vmaxvq_u8(more) > 63) return -1;
+#else
+    for (size_t i = 0; i < lines; ++i, src += 78, out += 57) {
+        if (src[76] != '\r' || src[77] != '\n') return -1;
+        for (size_t j = 0; j < 19; ++j)
+            if (decode_quad(src + 4*j, out + 3*j, 0)) return -1;
+    }
+#endif
+    for (size_t i = 0; i < tail - 6; i += 4, out += 3)
+        if (decode_quad(src + i, out, 0)) return -1;
+    if (decode_quad(src + tail - 6, out, pad)) return -1;
+    return (int64_t)bytes;
+}
+
+int64_t blodmta_unpack(const uint8_t *src, size_t n, uint8_t *out, size_t cap) {
+    if ((!src && n) || !out) return -1;
+#if SIZE_MAX > INT64_MAX
+    if (n > INT64_MAX) return -1;
+#endif
+    size_t lines = n / 57, tail = n % 57;
+    uint64_t wire = (uint64_t)lines * 78 + (tail ? ((tail + 2) / 3) * 4 + 2 : n ? 0 : 2);
+    if (wire > INT64_MAX || wire > cap) return -1;
+#ifdef PACK_NEON
+    uint8x16x4_t table = vld1q_u8_x4(alphabet);
+#endif
+    for (size_t i = 0; i < lines; ++i, src += 57, out += 78) {
+#ifdef PACK_NEON
+        encode16(src, out, table);
+        encode8(src + 33, out + 44, table);
+#else
+        for (size_t j = 0; j < 19; ++j) encode_triple(src + 3*j, out + 4*j, 3);
+#endif
+        out[76] = '\r';
+        out[77] = '\n';
+    }
+    if (tail || !n) {
+        for (size_t i = 0; i < tail; i += 3, out += 4)
+            encode_triple(src + i, out, tail - i);
+        out[0] = '\r';
+        out[1] = '\n';
+    }
+    return (int64_t)wire;
+}

@@ -1,0 +1,186 @@
+namespace server
+
+/// A CPU can disappear between checking the mask and calling the OS.
+priv layer RejectedPlacement(reject: u32): Placement {
+    fn unlimited() -> bool { true }
+    fn relax() {}
+    fn allowed(cpu: u32) -> bool { true }
+    fn pin(cpu: u32) -> bool { cpu != reject }
+    fn unpin() -> bool { reject != 3 }
+    fn cores() -> Vec<Core> { machine([[485, 0], [1024, 1], [1024, 1], [1024, 1]]) }
+}
+
+priv fn machine(cores: [[i32; 2]]) -> Vec<Core> {
+    let out = Vec.new<Core>()
+    for i in 0..cores.len { out.push(Core { cpu: i.to_u32(), capacity: cores[i][0], cluster: cores[i][1] }) }
+    out
+}
+
+test "automatic placement uses slow cores for signing and leaves the system a CPU" {
+    let m1 = machine([[485, 0], [485, 0], [1024, 1], [1024, 1], [1024, 1], [1024, 2], [1024, 2], [1024, 2]])
+    assert plan_cores(m1, 1, 7) == [5, 0, 1, 2, 3, 4]
+    assert plan_cores(m1, 2, 7) == [5, 0, 1, 2, 3, 4, 7]
+    assert plan_cores(m1, 2, 4) == [5, 0, 1, 2, 3]
+    // Too few threads, no keys and tiny machines.
+    assert plan_cores(m1, 2, 1).is_empty() && plan_cores(m1, 0, 7).is_empty()
+    let same = machine([[1024, 0], [1024, 0], [1024, 0], [1024, 0], [1024, 1], [1024, 1]])
+    assert plan_cores(same, 2, 5) == [4, 0, 1, 2, 3]
+    assert plan_cores(same, 1, 2) == [4, 0, 1]
+    assert plan_cores(same, 2, 1).is_empty()
+    assert plan_cores(machine([[485, 0], [1024, 1], [1024, 1]]), 2, 5).is_empty()
+    assert plan_cores([], 2, 5).is_empty()
+    for keys in 1u64..3 {
+        for budget in 2u64..9 {
+            let plan = plan_cores(m1, keys, budget)
+            assert plan.len() >= 3 && plan.len() < m1.len()
+            for i in 0..plan.len() { for j in 0..i { assert plan[i] != plan[j] } }
+        }
+    }
+}
+
+test "an automatic placement that fails keeps ordinary scheduling" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+              std.tasks.PoolTasks, CaptureJournal, NoPendingLookups, dkim.Ed25519Signer([7u8; 32]) } {
+        if signing_budget(0) < 2 { return }
+        let config = delivery_config()
+        config.signing.push(dkim.Setup { key: "key", domain: "EXAMPLE.org", selector: "t", headers: dkim.default_headers(), oversign: ["from"] })
+        config.api = .Some(ApiConfig {
+            port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 4,
+            journal_receipts: true, sign_on_delivery: true, auto_placement: true,
+        })
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        // The loop, a slow signer and a fast signer in turn, then no failure.
+        for reject in [1u32, 0, 3, 99] {
+            provide { RejectedPlacement(reject) } {
+                expect_fallback(mut s, reject)
+            }
+        }
+    }
+}
+
+test "a rejected loop or signer CPU prevents readiness and joins all workers" {
+    let key = [7u8; 32]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+              std.tasks.PoolTasks, CaptureJournal, NoPendingLookups, dkim.Ed25519Signer(key) } {
+        if signing_budget(0) == 0 { return }
+        let config = delivery_config()
+        config.api = .Some(ApiConfig {
+            port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 4,
+            journal_receipts: true, sign_on_delivery: true, delivery_cpus: [0, 1],
+        })
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        // The compatibility entry point cannot silently ignore a requested placement.
+        assert (try s.run(0, 0, { mut state => true })) is .Err(_)
+        for reject in [0u32, 1, 3, 2] {
+            provide { RejectedPlacement(reject) } {
+                expect_placement(mut s, reject)
+            }
+        }
+    }
+}
+
+priv fn expect_fallback(mut s: Server, reject: u32) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } {
+    assert delivery_plan(s.config, 0) == [1, 0, 3]
+    let ready = false
+    let result = try s.run_ready(0, 0, { => ready = true }, { mut state => true })
+    // Failing to restore the original mask is still an error. Reject 3 fails that too.
+    assert ready && !s.async_seals && (result is .Ok(_)) == (reject != 3)
+}
+
+priv fn expect_placement(mut s: Server, reject: u32) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } {
+    let ready = false
+    let result = try s.run_ready(0, 0, { => ready = true }, { mut state => true })
+    assert ready == (reject >= 2) && !s.async_seals
+    assert (result is .Ok(_)) == (reject == 2)
+}
+
+test "automatic placement works with sparse masks and missing sysfs topology" {
+    let cores = Vec.new<Core>()
+    for cpu in [3u32, 7, 11, 12] { cores.push(Core { cpu, capacity: -1, cluster: -1 }) }
+    assert plan_cores(cores, 1, 3) == [3, 12, 7, 11]
+    cores[0].capacity = 1024
+    assert plan_cores(cores, 1, 3).is_empty()
+    for i in 1..cores.len() { cores[i].capacity = 1024 }
+    assert plan_cores(cores, 2, 3) == [3, 12, 7, 11]
+    cores.truncate(2)
+    assert plan_cores(cores, 2, 3).is_empty()
+}
+
+test "a quota below the core count prevents placement only on equal cores" {
+    let same = machine([[1024, 0], [1024, 0], [1024, 0], [1024, 0]])
+    assert is_shared(same, 3) && !is_shared(same, 4) && !is_shared(same, 8)
+    assert !is_shared(machine([[485, 0], [1024, 1], [1024, 1], [1024, 1]]), 3)
+    assert !is_shared([], 1)
+}
+
+priv layer UniformPlacement(reject: u32): Placement {
+    fn unlimited() -> bool { reject != 98 }
+    fn relax() {}
+    fn allowed(cpu: u32) -> bool { true }
+    fn pin(cpu: u32) -> bool { cpu != reject }
+    fn unpin() -> bool { true }
+    fn cores() -> Vec<Core> { machine([[1024, 0], [1024, 0], [1024, 1], [1024, 1]]) }
+}
+
+test "a spare core stays inside the mask, near the loop and within the carrier budget" {
+    let six = machine([[1024, 0], [1024, 0], [1024, 0], [1024, 1], [1024, 1], [1024, 1]])
+    assert spare_cpu(six, [3, 0, 1], 6, 3) == .Some(4)
+    assert spare_cpu(six, [3, 0, 1, 2, 5], 6, 5) == .Some(4)
+    assert spare_cpu(six, [3, 0, 1], 6, 2) is .None
+    assert spare_cpu(six, [3, 0, 1], 5, 5) is .None
+    assert spare_cpu(six, [3, 0, 1, 2, 5, 4], 8, 7) is .None
+    assert spare_cpu(six, [], 6, 5) is .None
+}
+
+test "a rejected spare CPU is optional and its worker joins before restart" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+              std.tasks.PoolTasks, CaptureJournal, NoPendingLookups, dkim.Ed25519Signer([7u8; 32]) } {
+        if signing_budget(0) < 3 { return }
+        let config = delivery_config()
+        let .Some(api) = config.api else { assert false; return }
+        config.api = .Some(ApiConfig { auto_placement: true, ..api.clone() })
+        provide { UniformPlacement(98) } {
+            let (cpus, spare) = delivery_layout(config, 0)
+            assert cpus.len() == 4 && spare is .None
+        }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        for reject in [3u32, 99] {
+            provide { UniformPlacement(reject) } {
+                let (cpus, spare) = delivery_layout(s.config, 0)
+                assert cpus == [2, 0, 1] && spare == .Some(3)
+                expect_warm_start(mut s)
+            }
+        }
+    }
+}
+
+priv fn expect_warm_start(mut s: Server) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } {
+    let ready = false
+    let result = try s.run_ready(0, 0, { => ready = true }, { mut state => true })
+    assert result is .Ok(_) && ready && !s.async_seals
+}
+
+test "only strict automatic single-key placement can warm an equal core" {
+    provide { std.tasks.PoolTasks, UniformPlacement(99) } {
+        if signing_budget(0) < 3 { return }
+        let config = delivery_config()
+        let .Some(api) = config.api else { assert false; return }
+        for options in [api.clone(), ApiConfig { auto_placement: true, async_submissions: true, ..api.clone() },
+                        ApiConfig { auto_placement: true, async_pipeline: true, ..api.clone() },
+                        ApiConfig { auto_placement: true, delivery_cpus: [2, 0, 1], ..api.clone() }] {
+            config.api = .Some(options.clone())
+            let (_, spare) = delivery_layout(config, 0)
+            assert spare is .None
+        }
+        config.api = .Some(ApiConfig { auto_placement: true, ..api.clone() })
+        config.signing.push(dkim.Setup { key: "key", domain: "EXAMPLE.org", selector: "t", headers: dkim.default_headers(), oversign: ["from"] })
+        let (cpus, spare) = delivery_layout(config, 0)
+        assert cpus.len() == 4 && spare is .None
+    }
+}

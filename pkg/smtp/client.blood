@@ -1,0 +1,427 @@
+/// The sending side of an SMTP connection.
+///
+/// Loop: call [[Client.step]] and act on the [[ClientEvent]]. On `.NeedInput`, send what is in
+/// the output buffer, then read from the socket and [[Client.feed]] it. Timeouts are the
+/// caller's: [[Client.waiting_for]] says what the server owes us.
+namespace smtp
+
+@derive(Copy, Eq, Show)
+pub enum TlsMode {
+    /// Never ask for TLS.
+    Off,
+    /// Use it when the server offers it.
+    Opportunistic,
+    /// Send nothing without it.
+    Required,
+}
+
+@derive(Eq, Show)
+pub enum ClientEvent {
+    NeedInput,
+    /// Do the TLS handshake, then call [[Client.tls_started]]. If the handshake fails, close the
+    /// connection. With `.Opportunistic`, a new connection with `.Off` can be tried.
+    StartTls,
+    /// Connected and idle: [[Client.send]] a message or [[Client.quit]].
+    Ready,
+    /// Call [[Client.push_body]] with the entire message. It may ask again for a large message.
+    SendBody,
+    /// The server took the message. It is theirs now.
+    Delivered { reply: Reply },
+    /// The server refused the message, or cannot take it. Later messages can still be sent.
+    Refused { reply: Reply },
+    /// The connection is of no more use: close it. A message without a `.Delivered` or
+    /// `.Refused` must be tried again.
+    Down { why: str },
+}
+
+/// What the client waits for, so the caller can pick a timeout (RFC 5321 4.5.3.2).
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Greeting,
+    Hello,
+    StartTls,
+    Idle,
+    Mail,
+    Rcpt,
+    Data,
+    /// The reply to the message itself. Servers may take minutes to scan it.
+    Accept,
+    Reset,
+    /// Waiting for the final reply to QUIT. There is no message outstanding.
+    Quit,
+    Closed,
+}
+
+/// What to send, except the content.
+pub struct Outgoing {
+    pub sender: str
+    pub recipient: str
+    /// The size of the content in bytes.
+    pub size: u64
+    pub eight_bit: bool
+    /// An address or a header has characters beyond ASCII.
+    pub utf8: bool = false
+}
+
+pub struct Client {
+    priv helo: str
+    priv tls: TlsMode
+    priv encrypted: bool
+    priv stage: Stage
+    priv reader: ReplyReader
+    priv input: std.bytes.Bytes
+    priv used: u64
+    /// The server's offers.
+    priv pipelining: bool
+    priv chunking: bool
+    priv eight_bit_mime: bool
+    priv smtp_utf8: bool
+    priv has_size: bool
+    /// The server's limit, or 0 when it gave none.
+    priv max_size: u64
+    priv offers_tls: bool
+    priv tried_helo: bool
+    priv asked_tls: bool
+    priv message: Outgoing
+    /// RCPT (and DATA, unless using CHUNKING) went out together with MAIL.
+    priv piped: bool
+    /// The verdict for a preceding DATA must be read before any of the
+    /// replies to the current envelope (RFC 2920 section 3.1).
+    priv previous: bool = false
+    priv commands_after_dot: u64 = 0
+    /// Why the current message cannot be sent. Later replies to it do not matter.
+    priv refusal: Option<Reply>
+    priv want_body: bool
+    /// Bytes of a message already queued for writing, before any dot stuffing.
+    priv body_at: u64
+    priv want_tls: bool
+    priv down: str
+}
+
+/// `helo` is our own host name. Set `encrypted` when the connection used TLS from the start.
+pub fn Client.new(helo: str, tls: TlsMode, encrypted: bool) -> Client {
+    Client {
+        helo: helo.clone(), tls, encrypted, stage: .Greeting, reader: ReplyReader.new(), input: std.bytes.Bytes.new(),
+        used: 0, pipelining: false, chunking: false, eight_bit_mime: false, smtp_utf8: false, has_size: false, max_size: 0, offers_tls: false,
+        tried_helo: false, asked_tls: false, message: Outgoing { sender: "", recipient: "", size: 0, eight_bit: false },
+        piped: false, refusal: .None, want_body: false, body_at: 0, want_tls: false, down: "",
+    }
+}
+
+pub fn Client.waiting_for(c: Client) -> Stage { if c.previous && c.stage != .Closed { .Accept } else { c.stage } }
+pub fn Client.is_encrypted(c: Client) -> bool { c.encrypted }
+
+/// Whether we asked for TLS and never got it. Then the server may work without.
+pub fn Client.tls_failed(c: Client) -> bool { c.asked_tls && !c.encrypted }
+
+/// Adds bytes from the network. Call it only after `.NeedInput`.
+pub fn Client.feed(mut c: Client, bytes: [u8]) {
+    if c.stage == .Closed { return }
+    if c.want_body && bytes.len != 0 { fail_connection(mut c, "The server answered before the message was sent"); return }
+    if c.used > 0 { c.input.consume(c.used); c.used = 0 }
+    c.input.push_bytes(bytes)
+}
+
+priv fn fail_connection(mut c: Client, why: str) {
+    c.stage = .Closed
+    c.want_body = false
+    c.want_tls = false
+    c.down = why.clone()
+}
+
+/// Handles input until something needs the caller. Commands are appended to `out`.
+pub fn Client.step(mut c: Client, mut out: std.bytes.Bytes) -> ClientEvent {
+    loop {
+        if c.stage == .Closed { return .Down { why: c.down.clone() } }
+        if c.want_tls { return .StartTls }
+        if c.want_body { return .SendBody }
+        if !c.previous && c.stage == .Idle && c.refusal is .Some(_) {
+            if std.mem.replace(mut c.refusal, .None) is .Some(reply) { return .Refused { reply } }
+        }
+        let used = c.used
+        let got = c.reader.read(c.input.view_of(), mut used) catch {
+            BadReply.Malformed => { fail_connection(mut c, "The server's reply is not SMTP"); continue }
+            BadReply.TooLong => { fail_connection(mut c, "The server's reply is too long"); continue }
+        }
+        c.used = used
+        let .Some(reply) = got else {
+            return if !c.previous && c.stage == .Idle && !c.reader.is_partial() { .Ready } else { .NeedInput }
+        }
+        // 421 means the server is closing, whatever it answers.
+        if reply.code == 421 { fail_connection(mut c, reply.summary()); continue }
+        if c.previous {
+            c.previous = false
+            if reply.code == 250 { return .Delivered { reply: move reply } }
+            if reply.code >= 400 && reply.code < 600 { return .Refused { reply: move reply } }
+            fail_connection(mut c, "Unexpected DATA verdict")
+            continue
+        }
+        let event = handle_reply(mut c, reply, mut out)
+        // What we wait for now is the answer to something that was not sent yet. A server that
+        // has already answered is out of step, and its next `250` could be taken for a delivery.
+        let queued = c.piped && (c.stage == .Rcpt || c.stage == .Data)
+        if c.stage != .Idle && c.stage != .Closed && !queued && c.used < c.input.len() {
+            fail_connection(mut c, "The server answered before it was asked")
+        }
+        if event is .Some(e) { return e }
+    }
+}
+
+priv fn handle_reply(mut c: Client, r: Reply, mut out: std.bytes.Bytes) -> Option<ClientEvent> {
+    match c.stage {
+        .Greeting => if r.code == 220 { say_hello(mut c, mut out) } else { fail_connection(mut c, r.summary()) }
+        .Hello => handle_hello(mut c, r, mut out)
+        .StartTls => {
+            if r.code != 220 {
+                if c.tls == .Required { fail_connection(mut c, r.summary()) } else { c.stage = .Idle }
+            } else { c.want_tls = true }
+        }
+        .Mail => {
+            note_refusal(mut c, r, 250)
+            if c.piped { c.stage = .Rcpt } else if c.refusal is .Some(_) { return conclude(mut c, mut out) } else { push_rcpt(mut c, mut out) }
+        }
+        .Rcpt => {
+            // 251 and 252: the server will forward or try.
+            note_refusal(mut c, r, if r.code == 251 || r.code == 252 { r.code } else { 250 })
+            if c.piped && !c.chunking { c.stage = .Data }
+            else if c.refusal is .Some(_) { return conclude(mut c, mut out) }
+            else if c.chunking { c.stage = .Accept; c.want_body = true }
+            else { push_data_command(mut c, mut out) }
+        }
+        .Data => {
+            if r.code != 354 {
+                note_refusal(mut c, r, 354)
+                return conclude(mut c, mut out)
+            }
+            c.stage = .Accept
+            // The server wants content for a message it has already refused: send none.
+            if c.refusal is .Some(_) { out.push_str(".\r\n") } else { c.want_body = true }
+        }
+        .Accept => {
+            if c.refusal is .None && r.code == 250 {
+                c.stage = .Idle
+                return .Some(.Delivered { reply: r.clone() })
+            }
+            note_refusal(mut c, r, 250)
+            return conclude(mut c, mut out)
+        }
+        .Reset => if r.code == 250 { c.stage = .Idle } else { fail_connection(mut c, r.summary()) }
+        .Quit => fail_connection(mut c, if r.code == 221 { "Closed by us" } else { r.summary() })
+        .Idle | .Closed => fail_connection(mut c, "Unexpected reply: ${r.summary()}")
+    }
+    .None
+}
+
+/// Records the first reply that is not `wanted`.
+priv fn note_refusal(mut c: Client, r: Reply, wanted: u16) {
+    if r.code == wanted || c.refusal is .Some(_) { return }
+    // A 2yz or 3yz reply in the wrong place is a confused server, not a verdict on the
+    // message. Calling it temporary makes the message wait instead of bounce.
+    c.refusal = .Some(if r.code < 400 { Reply { code: 451, enhanced: "4.5.0", lines: ["Unexpected reply: ${r.summary()}"] } } else { r.clone() })
+}
+
+priv fn say_hello(mut c: Client, mut out: std.bytes.Bytes) {
+    out.push_str(if c.tried_helo { "HELO " } else { "EHLO " })
+    out.push_str(c.helo)
+    out.push_str("\r\n")
+    c.stage = .Hello
+}
+
+priv fn handle_hello(mut c: Client, r: Reply, mut out: std.bytes.Bytes) {
+    c.pipelining = false
+    c.chunking = false
+    c.eight_bit_mime = false
+    c.smtp_utf8 = false
+    c.has_size = false
+    c.max_size = 0
+    c.offers_tls = false
+    if r.code != 250 {
+        // Only "I don't know that command" means a server from before EHLO.
+        let unknown = r.code == 500 || r.code == 501 || r.code == 502 || r.code == 504
+        // Such a server cannot offer TLS, so without it there is nothing more to say.
+        let needs_tls = c.tls == .Required && !c.encrypted
+        if c.tried_helo || !unknown || needs_tls { fail_connection(mut c, r.summary()); return }
+        c.tried_helo = true
+        say_hello(mut c, mut out)
+        return
+    }
+    if !c.tried_helo {
+        for i in 1..r.lines.len() {
+            let line = std.bytes.of_str(r.lines[i])
+            let word = line.view_of()[0..find_space(line, 0)]
+            if is_word(word, "pipelining") { c.pipelining = true }
+            if is_word(word, "chunking") && skip_spaces(line, word.len) == line.len() { c.chunking = true }
+            if is_word(word, "8bitmime") { c.eight_bit_mime = true }
+            if is_word(word, "smtputf8") { c.smtp_utf8 = true }
+            if is_word(word, "starttls") { c.offers_tls = true }
+            if is_word(word, "size") {
+                c.has_size = true
+                c.max_size = parse_size(line.view_of()[skip_spaces(line, word.len)..line.len()]) ?? 0
+            }
+        }
+    }
+    if c.encrypted || c.tls == .Off { c.stage = .Idle; return }
+    if c.offers_tls {
+        out.push_str("STARTTLS\r\n")
+        c.asked_tls = true
+        c.stage = .StartTls
+    } else if c.tls == .Required {
+        fail_connection(mut c, "The server does not offer TLS")
+    } else { c.stage = .Idle }
+}
+
+/// The TLS handshake is done: greet again, because nothing said before it can be trusted.
+pub fn Client.tls_started(mut c: Client, mut out: std.bytes.Bytes) {
+    if !c.want_tls { return }
+    c.want_tls = false
+    c.encrypted = true
+    c.input.clear()
+    c.used = 0
+    c.reader = ReplyReader.new()
+    c.tried_helo = false
+    say_hello(mut c, mut out)
+}
+
+/// Starts sending a message. Call it only after `.Ready`. The addresses must have passed
+/// [[is_address]], or [[is_utf8_address]] in a `utf8` message, or be empty for the sender.
+/// Follow with [[Client.step]].
+pub fn Client.send(mut c: Client, move m: Outgoing, mut out: std.bytes.Bytes) {
+    if c.stage != .Idle { return }
+    c.message = m
+    c.body_at = 0
+    c.refusal = .None
+    // Never let a caller's mistake turn into a second command.
+    if !(c.message.sender.is_empty() || can_send_to(c.message, c.message.sender)) || !can_send_to(c.message, c.message.recipient) {
+        c.refusal = .Some(Reply { code: 501, enhanced: "5.1.3", lines: ["Bad address"] })
+    } else if c.max_size > 0 && c.message.size > c.max_size {
+        c.refusal = .Some(Reply { code: 552, enhanced: "5.3.4", lines: ["Message is larger than the server's limit"] })
+    } else if c.message.utf8 && !c.smtp_utf8 {
+        c.refusal = .Some(Reply { code: 554, enhanced: "5.6.7", lines: ["The server does not take addresses and headers beyond ASCII"] })
+    } else if c.message.eight_bit && !c.eight_bit_mime {
+        c.refusal = .Some(Reply { code: 554, enhanced: "5.6.3", lines: ["The server does not take 8-bit messages"] })
+    }
+    // Nothing was sent, so there is nothing to reset: step reports it at once.
+    if c.refusal is .Some(_) { return }
+    out.push_str("MAIL FROM:<")
+    out.push_str(c.message.sender)
+    out.push_byte('>')
+    if c.has_size { out.push_str(" SIZE="); out.push_u64(c.message.size) }
+    if c.message.eight_bit { out.push_str(" BODY=8BITMIME") }
+    if c.message.utf8 { out.push_str(" SMTPUTF8") }
+    out.push_str("\r\n")
+    c.stage = .Mail
+    c.piped = c.pipelining
+    if c.piped {
+        push_rcpt(mut c, mut out)
+        // RFC 3030 §2: BDAT and its content must wait for MAIL and RCPT to succeed.
+        if !c.chunking { push_data_command(mut c, mut out) }
+        c.stage = .Mail
+    }
+}
+
+priv fn can_send_to(m: Outgoing, address: str) -> bool {
+    let bytes = std.bytes.of_str(address)
+    if m.utf8 { is_utf8_address(bytes) } else { is_address(bytes) }
+}
+
+priv fn push_rcpt(mut c: Client, mut out: std.bytes.Bytes) {
+    out.push_str("RCPT TO:<")
+    out.push_str(c.message.recipient)
+    out.push_str(">\r\n")
+    c.stage = .Rcpt
+}
+
+priv fn push_data_command(mut c: Client, mut out: std.bytes.Bytes) {
+    out.push_str("DATA\r\n")
+    c.stage = .Data
+}
+
+/// Whether the caller should resume queuing the body after the socket drains.
+pub fn Client.needs_body(c: Client) -> bool { c.want_body }
+
+priv fn bdat_header(mut out: std.bytes.Bytes, size: u64) {
+    out.push_str("BDAT ")
+    out.push_u64(size)
+    out.push_str(" LAST\r\n")
+}
+
+@derive(Copy, Eq)
+priv enum Wrote { All, SomeBytes, Blocked, Broken }
+
+/// A blocked write keeps its original position in the stored message. Only
+/// a short write with actual progress needs an owned suffix.
+priv fn send_pair(a: [u8], b: [u8], mut out: std.bytes.Bytes, write: |[u8], [u8]| -> Option<u64>) -> Wrote {
+    let .Some(n) = write(a, b) else { return .Broken }
+    if n == a.len + b.len { return .All }
+    if n == 0 { return .Blocked }
+    if n > a.len + b.len { return .Broken }
+    if n < a.len { out.push_bytes(a[n..a.len]) }
+    out.push_bytes(b[n.saturating_sub(a.len)..b.len])
+    .SomeBytes
+}
+
+/// For a plain socket with no pending writes, send large bodies directly from
+/// storage. The writer returns zero on backpressure or None on disconnection.
+/// True means wait for writability before draining the output or resuming.
+/// A TLS session or DATA requiring dot stuffing takes the buffered path.
+pub fn Client.write_plain_body(mut c: Client, message: [u8], mut out: std.bytes.Bytes, write: |[u8], [u8]| -> Option<u64>) -> bool {
+    if !c.want_body || c.encrypted || !out.is_empty() || message.len != c.message.size || message.len <= 32_768 {
+        c.push_body(message, mut out)
+        return false
+    }
+    // Reserve room for the longest BDAT header even on a completely blocked write.
+    let end = c.body_at + std.num.min(message.len - c.body_at, 65_504)
+    let part = message[c.body_at..end]
+    let sent = if c.chunking {
+        let header = std.bytes.Bytes.new()
+        if c.body_at == 0 { bdat_header(mut header, message.len) }
+        send_pair(header.view_of(), part, mut out, write)
+    } else {
+        let dots = has_leading_dot(message, c.body_at, end)
+        let last = end == message.len
+        if dots || (last && !std.bytes.eq(message[end - 2..end], b"\r\n")) {
+            c.push_body(message, mut out)
+            return false
+        }
+        let marker: [u8] = if last { b".\r\n" } else { b"" }
+        send_pair(part, marker, mut out, write)
+    }
+    if sent == .Broken { fail_connection(mut c, "connection lost"); return false }
+    if sent == .Blocked { return true }
+    c.body_at = end
+    c.want_body = end < message.len
+    sent == .SomeBytes
+}
+
+/// Appends part of the DATA content or a single BDAT LAST frame. Pass the same complete,
+/// CRLF-delimited message on every call. Wait for the output to drain between calls.
+/// Derive the frame length from the slice itself to keep the next command outside it.
+pub fn Client.push_body(mut c: Client, message: [u8], mut out: std.bytes.Bytes) {
+    if !c.want_body { return }
+    if message.len != c.message.size { fail_connection(mut c, "The stored message size changed"); return }
+    // Keep even dot-stuffed and encrypted output below one socket read buffer.
+    let end = c.body_at + std.num.min(message.len - c.body_at, 32_768)
+    if c.chunking {
+        if c.body_at == 0 { bdat_header(mut out, message.len) }
+        out.push_bytes(message[c.body_at..end])
+    } else {
+        push_data_part(mut out, message, c.body_at, end)
+    }
+    c.body_at = end
+    c.want_body = end < message.len
+}
+
+/// Reports a refused message and clears the way for the next.
+priv fn conclude(mut c: Client, mut out: std.bytes.Bytes) -> Option<ClientEvent> {
+    let refusal = std.mem.replace(mut c.refusal, .None)
+    out.push_str("RSET\r\n")
+    c.stage = .Reset
+    match move refusal { .Some(reply) => .Some(.Refused { reply }), .None => .None }
+}
+
+/// Says goodbye after .Ready. Keep reading until .Down, EOF or a short timeout.
+pub fn Client.quit(mut c: Client, mut out: std.bytes.Bytes) {
+    if c.stage != .Idle { return }
+    out.push_str("QUIT\r\n")
+    c.stage = .Quit
+}

@@ -1,0 +1,326 @@
+/// `server`: the socket loop around the engine.
+///
+/// One loop owns the readiness queue and all SMTP state. Workers can process independent
+/// socket bursts, sign messages and sync a batch. Only a durable batch earns a 250 reply.
+namespace server
+
+pub struct Config {
+    /// Zero for a standalone loop. Numbered loops own a fraction of the server limits.
+    pub worker: u64 = 0
+    /// One smart host can reuse idle sessions across successive HTTP commits.
+    pub reuse_relay: bool = false
+    /// Per-loop share of the process signing budget in dispatch mode.
+    /// Zero prepares inline, including on runtimes without spare carriers.
+    pub worker_signers: u64 = 0
+    /// Where to take mail, such as `0.0.0.0:25`.
+    pub listen: Vec<str>
+    /// Clients that may send through us, as addresses or IPv4 ranges such as `10.0.0.0/8`.
+    pub relay_from: Vec<str>
+    /// Login over TLS can also grant relay rights.
+    pub auth: Vec<Login> = []
+    pub api: Option<ApiConfig> = .None
+    pub hostname: str
+    pub max_message: u64 = 52_428_800
+    pub max_inbound: u64 = 2000
+    /// Aggregate capacity of SMTP input and message buffers, including unfilled spare bytes.
+    pub max_inbound_bytes: u64 = DEFAULT_INBOUND_BYTES
+    /// The port to deliver to. Anything but 25 is for tests.
+    pub remote_port: u16 = 25
+    /// Signatures to add, chosen by the domain of the sender.
+    pub signing: Vec<dkim.Setup> = []
+    pub signing_policy: str = ""
+    pub outbound_tls: OutboundTls = .Opportunistic
+    /// Our addresses to send from. The engine's pools use their names.
+    pub sources: Vec<Source> = []
+}
+
+pub struct Source {
+    pub name: str
+    /// Without an address for a family, servers that have only that one cannot be reached. Without
+    /// any, the system picks.
+    pub ipv4: Option<std.sys.Ipv4Addr> = .None
+    pub ipv6: Option<std.sys.Ipv6Addr> = .None
+    /// The name to greet with, which should belong to the address.
+    pub ehlo: str
+}
+
+/// How mail leaves.
+@derive(Copy, Eq, Show)
+pub enum OutboundTls {
+    Off,
+    /// Encrypted when the server can, whatever its certificate says, and in plain text otherwise.
+    /// This is what mail servers do with each other: it stops listeners, not impostors.
+    Opportunistic,
+    /// Always encrypted, still without looking at the certificate.
+    Required,
+    /// Always encrypted, to a server that proves its name.
+    Verified,
+}
+
+/// Room for what we put in front of a message: a trace field and signatures.
+priv const HEADROOM: u64 = 65_536
+
+/// The largest `max_message` that can be configured.
+pub const MAX_MESSAGE: u64 = 500_000_000
+pub const DEFAULT_INBOUND_BYTES: u64 = 268_435_456
+
+/// Finds routes without holding up the loop.
+pub service Lookup {
+    /// Begins to look up where mail for `domain` goes.
+    fn start(queue: u32, domain: str);
+    /// The lookups that ended since the last call. Each one that was started ends once.
+    fn finished() -> Vec<Found>;
+}
+
+pub struct Found {
+    pub queue: u32
+    pub result: Result<dns.Route, dns.NoRoute>
+}
+
+/// A write contains one or more complete newline-terminated JSON records.
+pub service Journal { fn write(lines: [u8]); }
+
+/// What both kinds of connection have in common.
+priv struct Link {
+    priv fd: i32
+    /// Tells this connection from an earlier one in the same place.
+    priv serial: u32
+    priv live: bool
+    /// What we have to say, in plain text.
+    priv out: std.bytes.Bytes
+    /// With TLS: what goes over the network instead of `out`.
+    priv wire: std.bytes.Bytes
+    /// How much of the one that goes over the network has gone.
+    priv sent: u64
+    priv tls: Option<secure.Id>
+    /// The TLS handshake is not over.
+    priv shaking: bool
+    /// The end of the TLS session was announced.
+    priv bye: bool
+    /// What went wrong with TLS.
+    priv problem: str
+    /// What the queue watches for.
+    priv reading: bool
+    priv writing: bool
+    /// Close once everything is sent.
+    priv closing: bool
+    priv deadline_ms: u64
+}
+
+/// A client that sends us mail.
+priv struct Inbound {
+    priv link: Link
+    priv session: smtp.Session
+    priv ip: str
+    priv may_relay: bool
+    /// Its message waits for a commit.
+    priv waiting: bool
+    /// Last charge to the server's aggregate buffer count.
+    priv held_bytes: u64 = 0
+}
+
+priv struct Target {
+    priv name: str
+    priv address: std.sys.SocketAddr
+    /// Our own address to use.
+    priv from: Option<std.sys.IpAddr>
+}
+
+/// A server that we send mail to.
+priv struct Outbound {
+    priv link: Link
+    priv client: smtp.Client
+    /// The name we greet with.
+    priv ehlo: str
+    priv site: u32
+    priv targets: Vec<Target>
+    priv at: u64
+    /// The TCP connection is not up yet.
+    priv dialing: bool
+    /// The server was ready for mail at least once.
+    priv ready: bool
+    /// TLS failed with this server, so it gets another try without.
+    priv plain: bool
+    priv sealing: bool = false
+    priv flight: Option<mta.Outbound>
+    /// Only a DATA terminator may carry the next envelope. Its message
+    /// stays separate until the preceding verdict has been consumed.
+    priv following: Option<mta.Outbound> = .None
+    priv promoted: bool = false
+    priv carried: u32
+    /// How many messages it may carry.
+    priv most: u32
+    /// Until when to hold still because of a rate limit, or 0.
+    priv resume_ms: u64
+    priv idle_until_ms: u64 = 0
+    /// The first thing that went wrong with any target.
+    priv trouble: str
+}
+
+@derive(Copy)
+/// A connection, as long as its serial still fits.
+priv struct Waiting { priv at: u64, priv serial: u32 }
+
+pub linear struct Server {
+    priv config: Config
+    priv quotas: Vec<Quota>
+    priv worker_quotas: Option<std.sync.Shared<std.sync.Mutex<LoginBudget>>> = .None
+    priv engine: mta.Engine
+    priv poller: std.sys.Poller
+    priv poll_events: Vec<std.sys.PollEvent> = []
+    priv listeners: Vec<i32>
+    priv api_clients: Vec<ApiClient>
+    priv api_ready: Vec<Waiting>
+    priv api_active: bool = false
+    /// Unconfirmed keys on the single HTTP writer, bounded by the configured async group.
+    priv pending_api: Vec<str> = []
+    priv pending_by: u64 = 0
+    priv receipts: str
+    priv receipt_count: u64
+    priv damaged: bool
+    priv disk_error: bool
+    priv receipt_error: bool = false
+    priv inbound: Vec<Inbound>
+    priv adopted: u64 = 0
+    priv inbound_bytes: u64 = 0
+    priv outbound: Vec<Outbound>
+    priv serial: u32
+    /// Counts the times that messages were taken, from a random start: part of new `Message-ID`s.
+    /// Everybody sees it, so it says nothing about the spool's salt.
+    priv rounds: u64
+    /// Clients whose message is complete and not signed and stored yet.
+    priv arrived: Vec<Waiting>
+    /// Includes completed jobs whose bodies are still charged to the input budget.
+    priv preparing: u64 = 0
+    priv seals: Vec<Seal> = []
+    priv sealing: u64 = 0
+    priv async_seals: bool = false
+    /// Long-lived DNS and signing tasks occupy carrier threads even when blocked.
+    priv reserved: u64 = 0
+    priv signers: u64 = 0
+    /// Monotonic deadline for the next group of signatures.
+    priv sign_by: u64 = 0
+    /// Senders to answer after the commit.
+    priv waiting: Vec<Waiting>
+    /// Outbound connections that hold still for a rate limit.
+    priv paused: Vec<Waiting>
+    priv free_inbound: Vec<u64>
+    priv free_outbound: Vec<u64>
+    priv buf: std.bytes.Bytes
+    /// Bytes from the network that are still encrypted.
+    priv raw: std.bytes.Bytes
+    /// Lookups that have not ended.
+    priv looking: u64
+    priv next_second_ms: u64
+    priv next_tidy_ms: u64
+    priv next_trim_ms: u64 = 0
+    priv last_commit_ms: u64
+    priv stopping: bool
+}
+
+@derive(Copy, Show)
+pub enum StartError {
+    /// The spool could not be opened.
+    Spool { why: spool.Error },
+    /// An address to listen on is not one, or cannot be used.
+    Listen { kind: std.sys.IoKind },
+    BadAddress,
+    Receipts { kind: std.sys.IoKind },
+}
+
+priv const READ_SIZE: u64 = 65_536
+priv const LISTENER: u64 = 1
+priv const INBOUND: u64 = 2
+priv const OUTBOUND: u64 = 3
+/// How often to ask for the results of lookups while there are any.
+priv const LOOKUP_MS: u64 = 5
+/// Finished deliveries wait this long for company before a commit of their own.
+priv const LINGER_MS: u64 = 20
+
+/// Which connection an event is about: 8 bits of kind, 24 of place, 32 of serial.
+priv fn token(kind: u64, at: u64, serial: u32) -> std.sys.Token { std.sys.Token { raw: (kind << 56) | (at << 32) | serial.to_u64() } }
+
+/// Unix time in milliseconds.
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+priv fn seconds(ms: u64) -> u32 { (ms / 1000).to_u32() }
+
+/// Opens the spool and starts to listen.
+pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) -> (Server, spool.Report) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, std.sys.Random } fails { StartError } {
+    let salt_bytes = std.sys.Random.bytes(16) catch { _ => fail .Listen { kind: .Invalid } }
+    let now = now_ms()
+    settings.max_stored = config.max_message + HEADROOM
+    settings.worker_id = config.worker
+    settings.journal = config.api is .Some(a) && a.journal_receipts
+    if config.api is .Some(a) && (a.async_group < 2 || a.async_group > 64 || a.async_delay_ms < 1 || a.async_delay_ms > 10 ||
+        (a.async_submissions && !a.sign_on_delivery) ||
+        (!a.async_submissions && (a.async_pipeline || a.async_group != ASYNC_GROUP || a.async_delay_ms != ASYNC_DELAY_MS))) {
+        fail .Spool { why: .BadOption }
+    }
+    if config.api is .Some(api) && api.sign_on_delivery {
+        if !settings.journal || config.signing_policy.len() != 64 || config.signing.is_empty() ||
+            !config.relay_from.is_empty() || !config.auth.is_empty() { fail .Spool { why: .BadOption } }
+        for domain in api.login.sender_domains {
+            if !config.signing.any({ k => std.text.eq_ignore_ascii_case(k.domain, domain) }) {
+                fail .Spool { why: .BadOption }
+            }
+        }
+        settings.signing_policy = config.signing_policy.clone()
+    } else { settings.signing_policy = "" }
+    if settings.journal {
+        if config.worker != 0 || config.api is .Some(a) && a.group_receipts { fail .Spool { why: .BadOption } }
+        settings.recent_slots = 64
+        settings.pack_bodies = true
+    }
+    let salt = std.bytes.load_u64_le(salt_bytes, 0)
+    let (engine, report) = mta.Engine.open(dir, move settings, salt, seconds(now)) catch { why => fail .Spool { why } }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => { engine.abandon(); fail .Listen { kind } } }
+    let quotas = login_quotas(config)
+    let s = Server {
+        config: move config, quotas, engine: move engine, poller, listeners: [], api_clients: [], api_ready: [],
+        receipts: std.path.join(dir, "receipts"), receipt_count: 0, damaged: report.lost_data(), disk_error: false,
+        inbound: [], outbound: [], serial: 0, rounds: std.bytes.load_u64_le(salt_bytes, 8), arrived: [], waiting: [], paused: [],
+        free_inbound: [], free_outbound: [],
+        buf: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new(), looking: 0, next_second_ms: now, next_tidy_ms: now + 10_000, last_commit_ms: now, stopping: false,
+    }
+    for i in 0..s.config.listen.len() {
+        let address = s.config.listen[i].clone()
+        listen_on(mut s, address, LISTENER) catch { why => { s.stop_now(); fail why } }
+    }
+    if s.config.api is .Some(api) {
+        let address = "127.0.0.1:${api.port}"
+        if api.journal_receipts {
+            s.receipt_count = s.engine.receipt_count()
+            s.receipt_error = report.receipts_uncertain
+        }
+        else { s.receipt_count = open_receipts(dir, s.receipts) catch { std.sys.IoError { kind, .. } => { s.stop_now(); fail .Receipts { kind } } } }
+        listen_on(mut s, address, API_LISTENER) catch { why => { s.stop_now(); fail why } }
+    }
+    (move s, report)
+}
+
+priv fn listen_on(mut s: Server, endpoint: str, listener_kind: u64) needs { std.sys.Net, std.sys.Poll } fails { StartError } {
+    let address = std.sys.SocketAddr.parse_bytes(std.bytes.of_str(endpoint)) catch { std.Malformed { .. } => fail .BadAddress }
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 }) catch { std.sys.IoError { kind, .. } => fail .Listen { kind } }
+    let raw = std.os.into_raw(move fd)
+    s.listeners.push(raw)
+    try {
+        with_fd(raw) { f => try std.sys.Net.set_nonblocking(f, true) }?
+        std.sys.Poll.register(mut s.poller, raw, token(listener_kind, s.listeners.len() - 1, 0), std.sys.Interest.of(.Readable))?
+    } catch { std.sys.IoError { kind, .. } => fail .Listen { kind } }
+}
+
+/// Lends a raw descriptor to a call that wants an owned one.
+priv fn with_fd<T>(raw: i32, body: |std.os.Fd| -> T) -> T {
+    let fd = std.os.from_raw(raw)
+    let out = body(fd)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+/// The port of a listener, for tests that listen on port 0.
+pub fn Server.port(s: Server, i: u64) -> u16 needs { std.sys.Net } { with_fd(s.listeners[i]) { f => std.sys.Net.local_port(f) ?? 0 } }
+
+pub fn Server.held(s: Server) -> u64 { s.engine.held() }
+
+/// Open connections, in and out.
+pub fn Server.connections(s: Server) -> (u64, u64) { (s.inbound.len() - s.free_inbound.len(), s.outbound.len() - s.free_outbound.len()) }

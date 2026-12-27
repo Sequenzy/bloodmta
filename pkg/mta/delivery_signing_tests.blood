@@ -1,0 +1,120 @@
+namespace mta
+
+priv layer OfflineSigner: dkim.Signer {
+    fn algorithm(_key: str) -> dkim.Algorithm { .RsaSha256 }
+    fn sign(_key: str, _digest: [u8]) -> Vec<u8> fails { dkim.SignError } {
+        fail dkim.SignError.Key { why: "offline" }
+    }
+}
+
+priv fn signing_settings() -> Settings {
+    Settings { journal: true, pack_bodies: true, recent_slots: 1, signing_policy: "a".repeat(64), ..settings() }
+}
+
+priv fn signed_submission() -> Incoming {
+    let binding = spool.Binding { name: "b".repeat(64), hash: "c".repeat(64) }
+    Incoming { binding: .Some(binding), sign_on_delivery: true, ..incoming("a@x.test", ["b@y.test"]) }
+}
+
+priv fn signing_attempt(mut e: Engine, now: u32) -> Option<(u32, Unsigned)> needs { spool.Hardware, std.sys.Fs } {
+    e.advance(now)
+    while e.unresolved() is .Some((q, domain)) { e.routed(q, route_to(domain), now) }
+    let ticks = now.to_u64() * 1000
+    let (site, _) = e.connect(ticks)?
+    e.connected(site)
+    let .Sign { job } = e.take(site, ticks) else { assert false; return .None }
+    .Some((site, move job))
+}
+
+test "a failed signing attempt never exposes an unsigned SMTP message and the retry survives recovery" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let setup: Vec<dkim.Setup> = [dkim.Setup { key: "key", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }]
+        let policy = "a".repeat(64)
+        let tail = canonical_tail()
+        let content = "From: a@x.test\r\nMessage-ID: <test@x.test>\r\n\r\n$tail"
+        let due = 0u32
+        provide { OfflineSigner } {
+            let (e, _) = Engine.open("/q", signing_settings(), 23, START)?
+            defer e.abandon()
+            let submission = signed_submission()
+            e.accept(submission, b"", std.bytes.of_str(content), START)?
+            assert signing_attempt(mut e, START) is .None
+            e.commit(START)?
+            let .Some((site, job)) = signing_attempt(mut e, START) else { assert false; return }
+            let .Err(failed) = job.sign(setup, policy) else { assert false; return }
+            e.sign_failed(move failed, START)
+            e.closed(site)
+            e.commit(START)?
+            assert e.held() == 1 && e.receipt_count() == 1
+            for event in e.take_events() {
+                if event is .Deferred { until, attempts, .. } { assert attempts == 1; due = until }
+            }
+            assert due > START
+        }
+        {
+            // A retry starts a new segment on the reopened store. Compact
+            // the live message and archive its receipt, then recover again.
+            let (e, _) = Engine.open("/q", signing_settings(), 24, START)?
+            defer e.abandon()
+            let ref = e.store.refs()[0]
+            assert e.store.info(ref)?.attempts == 1
+            e.store.retry(ref, due, 1)?
+            assert e.store.compact(100)?
+        }
+        provide { dkim.Ed25519Signer([7u8; 32]) } {
+            let (e, report) = Engine.open("/q", signing_settings(), 25, START)?
+            defer e.abandon()
+            assert report.messages == 1 && e.receipt_count() == 1
+            assert signing_attempt(mut e, START) is .None
+            let .Some((site, job)) = signing_attempt(mut e, due) else { assert false; return }
+            let .Err(job2) = job.sign(setup, "f".repeat(64)) else { assert false; return }
+            let .Err(job3) = job2.sign([], policy) else { assert false; return }
+            let .Ok(msg) = job3.sign(setup, policy) else { assert false; return }
+            assert msg.message.size == msg.bytes.len() - msg.body_from
+            assert text_of(msg).contains("\r\nDKIM-Signature: ") && text_of(msg).ends_with(content)
+            e.delivered(move msg, reply(250, "ok"))
+            e.closed(site)
+            e.commit(due)?
+            assert e.held() == 0 && e.receipt_count() == 1
+        }
+    }
+}
+
+test "a fresh signed attachment is byte-identical to signing its recovered disk copy" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, dkim.Ed25519Signer([7u8; 32]) } {
+        let key = dkim.Setup { key: "key", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }
+        let keys: Vec<dkim.Setup> = [key.clone(), dkim.Setup { selector: "s2", ..key.clone() }]
+        let policy = "a".repeat(64)
+        let tail = canonical_tail()
+        let content = "From: a@x.test\r\nMessage-ID: <test@x.test>\r\n\r\n$tail"
+        let wire = ""
+        {
+            let (e, _) = Engine.open("/q", signing_settings(), 23, START)?
+            defer e.abandon()
+            e.accept(signed_submission(), b"", std.bytes.of_str(content), START)?
+            e.commit(START)?
+            let .Some((_, job)) = signing_attempt(mut e, START) else { assert false; return }
+            let size = job.message.bytes.len()
+            assert size <= 65_536 && job.message.body_from > 0
+            let raw = text_of(job.message)
+            let invalid: Vec<dkim.Setup> = [key.clone(), dkim.Setup { selector: "", ..key.clone() }]
+            let .Err(again) = job.sign(invalid, policy) else { assert false; return }
+            assert text_of(again.message) == raw
+            let overflow = again.clone()
+            let .Ok(msg) = again.sign(keys, policy) else { assert false; return }
+            assert msg.body_from > 0 && msg.bytes.len() == size
+            wire = text_of(msg)
+            assert msg.message.size == wire.len() && wire.starts_with("Received: ") && wire.ends_with(content)
+            // More signatures than will fit must rebuild from the original.
+            let many = Vec.filled<dkim.Setup>(7, key.clone())
+            let .Ok(big) = overflow.sign(many, policy) else { assert false; return }
+            assert big.body_from == 0 && big.message.size == big.bytes.len()
+            assert text_of(big).starts_with("Received: ") && text_of(big).ends_with(content)
+        }
+        let (e, _) = Engine.open("/q", signing_settings(), 24, START)?
+        defer e.abandon()
+        let .Some((_, replay)) = signing_attempt(mut e, START) else { assert false; return }
+        let .Ok(msg) = replay.sign(keys, policy) else { assert false; return }
+        assert msg.body_from == 0 && text_of(msg) == wire && msg.message.size == wire.len()
+    }
+}

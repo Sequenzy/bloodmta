@@ -1,0 +1,221 @@
+/// Crash and decay checks for batches containing one source and two shared recipients.
+namespace spool
+
+priv fn bulk_body(id: u64) -> std.bytes.Bytes {
+    let body = body_for(if id <= 3 { 23 } else { 42 }, MIN_SUFFIX + 8)
+    body.put_u64_le(0, id)
+    body
+}
+
+priv fn stage_recipient(mut s: Store) -> Ref fails { Error } {
+    let id = s.next_id
+    let refs = s.append_bulk([envelope("env-$id")], b"trace", bulk_body(id).view_of(), 8, "tenant", 42)?
+    refs[0]
+}
+
+priv fn stage_shared_set(mut s: Store) -> Vec<Ref> fails { Error } {
+    let refs = Vec.new<Ref>()
+    for i in 0..3u64 {
+        let r = stage_recipient(mut s)?
+        assert s.entries[r.slot.to_u64()].shared == (i > 0)
+        refs.push(r)
+    }
+    refs
+}
+
+priv fn recipient_intact(s: Store, r: Ref) -> bool needs { Hardware, std.sys.Fs } fails { Error } {
+    let id = r.id
+    let out = envelope("keep")
+    let got = s.load(r, mut out)?
+    let want = envelope("trace")
+    want.push_bytes(bulk_body(id).view_of())
+    std.bytes.eq(out.view_range(got.env_from, got.body_from), std.bytes.of_str("env-$id"))
+        && std.bytes.eq(out.view_range(got.body_from, got.body_to), want.view_of())
+}
+
+priv fn verify_sync_tail(s: Store, failed: bool) needs { Hardware, std.sys.Fs } fails { Error } {
+    let refs = s.refs()
+    assert refs.len() == if failed { 6 } else { 9 }
+    for id in 1..11u64 {
+        let present = id != 1 && !(failed && id >= 4 && id <= 6)
+        assert refs.any { r => r.id == id } == present
+    }
+    for r in refs {
+        assert recipient_intact(s, r)?
+        if r.id == 2 { assert s.info(r)?.due == 555 && s.info(r)?.attempts == 3 }
+    }
+}
+
+test "a failed shared sync preserves later appends, finishes and retries across a crash" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = Options { salt: 99, share_bodies: true }
+        for dropped in [false, true] {
+            let failures: u64 = 0
+            // Sweep the operation number so changes to setup writes don't mask the fault.
+            for at in 0..32u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let failed = false
+                with_store("/q", options) { mut s, _ => try {
+                    let old = stage_shared_set(mut s)?
+                    s.commit()?
+                    let batch = stage_shared_set(mut s)?
+                    // On failure the retry header has to be inserted before
+                    // the next batch without breaking either shared trailer.
+                    s.retry(old[1], 111, 1)?
+                    let pending = s.begin_sync()?
+                    let later = try stage_shared_set(mut s)
+                    let finished = try s.finish(old[0])
+                    let retry = try s.retry(old[1], 555, 3)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: dropped })
+                    pending.sync()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    let result = try s.complete_sync(move pending)
+                    let tail = later?
+                    finished?
+                    retry?
+                    for r in tail { assert (try s.info(r)) is .Err(.BadRef) }
+                    if result is .Err(_) {
+                        assert result is .Err(.Io { .. })
+                        failed = true
+                        failures += 1
+                        for r in batch { assert (try s.info(r)) is .Err(.BadRef) }
+                    }
+                    // One more matching message after settling the first batch.
+                    let _ = stage_recipient(mut s)?
+                    s.commit()?
+                    verify_sync_tail(s, failed)?
+                } }?
+                std.sim.Disk.crash(at)
+                with_store("/q", options) { mut s, report => try {
+                    assert !report.lost_data()
+                    verify_sync_tail(s, failed)?
+                } }?
+            }
+            assert failures == 1
+        }
+    }
+}
+
+/// The newest segment is checked on open. A sealed segment defers body checks to load.
+priv fn verify_decay(options: Options, sealed: bool, damaged: u64) needs { Hardware, std.sys.Fs } fails { Error } {
+    for _ in 0..2 {
+        with_store("/q", options) { mut s, report => try {
+            let refs = s.refs()
+            assert report.lost_data() == !sealed
+            for id in 1..5u64 {
+                let broken = id == damaged || (damaged == 1 && id <= 3)
+                assert report.damage.any { d => d.kind == .Corrupt && d.id == id } == (broken && !sealed)
+                assert refs.any { r => r.id == id } == (!broken || sealed)
+            }
+            for r in refs {
+                if r.id == damaged || (damaged == 1 && r.id <= 3) {
+                    let out = envelope("keep")
+                    assert (try s.load(r, mut out)) is .Err(.Corrupt)
+                    assert std.bytes.eq(out.view_of(), b"keep")
+                } else { assert recipient_intact(s, r)? }
+            }
+        } }?
+    }
+}
+
+test "decay of a shared suffix or trailer never delivers damaged bytes after a crash" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for sealed in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let options = Options { salt: 99, share_bodies: true, segment_bytes: if sealed { 4096 } else { 65_536 } }
+            let salt: u64 = 0
+            let first: u64 = 0
+            let second: u64 = 0
+            let end: u64 = 0
+            with_store("/q", options) { mut s, _ => try {
+                let refs = stage_shared_set(mut s)?
+                s.commit()?
+                salt = s.segments[0].salt
+                first = s.entries[refs[1].slot.to_u64()].offset.to_u64()
+                second = s.entries[refs[2].slot.to_u64()].offset.to_u64()
+                end = s.segments[0].len
+                // A later commit proves the shared batch was durable before any damage.
+                let _ = stage_recipient(mut s)?
+                s.commit()?
+                assert s.segment_count() == if sealed { 2 } else { 1 }
+            } }?
+            let path = segment_path("/q", 1)
+            let clean = std.sys.Fs.read(path)?
+            for damaged in 1..4u64 {
+                let offsets: Vec<u64> = if damaged == 1 { [first - MIN_SUFFIX, first - MIN_SUFFIX / 2, first - 1] } else {
+                    let stop = if damaged == 2 { second } else { end }
+                    let trailer = Vec.new<u64>()
+                    for at in stop - 8..stop { trailer.push(at) }
+                    trailer
+                }
+                for at in offsets {
+                    let bad = clean.clone()
+                    bad[at] = bad[at] ^ 1
+                    std.sys.Fs.write(path, bad)?
+                    std.sim.Disk.crash(at)
+                    verify_decay(options, sealed, damaged)?
+                }
+            }
+            // Exercise the inner checks independently of the record CRC. Even a cached
+            // suffix must match the second reference's own checksum and bounds.
+            for bad_distance in [false, true] {
+                let bytes = std.bytes.Bytes.from_vec(clean.clone())
+                let .Some(record) = decode_record_header(bytes.view_range(second, end), salt) else { assert false; continue }
+                if bad_distance { bytes.put_u32_le(end - 8, std.u32.MAX) }
+                else { bytes.set(end - 1, bytes.byte(end - 1) ^ 1) }
+                let crc = checksum(bytes.view_range(second + RECORD_HEADER, end))
+                put_record_header(mut bytes, second, Record { crc, ..record }, salt)
+                std.sys.Fs.write(path, bytes.into_vec())?
+                std.sim.Disk.crash(end)
+                verify_decay(options, sealed, 3)?
+            }
+            if sealed { continue }
+            // Remove the later commit and cut the last trailer at each possible byte.
+            for missing in 1..9u64 {
+                std.sys.Fs.write(path, clean.slice(0, end - missing))?
+                std.sim.Disk.crash(missing)
+                for _ in 0..2 {
+                    with_store("/q", options) { mut s, report => try {
+                        assert !report.lost_data() && report.damage.any { d => d.kind == .Torn && d.from == second }
+                        assert s.len() == 2
+                        for r in s.refs() { assert r.id <= 2 && recipient_intact(s, r)? }
+                    } }?
+                }
+            }
+        }
+    }
+}
+
+priv layer SharedSweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } { Witness.reset() }
+    fn run() fails { std.sys.IoError } {
+        with_store("/q", Options { share_bodies: true, ..disk_options() }) { mut s, _ => try {
+            let first = stage_shared_set(mut s)?
+            commit_and_ack(mut s, first)?
+            Witness.finishing(first[0].id)
+            s.finish(first[0])?
+            s.retry(first[1], 555, 3)?
+            let second = stage_shared_set(mut s)?
+            commit_and_ack(mut s, second)?
+        } } catch { e => fail as_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ok = true
+        with_store("/q", Options { share_bodies: true, ..disk_options() }) { mut s, report => try {
+            let refs = s.refs()
+            ok = !report.lost_data()
+            for id in Witness.owed() { ok = ok && refs.any { r => r.id == id } }
+            for r in refs { ok = ok && r.id >= 1 && r.id <= 6 && recipient_intact(s, r)? }
+        } } catch { e => fail as_io(e) }
+        ok
+    }
+}
+
+test "shared recipients survive power loss at every write even when the source finishes" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, SharedSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 4
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

@@ -1,0 +1,123 @@
+namespace server
+
+priv fn delivery_config() -> Config {
+    let c = journal_config(4, 0)
+    c.api = .Some(ApiConfig {
+        port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 4,
+        journal_receipts: true, sign_on_delivery: true,
+    })
+    c.signing_policy = "a".repeat(64)
+    c.signing = [dkim.Setup { key: "key", domain: "example.org", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }]
+    c
+}
+
+test "a delivery signature never crosses a disconnect or a reused socket slot" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(delivery_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        assert route_api(mut s, submit_request("key"), now).status == 201
+        s.engine.advance(seconds(now))
+        let .Some((q, domain)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+        let (fd, other) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move other)
+        let link = new_link(std.os.into_raw(move fd), 1, now + REPLY_MS)
+        s.outbound.push(Outbound {
+            link, client: smtp.Client.new("mx.test", .Off, false), ehlo: "mx.test", site, targets: [],
+            at: 0, dialing: false, ready: false, plain: true, flight: .None, carried: 0, most: 1, resume_ms: 0, trouble: "",
+        })
+        assert !next_message(mut s, 0, now, std.bytes.Bytes.new())
+        assert s.sealing == 1 && s.outbound[0].sealing && s.outbound[0].flight is .None
+        let work = s.seals.pop()?
+        // A new connection in the same slot may have its own pending job.
+        s.outbound[0].link.serial = 2
+        let completed = seal_work(move work, s.config.signing, s.config.signing_policy)
+        assert completed.result is .Ok(_)
+        finish_seal(mut s, move completed, now, true)
+        assert s.sealing == 0 && s.outbound[0].sealing && s.outbound[0].flight is .None
+        assert s.outbound[0].link.out.is_empty()
+        s.engine.advance(seconds(now))
+        assert s.engine.take(site, now) is .Sign { .. }
+        assert s.engine.take(site, now) is .Empty
+    }
+}
+
+priv layer NoSigningKey: dkim.Signer {
+    fn algorithm(_key: str) -> dkim.Algorithm { .RsaSha256 }
+    fn sign(_key: str, _digest: [u8]) -> Vec<u8> fails { dkim.SignError } {
+        fail dkim.SignError.Key { why: "offline" }
+    }
+}
+
+test "validation, large headers and multiple recipients exercise the signer immediately" {
+    provide { SigningEnv, NoSigningKey } {
+        let (s, _) = Server.start(delivery_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let req = submit_request("key")
+        let validation = HttpRequest { path: "/v1/validate", ..req.clone() }
+        assert route_api(mut s, validation, 1000).status == 503
+        let value = "x".repeat(900)
+        let header = "X-Long: $value\r\n"
+        let block = header.repeat(10)
+        let large = raw_message("From: a@example.org\r\n$block\r\nbody\r\n")
+        assert route_api(mut s, HttpRequest { body: large, ..req.clone() }, 1000).status == 503
+        let fanout = request("a@example.org", "[{\"email\":\"a@example.net\"},{\"email\":\"b@example.net\"}]", "{\"subject\":\"two\",\"text\":\"hello\"}")
+        assert route_api(mut s, HttpRequest { body: fanout, ..req.clone() }, 1000).status == 503
+        assert s.held() == 0 && s.receipt_count == 0
+        assert route_api(mut s, req, 1000).status == 201
+        assert s.held() == 1 && s.receipt_count == 1
+        assert route_api(mut s, req, 1000).status == 200
+    }
+}
+
+test "a crew never strands a job while signers fall asleep and wake" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+              std.tasks.PoolTasks, dkim.Ed25519Signer([7u8; 32]) } {
+        if std.tasks.Tasks.width() < 4 { return }
+        let (s, _) = Server.start(delivery_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        assert route_api(mut s, submit_request("key"), now).status == 201
+        let .Some((q, domain)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+        s.engine.connected(site)
+        let .Sign { job } = s.engine.take(site, now) else { assert false; return }
+        let crew = new_crew(3)
+        defer release_crew(move crew)
+        let back = std.sync.Channel.new<Seal>(0)
+        defer std.sync.Channel.release(move back)
+        let rounds: u64 = 20_000
+        let passed: u64 = 0
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..3 {
+                workers.push_linear(fork { hand_back(crew, i, back) })
+            }
+            // Give the one job back as soon as it returns, which is when its
+            // signer is falling asleep. A lost wakeup would time out here.
+            let held: Option<Seal> = .Some(Seal { socket: Waiting { at: 0, serial: 1 }, job: move job })
+            while passed < rounds {
+                let .Some(work) = std.mem.replace(mut held, .None) else { break }
+                if give_job(crew, move work) is .Some(_) { break }
+                match back.recv_timeout(5_000_000_000) {
+                    .Ok(work) => { held = .Some(move work); passed += 1 }
+                    .Err(_) => break
+                }
+            }
+            close_crew(crew)
+            std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert passed == rounds
+    }
+}
+
+priv fn hand_back(crew: Crew, at: u64, back: std.sync.Channel<Seal>) {
+    loop {
+        let .Some(work) = next_job(crew, at) else { return }
+        if back.try_send(move work) is .Err(_) { return }
+    }
+}

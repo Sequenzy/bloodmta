@@ -1,0 +1,156 @@
+/// Where a domain's mail goes (RFC 5321 section 5.1, RFC 7505).
+namespace dns
+
+/// A mail server and its addresses, best first.
+@derive(Eq, Show)
+pub struct Host {
+    pub name: str
+    pub addresses: Vec<Address>
+}
+
+@derive(Eq, Show)
+pub struct Route {
+    /// In the order to try them. Never empty, and each has an address.
+    pub hosts: Vec<Host>
+    /// Names the set of mail servers, whatever their order or preference. Domains with the same
+    /// `site` are served by the same machines, so they must share connection and rate limits.
+    pub site: str
+}
+
+/// Why there is no route.
+@derive(Eq, Show)
+pub enum NoRoute {
+    /// Try again later. Never bounce for this.
+    Temporary { why: str },
+    /// The domain does not exist.
+    NoDomain,
+    /// The domain says it takes no mail (null MX).
+    NullMx,
+    /// The domain's mail servers have no addresses, or it has none itself.
+    NoAddress,
+}
+
+/// More servers than this are not tried. Real domains have fewer.
+priv const MAX_HOSTS: u64 = 10
+/// For each of IPv6 and IPv4, so that neither crowds out the other.
+priv const MAX_ADDRESSES: u64 = 4
+
+@derive(Copy)
+priv struct Choice { priv preference: u16, priv order: u64, priv at: u64 }
+
+/// Finds the servers for `domain`, the part of an address after the `@`. `random` orders servers
+/// of equal preference, so that load spreads between them.
+pub fn route(mut cache: Cache, config: ResolverConfig, domain: str, random: u64, now: u32) -> Route needs { Transport } fails { NoRoute } {
+    if domain.starts_with("[") { return literal_route(domain)? }
+    let answer = resolve(mut cache, config, domain, .Mx, now) catch {
+        // Falling back to the domain's own address here would send mail to the wrong machine
+        // whenever the lookup has a bad moment.
+        Unavailable { why } => fail .Temporary { why: "MX lookup for $domain: $why" }
+    }
+    let names = Vec.new<str>()
+    match answer {
+        .NoName => fail .NoDomain
+        .NoData => names.push(to_lower(domain))
+        .Found { data, .. } => names = by_preference(data, random)
+    }
+    // Only root names: the domain takes no mail.
+    if names.is_empty() { fail .NullMx }
+    let site = site_name(names)
+    let hosts = Vec.new<Host>()
+    let trouble = ""
+    for i in 0..std.num.min(names.len(), MAX_HOSTS) {
+        let addresses = Vec.new<Address>()
+        for kind in [Kind.Aaaa, Kind.A] {
+            let room = addresses.len() + MAX_ADDRESSES
+            match try resolve(mut cache, config, names[i], kind, now) {
+                .Ok(.Found { data, .. }) => for d in data {
+                    if d is .Address { address } && addresses.len() < room { addresses.push(address) }
+                }
+                .Ok(_) => {}
+                .Err(e) => trouble = "address lookup for ${names[i]}: ${e.why}"
+            }
+        }
+        if !addresses.is_empty() { hosts.push(Host { name: names[i].clone(), addresses }) }
+    }
+    if !hosts.is_empty() { return Route { hosts, site } }
+    if trouble.is_empty() { fail .NoAddress } else { fail .Temporary { why: trouble } }
+}
+
+/// Whether an address is this machine, or no machine at all. Anyone can publish an MX record
+/// with such an address, so connecting to it would let strangers reach our local services.
+pub fn is_local(a: Address) -> bool {
+    match a {
+        // Link-local too: on cloud machines, 169.254.169.254 hands out credentials.
+        .V4 { bits } => bits >> 24 == 127 || bits >> 24 == 0 || bits >> 16 == 0xA9FE || bits >= 0xE000_0000
+        .V6 { high, low } => {
+            // The ways to write an IPv4 address inside IPv6: mapped, translated, NAT64, and the old
+            // form without a mark, which also covers :: and ::1.
+            let prefix = low >> 32
+            let holds_v4 = (high == 0 && (prefix == 0xFFFF || prefix == 0xFFFF_0000 || prefix == 0)) || (high == 0x0064_FF9B_0000_0000 && prefix == 0)
+            // Link-local and multicast.
+            (holds_v4 && is_local(.V4 { bits: (low & 0xFFFF_FFFF).to_u32() })) || high >> 54 == 0x3FA || high >> 56 == 0xFF
+        }
+    }
+}
+
+/// The route without local addresses. Fails with `.NoAddress` when nothing is left.
+pub fn Route.only_remote(r: Route) -> Route fails { NoRoute } {
+    let hosts = Vec.new<Host>()
+    for h in r.hosts {
+        let addresses = Vec.new<Address>()
+        for a in h.addresses { if !is_local(a) { addresses.push(a) } }
+        if !addresses.is_empty() { hosts.push(Host { name: h.name.clone(), addresses }) }
+    }
+    if hosts.is_empty() { fail .NoAddress }
+    Route { hosts, site: r.site.clone() }
+}
+
+/// Host names by preference, each once, without root names.
+priv fn by_preference(data: [Data], random: u64) -> Vec<str> {
+    let choices = Vec.new<Choice>()
+    for i in 0..data.len {
+        if data[i] is .Mx { preference, host } {
+            if host.is_empty() { continue }
+            choices.push(Choice { preference, order: std.hash.mix64(random.wrapping_add(i)), at: i })
+        }
+    }
+    choices.sort_by { a, b => if a.preference == b.preference { a.order.cmp(b.order) } else { a.preference.cmp(b.preference) } }
+    let names = Vec.new<str>()
+    for c in choices {
+        if data[c.at] is .Mx { host, .. } { if !names.contains(host) { names.push(host.clone()) } }
+    }
+    names
+}
+
+/// Sorted names joined by commas. A name cannot hold a comma: [[read_name]] writes it as `\044`.
+priv fn site_name(names: Vec<str>) -> str {
+    let sorted = names.clone()
+    sorted.sort()
+    std.text.join(sorted, ",")
+}
+
+/// `[192.0.2.1]` and `[IPv6:2001:db8::1]`.
+priv fn literal_route(domain: str) -> Route fails { NoRoute } {
+    if domain.len() < 3 || !domain.ends_with("]") { fail .NoAddress }
+    let inside = domain[1..domain.len() - 1]
+    let address = parse_address(inside) ?? { fail .NoAddress }
+    Route { hosts: [Host { name: domain.clone(), addresses: [address] }], site: to_lower(domain) }
+}
+
+priv fn parse_address(text: str) -> Option<Address> {
+    if to_lower(text).starts_with("ipv6:") {
+        let ip = std.sys.Ipv6Addr.parse(text[5..text.len()]) catch { std.Malformed { .. } => return .None }
+        return .Some(.V6 { high: ip.hi, low: ip.lo })
+    }
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let bits: u32 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return .None }
+        for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return .None } }
+        let n = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if n > 255 { return .None }
+        bits = bits * 256 + n.to_u32()
+    }
+    .Some(.V4 { bits })
+}

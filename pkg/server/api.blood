@@ -1,0 +1,225 @@
+/// One outstanding request per connection. Network events may run during SMTP group commit.
+/// Only an HTTP-only v6 journal may start a submission during a sync.
+namespace server
+
+pub struct ApiConfig {
+    pub port: u16
+    pub login: Login
+    pub max_receipts: u64
+    pub journal_receipts: bool = false
+    pub sign_on_delivery: bool = false
+    /// Optional Linux loop CPU followed by one CPU per delivery signer.
+    pub delivery_cpus: Vec<u32> = []
+    /// With an empty list, choose CPUs on machines with fast and slow cores.
+    /// Falls back to ordinary scheduling if a CPU cannot be used.
+    pub auto_placement: bool = false
+    pub async_submissions: bool = false
+    pub async_pipeline: bool = false
+    /// Limits on provisional responses only. Commit on the final key or
+    /// when the timer measured from the first write expires, whichever is first.
+    pub async_group: u64 = ASYNC_GROUP
+    pub async_delay_ms: u64 = ASYNC_DELAY_MS
+    pub keep_alive: bool = false
+    pub group_receipts: bool = false
+}
+
+priv const API_LISTENER: u64 = 4
+priv const API: u64 = 5
+priv const API_CONNECTIONS: u64 = 16
+priv const API_TIMEOUT_MS: u64 = 10_000
+
+priv struct ApiClient {
+    priv working: bool = false
+    priv prepared: Option<Result<Intent, Answer>> = .None
+    priv reuse: bool = false
+    priv link: Link
+    priv input: std.bytes.Bytes
+    priv parser: HttpParser = HttpParser {}
+    priv request: Option<HttpRequest> = .None
+}
+
+priv struct Answer {
+    priv status: i32
+    priv body: str
+    priv media: str = "application/json"
+    priv retry_after: u64 = 0
+}
+
+priv fn problem(status: i32, code: str, field_name: str, retryable: bool) -> Answer {
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"code\":")
+    std.json.push_str(mut json, code)
+    json.push_str(",\"field\":")
+    std.json.push_str(mut json, field_name)
+    json.push_str(",\"retryable\":$retryable}")
+    Answer { status, body: json.to_str() ?? "{}" }
+}
+
+priv fn accept_api(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    if index >= s.listeners.len() || s.stopping { return }
+    for _ in 0..API_CONNECTIONS {
+        let raw: i32 = -1
+        let _ = with_fd(s.listeners[index]) { fd =>
+            match try std.sys.Net.accept_nonblocking(fd) {
+                .Ok(client) => raw = std.os.into_raw(move client)
+                .Err(_) => {}
+            }
+            true
+        }
+        if raw < 0 { return }
+        let i: u64 = 0
+        while i < s.api_clients.len() && s.api_clients[i].link.live { i += 1 }
+        if i >= API_CONNECTIONS { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
+        s.serial = s.serial.wrapping_add(1)
+        let client = ApiClient { link: new_link(raw, s.serial, now_ms() + API_TIMEOUT_MS), input: std.bytes.Bytes.with_capacity(READ_SIZE) }
+        if i == s.api_clients.len() { s.api_clients.push(client) } else { s.api_clients[i] = client }
+        if (try std.sys.Poll.register(mut s.poller, raw, token(API, i, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
+            close_api(mut s, i)
+        } else {
+            // A short request often arrived with the handshake. One bounded
+            // nonblocking read saves a poll without waiting for a slow client.
+            receive_api(mut s, i)
+        }
+    }
+}
+
+priv fn clear_input(mut client: ApiClient) {
+    let bytes = client.input.slice_mut(0, client.input.len())
+    std.mem.volatile_zero(mut bytes)
+    client.input = std.bytes.Bytes.new()
+    client.parser = HttpParser {}
+}
+
+priv fn close_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    clear_input(mut s.api_clients[i])
+    s.api_clients[i].request = .None
+    close_link(mut s.api_clients[i].link, mut s.poller)
+}
+
+priv fn flush_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if !flush_link(mut s.api_clients[i].link, mut s.poller, API, i) { close_api(mut s, i); return }
+    if !is_flushed(s.api_clients[i].link) { return }
+    if !s.api_clients[i].reuse || s.stopping { close_api(mut s, i); return }
+    s.api_clients[i].reuse = false
+    s.api_clients[i].link.closing = false
+    if s.api_clients[i].input.cap() < READ_SIZE { s.api_clients[i].input = std.bytes.Bytes.with_capacity(READ_SIZE) }
+}
+
+priv fn reply_api(mut s: Server, i: u64, answer: Answer) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    let phrase = match answer.status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
+        411 => "Length Required", 413 => "Content Too Large", 415 => "Unsupported Media Type",
+        417 => "Expectation Failed", 422 => "Unprocessable Content", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable", _ => "Error"
+    }
+    let status = answer.status
+    let size = answer.body.len()
+    let media = answer.media
+    // flush_link clears sent bytes. Reuse the small persistent reply
+    // buffer and release a large lookup reply on the next small request.
+    let out = if s.api_clients[i].link.out.is_empty() && s.api_clients[i].link.out.cap() <= 4096 {
+        std.mem.replace(mut s.api_clients[i].link.out, std.bytes.Bytes.new())
+    } else { std.bytes.Bytes.new() }
+    out.reserve(size + 256)
+    if s.stopping || answer.status >= 400 { s.api_clients[i].reuse = false }
+    let connection = if s.api_clients[i].reuse { "keep-alive" } else { "close" }
+    out.push_str("HTTP/1.1 $status $phrase\r\nConnection: $connection\r\nCache-Control: no-store\r\n")
+    if status == 202 { out.push_str("Preference-Applied: respond-async\r\n") }
+    if status == 401 { out.push_str("WWW-Authenticate: Bearer\r\n") }
+    if status == 405 { out.push_str("Allow: GET, POST\r\n") }
+    if answer.retry_after > 0 { out.push_str("Retry-After: ${answer.retry_after}\r\n") }
+    out.push_str("Content-Type: $media\r\nContent-Length: $size\r\n\r\n")
+    out.push_str(answer.body)
+    s.api_clients[i].link.out = move out
+    s.api_clients[i].link.closing = true
+    flush_api(mut s, i)
+}
+
+priv fn read_api(mut c: ApiClient) -> Got needs { std.sys.Net } {
+    // Do not reallocate a partially read bearer token. Once the header is
+    // complete it is wiped before a later body read may grow the allocation.
+    // Read a common attachment and its header together. http_body_start
+    // still enforces the 8 KiB header limit independently of receive size.
+    let spare = c.input.cap() - c.input.len()
+    let limit = if spare > 0 { std.num.min(spare, READ_SIZE) } else { READ_SIZE }
+    receive_upto(c.link, mut c.input, limit)
+}
+
+priv fn parse_api_input(mut c: ApiClient, config: Option<ApiConfig>) -> Option<HttpRequest> fails { HttpError } {
+    let .Some(api) = config else { fail HttpError { status: 401, code: "unauthorized" } }
+    let first = c.parser.start == 0
+    let request = parse_verified_http(mut c.parser, c.input.view_of(), { bytes =>
+        verify_token(api.login.token_sha256, bytes)
+    })?
+    if first && c.parser.start > 0 {
+        let header = c.input.slice_mut(0, c.parser.start)
+        std.mem.volatile_zero(mut header)
+    }
+    request
+}
+
+priv fn api_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.api_clients[i].link.closing {
+        if ev.error || ev.hangup { close_api(mut s, i) } else if ev.writable { flush_api(mut s, i) }
+        return
+    }
+    if (ev.error || ev.hangup) && !ev.readable { close_api(mut s, i); return }
+    if !ev.readable || s.api_clients[i].request is .Some(_) { return }
+    receive_api(mut s, i)
+}
+
+priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    // A header and the body may have arrived in separate writes. Drain
+    // at most one more ready chunk before returning to the other sockets.
+    let request = loop (again: bool = true) {
+        match read_api(mut s.api_clients[i]) {
+            .Bytes => {}
+            .Nothing => return
+            _ => { close_api(mut s, i); return }
+        }
+        let parsed = parse_api_input(mut s.api_clients[i], s.config.api) catch {
+            error => { clear_input(mut s.api_clients[i]); reply_api(mut s, i, problem(error.status, error.code, "request", false)); return }
+        }
+        if parsed is .Some(_) { break move parsed }
+        if !again || s.api_clients[i].parser.start == 0 { return }
+        continue(false)
+    }
+    s.api_clients[i].reuse = s.config.api is .Some(api) && api.keep_alive && request is .Some(r) && !r.close
+    // Header secrets have already been wiped. Scrub the body as before
+    // and retain a bounded buffer only for a persistent connection.
+    if s.api_clients[i].reuse && s.api_clients[i].input.cap() == READ_SIZE {
+        let start = s.api_clients[i].parser.start
+        let end = s.api_clients[i].input.len()
+        let body = s.api_clients[i].input.slice_mut(start, end)
+        std.mem.volatile_zero(mut body)
+        s.api_clients[i].input.clear()
+        s.api_clients[i].parser = HttpParser {}
+    } else { clear_input(mut s.api_clients[i]) }
+    s.api_clients[i].request = move request
+    s.api_ready.push(Waiting { at: i, serial: s.api_clients[i].link.serial })
+}
+
+priv fn run_api(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.sys.Clock, std.tasks.Tasks } {
+    if s.api_ready.len() >= 2 && s.pending_api.is_empty() {
+        let count = submission_count(s, now)
+        if count >= 2 {
+            let answers = submit_group(mut s, count, now)
+            for answer in move answers {
+                let w = s.api_ready.remove(0) catch { NotFound { .. } => return }
+                s.api_clients[w.at].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                s.api_clients[w.at].request = .None
+                reply_api(mut s, w.at, answer)
+            }
+            return
+        }
+    }
+    let w = s.api_ready.remove(0) catch { NotFound { .. } => return }
+    let i = w.at
+    if !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { return }
+    if now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i); return }
+    let .Some(request) = std.mem.replace(mut s.api_clients[i].request, .None) else { close_api(mut s, i); return }
+    let answer = route_api(mut s, request, now)
+    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+    reply_api(mut s, i, answer)
+}

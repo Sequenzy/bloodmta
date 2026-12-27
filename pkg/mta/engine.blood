@@ -1,0 +1,504 @@
+/// `mta`: the engine. Takes mail in, decides what goes where and when, and accounts for every
+/// message until it is delivered, bounced or expired. No sockets.
+///
+/// Nothing is durable until [[Engine.commit]] returns. The caller gathers the messages and
+/// results of one turn of its loop, commits once, and only then answers the senders.
+namespace mta
+
+pub struct Settings {
+    pub journal: bool = false
+    pub signing_policy: str = ""
+    /// Our host name, for `Received` fields and bounces.
+    pub hostname: str
+    pub retry: queue.RetryPolicy = queue.RetryPolicy {}
+    /// For each site, unless it belongs to one of `providers`.
+    pub limits: queue.Limits = queue.Limits {}
+    /// Messages sent over one connection before a new one is opened. The same exception.
+    pub per_connection: u32 = 100
+    pub providers: Vec<Provider> = []
+    /// How long a domain's mail servers are remembered, in seconds.
+    pub route_ttl: u32 = 600
+    /// Our addresses, by sender. Without any, the system picks one.
+    pub pools: Vec<Pool> = []
+    /// The largest message to store, with everything we add to it.
+    pub max_stored: u64 = 104_857_600
+    /// Write reversible packed bodies only in versioned worker spools.
+    pub pack_bodies: bool = false
+    pub worker: bool = false
+    /// One-based worker number for unique bounce IDs. Zero for a standalone loop.
+    pub worker_id: u64 = 0
+    /// Retain at most this many small messages for their first attempt.
+    pub recent_slots: u64 = 0
+}
+
+/// A message as it arrived.
+pub struct Incoming {
+    pub binding: Option<spool.Binding> = .None
+    pub sign_on_delivery: bool = false
+    pub sender: str
+    pub recipients: Vec<str>
+    pub eight_bit: bool
+    /// The client said the message may need SMTPUTF8. Whether it does is found out here.
+    pub utf8: bool = false
+    pub tenant: str = ""
+    pub campaign: str = ""
+    /// For the `Received` field.
+    pub helo: str
+    pub client_ip: str
+    pub protocol: str
+}
+
+/// Something worth logging. Every accepted message ends in exactly one of `Delivered`,
+/// `Bounced`, `Expired`, `Dropped` or `Damaged`, unless a crash repeats it.
+@derive(Eq, Show)
+pub enum Event {
+    Accepted { id: u64, sender: str, recipient: str },
+    /// `source` is the name of the source it left from, or empty.
+    Delivered { id: u64, recipient: str, reply: str, source: str },
+    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str },
+    Bounced { id: u64, recipient: str, why: str },
+    /// Too old. The sender gets a bounce.
+    Expired { id: u64, recipient: str, why: str },
+    /// A bounce that could not be delivered. There is nobody left to tell.
+    Dropped { id: u64, recipient: str, why: str },
+    /// The disk lost the content. The file is kept aside for a person to look at.
+    Damaged { id: u64 },
+    DiskTrouble { why: str },
+}
+
+/// A message on its way out.
+pub struct Outbound {
+    pub token: u32
+    pub queue: u32
+    pub id: u64
+    pub message: smtp.Outgoing
+    priv envelope: mail.Envelope
+    /// The content is `bytes[body_from..]`.
+    pub bytes: std.bytes.Bytes
+    pub body_from: u64
+}
+
+pub linear struct Engine {
+    priv store: spool.Store
+    priv scheduler: queue.Scheduler
+    priv settings: Settings
+    /// What the mail in each queue has in common.
+    priv lanes: Vec<Lane>
+    /// How to reach each site.
+    priv routes: Map<u32, Way>
+    /// Accepted but not committed: scheduled once they are safe.
+    priv arriving: Vec<Arrival>
+    /// Messages to finish once the current batch, with their bounces, is safe.
+    priv closing: Vec<Closing>
+    /// Held, but not scheduled, because the disk would not give them up. [[Engine.tidy]] tries
+    /// again.
+    priv unread: Vec<spool.Ref>
+    priv events: Vec<Event>
+    /// Independent of the spool salt. Identical messages can arrive in the same second.
+    priv trace: u64
+    priv recent: Vec<Option<Recent>> = []
+    priv packing: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Closing {
+    priv ref: spool.Ref
+    priv queue: u32
+    /// Logged once the message is finished. `.None` when it is done already, and only the note
+    /// of it is missing: then it must not be tried again, whatever happens to the commit.
+    priv event: Option<Event>
+}
+
+priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event }
+
+/// From where to where.
+priv struct Lane { priv source: str, priv domain: str }
+
+/// How to reach a site.
+pub struct Way {
+    pub route: dns.Route
+    /// The name of the source to send from, or an empty text for any address.
+    pub source: str
+    /// Messages to send over one connection.
+    pub per_connection: u32
+}
+
+/// Opens the spool in `dir` and schedules everything in it.
+pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (Engine, spool.Report) needs { std.sys.Fs, std.sys.Random } fails { spool.Error } {
+    let scheduler = queue.Scheduler.new(now) catch { std.sys.IoError { kind, .. } => fail spool.Error.Io { kind } }
+    let seed = std.sys.Random.bytes(8) catch { _ => fail spool.Error.Io { kind: .Invalid } }
+    let (store, report) = spool.open(dir, spool.Options {
+        salt, journal: settings.journal, sign_on_delivery: !settings.signing_policy.is_empty(), worker: settings.worker || (settings.pack_bodies && !settings.journal),
+        share_bodies: true, max_message: settings.max_stored,
+        sync: if settings.journal && std.os.target() is .MacOs { .Stable } else { .Ordered },
+    })?
+    let recent = Vec.filled<Option<Recent>>(std.num.min(settings.recent_slots, 1024), .None)
+    let e = Engine {
+        recent, store: move store, scheduler: move scheduler, settings: move settings, lanes: [], routes: Map.new(),
+        arriving: [], closing: [], unread: [], events: [], trace: std.bytes.load_u64_le(seed, 0),
+    }
+    for ref in e.store.refs() {
+        let due = if (try e.store.info(ref)) is .Ok(i) { i.due } else { now }
+        // A v6 queue cannot start until every outstanding signing
+        // requirement has been checked against the loaded keys.
+        if !schedule(mut e, ref, due) { e.abandon(); fail .BadOption }
+    }
+    (move e, move report)
+}
+
+/// Schedules a held message whose queue is not known.
+priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sys.Fs } {
+    let envelope = load_envelope(mut e, ref) catch {
+        Unreadable {} => {
+            if (try e.store.info(ref)) is .Ok(_) { e.unread.push(ref) }
+            return e.settings.signing_policy.is_empty()
+        }
+    }
+    if envelope.signing is .Some(s) && s.policy != e.settings.signing_policy {
+        e.unread.push(ref)
+        return false
+    }
+    let id = queue_for(mut e, envelope, ref.id)
+    e.scheduler.add(id, ref.token(), due)
+    true
+}
+
+pub fn Engine.held(e: Engine) -> u64 { e.store.len() }
+
+/// Bytes currently waiting for a commit, used to bound signing batches.
+pub fn Engine.staged_bytes(e: Engine) -> u64 { e.store.staged_bytes() }
+
+/// Bound the per-turn scheduler and event work independently of compression.
+pub fn Engine.batch_full(e: Engine) -> bool { e.arriving.len() >= 4096 || e.staged_bytes() >= 32 * 1024 * 1024 }
+
+/// Whether [[Engine.commit]] has something to do.
+pub fn Engine.has_pending(e: Engine) -> bool { e.store.syncing() || e.store.staged_bytes() > 0 || !e.closing.is_empty() }
+
+/// Takes what happened since the last call, oldest first.
+pub fn Engine.take_events(mut e: Engine) -> Vec<Event> { std.mem.replace(mut e.events, Vec.new<Event>()) }
+
+priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane {
+    // Local IDs can be identical in different worker queues. Keep pool
+    // selection stable on retry without correlating those independent IDs.
+    let key = if settings.worker_id == 0 || settings.pools.is_empty() { id } else { id ^ std.hash.mix64(settings.worker_id) }
+    Lane { source: source_for(settings.pools, m.sender, key), domain: dns.to_lower(smtp.domain_of(m.recipient)) }
+}
+
+priv fn queue_name(m: mail.Envelope, lane: Lane) -> str {
+    // No field can hold a line break, so two senders cannot share a name by accident.
+    "${m.campaign}\n${m.tenant}\n${lane.source}\n${lane.domain}"
+}
+
+priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 {
+    let lane = lane_of(e.settings, envelope, id)
+    lane_queue(mut e, queue_name(envelope, lane), lane)
+}
+
+priv fn lane_queue(mut e: Engine, name: str, lane: Lane) -> u32 {
+    let id = e.scheduler.queue(name)
+    if id.to_u64() == e.lanes.len() { e.lanes.push(lane.clone()) }
+    id
+}
+
+/// Why a message cannot be taken. All but `Busy` are final.
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    /// It has passed through too many servers.
+    Loop,
+    TooLarge,
+    /// Signing needs exactly one From field and readable headers.
+    BadHeaders,
+    /// An envelope field is too long.
+    BadEnvelope,
+    /// The spool or the signing key is in trouble. Try later.
+    Busy,
+}
+
+/// Stages a message, once for each recipient. It is NOT safe until [[Engine.commit]] returns:
+/// only then may the sender hear `250`. On a rejection nothing is staged. `top` goes on top of
+/// the message: see [[prepare]].
+pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) needs { spool.Hardware } fails { Rejection } {
+    let (hops, head) = mail.count_and_end(body, "received")
+    if hops > mail.MAX_HOPS { fail .Loop }
+    e.trace = e.trace.wrapping_add(1)
+    let tag = std.hash.mix64(e.trace)
+    let received = std.bytes.Bytes.with_capacity(top.len + 512)
+    mail.push_received(mut received, mail.Hop { helo: m.helo.clone(), client_ip: m.client_ip.clone(), our_name: e.settings.hostname.clone(), protocol: m.protocol.clone(), id: tag, now })
+    let signing: Option<mail.Signing> = .None
+    if m.sign_on_delivery {
+        if m.binding is .None || m.recipients.len() != 1 || top.len != 0 || e.settings.signing_policy.len() != 64 { fail .BadEnvelope }
+        signing = .Some(mail.Signing { trace_bytes: received.len().to_u32(), policy: e.settings.signing_policy.clone() })
+    }
+    received.push_bytes(top)
+    // Clients ask for SMTPUTF8 to be safe. A message that can do without reaches more servers.
+    let wide = m.utf8 && (std.bytes.find_non_ascii(body, 0, head) < head || !std.text.is_ascii(m.sender))
+    let envelopes = Vec.with_capacity<mail.Envelope>(m.recipients.len())
+    for recipient in m.recipients {
+        envelopes.push(mail.Envelope {
+            signing: std.mem.replace(mut signing, .None), sender: m.sender.clone(), recipient: recipient.clone(), received: now, eight_bit: m.eight_bit,
+            utf8: wide || !std.text.is_ascii(recipient), tenant: m.tenant.clone(), campaign: m.campaign.clone(),
+        })
+    }
+    // Never link independent relay senders, peers, or bounces. The same
+    // trusted relay and envelope sender form one sharing scope. A login
+    // is its own scope, separate from all IP-based relays.
+    let scope_name = if body.len < 16_384 || m.sender.is_empty() { "" }
+        else if !m.tenant.is_empty() { "login\n${m.tenant}" }
+        else if !m.client_ip.is_empty() { "relay\n${m.client_ip}\n${m.sender}" }
+        else { "" }
+    // header_end points to the blank line. Keep it with the headers,
+    // leaving the exact wire body for whole-body or MIME part packing.
+    let cut = head + 2
+    if e.settings.pack_bodies && cut <= body.len && received.len() + cut <= 65535 {
+        let packed = std.mem.replace(mut e.packing, std.bytes.Bytes.new())
+        defer { if packed.cap() <= 262144 { e.packing = move packed } }
+        if spool.pack_message(body[cut..body.len], mut packed, e.store.allows_multipart()) is .Some((size, crc, parts)) {
+            received.push_bytes(body[0..cut])
+            let info = mail.PackedBody {
+                prefix: received.len().to_u32(), original: (body.len - cut).to_u32(), crc, parts,
+            }
+            for envelope in mut envelopes { envelope.packed = .Some(info) }
+            stage(mut e, envelopes, received.view_of(), packed.view_range(0, size), 0, scope_name, now, m.binding)?
+            remember(mut e, move envelopes, received.view_of(), body[cut..body.len])
+            return
+        }
+    }
+    stage(mut e, envelopes, received.view_of(), body, head, scope_name, now, m.binding)?
+    remember(mut e, move envelopes, received.view_of(), body)
+}
+
+/// Same staging as SMTP, returning the assigned IDs in recipient order.
+/// They become valid receipts only after a successful commit.
+pub fn Engine.accept_with_ids(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) -> Vec<u64> needs { spool.Hardware } fails { Rejection } {
+    let first = e.arriving.len()
+    e.accept(m, top, body, now)?
+    let ids = Vec.with_capacity<u64>(e.arriving.len() - first)
+    for i in first..e.arriving.len() { ids.push(e.arriving[i].ref.id) }
+    ids
+}
+
+/// Makes what goes on top of a new message: signatures, and a `Message-ID` if it has none, made
+/// from `id`, which must never repeat on this host. This is the expensive part of taking a
+/// message, and several tasks can do it for several messages at once.
+pub fn prepare(signing: Vec<dkim.Setup>, hostname: str, id: str, sender: str, body: [u8], now: u32) -> std.bytes.Bytes needs { dkim.Signer } fails { Rejection } {
+    // It would continue whatever field we put above it.
+    if body.len > 0 && (body[0] == ' ' || body[0] == '\t') { fail .BadHeaders }
+    let field = std.bytes.Bytes.new()
+    if mail.count_fields(body, "message-id") == 0 { mail.push_message_id(mut field, now, id, hostname) }
+    if signing.is_empty() { return field }
+    let domain = sender_domain(sender)
+    if !signing.any({ setup => dns.to_lower(setup.domain) == domain }) { return field }
+    // Sign the exact header block that will leave. A generated field changes
+    // the headers only. Hash the original body in place, even for large mail.
+    let content = dkim.body_of(body) catch { dkim.BadMessage.Header | dkim.BadMessage.TooManyFields => fail .BadHeaders }
+    let hasher = dkim.BodyHasher.new(.Relaxed)
+    hasher.update(content)
+    let hash = hasher.finish()
+    if field.is_empty() { return sign_message(signing, domain, body, hash, now)? }
+    let end = body.len - content.len
+    let headers = std.bytes.Bytes.with_capacity(field.len() + end)
+    headers.push_bytes(field.view_of())
+    headers.push_bytes(body[0..end])
+    let top = sign_message(signing, domain, headers.view_of(), hash, now)?
+    top.push_bytes(field.view_of())
+    top
+}
+
+priv fn sender_domain(sender: str) -> str { dns.to_lower(smtp.domain_of(sender)) }
+
+/// One field for each setup that fits the sender's domain.
+priv fn sign_message(signing: Vec<dkim.Setup>, domain: str, headers: [u8], hash: [u8; 32], now: u32) -> std.bytes.Bytes needs { dkim.Signer } fails { Rejection } {
+    let out = std.bytes.Bytes.new()
+    for setup in signing {
+        if dns.to_lower(setup.domain) != domain { continue }
+        dkim.sign(headers, hash, setup, now, mut out) catch {
+            dkim.SignError.BadMessage | dkim.SignError.From => fail .BadHeaders
+            dkim.SignError.BadSetup => fail .Busy
+            dkim.SignError.Key { .. } => fail .Busy
+        }
+    }
+    out
+}
+
+/// Stages one content for all envelopes, or for none.
+priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>) fails { Rejection } {
+    let heads = Vec.with_capacity<std.bytes.Bytes>(envelopes.len())
+    for envelope in envelopes {
+        let head = envelope.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
+        // Keep the original admission limit for every recipient. append_bulk
+        // checks physical batch size, sharing and slot limits atomically.
+        if envelope.packed is .Some(p) && head.len() - mail.PACKING_BYTES + prefix.len + p.original.to_u64() > e.settings.max_stored {
+            fail .TooLarge
+        }
+        heads.push(move head)
+    }
+    if envelopes.is_empty() { return }
+    let refs = try {
+        if binding is .Some(key) {
+            e.store.append_submission(key, heads.view_of(), prefix, content, split, scope_name, now)?
+        } else { e.store.append_bulk(heads.view_of(), prefix, content, split, scope_name, now)? }
+    } catch {
+        spool.Error.TooLarge => fail .TooLarge
+        _ => fail .Busy
+    }
+    for i in 0..refs.len() {
+        let envelope = envelopes[i]
+        let lane = lane_of(e.settings, envelope, refs[i].id)
+        e.arriving.push(Arrival {
+            ref: refs[i], queue: queue_name(envelope, lane), lane,
+            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone() },
+        })
+    }
+}
+
+/// Submit journal bytes to the filesystem without scheduling deliveries.
+/// An I/O failure withdraws the whole group exactly as in commit.
+pub fn Engine.write_pending(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    e.store.write_pending() catch {
+        why => {
+            if why is .BadOption { fail why }
+            let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
+            let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
+            publish(mut e, move arriving, move closing, .Err(why), now)?
+        }
+    }
+}
+
+/// Makes everything since the last commit durable: arrivals, results and bounces.
+///
+/// On failure no staged message was accepted: tell every waiting sender to try later. Results of
+/// deliveries are kept and written with the next commit.
+pub fn Engine.commit(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    if e.store.syncing() { fail .BatchFull }
+    let result = try e.store.commit()
+    let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
+    let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
+    publish(mut e, move arriving, move closing, result, now)?
+}
+
+/// A nonempty commit in progress. Only its arrivals and bounces depend on this sync.
+pub linear struct Pending {
+    priv sync: spool.Pending
+    priv arriving: Vec<Arrival>
+    priv closing: Vec<Closing>
+}
+
+/// Begin a commit with new arrivals. Do not start a second one or tidy until completion.
+pub fn Engine.begin_sync(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    start_sync(mut e, now, false)?
+}
+
+/// A v6 journal may write a second, still unconfirmed group while syncing.
+pub fn Engine.can_pipeline(e: Engine) -> bool { e.store.can_pipeline() }
+
+/// Until replay, no new delivery verdict could be durably recorded.
+pub fn Engine.pipeline_failed(e: Engine) -> bool { e.store.pipeline_failed() }
+
+pub fn Engine.begin_pipeline(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    if !e.can_pipeline() { fail .BatchFull }
+    start_sync(mut e, now, true)?
+}
+
+priv fn start_sync(mut e: Engine, now: u32, pipeline: bool) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    if e.store.syncing() || e.store.staged_bytes() == 0 { fail .BatchFull }
+    let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
+    let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
+    let sync = try {
+        if pipeline { e.store.begin_pipeline()? } else { e.store.begin_sync()? }
+    } catch {
+        why => { publish(mut e, move arriving, move closing, .Err(why), now)?; fail why }
+    }
+    Pending { sync: move sync, arriving, closing }
+}
+
+pub fn Pending.sync(p: Pending) needs { std.sys.Fs } { p.sync.sync() }
+pub fn Pending.writer(p: Pending) -> view spool.Pending { p.sync }
+
+/// Completion is mandatory even after a tail write fails.
+pub fn Engine.write_tail(mut e: Engine, p: Pending) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    e.store.write_tail(p.sync)?
+}
+
+pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) needs { std.sys.Fs } fails { spool.Error } {
+    let Pending { sync, arriving, closing } = move pending
+    let result = try e.store.complete_sync(move sync)
+    if result is .Err(.BadRef) { fail .BadRef }
+    if result is .Err(_) && e.store.pipeline_failed() {
+        // A prewritten tail cannot survive withdrawal of the preceding
+        // group. Undo both sets of cached bodies and bounce dependencies.
+        for a in move std.mem.replace(mut e.arriving, Vec.new<Arrival>()) { arriving.push(move a) }
+        for c in move std.mem.replace(mut e.closing, Vec.new<Closing>()) { closing.push(move c) }
+    }
+    publish(mut e, move arriving, move closing, result, now)?
+}
+
+priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Closing>, result: Result<(), spool.Error>, now: u32) fails { spool.Error } {
+    if result is .Err(why) {
+        e.events.push(.DiskTrouble { why: "$why" })
+        if !e.recent.is_empty() { for a in arriving { let _ = forget(mut e, a.ref) } }
+        for c in move closing {
+            // Its bounce was among the arrivals and is gone, so the message is tried again.
+            if c.event is .Some(_) { e.scheduler.add(c.queue, c.ref.token(), now.saturating_add(60)) } else { e.closing.push(move c) }
+        }
+        fail why
+    }
+    for a in move arriving {
+        let id = lane_queue(mut e, a.queue, a.lane)
+        e.scheduler.add(id, a.ref.token(), now)
+        e.events.push(move a.event)
+    }
+    // Their bounces are safe now. These finishes go out with the next commit: a crash before it
+    // repeats a bounce, which beats losing one.
+    for c in closing {
+        finish(mut e, c.ref)
+        if c.event is .Some(event) { e.events.push(event.clone()) }
+    }
+}
+
+/// Marks a message as done. When there is no room to note that now, it is noted after the next
+/// commit: forgetting it would send the message again after a restart.
+priv fn finish(mut e: Engine, ref: spool.Ref) {
+    e.store.finish(ref) catch {
+        spool.Error.BatchFull => e.closing.push(Closing { ref, queue: 0, event: .None })
+        why => e.events.push(.DiskTrouble { why: "finishing message ${ref.id}: $why" })
+    }
+}
+
+/// Release one empty sealed segment between full maintenance passes.
+/// Never commits staged mail or removes a segment that contains a live copy.
+pub fn Engine.trim(mut e: Engine) needs { std.sys.Fs } fails { spool.Error } {
+    if e.store.segment_count() > 2 && !e.store.syncing() { let _ = e.store.reclaim_one()? }
+}
+
+/// Frees disk space. Cheap when there is nothing to do: call it every few seconds, right after a
+/// commit. Does nothing while messages wait for theirs.
+pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    if e.store.syncing() { return }
+    let unread = std.mem.replace(mut e.unread, Vec.new<spool.Ref>())
+    for ref in unread { let _ = schedule(mut e, ref, now) }
+    // Compaction commits. If that failed here, arrivals would be dropped behind our back, and
+    // the next commit would succeed without them.
+    if !e.arriving.is_empty() || !e.closing.is_empty() {
+        // Empty sealed segments can always go. Keep staged bounces with the
+        // engine until it can publish them in a regular commit.
+        let _ = e.store.reclaim()?
+        return
+    }
+    let _ = e.store.compact(25)?
+}
+
+/// Commits and closes.
+pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+    let first = try e.commit(now)
+    let Engine { store, .. } = move e
+    store.close()?
+    if first is .Err(why) { fail why }
+}
+
+/// Closes without committing, as a crash would.
+pub fn Engine.abandon(move e: Engine) needs { std.sys.Fs } {
+    let Engine { store, .. } = move e
+    store.abandon()
+}
+
+/// Whether an idle connection to this site has work to request.
+pub fn Engine.has_ready(e: Engine, site: u32) -> bool { e.scheduler.has_ready(site) }

@@ -1,0 +1,219 @@
+namespace spool
+
+priv fn probe_workers(dir: str, workers: u64) needs { std.sys.Fs } fails { Error } {
+    let fd = lock_workers(dir, workers)?
+    std.sys.close_quiet(move fd)
+}
+
+priv fn probe_store(dir: str, options: Options) needs { Hardware, std.sys.Fs } fails { Error } {
+    with_store(dir, options) { mut s, _ => let _ = s.len(); .Ok(()) }?
+}
+
+test "a worker root and its four private queues preserve their ownership across a crash" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = Options { salt: 8, worker: true }
+        {
+            let root = lock_workers("/q", 4)?
+            defer std.sys.close_quiet(move root)
+            assert (try probe_workers("/q", 4)) is .Err(.Locked)
+            assert (try probe_workers("/q", 2)) is .Err(.Locked)
+            assert (try probe_store("/q", small())) is .Err(.Locked)
+            for i in 0..4u64 {
+                let dir = "/q/worker-$i"
+                with_store(dir, options) { mut s, _ => try {
+                    assert s.shared && (try probe_store(dir, options)) is .Err(.Locked)
+                    let refs = s.append_bulk([envelope("first"), envelope("second")], std.bytes.of_str("queue-$i"),
+                                             std.text.repeat("x", MIN_SUFFIX), 0, "tenant", 1)?
+                    assert s.entries[refs[1].slot.to_u64()].shared
+                } }?
+            }
+        }
+        std.sim.Disk.crash(77)
+        for count in [2u64, 3, 5, 8] { assert (try probe_workers("/q", count)) is .Err(_) }
+        for share in [true, false] {
+            let normal = Options { salt: 5, share_bodies: share }
+            assert (try probe_store("/q", normal)) is .Err(_)
+            assert (try probe_store("/q/worker-0", normal)) is .Err(_)
+        }
+        let root = lock_workers("/q", 4)?
+        defer std.sys.close_quiet(move root)
+        for i in 0..4u64 {
+            with_store("/q/worker-$i", options) { mut s, report => try {
+                assert report.messages == 2 && !report.lost_data()
+                let tail = std.text.repeat("x", MIN_SUFFIX)
+                for r in s.refs() { assert body_of(s, r)? == "queue-$i$tail" }
+            } }?
+        }
+    }
+}
+
+test "worker setup refuses other layouts, unexpected files and mixed versions" {
+    provide { Hardware, std.sys.MemFs } {
+        assert (try probe_workers("/q", 1)) is .Err(.BadOption)
+        assert (try probe_workers("/q", 9)) is .Err(.BadOption)
+        for share in [true, false] {
+            let normal = Options { salt: 6, share_bodies: share }
+            let dir = if share { "/v2" } else { "/v1" }
+            with_store(dir, normal) { mut s, _ => try { let _ = s.append(b"x", b"old", 0)? } }?
+            assert (try probe_workers(dir, 2)) is .Err(_)
+            assert (try probe_store(dir, Options { worker: true, salt: 6 })) is .Err(_)
+            with_store(dir, normal) { mut s, _ => try { assert body_of(s, s.refs()[0])? == "old" } }?
+        }
+        std.sys.Fs.make_dir_all("/q")?
+        std.sys.Fs.write("/q/other", [1])?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        assert std.sys.Fs.list("/q")?.len() == 1
+        std.sys.Fs.remove("/q/other")?
+        probe_workers("/q", 2)?
+        std.sys.Fs.write("/q/worker-1/LOCK/v2", [])?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        assert (try probe_store("/q/worker-1", Options { worker: true, salt: 6 })) is .Err(_)
+        std.sys.Fs.remove("/q/worker-1/LOCK/v2")?
+        probe_workers("/q", 2)?
+    }
+}
+
+test "new worker queues require v4 while a v3 layout stays readable without enabling multipart" {
+    provide { Hardware, std.sys.MemFs } {
+        probe_workers("/q", 2)?
+        let options = Options { salt: 8, worker: true }
+        for i in 0..2u64 {
+            let path = "/q/worker-$i"
+            // This is the exact marker check performed by the previous reader.
+            assert (try layout_marker("$path/LOCK", "v3", false)) is .Err(_)
+            with_store(path, options) { mut s, _ => try {
+                assert s.allows_multipart()
+                let _ = s.append(b"env", b"legacy", 1)?
+            } }?
+            std.sys.Fs.rename("$path/LOCK/v4", "$path/LOCK/v3")?
+            if i == 0 { assert (try probe_workers("/q", 2)) is .Err(_) }
+        }
+        probe_workers("/q", 2)?
+        with_store("/q/worker-0", options) { mut s, _ => try {
+            assert !s.allows_multipart() && body_of(s, s.refs()[0])? == "legacy"
+        } }?
+        std.sys.Fs.remove("/q/worker-0/LOCK/v3")?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        assert (try probe_store("/q/worker-0", options)) is .Err(_)
+    }
+}
+
+test "a missing queue, replaced directory or unexpected marker cannot change the worker layout" {
+    provide { Hardware, std.sys.MemFs } {
+        probe_workers("/q", 2)?
+        std.sys.Fs.write("/q/other", [1])?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        std.sys.Fs.remove("/q/other")?
+        std.sys.Fs.write("/q/LOCK/workers-3", [])?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        std.sys.Fs.remove("/q/LOCK/workers-3")?
+        std.sys.Fs.rename("/q/worker-1", "/saved")?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        assert !std.sys.Fs.exists("/q/worker-1")?
+        std.sys.Fs.symlink("/saved", "/q/worker-1")?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        std.sys.Fs.remove("/q/worker-1")?
+        std.sys.Fs.rename("/saved", "/q/worker-1")?
+        probe_workers("/q", 2)?
+        std.sys.Fs.remove("/q/worker-1/LOCK/v4")?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        assert (try probe_store("/q/worker-1", Options { worker: true, salt: 8 })) is .Err(_)
+        std.sys.Fs.remove_tree("/q/LOCK")?
+        assert (try probe_workers("/q", 2)) is .Err(_)
+        assert (try probe_store("/q", small())) is .Err(_)
+    }
+}
+
+priv layer WorkerSetupSweep: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {}
+    fn run() fails { std.sys.IoError } { probe_workers("/base/q", 2) catch { e => fail as_io(e) } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        probe_workers("/base/q", 2) catch { e => fail as_io(e) }
+        (try probe_workers("/base/q", 3)) is .Err(_) && std.sys.Fs.exists("/base/q/worker-1/LOCK/v4")?
+    }
+}
+
+test "the same count can finish interrupted worker setup at every disk operation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, WorkerSetupSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 5
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "competing writers cannot choose two layouts while initializing a fresh directory" {
+    provide { Hardware, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/q")?
+        {
+            let guard = directory_guard("/q")?
+            defer std.sys.close_quiet(move guard)
+            assert (try probe_workers("/q", 2)) is .Err(.Locked)
+            assert (try probe_store("/q", small())) is .Err(.Locked)
+            assert std.sys.Fs.list("/q")?.is_empty()
+        }
+        std.sys.Fs.create_dir_mode("/q/worker-init-2", 448)?
+        assert (try probe_store("/q", small())) is .Err(_)
+        assert (try probe_store("/q/worker-1", small())) is .Err(_)
+        assert (try probe_workers("/q", 3)) is .Err(_)
+        assert std.sys.Fs.list("/q")?.len() == 1
+        probe_workers("/q", 2)?
+        std.sys.Fs.remove_tree("/q/worker-1/LOCK")?
+        assert (try probe_store("/q/worker-1", small())) is .Err(_)
+        assert !std.sys.Fs.exists("/q/worker-1/LOCK")?
+        std.sys.Fs.remove_tree("/q/LOCK")?
+        std.sys.Fs.write("/q/LOCK", [])?
+        assert (try probe_store("/q", small())) is .Err(_)
+    }
+}
+
+test "the native filesystem holds the worker lock until its descriptor is closed" {
+    provide { Hardware, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("worker-root")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "new/root")
+        {
+            let guard = lock_workers(dir, 2)?
+            defer std.sys.close_quiet(move guard)
+            assert (try probe_workers(dir, 2)) is .Err(.Locked)
+            probe_store(std.path.join(dir, "worker-1"), Options { worker: true, salt: 3 })?
+        }
+        probe_workers(dir, 2)?
+        assert (try probe_store(dir, small())) is .Err(_)
+    }
+}
+
+test "restored single-writer locks cannot hide a worker behind a path alias" {
+    provide { Hardware, std.sys.MemFs } {
+        probe_workers("/q", 2)?
+        std.sys.Fs.symlink("/q/worker-1", "/alias")?
+        std.sys.Fs.symlink("/q", "/parent")?
+        std.sys.Fs.remove_tree("/q/worker-1/LOCK")?
+        for path in ["/alias", "/q/worker-1/.", "/parent/worker-0/../worker-1"] {
+            assert (try probe_store(path, small())) is .Err(_)
+        }
+        assert !std.sys.Fs.exists("/q/worker-1/LOCK")?
+        std.sys.Fs.rename("/q/worker-1", "/saved")?
+        std.sys.Fs.symlink("/saved", "/q/worker-1")?
+        assert (try probe_store("/q/worker-1/.", small())) is .Err(_)
+        assert !std.sys.Fs.exists("/saved/LOCK")?
+        std.sys.Fs.remove("/q/worker-1")?
+        std.sys.Fs.rename("/saved", "/q/worker-1")?
+        std.sys.Fs.remove_tree("/q/worker-0/LOCK")?
+        std.sys.Fs.remove_tree("/q/LOCK")?
+        for path in ["/q/LOCK", "/q/worker-0/LOCK", "/q/worker-1/LOCK"] { std.sys.Fs.write(path, [])? }
+        for path in ["/q", "/alias", "/q/worker-0", "/q/worker-1/.", "/parent/worker-0/../worker-1"] {
+            assert (try probe_store(path, small())) is .Err(_)
+        }
+    }
+}
+
+test "opening a published worker root syncs only that root even under deeply nested parents" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir = "/new/spool/parents/nested/root"
+        probe_workers(dir, 2)?
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        probe_workers(dir, 2)?
+        assert std.sim.Disk.run(.CutState)? is .Cut { edges: 1, .. }
+    }
+}

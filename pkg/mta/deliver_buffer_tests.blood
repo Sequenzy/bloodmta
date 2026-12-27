@@ -1,0 +1,78 @@
+namespace mta
+
+test "a delivery reuses only a bounded empty read allocation and preserves the next message" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", settings(), 7, START)?
+        defer e.abandon()
+        let block = std.text.repeat("A", 52_000)
+        e.accept(incoming("a@x.test", ["one@y.test"]), b"", std.bytes.of_str("Subject: first\r\n\r\n$block\r\n"), START)?
+        e.accept(incoming("b@x.test", ["two@y.test"]), b"", b"Subject: second\r\n\r\nsmall\r\n", START)?
+        e.accept(incoming("c@x.test", ["three@y.test"]), b"", std.bytes.of_str("Subject: third\r\n\r\n$block$block\r\n"), START)?
+        e.commit(START)?
+        let .Some((site, first)) = next_out(mut e, START) else { assert false; return }
+        assert first.message.recipient == "one@y.test"
+        let cap = first.bytes.cap()
+        let spare = e.delivered_buffer(move first, reply(250, "ok"))
+        assert cap >= 52_000 && spare.cap() == cap && spare.is_empty()
+        // Even a caller-supplied nonempty buffer must be reset before Store.load.
+        spare.push_str("stale data")
+        let .Send { message: second } = e.take_reusing(site, START.to_u64() * 1000, move spare) else { assert false; return }
+        assert second.bytes.cap() == cap && second.bytes.len() < 1024
+        assert second.message.sender == "b@x.test" && second.message.recipient == "two@y.test"
+        assert text_of(second).ends_with("Subject: second\r\n\r\nsmall\r\n") && !text_of(second).contains("stale")
+        let next = e.delivered_buffer(move second, reply(250, "ok"))
+        let .Send { message: third } = e.take_reusing(site, START.to_u64() * 1000, move next) else { assert false; return }
+        assert text_of(third).ends_with("Subject: third\r\n\r\n$block$block\r\n")
+        let big = e.delivered_buffer(move third, reply(250, "ok"))
+        assert big.is_empty() && big.cap() == 0
+        assert e.take_reusing(site, START.to_u64() * 1000, move big) is .Empty
+        e.commit(START)?
+        assert e.held() == 0
+    }
+}
+
+test "recycled read buffers still quarantine corruption and skip to the next good record" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", settings(), 7, START)?
+        defer e.abandon()
+        for name in ["first", "damage", "last"] {
+            e.accept(incoming("a@x.test", ["$name@y.test"]), b"", std.bytes.of_str("Subject: $name\r\n\r\ncontent-$name\r\n"), START)?
+        }
+        e.commit(START)?
+        let path = "/q/seg-0000000000000001.log"
+        let raw = std.sys.Fs.read(path)?
+        let mark = std.bytes.find(raw.view_of(), 0, raw.len(), b"content-damage")
+        assert mark < raw.len()
+        // Change the open file in place. Replacing the path would leave the
+        // spool's active descriptor pointing at an undamaged older inode.
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        assert std.sys.Fs.write_at(fd, mark, b"X")? == 1
+        let .Some((site, first)) = next_out(mut e, START) else { assert false; return }
+        let spare = e.delivered_buffer(move first, reply(250, "ok"))
+        let .Send { message } = e.take_reusing(site, START.to_u64() * 1000, move spare) else { assert false; return }
+        assert message.message.recipient == "last@y.test" && text_of(message).ends_with("content-last\r\n")
+        assert e.take_events().any { event => event is .Damaged { id: 2 } }
+    }
+}
+
+test "a stale delivery returns no reusable storage and cannot retire a reused queue slot" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", settings(), 7, START)?
+        defer e.abandon()
+        e.accept(incoming("a@x.test", ["one@y.test"]), b"", b"Subject: first\r\n\r\n", START)?
+        e.commit(START)?
+        let .Some((site, first)) = next_out(mut e, START) else { assert false; return }
+        let late = first.clone()
+        e.delivered(move first, reply(250, "ok"))
+        e.closed(site)
+        e.commit(START)?
+        e.accept(incoming("b@x.test", ["two@y.test"]), b"", b"Subject: second\r\n\r\n", START)?
+        e.commit(START)?
+        assert late.token == e.store.refs()[0].token()
+        let _ = e.take_events()
+        let stale = e.delivered_buffer(move late, reply(250, "late"))
+        assert stale.cap() == 0 && e.take_events().is_empty()
+        assert next_out(mut e, START) is .Some((_, m)) && m.message.recipient == "two@y.test"
+    }
+}

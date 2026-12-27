@@ -1,0 +1,100 @@
+/// The journal spool owns the receipt index and updates it only at commit.
+/// All reads happen on the socket loop before parallel preparation.
+namespace server
+
+priv fn journal_lookup(s: Server, request: HttpRequest, digest: str) -> Option<Receipt> {
+    let .Some(api) = s.config.api else { return .None }
+    if !api.journal_receipts { return .None }
+    let name = if digest.is_empty() { receipt_name(api.login.username, request.key) } else { digest.clone() }
+    let .Some(proof) = s.engine.receipt(name) else {
+        // An unsuccessful sync may still have reached durable media.
+        // Freeze unknown keys until restart has resolved the tail.
+        if s.receipt_error { return .Some(Receipt { hash: "", ids: [], slots: [] }) }
+        return .None
+    }
+    let ids = Vec.with_capacity<u64>(proof.count.to_u64())
+    for i in 0..proof.count.to_u64() { ids.push(proof.first + i) }
+    .Some(Receipt { hash: move proof.binding.hash, ids, slots: move proof.slots })
+}
+
+priv fn stage_journal(mut s: Server, intent: Intent, now: u32) -> Vec<u64> needs { spool.Hardware } fails { Answer } {
+    if s.receipt_error { fail unknown() }
+    let ids = s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now) catch {
+        why => {
+            if why == .Busy { fail problem(503, "queue_busy", "request", true) }
+            fail problem(422, "cannot_store_message", "content", false)
+        }
+    }
+    charge_quota(mut s.quotas, intent.debit)
+    ids
+}
+
+/// Only callers that explicitly accept an unconfirmed response can share
+/// a barrier across successive requests on one connection. Limit both the
+/// number of independent keys and the age of the oldest unconfirmed write.
+priv const ASYNC_GROUP: u64 = 8
+priv const ASYNC_DELAY_MS: u64 = 2
+
+priv fn buffer_submission(mut s: Server, key: str, hash: str, now: u64, delay_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, std.sys.Clock } {
+    s.engine.write_pending(seconds(now)) catch {
+        spool.Error.Io { .. } | spool.Error.BadOption | spool.Error.BadRef | spool.Error.BatchFull |
+        spool.Error.Locked | spool.Error.TooLarge | spool.Error.Corrupt => {
+            s.pending_api.clear()
+            s.receipt_error = true; s.disk_error = true
+            return unknown()
+        }
+    }
+    if s.pending_api.is_empty() { s.pending_by = std.sys.Clock.now() / 1_000_000 + delay_ms }
+    s.pending_api.push(key.clone())
+    provisional(hash)
+}
+
+priv fn provisional(hash: str) -> Answer {
+    // Never hand out an ID that could disappear with an unsynced tail.
+    Answer { status: 202, body: "{\"state\":\"pending\",\"request_sha256\":\"$hash\"}" }
+}
+
+priv fn commit_journal(mut s: Server, now: u64) -> bool needs { spool.Hardware, std.sys.Fs } {
+    s.pending_api.clear()
+    if !commit_api(mut s, now) { s.receipt_error = true; return false }
+    s.receipt_count = s.engine.receipt_count()
+    true
+}
+
+priv fn sync_replies(mut s: Server, mut replies: Vec<Answer>, first: u64, now: u64) needs { spool.Hardware, std.sys.Fs } {
+    if !commit_journal(mut s, now) {
+        for i in first..replies.len() { if replies[i].status == 201 { replies[i] = unknown() } }
+    }
+}
+
+priv fn submit_journal(mut s: Server, move prepared: Vec<Result<Intent, Answer>>, now: u64) -> Vec<Answer> needs { spool.Hardware, std.sys.Fs } {
+    let (replies, pending) = stage_journal_tail(mut s, move prepared, now)
+    if pending is .Some(first) { sync_replies(mut s, mut replies, first, now) }
+    replies
+}
+
+/// Commit any oversized prefixes synchronously. The last group, if any,
+/// may use socket overlap without changing fanout limits or prior replies.
+priv fn stage_journal_tail(mut s: Server, move prepared: Vec<Result<Intent, Answer>>, now: u64) -> (Vec<Answer>, Option<u64>) needs { spool.Hardware, std.sys.Fs } {
+    let replies = Vec.with_capacity<Answer>(prepared.len())
+    let cost = 0u64
+    let first = 0u64
+    for result in move prepared {
+        match move result {
+            .Err(answer) => replies.push(move answer)
+            .Ok(intent) => {
+                let bytes = (intent.body.len() + intent.top.len()) * intent.incoming.recipients.len()
+                if cost > 0 && cost + bytes > MAX_FANOUT_BYTES {
+                    sync_replies(mut s, mut replies, first, now)
+                    first = replies.len()
+                    cost = 0
+                }
+                match try stage_journal(mut s, intent, seconds(now)) {
+                    .Ok(ids) => { cost += bytes; replies.push(queued(201, ids, intent.hash)) }
+                    .Err(answer) => replies.push(move answer)
+                }
+            }
+        }
+    }
+    (move replies, if cost > 0 { .Some(first) } else { .None })
+}

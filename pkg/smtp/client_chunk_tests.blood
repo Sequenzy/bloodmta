@@ -1,0 +1,256 @@
+namespace smtp
+
+test "CHUNKING waits for both envelope replies and one final 250" {
+    let pipe = "220 hi|250-mx;250-cHuNkInG;250 PIPELINING|250 ok"
+    let commands = "EHLO me.test\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\n"
+    let complete = "${commands}BDAT 4 LAST\r\nhi\r\n"
+    let (a, before) = play(.Off, pipe, 1)
+    assert a == "waiting" && before == commands
+    let (b, sent) = play(.Off, "$pipe;250 ok", 1)
+    assert b == "waiting" && sent == complete
+    let (c, plain) = play(.Off, "220 hi|250-mx;250 CHUNKING|250 ok|251 ok|250 done", 1)
+    assert c == "delivered:250 ready" && plain == complete
+    let (d, early) = play(.Off, "$pipe;250 ok;250 early", 1)
+    assert d.starts_with("down:") && early == commands
+    for bad in ["CHUNKINGX", "CHUNKING anything", "BINARYMIME"] {
+        let (_, text) = play(.Off, "220 hi|250-mx;250 $bad|250 ok|250 ok", 1)
+        assert text.ends_with("DATA\r\n")
+    }
+}
+
+test "CHUNKING resets on any refusal before the next message" {
+    let hello = "220 hi|250-mx;250-CHUNKING;250 PIPELINING"
+    for envelope in ["550 bad;250 ok", "250 ok;550 bad"] {
+        let (events, sent) = play(.Off, "$hello|$envelope|250 reset|250 ok;250 ok|250 taken", 2)
+        assert events == "refused:550 delivered:250 ready"
+        assert sent.contains("RCPT TO:<d@e.f>\r\nRSET\r\nMAIL")
+        assert sent.split("BDAT").len() == 2 && sent.ends_with("BDAT 4 LAST\r\nhi\r\n")
+    }
+    let (events, sent) = play(.Off, "$hello|250 ok;250 ok|451 full|250 reset|250 ok;250 ok|250 taken", 2)
+    assert events == "refused:451 delivered:250 ready"
+    assert sent.contains("BDAT 4 LAST\r\nhi\r\nRSET\r\nMAIL") && sent.split("BDAT").len() == 3
+}
+
+test "only the EHLO after TLS can enable CHUNKING" {
+    let start = "220 hi|250-mx;250-CHUNKING;250 STARTTLS|220 go"
+    let (a, plain) = play(.Required, "$start|250 mx|250 ok|250 ok|354 go|250 done", 1)
+    assert a == "tls delivered:250 ready" && plain.ends_with("DATA\r\nhi\r\n.\r\n")
+    let (b, chunked) = play(.Required, "220 hi|250-mx;250 STARTTLS|220 go|250-mx;250 CHUNKING|250 ok|250 ok|250 done", 1)
+    assert b == "tls delivered:250 ready" && chunked.ends_with("BDAT 4 LAST\r\nhi\r\n")
+}
+
+priv fn before_body(chunking: bool, size: u64) -> Client {
+    let c = Client.new("me.test", .Off, false)
+    let out = std.bytes.Bytes.new()
+    c.feed(b"220 hi\r\n")
+    assert c.step(mut out) is .NeedInput
+    if chunking { c.feed(b"250-mx\r\n250 CHUNKING\r\n") } else { c.feed(b"250 mx\r\n") }
+    assert c.step(mut out) is .Ready
+    c.send(note(size), mut out)
+    c.feed(b"250 ok\r\n")
+    assert c.step(mut out) is .NeedInput
+    c.feed(b"250 ok\r\n")
+    if !chunking {
+        assert c.step(mut out) is .NeedInput
+        c.feed(b"354 go\r\n")
+    }
+    assert c.step(mut out) is .SendBody
+    c
+}
+
+test "a wrong content length or a reply mid-body closes the connection" {
+    for chunking in [true, false] {
+        let out = std.bytes.Bytes.new()
+        for n in [3u64, 5] {
+            let c = before_body(chunking, n)
+            c.push_body(b"hi\r\n", mut out)
+            assert out.is_empty() && c.step(mut out) is .Down { .. }
+        }
+        let big = std.bytes.Bytes.zeroed(100_000)
+        let c = before_body(chunking, big.len())
+        c.push_body(big.view_of(), mut out)
+        assert c.needs_body() && out.len() < 65_536
+        c.feed(b"250 early\r\n")
+        assert c.step(mut out) is .Down { .. }
+    }
+}
+
+test "large DATA and BDAT keep dots and line endings at write boundaries" {
+    for chunking in [true, false] {
+        for pad in [0u64, 1, 2, 3] {
+            let body = std.bytes.Bytes.new()
+            body.resize(pad, 'x')
+            for _ in 0..4 {
+                body.resize(body.len() + 32_766, '.')
+                body.push_str("\r\n")
+            }
+            body.push_str(".\r\nQUIT\r\n")
+            let c = before_body(chunking, body.len())
+            let wire = std.bytes.Bytes.new()
+            while c.needs_body() {
+                let part = std.bytes.Bytes.new()
+                c.push_body(body.view_of(), mut part)
+                assert part.len() > 0 && part.len() < 65_536
+                wire.push_bytes(part.view_of())
+            }
+            let want = std.bytes.Bytes.new()
+            if chunking {
+                want.push_str("BDAT ${body.len()} LAST\r\n")
+                want.push_bytes(body.view_of())
+            } else {
+                want.resize(pad, 'x')
+                for i in 0..4 {
+                    if i > 0 || pad == 0 { want.push_byte('.') }
+                    want.resize(want.len() + 32_766, '.')
+                    want.push_str("\r\n")
+                }
+                want.push_str("..\r\nQUIT\r\n.\r\n")
+            }
+            assert std.bytes.eq(wire.view_of(), want.view_of())
+        }
+        let empty = before_body(chunking, 0)
+        let out = std.bytes.Bytes.new()
+        empty.push_body(b"", mut out)
+        assert out.to_str()? == (if chunking { "BDAT 0 LAST\r\n" } else { ".\r\n" })
+    }
+}
+
+priv fn body_wire(body: [u8], chunking: bool) -> std.bytes.Bytes {
+    let want = std.bytes.Bytes.new()
+    if chunking {
+        want.push_str("BDAT ")
+        want.push_u64(body.len)
+        want.push_str(" LAST\r\n")
+        want.push_bytes(body)
+    } else {
+        push_data(mut want, body)
+    }
+    want
+}
+
+priv fn take_pair(mut wire: std.bytes.Bytes, first: [u8], second: [u8], limit: u64) -> Option<u64> {
+    let a = std.num.min(limit, first.len)
+    let b = std.num.min(limit - a, second.len)
+    wire.push_bytes(first[0..a])
+    wire.push_bytes(second[0..b])
+    .Some(a + b)
+}
+
+test "a 52 KiB plain message takes one write and buffers only a short write's unsent bytes" {
+    let body = std.bytes.Bytes.new()
+    body.resize(53_246, 'x')
+    body.push_str("\r\n")
+    for chunking in [true, false] {
+        let want = body_wire(body.view_of(), chunking)
+        // The normal buffered path needs two fills for this size.
+        let buffered = before_body(chunking, body.len())
+        let queued = std.bytes.Bytes.new()
+        buffered.push_body(body.view_of(), mut queued)
+        let first = queued.len()
+        assert buffered.needs_body() && std.bytes.eq(queued.view_of(), want.view_range(0, first))
+        queued.clear()
+        buffered.push_body(body.view_of(), mut queued)
+        assert !buffered.needs_body() && std.bytes.eq(queued.view_of(), want.view_range(first, want.len()))
+        for limit in [1u64, 16, 17, 18, 32_768, 53_247, 53_248, 53_249, 53_250, 53_251, 65_536] {
+            let client = before_body(chunking, body.len())
+            let out = std.bytes.Bytes.new()
+            let capacity = out.cap()
+            let wire = std.bytes.Bytes.new()
+            let calls: u64 = 0
+            let blocked = client.write_plain_body(body.view_of(), mut out) { a, b =>
+                calls += 1
+                take_pair(mut wire, a, b, limit)
+            }
+            assert calls == 1 && !client.needs_body() && blocked == (limit < want.len())
+            assert out.len() == want.len().saturating_sub(limit)
+            if limit >= want.len() { assert out.cap() == capacity }
+            wire.push_bytes(out.view_of())
+            assert std.bytes.eq(wire.view_of(), want.view_of())
+            assert client.step(mut out) is .NeedInput
+            client.feed(b"250 taken\r\n")
+            assert client.step(mut out) is .Delivered { .. }
+        }
+    }
+}
+
+test "scatter writes and buffered DATA agree across dot boundaries, short writes and missing CRLF" {
+    for chunking in [true, false] {
+        for pad in [0u64, 1, 2] {
+            let body = std.bytes.Bytes.new()
+            body.resize(65_502 + pad, 'x')
+            if pad == 2 { body.set(0, '.') }
+            body.push_str("\r\n.\r\n..\r\nQUIT\r\n")
+            body.resize(200_000, 'y')
+            if pad == 0 { body.push_str("\r\n") }
+            let want = body_wire(body.view_of(), chunking)
+            for limit in [1u64, 17, 49_000, 65_536] {
+                let client = before_body(chunking, body.len())
+                let out = std.bytes.Bytes.new()
+                let wire = std.bytes.Bytes.new()
+                let passes: u64 = 0
+                while client.needs_body() {
+                    let _ = client.write_plain_body(body.view_of(), mut out, { a, b => take_pair(mut wire, a, b, limit) })
+                    assert out.len() <= 65_536
+                    wire.push_bytes(out.view_of())
+                    out.clear()
+                    passes += 1
+                    assert passes <= 8
+                }
+                assert std.bytes.eq(wire.view_of(), want.view_of())
+            }
+        }
+    }
+}
+
+test "scatter write never bypasses TLS, jumps earlier output, or treats a failed send as delivery" {
+    let body = std.bytes.Bytes.new()
+    body.resize(40_000, 'x')
+    body.push_str("\r\n")
+    for chunking in [true, false] {
+        for tls in [true, false] {
+            let client = before_body(chunking, body.len())
+            client.encrypted = tls
+            let out = std.bytes.Bytes.new()
+            if !tls { out.push_str("earlier") }
+            let called = false
+            let _ = client.write_plain_body(body.view_of(), mut out) { _, _ => called = true; .None }
+            assert !called && client.needs_body() && out.len() >= 32_768
+        }
+        for bad in [Option.None<u64>, .Some(70_000)] {
+            let client = before_body(chunking, body.len())
+            let out = std.bytes.Bytes.new()
+            let _ = client.write_plain_body(body.view_of(), mut out, { _, _ => bad })
+            assert out.is_empty() && client.step(mut out) is .Down { .. }
+        }
+    }
+}
+
+test "blocked scatter writes retry the same bytes without allocating or accepting early replies" {
+    let body = std.bytes.Bytes.new()
+    body.resize(160_000, 'x')
+    body.push_str("\r\n")
+    for chunking in [true, false] {
+        let client = before_body(chunking, body.len())
+        let wire = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let capacity = out.cap()
+        let parts: u64 = 0
+        while client.needs_body() {
+            let calls: u64 = 0
+            for _ in 0..3 {
+                let blocked = client.write_plain_body(body.view_of(), mut out) { _, _ => calls += 1; .Some(0) }
+                assert blocked && client.needs_body() && out.is_empty() && out.cap() == capacity
+            }
+            assert calls == 3
+            let blocked = client.write_plain_body(body.view_of(), mut out, { a, b => take_pair(mut wire, a, b, 65_536) })
+            assert !blocked && out.is_empty()
+            parts += 1
+            assert parts <= 3
+        }
+        assert parts == 3 && std.bytes.eq(wire.view_of(), body_wire(body.view_of(), chunking).view_of())
+        let early = before_body(chunking, body.len())
+        assert early.write_plain_body(body.view_of(), mut out, { _, _ => .Some(0) })
+        early.feed(b"250 too early\r\n")
+        assert early.step(mut out) is .Down { .. }
+    }
+}

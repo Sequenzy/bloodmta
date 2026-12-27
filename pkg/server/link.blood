@@ -1,0 +1,169 @@
+/// Moving bytes through one socket.
+namespace server
+
+priv fn new_link(fd: i32, serial: u32, deadline_ms: u64) -> Link {
+    Link {
+        fd, serial, live: true, out: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new(), sent: 0, tls: .None, shaking: false,
+        bye: false, problem: "", reading: true, writing: false, closing: false, deadline_ms,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Got {
+    /// There is content in the buffer.
+    Bytes,
+    Nothing,
+    Closed,
+    /// The TLS handshake is over. There may be content too.
+    Secured,
+    /// TLS failed: see the link's `problem`.
+    Broken,
+}
+
+/// Reads once into `buf`, which is emptied first. `raw` is a buffer to work with.
+priv fn read_link(mut link: Link, mut buf: std.bytes.Bytes, mut raw: std.bytes.Bytes) -> Got needs { std.sys.Net, secure.Tls } {
+    buf.clear()
+    let .Some(id) = link.tls else { return receive(link, mut buf) }
+    raw.clear()
+    let got = receive(link, mut raw)
+    if got != .Bytes { return got }
+    let result = try {
+        if link.shaking {
+            if secure.Tls.handshake(id, raw.view_of(), mut link.wire)? == .NeedInput { return .Nothing }
+            link.shaking = false
+            // The last bytes of the handshake can bring the first content along.
+            let _ = secure.Tls.open(id, b"", mut buf, mut link.wire)?
+            return .Secured
+        }
+        let more = secure.Tls.open(id, raw.view_of(), mut buf, mut link.wire)?
+        if !buf.is_empty() { Got.Bytes } else if more { Got.Nothing } else { Got.Closed }
+    }
+    match result {
+        .Ok(g) => g
+        .Err(e) => { link.problem = "TLS: ${e.why}"; .Broken }
+    }
+}
+
+priv fn receive(link: Link, mut into: std.bytes.Bytes) -> Got needs { std.sys.Net } {
+    receive_upto(link, mut into, READ_SIZE)
+}
+
+priv fn receive_upto(link: Link, mut into: std.bytes.Bytes, limit: u64) -> Got needs { std.sys.Net } {
+    let result: Got = .Closed
+    let _ = with_fd(link.fd) { f =>
+        result = try {
+            if std.sys.Net.recv_upto(f, mut into, limit)? == 0 { .Closed } else { .Bytes }
+        } catch { std.sys.IoError { kind, .. } => if is_retry(kind) { .Nothing } else { .Closed } }
+        true
+    }
+    result
+}
+
+/// Turns a connection to TLS. What is left of `out` still goes in plain text, before the
+/// handshake. Returns false when TLS cannot even start. Then the connection must be closed: the
+/// other side may have been told to go ahead.
+priv fn secure_link(mut link: Link, is_client: bool, host: str, verify: bool) -> bool needs { secure.Tls } {
+    let result = try {
+        let id = if is_client { secure.Tls.connect(host, verify)? } else { secure.Tls.accept()? }
+        link.wire.clear()
+        link.wire.push_bytes(link.out.view_range(link.sent, link.out.len()))
+        link.out.clear()
+        link.sent = 0
+        link.tls = .Some(id)
+        link.shaking = true
+        if is_client { let _ = secure.Tls.handshake(id, b"", mut link.wire)? }
+    }
+    if result is .Err(e) { link.problem = "TLS: ${e.why}"; return false }
+    true
+}
+
+/// Whether everything was sent.
+priv fn is_flushed(link: Link) -> bool { link.out.is_empty() && link.wire.is_empty() }
+
+priv fn backlog(link: Link) -> u64 { link.out.len() + link.wire.len() - link.sent }
+
+/// Encrypts what we have to say, and the goodbye if this is the end.
+priv fn seal_link(mut link: Link) -> bool needs { secure.Tls } {
+    let .Some(id) = link.tls else { return true }
+    if link.shaking { return true }
+    if !link.out.is_empty() {
+        if (try secure.Tls.seal(id, link.out.view_of(), mut link.wire)) is .Err(e) { link.problem = "TLS: ${e.why}"; return false }
+        empty(mut link.out)
+    }
+    if link.closing && !link.bye { link.bye = true; secure.Tls.finish(id, mut link.wire) }
+    true
+}
+
+/// A big message leaves a big buffer. Most connections never need it again.
+priv fn empty(mut b: std.bytes.Bytes) { if b.cap() > 262_144 { b = std.bytes.Bytes.new() } else { b.clear() } }
+
+priv fn is_retry(kind: std.sys.IoKind) -> bool {
+    match kind { .WouldBlock => true, .Other { code } => code == std.os.EINTR, _ => false }
+}
+
+/// Sends what the socket will take. Returns false when the connection is broken.
+priv fn flush_link(mut link: Link, mut poller: std.sys.Poller, kind: u64, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if !seal_link(mut link) { return false }
+    let healthy = if link.tls is .Some(_) { send_some(link.fd, mut link.wire, mut link.sent) } else { send_some(link.fd, mut link.out, mut link.sent) }
+    healthy && watch(mut link, mut poller, kind, at)
+}
+
+priv fn send_some(raw: i32, mut from: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
+    let healthy = true
+    while healthy && sent < from.len() {
+        let moved: u64 = 0
+        let blocked = false
+        let _ = with_fd(raw) { f =>
+            moved = std.sys.Net.send_from(f, from, sent) catch {
+                std.sys.IoError { kind: why, .. } => { if is_retry(why) { blocked = true } else { healthy = false }; 0 }
+            }
+            true
+        }
+        sent += moved
+        if blocked || moved == 0 { break }
+    }
+    drop_sent(mut from, mut sent)
+    healthy
+}
+
+/// Forgets what has gone out. A slow reader may never let the buffer run empty, so the sent part
+/// also goes once it is at least half of it: often enough to keep the buffer small, and seldom
+/// enough that moving the rest costs little.
+priv fn drop_sent(mut from: std.bytes.Bytes, mut sent: u64) {
+    if sent == from.len() {
+        empty(mut from)
+        sent = 0
+    } else if sent >= READ_SIZE && sent >= from.len() - sent {
+        from.consume(sent)
+        sent = 0
+    }
+}
+
+/// Asks the queue for what matters now. It reports a socket again and again while it is ready,
+/// so asking for something we would not act on would keep the loop spinning.
+priv fn watch(mut link: Link, mut poller: std.sys.Poller, kind: u64, at: u64) -> bool needs { std.sys.Poll } {
+    let write = backlog(link) > 0
+    // Someone who does not read our answers is not read either. There is something to write
+    // whenever reading stops, so the queue always has something to watch for.
+    let read = !(write && (link.closing || backlog(link) > READ_SIZE))
+    if write == link.writing && read == link.reading { return true }
+    let paused = !link.reading && !link.writing
+    link.writing = write
+    link.reading = read
+    let interest = if !read { std.sys.Interest.of(.Writable) } else if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if paused { return (try std.sys.Poll.register(mut poller, link.fd, token(kind, at, link.serial), interest)) is .Ok(_) }
+    (try std.sys.Poll.modify(mut poller, link.fd, token(kind, at, link.serial), interest)) is .Ok(_)
+}
+
+/// Closes the socket.
+priv fn close_link(mut link: Link, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if !link.live { return }
+    link.live = false
+    if link.tls is .Some(id) { secure.Tls.close(id) }
+    link.tls = .None
+    link.wire = std.bytes.Bytes.new()
+    let _ = try std.sys.Poll.deregister(mut poller, link.fd)
+    std.sys.Net.close_quiet(std.os.from_raw(link.fd))
+    link.out = std.bytes.Bytes.new()
+    link.sent = 0
+}

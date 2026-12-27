@@ -1,0 +1,173 @@
+/// The root lock protects the worker count. Each worker still holds a separate
+/// writer lock for its own data, including while its commit is in flight.
+namespace spool
+
+priv fn directory_guard(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(dir, .Read)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+priv fn layout_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() { fail std.sys.io(.Invalid, dir) }
+    listing.entries
+}
+
+priv fn private_dir(path: str, create: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if create && !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 448)? }
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .Dir || st.mode & 63 != 0 { fail std.sys.io(.Denied, path) }
+}
+
+/// Count and version live in the names. An empty marker cannot be torn into a
+/// different layout. A missing marker is never repaired after publication.
+priv fn layout_marker(dir: str, name: str, create: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(dir, create)?
+    let entries = layout_entries(dir)?
+    let path = std.path.join(dir, name)
+    if entries.is_empty() && create {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } else if entries.len() != 1 || entries[0].name != name { fail std.sys.io(.Invalid, dir) }
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File || st.len != 0 || st.nlink > 1 { fail std.sys.io(.Invalid, path) }
+    if create { sync_dir(dir)? }
+}
+
+priv fn worker_slot(leaf: str) -> bool {
+    leaf.len() == 8 && leaf.starts_with("worker-") && leaf.byte(7) >= '0' && leaf.byte(7) <= '7'
+}
+
+priv fn worker_entry(item: std.sys.DirEntry) -> bool {
+    (item.kind == .Dir || item.kind == .Symlink) && (worker_slot(item.name) || item.name.starts_with("worker-init-"))
+}
+
+/// Check both the requested name and its destination. A symlink can point
+/// into a worker slot, or a restored worker slot can itself be a symlink.
+priv fn check_single_path(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve(dir)?
+    check_worker_parent(path)?
+    let requested = std.path.normalize(dir)
+    if requested != path { check_worker_parent(requested)? }
+}
+
+priv fn check_worker_parent(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = std.path.file_name(dir) ?? ""
+    if !worker_slot(leaf) { return }
+    let base = std.path.parent(dir) ?? ""
+    let parent = if base.is_empty() { "." } else { base.clone() }
+    if !std.sys.Fs.exists(parent)? { return }
+    // Sibling queues remain evidence of ownership even if a backup replaced
+    // both the root lock and this worker's marker with old single-writer locks.
+    if std.sys.Fs.list(parent)?.any({ item => item.name != leaf && worker_entry(item) }) { fail std.sys.io(.Invalid, dir) }
+    let root = std.path.join(parent, "LOCK")
+    let st = try std.sys.Fs.lstat(root)
+    if st is .Err(e) && e.kind != .NotFound { fail e.clone() }
+    if st is .Ok(info) && info.kind == .Dir && layout_entries(root)?.any({ item => item.name.starts_with("workers-") }) {
+        fail std.sys.io(.Invalid, dir)
+    }
+}
+
+/// Only new layouts may write multipart envelopes. A single mandatory
+/// marker makes an older worker refuse these queues before it can recover
+/// or quarantine any messages. Published layouts never change in place.
+priv fn worker_version(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(root, "v3"))? { "v3" } else { "v4" }
+}
+
+priv fn open_worker_lock(dir: str) -> (std.os.Fd, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(dir, false)?
+    let root = std.path.join(dir, "LOCK")
+    let version = worker_version(root)?
+    layout_marker(root, version, false)?
+    let fd = std.sys.Fs.open(std.path.join(root, version), .ReadWriteNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    (move fd, version == "v4")
+}
+
+priv fn check_worker_root(dir: str, marker: str, workers: u64, pending: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = layout_entries(dir)?
+    if !pending && entries.len() != workers + 1 { fail std.sys.io(.Invalid, dir) }
+    for item in entries {
+        if item.name == marker { continue }
+        let known = for i in 0..workers { if item.name == "worker-$i" { break true } } else { false }
+        if !known { fail std.sys.io(.Invalid, dir) }
+    }
+}
+
+priv fn worker_layout(dir: str, workers: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let installing = "worker-init-$workers"
+    let staged = std.path.join(dir, installing)
+    let published = std.path.join(dir, "LOCK")
+    if layout_entries(dir)?.is_empty() { std.sys.Fs.create_dir_mode(staged, 448)? }
+    let pending = std.sys.Fs.exists(staged)?
+    check_worker_root(dir, if pending { installing } else { "LOCK" }, workers, pending)?
+    if pending {
+        layout_marker(staged, "workers-$workers", true)?
+        sync_dir(dir)?
+    } else { layout_marker(published, "workers-$workers", false)? }
+    // Marker zero is installed first and fixes the version for every
+    // sibling, including when resuming an interrupted v3 installation.
+    let version = worker_version(std.path.join(dir, "worker-0/LOCK"))?
+    for i in 0..workers {
+        let worker = std.path.join(dir, "worker-$i")
+        private_dir(worker, pending)?
+        let guard = directory_guard(worker)?
+        defer std.sys.close_quiet(move guard)
+        if pending && layout_entries(worker)?.any({ entry => entry.name != "LOCK" }) { fail std.sys.io(.Invalid, worker) }
+        layout_marker(std.path.join(worker, "LOCK"), version, pending)?
+        if pending { sync_dir(worker)? }
+    }
+    if pending {
+        // Publish only after every worker directory and marker has reached disk.
+        // A crash before this rename can resume setup, but only with the same count.
+        sync_dir(dir)?
+        check_worker_root(dir, installing, workers, true)?
+        std.sys.Fs.rename(staged, published)?
+        layout_marker(published, "workers-$workers", false)?
+    }
+    sync_dir(dir)?
+    check_worker_root(dir, "LOCK", workers, false)?
+}
+
+/// Make one directory durable before creating the next. If a process dies
+/// between mkdir and fsync, only the deepest, still empty directory can be
+/// missing its parent sync. A published or staged root needs no ancestor sync.
+priv fn prepare_worker_root(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve(dir)?
+    let missing = Vec.new<str>()
+    while !std.sys.Fs.exists(path)? {
+        missing.push(path.clone())
+        let .Ok(parent) = try std.path.parent(path) else { fail std.sys.io(.NotFound, dir) }
+        path = parent.clone()
+    }
+    if (try std.path.parent(path)) is .Ok(parent) && std.sys.Fs.list(path)?.is_empty() { sync_dir(parent)? }
+    missing.reverse()
+    for child in missing {
+        if (try std.sys.Fs.create_dir_mode(child, 448)) is .Err(e) && e.kind != .Exists { fail e.clone() }
+        if std.sys.Fs.lstat(child)?.kind != .Dir { fail std.sys.io(.Invalid, child) }
+        sync_dir(path)?
+        path = child.clone()
+    }
+}
+
+/// Exclusively own a worker root until all workers have stopped. Close the
+/// returned descriptor on shutdown. A completed layout must stay intact.
+pub fn lock_workers(dir: str, workers: u64) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if workers < 2 || workers > 8 { fail .BadOption }
+    try {
+        prepare_worker_root(dir)?
+        if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
+        let guard = directory_guard(dir)?
+        errdefer std.sys.close_quiet(move guard)
+        worker_layout(dir, workers)?
+        move guard
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Locked
+        e => fail io_error(e)
+    }
+}

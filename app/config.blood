@@ -1,0 +1,333 @@
+/// Reading the configuration file.
+namespace bloodmta
+
+pub struct ConfigError { pub why: str }
+
+pub struct Settings {
+    /// SMTP loops in this process, each with a separate durable queue.
+    pub workers: u64 = 1
+    pub server: server.Config
+    pub engine: mta.Settings
+    pub spool: str
+    /// Deliver everything to this address instead of using MX records.
+    pub smart_host: Option<dns.Address>
+    pub resolver: dns.ResolverConfig
+    /// Deliver to this machine too when MX records say so. For tests.
+    pub allow_local: bool
+    pub keys: Vec<ossl.NamedKey>
+    /// Our certificate, for clients that ask for TLS.
+    pub identity: Option<ossl.Identity>
+}
+
+priv fn bad(why: str) -> ConfigError { ConfigError { why: why.clone() } }
+
+/// Fails on a key that is not in `known`, so that a typo is not silently ignored.
+priv fn only(table: toml.Value, place: str, known: [str]) fails { ConfigError } {
+    let .Table(entries) = table else { fail bad("`${place.strip_suffix(".") ?? place}` must be a section with settings") }
+    for e in entries {
+        let ok = false
+        for k in known { if e.key == k { ok = true } }
+        if !ok { fail bad("unknown setting `$place${e.key}`") }
+    }
+}
+
+priv fn text(t: toml.Value, name: str, fallback: str) -> str fails { ConfigError } {
+    if t.get(name) is .None { return fallback.clone() }
+    t.get_str(name) ?? { fail bad("`$name` must be a text in quotes") }
+}
+
+priv fn number(t: toml.Value, name: str, fallback: u64, least: u64, most: u64) -> u64 fails { ConfigError } {
+    if t.get(name) is .None { return fallback }
+    let n = t.get_int(name) ?? { fail bad("`$name` must be a whole number") }
+    if n < 0 || n.to_u64() < least || n.to_u64() > most { fail bad("`$name` must be from $least to $most") }
+    n.to_u64()
+}
+
+priv fn texts(t: toml.Value, name: str) -> Vec<str> fails { ConfigError } {
+    let out = Vec.new<str>()
+    if t.get(name) is .None { return out }
+    let items = t.get_array(name) ?? { fail bad("`$name` must be a list of texts") }
+    for item in items { if item is .Str(s) { out.push(s.clone()) } else { fail bad("`$name` must be a list of texts") } }
+    out
+}
+
+priv fn read_file(path: str, what: str) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail bad("cannot read the $what file \"$path\": ${kind.message()}") }
+}
+
+priv fn sections(doc: toml.Value, name: str) -> Vec<toml.Value> fails { ConfigError } {
+    if doc.get(name) is .None { return [] }
+    doc.get_array(name) ?? { fail bad("write each one as a [[$name]] section") }
+}
+
+/// A rate such as `100/min`. Without the setting there is no limit.
+priv fn rate(t: toml.Value, name: str, fallback: queue.Rate) -> queue.Rate fails { ConfigError } {
+    if t.get(name) is .None { return fallback }
+    let parts = text(t, name, "")?.split("/")
+    let count = if parts.len() == 2 { std.num.parse_u64(parts[0]) ?? 0 } else { 0 }
+    let per_ms: u32 = match if parts.len() == 2 { parts[1].clone() } else { "" } { "s" => 1000, "min" => 60_000, "h" => 3_600_000, "day" => 86_400_000, _ => 0 }
+    if count == 0 || count > 1_000_000_000 || per_ms == 0 { fail bad("`$name` must be a number above 0 and \"s\", \"min\", \"h\" or \"day\", such as \"100/min\"") }
+    queue.Rate { count: count.to_u32(), per_ms }
+}
+
+/// The settings that `[limits]` and `[[provider]]` have in common. What is left out stays as it is.
+priv fn parse_limits(t: toml.Value, limits: queue.Limits, per_connection: u32) -> (queue.Limits, u32) fails { ConfigError } {
+    let out = queue.Limits {
+        max_connections: number(t, "connections", limits.max_connections.to_u64(), 1, 10_000)?.to_u32(),
+        message_rate: rate(t, "message_rate", limits.message_rate)?,
+        connect_rate: rate(t, "connect_rate", limits.connect_rate)?,
+        ..limits
+    }
+    (out, number(t, "messages_per_connection", per_connection.to_u64(), 1, 1_000_000)?.to_u32())
+}
+
+/// The providers of the configuration, then the well-known ones that it does not replace. All
+/// pause after a failed connection as `[limits]` says.
+priv fn parse_providers(doc: toml.Value, general: queue.Limits) -> Vec<mta.Provider> fails { ConfigError } {
+    let known = mta.default_providers()
+    if doc.get("default_providers") is .Some(_) {
+        let wanted = doc.get_bool("default_providers") ?? { fail bad("`default_providers` must be true or false") }
+        if !wanted { known.clear() }
+    }
+    let out = Vec.new<mta.Provider>()
+    for t in sections(doc, "provider")? {
+        only(t, "provider.", ["name", "mx", "domains", "connections", "message_rate", "connect_rate", "messages_per_connection"])?
+        let name = dns.to_lower(text(t, "name", "")?)
+        if !dns.is_host_name(name) { fail bad("each [[provider]] needs a `name` of letters, digits and dashes") }
+        if out.any({ p => p.name == name }) { fail bad("two providers are called \"$name\"") }
+        // Settings for a well-known provider change only what they mention.
+        let p = mta.Provider { name: name.clone() }
+        for k in known { if k.name == name { p = k.clone() } }
+        if t.get("mx") is .Some(_) { p.mx = domain_list(t, "mx")? }
+        if t.get("domains") is .Some(_) { p.domains = domain_list(t, "domains")? }
+        if p.mx.is_empty() && p.domains.is_empty() { fail bad("the provider \"$name\" needs `mx`, the domains of its mail servers, or `domains`, those of its recipients") }
+        let (limits, most) = parse_limits(t, p.limits, p.per_connection)?
+        p.limits = limits
+        p.per_connection = most
+        out.push(p)
+    }
+    for k in known { if !out.any({ p => p.name == k.name }) { out.push(k.clone()) } }
+    for i in 0..out.len() {
+        out[i].limits.backoff_ms = general.backoff_ms
+        out[i].limits.longest_backoff_ms = general.longest_backoff_ms
+    }
+    out
+}
+
+priv fn domain_list(t: toml.Value, name: str) -> Vec<str> fails { ConfigError } {
+    let out = Vec.new<str>()
+    for d in texts(t, name)? {
+        if !dns.is_host_name(d) { fail bad("`$name`: \"$d\" is not a domain") }
+        out.push(dns.to_lower(d))
+    }
+    out
+}
+
+/// An address that a connection can come from. With `0.0.0.0` and `::` the system would pick one,
+/// and that could be any other pool's.
+priv fn own_ipv4(source: str) -> std.sys.Ipv4Addr fails { ConfigError } {
+    let ip = std.sys.Ipv4Addr.parse(source) catch { std.Malformed { .. } => fail bad("`source.ipv4`: \"$source\" is not an IPv4 address") }
+    if ip.addr >> 24 == 0 || ip.addr >= 0xE000_0000 { fail bad("`source.ipv4`: nothing can be sent from \"$source\"") }
+    ip
+}
+
+priv fn own_ipv6(source: str) -> std.sys.Ipv6Addr fails { ConfigError } {
+    let ip = std.sys.Ipv6Addr.parse(source) catch { std.Malformed { .. } => fail bad("`source.ipv6`: \"$source\" is not an IPv6 address") }
+    let unusable = ip.hi == 0 && ip.lo == 0 || ip.hi >> 56 == 0xFF || ip.hi >> 54 == 0x3FA || ip.hi == 0 && ip.lo >> 32 == 0xFFFF
+    if unusable { fail bad("`source.ipv6`: \"$source\" must be a full address of this machine, not one for all, many or only the local network, nor IPv4") }
+    ip
+}
+
+/// Our addresses, and who sends from which.
+priv fn parse_sources(doc: toml.Value, hostname: str) -> (Vec<server.Source>, Vec<mta.Pool>) fails { ConfigError } {
+    let sources = Vec.new<server.Source>()
+    for t in sections(doc, "source")? {
+        only(t, "source.", ["name", "ipv4", "ipv6", "ehlo"])?
+        let source = server.Source { name: text(t, "name", "")?, ehlo: text(t, "ehlo", hostname)? }
+        // A dot would make a table inside a table of `pool.sources`.
+        if !dns.is_host_name(source.name) || source.name.contains(".") { fail bad("each [[source]] needs a `name` of letters, digits and dashes") }
+        if sources.any({ s => s.name == source.name }) { fail bad("two sources are called \"${source.name}\"") }
+        if !dns.is_host_name(source.ehlo) { fail bad("`source.ehlo` must be a full host name") }
+        let (four, six) = (text(t, "ipv4", "")?, text(t, "ipv6", "")?)
+        if t.get("ipv4") is .Some(_) { source.ipv4 = .Some(own_ipv4(four)?) }
+        if t.get("ipv6") is .Some(_) { source.ipv6 = .Some(own_ipv6(six)?) }
+        sources.push(source)
+    }
+    let pools = Vec.new<mta.Pool>()
+    let has_default = false
+    for t in sections(doc, "pool")? {
+        only(t, "pool.", ["sources", "sender_domains"])?
+        let .Some(.Table(shares)) = t.get("sources") else { fail bad("each [[pool]] needs its `sources` with their shares, such as { a = 1, b = 3 }") }
+        let members = Vec.new<mta.Member>()
+        for share in shares {
+            if !sources.any({ s => s.name == share.key }) { fail bad("`pool.sources`: there is no [[source]] called \"${share.key}\"") }
+            let .Int(n) = share.value else { fail bad("`pool.sources`: the share of \"${share.key}\" must be a whole number") }
+            if n < 0 || n > 1_000_000 { fail bad("`pool.sources`: the share of \"${share.key}\" must be from 0 to 1000000") }
+            members.push(mta.Member { source: share.key.clone(), weight: n.to_u32() })
+        }
+        if !members.any({ m => m.weight > 0 }) { fail bad("a [[pool]] needs at least one source with a share above 0") }
+        let domains = Vec.new<str>()
+        for d in texts(t, "sender_domains")? {
+            if !dns.is_host_name(d) { fail bad("`pool.sender_domains`: \"$d\" is not a domain") }
+            let domain = dns.to_lower(d)
+            for p in pools { if p.sender_domains.any({ x => x == domain }) { fail bad("two pools have the sender domain \"$domain\"") } }
+            domains.push(domain)
+        }
+        if domains.is_empty() {
+            if t.get("sender_domains") is .Some(_) { fail bad("`pool.sender_domains` is empty. Leave it out if the pool is for everybody else") }
+            if has_default { fail bad("only one [[pool]] can be without `sender_domains`") }
+            has_default = true
+        }
+        pools.push(mta.Pool { members, sender_domains: domains })
+    }
+    if !sources.is_empty() && pools.is_empty() { fail bad("a [[source]] is used only through a [[pool]], and there is none") }
+    (sources, pools)
+}
+
+/// Reads and checks a whole configuration. Key files are read too, so that a bad path shows up
+/// at the start and not with the first message.
+pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { ConfigError } {
+    let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "spool", "smart_host", "remote_port", "dns", "tls", "outbound_tls", "max_message", "max_inbound", "max_inbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api"])?
+    let hostname = text(doc, "hostname", "")?
+    if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
+    let listen = texts(doc, "listen")?
+    if listen.is_empty() { fail bad("`listen` needs at least one address, such as \"127.0.0.1:2525\"") }
+    let addresses = Vec.new<std.sys.SocketAddr>()
+    for entry in listen {
+        let .Ok(address) = try std.sys.SocketAddr.parse_bytes(std.bytes.of_str(entry)) else { fail bad("`listen`: \"$entry\" is not an address with a port") }
+        addresses.push(address)
+    }
+    let relay_from = texts(doc, "relay_from")?
+    for entry in relay_from {
+        if !server.is_relay_entry(entry) { fail bad("`relay_from`: \"$entry\" is neither an address nor an IPv4 range") }
+    }
+    let spool_dir = text(doc, "spool", "")?
+    if spool_dir.is_empty() { fail bad("`spool` must name a directory") }
+    let host_text = text(doc, "smart_host", "")?
+    let smart_host: Option<dns.Address> = if host_text.is_empty() { .None } else {
+        let host = std.sys.Ipv4Addr.parse(host_text) catch { std.Malformed { .. } => fail bad("`smart_host` must be an IPv4 address") }
+        .Some(.V4 { bits: host.addr })
+    }
+    let resolver = dns.parse_resolv_conf((try std.sys.Fs.read_text("/etc/resolv.conf")).ok() ?? "")
+    let allow_local = false
+    if doc.get("dns") is .Some(t) {
+        only(t, "dns.", ["servers", "allow_local_delivery"])?
+        let servers = texts(t, "servers")?
+        for entry in servers {
+            if dns_server(entry) is .None { fail bad("`dns.servers`: \"$entry\" is not an address") }
+        }
+        if !servers.is_empty() { resolver.servers = servers }
+        if t.get("allow_local_delivery") is .Some(_) {
+            allow_local = t.get_bool("allow_local_delivery") ?? { fail bad("`allow_local_delivery` must be true or false") }
+        }
+    }
+
+    let outbound_tls: server.OutboundTls = match text(doc, "outbound_tls", "opportunistic")? {
+        "off" => .Off
+        "opportunistic" => .Opportunistic
+        "required" => .Required
+        "verified" => .Verified
+        _ => fail bad("`outbound_tls` must be \"opportunistic\", \"required\", \"verified\" or \"off\"")
+    }
+    let identity: Option<ossl.Identity> = .None
+    if doc.get("tls") is .Some(t) {
+        only(t, "tls.", ["cert_file", "key_file"])?
+        identity = .Some(ossl.Identity { chain: read_file(text(t, "cert_file", "")?, "certificate")?, key: read_file(text(t, "key_file", "")?, "key")? })
+    }
+
+    let limits = queue.Limits {}
+    let per_connection: u32 = 100
+    if doc.get("limits") is .Some(t) {
+        only(t, "limits.", ["connections", "message_rate", "connect_rate", "messages_per_connection", "backoff_seconds"])?
+        limits.backoff_ms = number(t, "backoff_seconds", 60, 1, 86_400)?.to_u32() * 1000
+        limits.longest_backoff_ms = std.num.max(limits.longest_backoff_ms, limits.backoff_ms)
+        let (own, most) = parse_limits(t, limits, per_connection)?
+        limits = own
+        per_connection = most
+    }
+    let providers = parse_providers(doc, limits)?
+    let retry = queue.RetryPolicy {}
+    if doc.get("retry") is .Some(t) {
+        only(t, "retry.", ["first_seconds", "longest_seconds", "give_up_seconds"])?
+        retry.first = number(t, "first_seconds", 900, 1, 604_800)?.to_u32()
+        retry.longest = number(t, "longest_seconds", 14_400, 1, 604_800)?.to_u32()
+        retry.max_age = number(t, "give_up_seconds", 432_000, 1, 2_592_000)?.to_u32()
+    }
+    let keys = Vec.new<ossl.NamedKey>()
+    let signing = Vec.new<dkim.Setup>()
+    if doc.get("dkim") is .Some(_) {
+        let entries = doc.get_array("dkim") ?? { fail bad("write each signature as a [[dkim]] section") }
+        for t in entries {
+            only(t, "dkim.", ["domain", "selector", "key_file"])?
+            let (domain, selector, path) = (text(t, "domain", "")?, text(t, "selector", "")?, text(t, "key_file", "")?)
+            if !dns.is_host_name(domain) || !dns.is_host_name(selector) { fail bad("[[dkim]] needs a `domain` and a `selector`") }
+            let pem = read_file(path, "key")?
+            let name = "$selector._domainkey.$domain"
+            signing.push(dkim.Setup { key: name.clone(), domain, selector, headers: dkim.default_headers(), oversign: ["from"] })
+            keys.push(ossl.NamedKey { name, pem })
+        }
+    }
+    let (sources, pools) = parse_sources(doc, hostname)?
+    let auth = parse_logins(doc, identity is .Some(_))?
+    let api = parse_api(doc, auth)?
+    if api is .Some(a) {
+        for address in addresses {
+            if address is .V4 { ip, port } && port == a.port && (ip.addr == 0 || ip.addr == 0x7F00_0001) {
+                fail bad("api.port conflicts with an SMTP listener")
+            }
+        }
+    }
+    let signing_policy = ""
+    if api is .Some(a) && a.sign_on_delivery {
+        if keys.is_empty() || !auth.is_empty() || !relay_from.is_empty() {
+            fail bad("api.sign_on_delivery requires DKIM keys, relay_from = [] and no SMTP logins")
+        }
+        for domain in a.login.sender_domains {
+            if !signing.any({ k => std.text.eq_ignore_ascii_case(k.domain, domain) }) {
+                fail bad("api.sign_on_delivery requires a DKIM key for each sender domain")
+            }
+        }
+        // Pin the ordered setup and keys across restart. A policy change
+        // requires a drained queue. No key material goes into the spool.
+        let identity_bytes = std.bytes.Bytes.new()
+        identity_bytes.push_str("relaxed-rsa-v1:oversign-from")
+        for field in dkim.default_headers() { identity_bytes.push_byte(0); identity_bytes.push_str(field) }
+        for i in 0..keys.len() {
+            identity_bytes.push_byte(0)
+            identity_bytes.push_str(signing[i].domain)
+            identity_bytes.push_byte(0)
+            identity_bytes.push_str(signing[i].selector)
+            identity_bytes.push_byte(0)
+            identity_bytes.push_bytes(std.crypto.sha256(keys[i].pem))
+        }
+        signing_policy = std.enc.hex_str(std.crypto.sha256(identity_bytes.view_of()))
+    }
+    let workers = number(doc, "workers", 1, 1, 8)?
+    let max_inbound = number(doc, "max_inbound", 2000, 1, 1_000_000)?
+    let max_inbound_bytes = number(doc, "max_inbound_bytes", server.DEFAULT_INBOUND_BYTES, 1024, std.i64.MAX.to_u64())?
+    if workers > 1 {
+        if smart_host is .None { fail bad("multiple workers require smart_host") }
+        if doc.get("provider") is .Some(_) || limits.connect_rate.count > 0 || limits.message_rate.count > 0 {
+            fail bad("multiple workers do not support provider overrides or outbound rate limits")
+        }
+        if api is .Some(_) { fail bad("multiple workers do not support HTTP") }
+        if max_inbound < workers || limits.max_connections.to_u64() < workers || max_inbound_bytes / workers < 1024 {
+            fail bad("each worker needs at least one inbound and outbound connection and 1024 bytes of input capacity")
+        }
+    }
+    Settings {
+        workers,
+        server: server.Config {
+            sources,
+            api, auth,
+            listen, relay_from, hostname: hostname.clone(),
+            max_message: number(doc, "max_message", 52_428_800, 1024, server.MAX_MESSAGE)?,
+            max_inbound, max_inbound_bytes,
+            outbound_tls, signing, signing_policy,
+            remote_port: number(doc, "remote_port", 25, 1, 65_535)?.to_u16(),
+        },
+        engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools },
+        spool: spool_dir, smart_host, resolver, allow_local, keys, identity,
+    }
+}

@@ -1,0 +1,96 @@
+# Features
+
+Every feature BloodMTA needs, in build order. `[x]` means implemented, tested and
+reviewed on `main`. Nothing else counts as done.
+
+## M1: core MTA (delivers to a local test server)
+
+### Protocol
+- [x] SMTP command and reply parser (RFC 5321), strict line endings (no SMTP smuggling)
+- [x] Server session state machine: EHLO/HELO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY
+- [x] PIPELINING, 8BITMIME, SIZE, ENHANCEDSTATUSCODES
+- [x] Limits: line length, message size, recipients, messages and errors per connection
+- [x] Client session state machine: multi-line replies, pipelining, one recipient per message
+- [x] SMTPUTF8, CHUNKING (BDAT)
+
+### Messages
+- [x] Address and path parsing, header scanning without copying the body
+- [x] `Received` trace headers
+- [x] `Message-ID` for messages that lack one
+- [x] Loop detection
+
+### Spool
+- [x] One process with multiple SMTP listeners, workers and private queues for smart-host relay
+- [x] Reversible storage of canonical Base64 bodies and multipart attachments in worker queues
+- [x] Append-only segment log, checksummed records
+- [x] Group commit: one fsync covers many messages, `250 OK` only after it
+- [x] Crash recovery: torn tails truncated, corruption reported and never delivered
+- [x] Segment reclaim once every message in it is finished
+- [x] Compact in-memory index (target: 32 bytes per queued message)
+- [x] Disk-full handling: refuse new mail with 452, keep delivering
+
+### DNS
+- [x] Wire codec: A, AAAA, MX, TXT, CNAME, with compression-pointer safety
+- [x] UDP with TCP fallback, retries, several servers, `resolv.conf`
+- [x] TTL and negative cache with bounded size
+- [x] MX selection: preference order, shuffling, implicit MX, null MX (RFC 7505)
+
+### Queue and delivery
+- [x] Scheduled queues by campaign, tenant and domain
+- [x] Ready queues by MX site (by source comes with IP pools)
+- [x] Exponential retry with jitter, expiry
+- [x] Connection reuse, timeouts for each phase, MX failover
+- [x] Bounce messages (RFC 3464 DSNs), never a bounce for a bounce
+- [x] Concurrency and rate limits per site
+
+### Signing and TLS
+- [x] DKIM relaxed/relaxed canonicalization, multiple signatures
+- [x] Ed25519 (RFC 8463)
+- [x] RSA-SHA256 through OpenSSL, with a faster signer for RSA-2048 on 64-bit Arm. The new signer has had no independent review.
+- [x] STARTTLS in and out, TLS 1.2 and 1.3, opportunistic or required
+
+### Operations
+- [x] TOML config with validation errors that name the setting
+- [x] JSON-lines event log: reception, delivery, deferral, bounce, expiry
+- [x] Graceful shutdown, restart without losing or needlessly repeating mail
+
+## M2: usable by a real sender
+
+- [x] Weighted source IP pools, EHLO name for each source
+- [x] Shaping: connections, connection rate and message rate by provider and source
+- [x] Login selects a queue tenant with a per-account recipient rate shared across SMTP workers
+- [ ] Header-selected tenants, separate queue and connection budgets
+- [x] Provider defaults (Gmail, Microsoft, Yahoo, Apple)
+- [x] TLS-only SMTP AUTH (PLAIN, LOGIN), IPv4 CIDR relay rules and IPv6 host matches
+- [x] Local submission API for raw UTF-8 mail, subject and text, batch recipients, validation and receipts
+- [x] Loopback setup, JSON config diagnostics and a client with receipt and queue lookup
+- [x] Client-side MIME attachment builder
+- [ ] Templates, recipient substitutions and deferred generation
+- [ ] Bounce classification, VERP, bounce mailbox parsing
+- [ ] Feedback loop (ARF) parsing
+- [ ] Webhooks with retries
+- [ ] Admin API and CLI: list, inspect, suspend, resume, cancel, reroute, live trace
+- [x] Basic Prometheus gauges, liveness and readiness through the local API
+- [x] Aggregate SMTP input and body buffer limit with backpressure
+- [ ] Global memory accounting including outbound mail, TLS and queues
+- [ ] Suppression list
+
+## M3: KumoMTA parity
+
+- [ ] Policy hooks: compiled rules first, Lua second
+- [ ] Automatic shaping from provider responses
+- [ ] Shared throttles (Redis), moving queues between nodes
+- [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
+- [ ] SPF, DKIM and DMARC checks on inbound mail, ARC
+- [ ] HAProxy PROXY protocol and SOCKS5 egress
+- [ ] Log sinks: Kafka, AMQP, NATS
+- [ ] Secrets from Vault
+- [ ] LMTP delivery
+
+## Proof
+
+- [x] Crash simulation: an acknowledged message is never lost, whatever write fails
+- [ ] Network simulation: resets, partitions and slow peers never lose or corrupt mail
+- [ ] Fuzzing for every parser that reads network bytes
+- [x] Real-disk SIGKILL tests for the spool and live SMTP server
+- [x] Reproducible benchmark against KumoMTA: DKIM on, durable mode, same hardware

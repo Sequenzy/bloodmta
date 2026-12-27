@@ -1,0 +1,82 @@
+namespace server
+
+priv const MIN_READS: u64 = 8
+priv const MAX_READS: u64 = 128
+
+priv struct DataJob {
+    priv at: u64
+    priv session: smtp.Session
+    priv got: Got
+}
+
+/// Process one burst of plaintext DATA. A true entry means the caller can
+/// skip that event. Leave commands, TLS, AUTH, writes and small bursts alone.
+priv fn read_ready(mut s: Server, events: Vec<std.sys.PollEvent>) -> Vec<bool> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, secure.Tls } {
+    if events.len() < MIN_READS || parallel_width(s) < 2 { return [] }
+    read_batch(mut s, events)
+}
+
+priv fn read_batch(mut s: Server, events: Vec<std.sys.PollEvent>) -> Vec<bool> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, secure.Tls } {
+    if s.stopping || !s.config.auth.is_empty() { return [] }
+    let room = s.config.max_inbound_bytes.saturating_sub(s.inbound_bytes)
+    let counts = event_counts(s, events, INBOUND)
+    let selected = Vec.new<(u64, u64, u64)>()
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.token.raw >> 56 != INBOUND || !ev.readable || ev.writable || ev.error || ev.hangup { continue }
+        let at = ev.token.raw >> 32 & 0xFF_FFFF
+        if at >= s.inbound.len() || counts[at % counts.len()] != 1 { continue }
+        let c = s.inbound[at]
+        if !c.link.live || c.link.serial != (ev.token.raw & 0xFFFF_FFFF).to_u32() || c.waiting || !c.link.reading
+            || c.link.closing || c.link.writing || c.link.tls is .Some(_) || !c.session.reading_data() { continue }
+        // Session.feed_buffer allows both input and body to grow. Reserve
+        // that full limit and the worker's scratch space before any reads.
+        let limit = 2 * (c.held_bytes + READ_SIZE + 64)
+        let cost = limit - c.held_bytes + READ_SIZE
+        if cost > room { continue }
+        room -= cost
+        selected.push((i, at, limit))
+        if selected.len() == MAX_READS { break }
+    }
+    if selected.len() < MIN_READS { return [] }
+    let handled = Vec.filled(events.len(), false)
+    let jobs = Vec.with_capacity<DataJob>(selected.len())
+    let empty = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
+    for (i, at, limit) in selected {
+        let session = std.mem.replace(mut s.inbound[at].session, empty.clone())
+        session.set_buffer_limit(limit)
+        jobs.push(DataJob { at, session: move session, got: .Nothing })
+        handled[i] = true
+    }
+    let clients = s.inbound.view_of()
+    let width = parallel_width(s)
+    let grain = std.num.max(2, (jobs.len() + width - 1) / width)
+    std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), grain) { _, mut group =>
+        let buf = std.bytes.Bytes.new()
+        for job in mut group {
+            buf.clear()
+            let got = receive(clients[job.at].link, mut buf)
+            if got == .Bytes { job.session.feed_buffer(mut buf) }
+            job.got = got
+        }
+    }
+    // Restore every session and charge before the first pump, which may
+    // consume a pipelined command and ask for the remaining shared budget.
+    let ready = Vec.with_capacity<(u64, Got)>(jobs.len())
+    for job in move jobs {
+        let DataJob { at, session, got } = move job
+        let held = session.buffer_bytes()
+        s.inbound_bytes = s.inbound_bytes - s.inbound[at].held_bytes + held
+        s.inbound[at].held_bytes = held
+        s.inbound[at].session = move session
+        ready.push((at, got))
+    }
+    let now = now_ms()
+    for (at, got) in ready {
+        if got == .Bytes {
+            s.inbound[at].link.deadline_ms = now + INBOUND_IDLE_MS
+            pump_inbound(mut s, at, now)
+        } else if got == .Closed { close_inbound(mut s, at) }
+    }
+    handled
+}

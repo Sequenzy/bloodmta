@@ -1,0 +1,157 @@
+/// SMTP AUTH (RFC 4954), SASL PLAIN (RFC 4616) and the two LOGIN prompts.
+/// No credential is put in an Event, reply, or message. The verifier sees the
+/// token only during its call. A pending challenge consumes exactly one line.
+namespace smtp
+
+/// Drop partial credentials on hangup, STARTTLS and pressure, including the
+/// unread tail after a rejected pipelined challenge.
+pub fn Session.wipe_input(mut s: Session) {
+    if !s.config.auth { return }
+    let raw = s.input.slice_mut(0, s.input.len())
+    std.mem.volatile_zero(mut raw)
+}
+
+priv enum Challenge {
+    None,
+    Plain,
+    Username,
+    Password { name: str },
+}
+
+priv enum AuthResult {
+    Cancelled,
+    Malformed,
+    Unclear,
+    Denied,
+    AskPassword { name: str },
+    Success { name: str },
+}
+
+/// The authenticated identity for the connection, or empty before a successful login.
+pub fn Session.identity(s: Session) -> str { s.user.clone() }
+
+pub fn Session.authenticated(s: Session) -> bool { !s.user.is_empty() }
+
+/// Only these login names can be configured or accepted. In particular a login
+/// cannot contain the newline that separates fields in a queue name.
+pub fn is_username(name: [u8]) -> bool {
+    if name.len == 0 || name.len > 255 { return false }
+    for c in name {
+        let l = lower(c)
+        if !(l >= 'a' && l <= 'z' || c >= '0' && c <= '9' || c == '@' || c == '.' || c == '-' || c == '_' || c == '+') { return false }
+    }
+    true
+}
+
+priv fn check_plain(bytes: [u8], verify: |str, [u8]| -> bool) -> AuthResult {
+    let a = std.bytes.find_byte(bytes, 0, bytes.len, 0)
+    if a == bytes.len { return .Denied }
+    let b = std.bytes.find_byte(bytes, a + 1, bytes.len, 0)
+    if b == bytes.len { return .Denied }
+    let user = bytes[a + 1..b]
+    // No delegation. The authorization identity is absent or exactly the login.
+    if !is_username(user) || (a > 0 && !std.bytes.eq(bytes[0..a], user)) { return .Denied }
+    let name = std.text.from_utf8_slice(user) catch { std.Malformed { .. } => return .Denied }
+    check_secret(name, bytes[b + 1..bytes.len], verify)
+}
+
+priv fn check_secret(name: str, secret: [u8], verify: |str, [u8]| -> bool) -> AuthResult {
+    if secret.len == 0 || std.bytes.find_byte(secret, 0, secret.len, 0) < secret.len { return .Denied }
+    if verify(name, secret) { .Success { name: name.clone() } } else { .Denied }
+}
+
+priv fn auth_response(challenge: Challenge, line: [u8], verify: |str, [u8]| -> bool) -> AuthResult {
+    if std.bytes.eq(line, b"*") { return .Cancelled }
+    if std.bytes.find_byte2(line, 0, line.len, '\r', '\n') < line.len { return .Unclear }
+    // MAX_COMMAND bounds the input. Wipe partial output even on malformed base64.
+    let bytes = [0u8; 1536]
+    defer std.mem.volatile_zero(mut bytes)
+    let n = std.enc.base64_decode_into(line, .Standard, mut bytes) catch {
+        std.Malformed { .. } => {
+            // If a line may have announced a chunk, its payload is not commands.
+            if starts_with_word(std.bytes.trim_ascii_start(line), "bdat") { return .Unclear }
+            return .Malformed
+        }
+    }
+    let decoded = bytes[0..n]
+    match challenge {
+        .Plain => check_plain(decoded, verify)
+        .Username => {
+            if !is_username(decoded) { return .Denied }
+            let name = std.text.from_utf8_slice(decoded) catch { std.Malformed { .. } => return .Denied }
+            .AskPassword { name }
+        }
+        .Password { name } => check_secret(name, decoded, verify)
+        .None => .Denied
+    }
+}
+
+priv fn respond(mut s: Session, result: AuthResult, mut out: std.bytes.Bytes) {
+    s.challenge = .None
+    match result {
+        .Cancelled => error(mut s, mut out, 501, "5.7.0", "Authentication cancelled")
+        .Malformed => error(mut s, mut out, 501, "5.5.2", "Invalid base64 response")
+        .Unclear => syntax_error(mut s, .Unclear, mut out)
+        .Denied => {
+            error(mut s, mut out, 535, "5.7.8", "Authentication failed")
+            s.denials += 1
+            if s.denials >= 3 && s.phase != .Closed { hang_up(mut s, mut out, "Too many failed logins") }
+        }
+        .AskPassword { name } => {
+            s.challenge = .Password { name: name.clone() }
+            push_reply(mut out, 334, "", "UGFzc3dvcmQ6")
+        }
+        .Success { name } => {
+            s.user = name.clone()
+            push_reply(mut out, 235, "2.7.0", "Authentication successful")
+        }
+    }
+}
+
+/// The end of the mechanism and the start of the response, or the end of the line
+/// if absent. Keep the response in the input buffer so we can wipe it in place.
+priv fn auth_fields(line: [u8]) -> (u64, u64) fails { SyntaxError } {
+    if std.bytes.find_byte2(line, 0, line.len, '\r', '\n') < line.len { fail .Unclear }
+    if line.len <= 5 || line[4] != ' ' { fail .Arguments }
+    let end = find_space(line, 5)
+    if end == 5 || end + 1 == line.len { fail .Arguments }
+    let initial = if end < line.len { end + 1 } else { end }
+    for i in 5..line.len {
+        if i != end && (line[i] <= 32 || line[i] >= 127) { fail .Arguments }
+    }
+    (end, initial)
+}
+
+priv fn begin_auth(mut s: Session, from: u64, to: u64, mut out: std.bytes.Bytes, verify: |str, [u8]| -> bool) {
+    let (end, initial) = auth_fields(s.input.view_range(from, to)) catch {
+        why => { syntax_error(mut s, why, mut out); return }
+    }
+    if !s.config.auth { error(mut s, mut out, 502, "5.5.1", "AUTH not available"); return }
+    if !s.tls { error(mut s, mut out, 538, "5.7.11", "Use STARTTLS first"); return }
+    if !s.extended || s.has_sender || s.authenticated() {
+        error(mut s, mut out, 503, "5.5.1", "AUTH out of sequence")
+        return
+    }
+    let mechanism = s.input.view_range(from + 5, from + end)
+    let plain = is_word(mechanism, "plain")
+    if !plain && !is_word(mechanism, "login") {
+        error(mut s, mut out, 504, "5.5.4", "Unsupported authentication mechanism")
+        return
+    }
+    // Only PLAIN with an initial response may precede other pipelined commands.
+    let empty = from + initial == to
+    if (!plain || empty) && s.used < s.input.len() {
+        hang_up(mut s, mut out, "Wait for the authentication challenge")
+        return
+    }
+    s.challenge = if plain { .Plain } else { .Username }
+    if empty {
+        push_reply(mut out, 334, "", if plain { "" } else { "VXNlcm5hbWU6" })
+    } else {
+        let response = s.input.view_range(from + initial, to)
+        let result = if std.bytes.eq(response, b"=") { AuthResult.Denied }
+            else if std.bytes.eq(response, b"*") { AuthResult.Malformed }
+            else { auth_response(s.challenge, response, verify) }
+        respond(mut s, result, mut out)
+    }
+}

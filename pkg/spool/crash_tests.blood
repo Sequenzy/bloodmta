@@ -1,0 +1,117 @@
+/// Power loss, disk errors and decay. These tests hold the spool to its one promise: a message
+/// whose commit returned is never lost.
+namespace spool
+
+priv fn as_io(e: Error) -> std.sys.IoError {
+    match e {
+        .Io { kind } => std.sys.io(kind, "")
+        _ => std.sys.io(.Invalid, "$e")
+    }
+}
+
+priv fn disk_options() -> Options { Options { segment_bytes: 4096, salt: 99 } }
+
+/// Writes a line to a journal that survives the simulated crash, the way a remote sender
+/// remembers which messages were acknowledged.
+priv service Witness {
+    fn reset();
+    fn acked(id: u64);
+    fn finishing(id: u64);
+    /// Acknowledged and never asked to finish: these must exist.
+    fn owed() -> Vec<u64>;
+}
+
+priv struct Seen { priv acked: Vec<u64>, priv finishing: Vec<u64> }
+
+priv layer MemWitness(): Witness {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen { acked: [], finishing: [] })
+    fn reset() { std.sync.Shared.with_mutex(seen, { mut s => { s.acked.clear(); s.finishing.clear() } }) }
+    fn acked(id: u64) { std.sync.Shared.with_mutex(seen, { mut s => { s.acked.push(id) } }) }
+    fn finishing(id: u64) { std.sync.Shared.with_mutex(seen, { mut s => { s.finishing.push(id) } }) }
+    fn owed() -> Vec<u64> {
+        let out = Vec.new<u64>()
+        std.sync.Shared.with_mutex(seen, { mut s =>
+            for id in s.acked { if !s.finishing.contains(id) { out.push(id) } }
+        })
+        out
+    }
+}
+
+priv fn commit_and_ack(mut s: Store, refs: Vec<Ref>) needs { Hardware, std.sys.Fs, Witness } fails { Error } {
+    s.commit()?
+    for r in refs { Witness.acked(r.id) }
+}
+
+/// A body that names its message, so a mix-up is caught.
+priv fn body_for(n: u64, size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    while b.len() < size { b.push_u64_le(std.hash.mix64(n + b.len())) }
+    b
+}
+
+/// Group commits, retries, finishes, segment rolls, reclaim, compaction and a clean restart.
+priv fn workload(mut s: Store) needs { Hardware, std.sys.Fs, Witness } fails { Error } {
+    let live = Vec.new<Ref>()
+    for round in 0..4u64 {
+        let batch = Vec.new<Ref>()
+        for k in 0..2u64 { batch.push(s.append(b"env", body_for(s.next_id, 300 + 500 * k).view_of(), 1)?) }
+        commit_and_ack(mut s, batch)?
+        for r in batch { live.push(r) }
+        s.retry(live[live.len() - 1], 9, 1)?
+        if round > 0 {
+            let r = live.remove_copy(0) catch { NotFound { .. } => return }
+            Witness.finishing(r.id)
+            s.finish(r)?
+        }
+    }
+    s.commit()?
+    let _ = s.compact(60)?
+}
+
+priv fn run_workload() needs { Hardware, std.sys.Fs, Witness } fails { std.sys.IoError } {
+    Witness.reset()
+    try { with_store("/q", disk_options()) { mut s, _ => try { workload(mut s)? } }? } catch { e => fail as_io(e) }
+}
+
+/// Every owed message is there and intact, nothing is reported lost, and the spool still works.
+priv fn spool_keeps_promise() -> bool needs { Hardware, std.sys.Fs, Witness } fails { Error } {
+    let ok = true
+    let have = Vec.new<u64>()
+    with_store("/q", disk_options()) { mut s, report => try {
+        ok = !report.lost_data()
+        let out = std.bytes.Bytes.new()
+        for r in s.refs() {
+            out.clear()
+            let got = s.load(r, mut out)?
+            let want = body_for(r.id, got.body_to - got.body_from)
+            ok = ok && std.bytes.eq(out.view_range(got.body_from, got.body_to), want.view_of())
+            have.push(r.id)
+        }
+        for id in Witness.owed() { ok = ok && have.contains(id) }
+        let extra = s.append(b"", b"after", 0)?
+        ok = ok && !have.contains(extra.id)
+    } }?
+    // Recovery must be stable: a second start sees the same messages and no new damage.
+    with_store("/q", disk_options()) { mut s, second =>
+        ok = ok && s.len() == have.len() + 1 && !second.lost_data()
+        .Ok(())
+    }?
+    ok
+}
+
+priv layer SpoolSweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } {}
+    fn run() fails { std.sys.IoError } { run_workload()? }
+    fn verify() -> bool fails { std.sys.IoError } { spool_keeps_promise() catch { e => fail as_io(e) } }
+}
+
+test "power loss before or after every disk write loses no acknowledged message" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, SpoolSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 20
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

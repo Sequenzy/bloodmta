@@ -1,0 +1,254 @@
+namespace smtp
+
+priv fn note(size: u64) -> Outgoing { Outgoing { sender: "a@b.c", recipient: "d@e.f", size, eight_bit: false } }
+
+/// Plays a scripted server. `|` separates what is sent each time the client needs input, and `;`
+/// the lines within it. Returns the events as words, and everything the client sent.
+priv fn play(tls: TlsMode, lines: str, messages: u64) -> (str, str) {
+    let script = lines.split("|")
+    let c = Client.new("me.test", tls, false)
+    let out = std.bytes.Bytes.new()
+    let events = ""
+    let next: u64 = 0
+    let left = messages
+    for _ in 0..200 {
+        match c.step(mut out) {
+            .NeedInput => {
+                if next == script.len() { events.push("waiting"); break }
+                c.feed(std.bytes.of_str("${script[next].replace(";", "\r\n")}\r\n"))
+                next += 1
+            }
+            .StartTls => { events.push("tls "); out.push_str("<tls>"); c.tls_started(mut out) }
+            .Ready => {
+                if left == 0 { events.push("ready"); break }
+                left -= 1
+                c.send(note(4), mut out)
+            }
+            .SendBody => c.push_body(b"hi\r\n", mut out)
+            .Delivered { reply } => { events.push("delivered:${reply.code.to_u64()} ") }
+            .Refused { reply } => { events.push("refused:${reply.code.to_u64()} ") }
+            .Down { why } => { events.push("down:$why"); break }
+        }
+    }
+    (events, out.to_str() ?? "?")
+}
+
+test "a message without pipelining, step by step" {
+    let (events, sent) = play(.Off, "220 hi|250 mx|250 ok|250 ok|354 go|250 2.0.0 queued", 1)
+    assert events == "delivered:250 ready"
+    assert sent == "EHLO me.test\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nhi\r\n.\r\n"
+}
+
+test "with pipelining the commands go together, the body still waits" {
+    let (events, sent) = play(.Off, "220 hi|250-mx;250-PIPELINING;250-SIZE 1000;250 8BITMIME|250 ok;250 ok", 1)
+    assert events == "waiting"
+    assert sent == "EHLO me.test\r\nMAIL FROM:<a@b.c> SIZE=4\r\nRCPT TO:<d@e.f>\r\nDATA\r\n"
+    assert play(.Off, "220 hi|250-mx;250 PIPELINING|250 ok;250 ok;354 go|250 ok", 1).0 == "delivered:250 ready"
+}
+
+test "a refused recipient is reported once, and the connection is used again" {
+    let (a, sent) = play(.Off, "220 hi|250 mx|250 ok|550 5.1.1 who|250 ok|250 ok|250 ok|354 go|250 ok", 2)
+    assert a == "refused:550 delivered:250 ready" && sent.contains("RCPT TO:<d@e.f>\r\nRSET\r\nMAIL")
+    // Refused, and the server also refuses DATA.
+    assert play(.Off, "220 hi|250-mx;250 PIPELINING|250 ok;451 4.2.0 later;554 no|250 ok", 1).0 == "refused:451 ready"
+    // Refused, but the server asks for content anyway: it must not get any.
+    // An empty message that is then "accepted" was still not delivered.
+    assert play(.Off, "220 hi|250-mx;250 PIPELINING|250 ok;550 who;354 go|250 ok|250 ok", 1).0 == "refused:550 ready"
+    let (c, sent_c) = play(.Off, "220 hi|250-mx;250 PIPELINING|250 ok;550 who;354 go|554 no|250 ok", 1)
+    assert c == "refused:550 ready" && sent_c.ends_with("DATA\r\n.\r\nRSET\r\n") && !sent_c.contains("hi")
+}
+
+test "a refused message at each stage" {
+    assert play(.Off, "220 hi|250 mx|552 big|250 ok", 1).0 == "refused:552 ready"
+    assert play(.Off, "220 hi|250 mx|250 ok|250 ok|451 x|250 ok", 1).0 == "refused:451 ready"
+    assert play(.Off, "220 hi|250 mx|250 ok|251 ok|354 go|554 spam|250 ok", 1).0 == "refused:554 ready"
+    // A nonsense answer must not bounce mail: it counts as temporary.
+    assert play(.Off, "220 hi|250 mx|250 ok|250 ok|250 huh|250 ok", 1).0 == "refused:451 ready"
+}
+
+test "421, garbage and surprises end the connection, not the message" {
+    for script in ["220 hi|250 mx|250 ok|421 4.7.0 bye", "220 hi|250 mx|250 ok|what", "220 hi|250 mx;250 early", "554 no", "220 hi|250 mx|250 ok|250 ok|354 go|421 bye", "220 hi|250 mx|550 no|500 no RSET"] {
+        let (events, _) = play(.Off, script, 1)
+        assert events.contains("down:") && !events.contains("delivered")
+    }
+}
+
+test "a reply that comes before its command ends the connection" {
+    for script in ["220 hi;250 early", "220 hi|250-mx;250 STARTTLS;220 early", "220 hi|502 what;250 early", "220 hi|250 mx|250 ok;250 early", "220 hi|250 mx|250 ok;250 early;354 early;250 early", "220 hi|250 mx|250 ok|250 ok;354 early", "220 hi|250 mx|250 ok|250 ok|354 go;250 early", "220 hi|250-mx;250 PIPELINING|250 ok;250 ok;354 go;250 early", "220 hi|250-mx;250 PIPELINING|250 ok;550 who;354 go;250 early"] {
+        let (events, sent) = play(.Opportunistic, script, 1)
+        assert events.contains("down:") && !events.contains("delivered") && !sent.contains("hi\r\n")
+    }
+    // The refusal itself still counts.
+    assert play(.Off, "220 hi|250 mx|550 no;421 bye", 1).0.starts_with("refused:550 down:")
+    // After a real delivery, an extra reply cannot take it back.
+    assert play(.Off, "220 hi|250 mx|250 ok|250 ok|354 go|250 ok;250 extra", 1).0.starts_with("delivered:250 down:")
+}
+
+test "only 250 means the message was taken" {
+    for code in [221u64, 220, 211, 251, 354] {
+        let (events, _) = play(.Off, "220 hi|250 mx|250 ok|250 ok|354 go|$code x|250 ok", 1)
+        assert events == "refused:451 ready"
+    }
+}
+
+test "QUIT waits for the server to finish its reply and never takes another message" {
+    let c = Client.new("me.test", .Off, false)
+    let out = std.bytes.Bytes.new()
+    c.feed(b"220 hi\r\n")
+    assert c.step(mut out) is .NeedInput
+    c.feed(b"250 hi\r\n")
+    assert c.step(mut out) is .Ready
+    out.clear()
+    c.quit(mut out)
+    c.send(note(5), mut out)
+    assert c.waiting_for() == .Quit && out.to_str()? == "QUIT\r\n"
+    c.feed(b"221-wait\r\n221 b")
+    assert c.step(mut out) is .NeedInput && c.waiting_for() == .Quit
+    c.feed(b"ye\r\n")
+    assert c.step(mut out) is .Down { .. }
+}
+
+test "HELO is tried when EHLO is unknown, but not when the server is busy" {
+    let (a, sent) = play(.Opportunistic, "220 hi|502 what|250 mx", 0)
+    assert a == "ready" && sent == "EHLO me.test\r\nHELO me.test\r\n"
+    for answer in ["451 busy", "220 hi again", "354 go", "550 go away", "554 no"] { assert play(.Off, "220 hi|$answer", 0).0.starts_with("down:") }
+}
+
+test "TLS modes" {
+    let (a, sent) = play(.Opportunistic, "220 hi|250-mx;250 STARTTLS|220 go|250-mx;250 STARTTLS", 0)
+    assert a == "tls ready" && sent == "EHLO me.test\r\nSTARTTLS\r\n<tls>EHLO me.test\r\n"
+    let (b, sent_b) = play(.Off, "220 hi|250-mx;250 STARTTLS", 0)
+    assert b == "ready" && !sent_b.contains("STARTTLS")
+    assert play(.Required, "220 hi|250 mx", 0).0.starts_with("down:")
+    assert play(.Required, "220 hi|250-mx;250 STARTTLS|454 no", 0).0.starts_with("down:")
+    assert play(.Opportunistic, "220 hi|250-mx;250 STARTTLS|454 no", 0).0 == "ready"
+    // Not even a HELO goes to a server that cannot know TLS.
+    let (c, sent_c) = play(.Required, "220 hi|502 what|250 mx", 0)
+    assert c.starts_with("down:") && sent_c == "EHLO me.test\r\n"
+    // Plain text slipped in behind the go-ahead.
+    assert play(.Opportunistic, "220 hi|250-mx;250 STARTTLS|220 go;250 evil", 0).0.starts_with("down:")
+}
+
+test "what the server cannot take is refused without asking it" {
+    let out = std.bytes.Bytes.new()
+    let c = Client.new("me.test", .Off, false)
+    c.feed(b"220 hi\r\n")
+    assert c.step(mut out) is .NeedInput
+    c.feed(b"250-mx\r\n250 SIZE 10\r\n")
+    assert c.step(mut out) is .Ready
+    out.clear()
+    for (case, code) in [(0u8, 552u16), (1, 554), (2, 501), (3, 501)] {
+        let m = match case {
+            0 => note(11)
+            1 => Outgoing { eight_bit: true, ..note(5) }
+            2 => Outgoing { recipient: "x@y>\r\nRSET", ..note(5) }
+            _ => Outgoing { sender: "bad", ..note(5) }
+        }
+        c.send(move m, mut out)
+        let event = c.step(mut out)
+        assert event is .Refused { reply } && reply.code == code
+        assert out.is_empty() && c.step(mut out) is .Ready
+    }
+    c.send(Outgoing { utf8: true, ..note(5) }, mut out)
+    assert c.step(mut out) is .Refused { reply } && reply.enhanced == "5.6.7" && out.is_empty()
+    c.send(Outgoing { recipient: "é@e.f", ..note(5) }, mut out)
+    assert c.step(mut out) is .Refused { reply } && reply.code == 501 && out.is_empty()
+    c.send(note(10), mut out)
+    assert out.to_str()? == "MAIL FROM:<a@b.c> SIZE=10\r\n"
+}
+
+test "messages beyond ASCII go to servers with SMTPUTF8" {
+    let out = std.bytes.Bytes.new()
+    let c = Client.new("me.test", .Off, false)
+    c.feed(b"220 hi\r\n")
+    let _ = c.step(mut out)
+    c.feed(b"250-mx\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n")
+    assert c.step(mut out) is .Ready
+    out.clear()
+    c.send(Outgoing { utf8: true, eight_bit: true, recipient: "é@e.f", ..note(5) }, mut out)
+    assert out.to_str()? == "MAIL FROM:<a@b.c> BODY=8BITMIME SMTPUTF8\r\n"
+}
+
+/// Our client talks to our server through a connection that cuts bytes anywhere.
+test "client and server agree on every message" (seed: u64) {
+    let r = std.hash.mix64(seed + 61)
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let server = Session.new(ServerConfig { hostname: "mx.test", starttls: seed % 2 == 0, max_message: 100 }, false, mut to_client)
+    let c = Client.new("me.test", .Opportunistic, false)
+    let sent = Vec.new<std.bytes.Bytes>()
+    let stored = Vec.new<std.bytes.Bytes>()
+    let results = ""
+    let expected = ""
+    let current = std.bytes.Bytes.new()
+    let left: u64 = 40
+    let idle: u64 = 0
+    while idle < 50 {
+        idle += 1
+        match c.step(mut to_server) {
+            .NeedInput => {
+                r = std.hash.mix64(r)
+                let n = std.num.min(1 + r % 30, to_client.len())
+                if n > 0 { c.feed(to_client.view_range(0, n)); to_client.consume(n); idle = 0 }
+            }
+            // The server side starts TLS when it gets there; its session drops earlier input.
+            .StartTls => {
+                assert server.step(mut to_client) is .StartTls
+                server.tls_started()
+                c.tls_started(mut to_server)
+                idle = 0
+            }
+            .Ready => {
+                if left == 0 { break }
+                // Our server always offers CHUNKING. Keep exercising DATA over the same
+                // fragmented transport, both with and without STARTTLS.
+                if seed & 2 != 0 { c.chunking = false }
+                left -= 1
+                current = tricky(mut r, r % 30)
+                while has_bare_newline(current.view_of()) { current = tricky(mut r, r % 30) }
+                let n = current.len()
+                if n > 0 && current.byte(n - 1) != '\n' { current.push_str("\r\n") }
+                let refuse = r >> 30 & 3 == 0
+                expected.push(if refuse { "n" } else { "y" })
+                if !refuse { sent.push(current.clone()) }
+                c.send(Outgoing { recipient: if refuse { "x@no.example" } else { "d@e.f" }, ..note(current.len()) }, mut to_server)
+                idle = 0
+            }
+            .SendBody => c.push_body(current.view_of(), mut to_server)
+            .Delivered { .. } => results.push("y")
+            .Refused { reply } => { assert reply.code == 550; results.push("n") }
+            .Down { why } => { assert why == ""; break }
+        }
+        loop {
+            match server.step(mut to_client) {
+                .NeedInput => {
+                    r = std.hash.mix64(r)
+                    let n = std.num.min(1 + r % 30, to_server.len())
+                    if n == 0 { break }
+                    server.feed(to_server.view_range(0, n))
+                    to_server.consume(n)
+                    idle = 0
+                }
+                .Mail => server.accept(mut to_client, "")
+                .Rcpt { to } => if domain_of(to) == "no.example" { server.refuse(mut to_client, Refusal { code: 550, enhanced: "5.1.1", text: "No" }) } else { server.accept(mut to_client, "") }
+                .Message => { let b = std.bytes.Bytes.new(); b.push_bytes(server.body()); stored.push(b); server.accept(mut to_client, "ok") }
+                .StartTls | .Close => break
+            }
+        }
+    }
+    assert left == 0 && results == expected && stored.len() == sent.len()
+    for i in 0..sent.len() { assert std.bytes.eq(sent[i].view_of(), stored[i].view_of()) }
+    assert c.is_encrypted() == (seed % 2 == 0)
+}
+
+test "random servers never trap the client" (seed: u64) {
+    let parts: [str; 16] = ["220 a", "250 b", "250-c;250 d", "354 d", "550 e", "451 f", "250-x;250 SIZE 9", "250-x;250 PIPELINING", "250-x;250 STARTTLS", "250 ok;250 ok;354 go", "250 ok", "2", "", "421 x", "354 y", "250 ok"]
+    let r = std.hash.mix64(seed + 71)
+    let delivered: u64 = 0
+    for _ in 0..400 {
+        let script = "220 a|250 b"
+        for _ in 0..12 { r = std.hash.mix64(r); script.push("|"); script.push(parts[r & 15]) }
+        if play(.Opportunistic, script, 3).0.contains("delivered") { delivered += 1 }
+    }
+    assert delivered > 0
+}

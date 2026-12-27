@@ -1,0 +1,229 @@
+/// In v5 the first record of a submission binds its account/key digest and
+/// request digest to the following contiguous recipient IDs. The marker and
+/// recipients are written together and share a single durability barrier.
+namespace spool
+
+pub struct Binding { pub name: str, pub hash: str }
+pub struct Proof {
+    pub binding: Binding
+    pub first: u64
+    pub count: u16
+    /// Optional lookup hints, verified against the full ID before use.
+    pub slots: Vec<u32> = []
+}
+
+priv const PROOF_BYTES: u64 = 128
+priv const ARCHIVE_ROW: u64 = PROOF_BYTES + 10
+priv const MAX_PROOFS: u64 = 1_000_000
+
+/// Keep the two full digests as fixed-size bytes. The on-disk and API
+/// representations remain exactly 64 lowercase hex characters each.
+priv struct Row {
+    priv hash: [u8; 32]
+    priv first: u64
+    /// One slot inline, or an offset in Book.fanout for multiple recipients.
+    /// MAX is never a valid slot. No hints survive a restart.
+    priv hint: u32 = std.u32.MAX
+    priv count: u16
+}
+
+@derive(Eq)
+priv struct ProofKey { priv bytes: [u8; 32] }
+
+impl std.Hash for ProofKey {
+    fn hash(v: ProofKey) -> u64 { std.hash.xxh64(v.bytes, 0) }
+}
+
+priv struct NewProof {
+    priv name: ProofKey
+    priv row: Row
+    priv fanout: Vec<u32> = []
+}
+
+priv struct Book {
+    priv uncertain: bool = false
+    /// A later group's proof indices start at zero and stay private until its own sync.
+    priv inflight: Vec<NewProof> = []
+    priv pending: Vec<NewProof> = []
+    /// Append only. Map insertion order is also the segment's archive order.
+    priv rows: Map<ProofKey, Row> = Map.new()
+    /// At most 100 slots per proof and MAX_PROOFS proofs, so offsets fit u32.
+    priv fanout: Vec<u32> = []
+}
+
+priv fn digest_bytes(text: str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !std.enc.is_lower_hex(text) { return .None }
+    let bytes = [0u8; 32]
+    if (try std.enc.hex_decode(text, mut bytes)) is .Ok(32) { return .Some(bytes) }
+    .None
+}
+
+pub fn Store.proof_count(s: Store) -> u64 { s.book.rows.len() }
+
+pub fn Store.proof(s: Store, name: str) -> Option<Proof> {
+    let .Some(key) = digest_bytes(name) else { return .None }
+    let .Some(row) = s.book.rows.get_view(ProofKey { bytes: key }) else { return .None }
+    let at = row.hint.to_u64()
+    let slots: Vec<u32> = if row.hint == std.u32.MAX { [] } else if row.count == 1 { [row.hint] }
+        else { s.book.fanout.slice(at, at + row.count.to_u64()) }
+    let binding = Binding { name: name.clone(), hash: std.enc.hex_32(row.hash) }
+    .Some(Proof { binding, first: row.first, count: row.count, slots })
+}
+
+priv fn index_proof(mut book: Book, move item: NewProof) {
+    if !item.fanout.is_empty() {
+        item.row.hint = book.fanout.len().to_u32()
+        for slot in item.fanout { book.fanout.push(slot) }
+    }
+    book.rows.insert(move item.name, move item.row)
+}
+
+/// Recovery may renumber slots. Rebuild hints for live recipients only.
+priv fn restore_hints(mut book: Book, slots: Map<u64, u32>) {
+    if slots.is_empty() { return }
+    let rows = book.rows.values_view_mut()
+    for row in mut rows {
+        if row.count == 1 { row.hint = slots.lookup(row.first) ?? std.u32.MAX; continue }
+        for i in 0..row.count.to_u64() {
+            if slots.lookup(row.first + i) is .Some(slot) {
+                if row.hint == std.u32.MAX {
+                    row.hint = book.fanout.len().to_u32()
+                    for _ in 0..row.count.to_u64() { book.fanout.push(std.u32.MAX) }
+                }
+                book.fanout[row.hint.to_u64() + i] = slot
+            }
+        }
+    }
+}
+
+/// Only an explicit journal pipeline permits new keys during a sync. A
+/// failed append_bulk stages nothing, so undoing the marker restores the batch.
+pub fn Store.append_submission(mut s: Store, binding: Binding, envelopes: [std.bytes.Bytes], prefix: [u8], body: [u8], split: u64, tenant: str, due: u32) -> Vec<Ref> fails { Error } {
+    if !s.options.journal || envelopes.len == 0 || envelopes.len > 100 { fail .BadOption }
+    let .Some(bytes) = digest_bytes(binding.name) else { fail .BadOption }
+    let name = ProofKey { bytes }
+    let .Some(hash) = digest_bytes(binding.hash) else { fail .BadOption }
+    if s.book.uncertain || s.pipeline_error is .Some(_) { fail .Corrupt }
+    if (s.syncing != 0 && !s.pipeline) || s.book.rows.len() + s.book.inflight.len() + s.book.pending.len() >= MAX_PROOFS ||
+        s.book.rows.contains(name) || s.book.inflight.any({ p => p.name == name }) ||
+        s.book.pending.any({ p => p.name == name }) { fail .BatchFull }
+    let at = s.buf.len()
+    let start = s.staged.len()
+    if at + RECORD_HEADER + PROOF_BYTES > batch_limit(s) { fail .BatchFull }
+    s.buf.resize(at + RECORD_HEADER, 0)
+    s.buf.push_str(binding.name)
+    s.buf.push_str(binding.hash)
+    s.staged.push(Staged { kind: .Receipt, slot: s.book.pending.len().to_u32(), at, env_crc: 0, moved: false })
+    let first = s.next_id
+    let refs = s.append_bulk(envelopes, prefix, body, split, tenant, due) catch {
+        why => { s.staged.truncate(start); s.buf.truncate(at); fail why }
+    }
+    for i in start + 1..s.staged.len() { s.staged[i].bound = true }
+    let row = Row { hash, first, count: envelopes.len.to_u16() }
+    let fanout = Vec.new<u32>()
+    if refs.len() == 1 { row.hint = refs[0].slot }
+    else { for r in refs { fanout.push(r.slot) } }
+    s.book.pending.push(NewProof { name, row, fanout })
+    refs
+}
+
+priv fn restore_proof(mut book: Book, data: [u8], first: u64, count: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(bytes) = digest_bytes(std.text.from_utf8_slice(data[0..64]) ?? "") else { fail std.sys.io(.Invalid, "receipt") }
+    let name = ProofKey { bytes }
+    let .Some(hash) = digest_bytes(std.text.from_utf8_slice(data[64..128]) ?? "") else { fail std.sys.io(.Invalid, "receipt") }
+    if first == 0 || count > 100 || first > std.u64.MAX - count.to_u64()
+        || book.rows.len() >= MAX_PROOFS || book.rows.contains(name) { fail std.sys.io(.Invalid, "receipt") }
+    book.rows.insert(name, Row { hash, first, count })
+}
+
+/// Never deliver an unbound fragment after a torn write. A complete marker
+/// missing recipients reserves the key as unknown, even through compaction.
+priv fn restore_submission(mut s: Store, fd: std.os.Fd, found: Vec<Found>, at: u64, r: Record) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = r.attempts.to_u64()
+    if count == 0 || count > 100 || r.id == 0 || r.id > std.u64.MAX - count { fail std.sys.io(.Invalid, s.dir) }
+    let full = true
+    for i in 0..count {
+        let j = at + 1 + i
+        if j >= found.len() || !found[j].sound { full = false; break }
+        let .Some(member) = found[j].record else { full = false; break }
+        if !member.bound || (member.kind != .Message && member.kind != .Shared) || member.batch != r.batch || member.id != r.id + i {
+            full = false
+            break
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, found[at].from + RECORD_HEADER, PROOF_BYTES, mut bytes)? != PROOF_BYTES ||
+        std.hash.crc32c(bytes.view_of()) != r.crc { fail std.sys.io(.Invalid, s.dir) }
+    restore_proof(mut s.book, bytes.view_of(), r.id, if full { r.attempts } else { 0 })?
+    s.segments[s.segments.len() - 1].proof_count += 1
+    full
+}
+
+/// Record an otherwise clean EOF between the marker and its last recipient
+/// so a future sealed-segment replay recognizes the incomplete commit.
+priv fn mark_incomplete(mut s: Store, batch: u32, found: Vec<Found>) {
+    let i = s.segments.len() - 1
+    if batch.to_u64() >= s.segments[i].torn { return }
+    s.segments[i].torn = batch.to_u64()
+    let good = 0u64
+    for x in found { if x.sound && x.from >= batch.to_u64() { good += 1 } }
+    s.segments[i].sound = good
+}
+
+/// Archive the prefix before unlinking it. Each segment names its immediate
+/// predecessor, including across failed segment creations. The oldest
+/// remaining header anchors the archive chain. Orphan copies are ignored.
+priv fn archive_segment(s: Store, seg: Segment) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.with_capacity(24 + seg.proof_count * ARCHIVE_ROW)
+    data.push_u64_le(seg.id)
+    data.push_u64_le(seg.previous)
+    let names = s.book.rows.keys_view()
+    let rows = s.book.rows.values_view()
+    for i in seg.first_proof..seg.first_proof + seg.proof_count {
+        let row = rows[i]
+        data.push_str(std.enc.hex_32(names[i].bytes))
+        data.push_str(std.enc.hex_32(row.hash))
+        data.push_u64_le(row.first)
+        data.push_u16_le(row.count)
+    }
+    let sum = std.hash.xxh64(data.view_of(), 0)
+    data.push_u64_le(sum)
+    let file = std.sys.AtomicFile.create(file_path(s.dir, "receipts-", seg.id), 384)?
+    file.write_all(data.view_of()) catch { why => { file.abort(); fail why } }
+    file.commit_durable(.Stable)?
+}
+
+/// An unrecognizable gap can be a torn write or later media damage.
+/// Keep serving known receipts and delivering intact mail. Persist this
+/// guard before the next rollover can seal out the damaged tail.
+priv fn block_new_keys(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.book.uncertain {
+        let path = std.path.join(s.dir, "receipts-uncertain")
+        std.sys.Fs.create_dir_mode(path, 448)?
+        sync_dir(s.dir)?
+        s.book.uncertain = true
+    }
+}
+
+priv fn has_archives(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(dir)?.any({ item => item.name.starts_with("receipts-") })
+}
+
+priv fn restore_archives(mut s: Store, previous: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = previous
+    while id != 0 {
+        let path = file_path(s.dir, "receipts-", id)
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 24 + ARCHIVE_ROW * (MAX_PROOFS - s.book.rows.len()))?
+        let bytes = data.view_of()
+        if bytes.len < 24 || (bytes.len - 24) % ARCHIVE_ROW != 0 || std.bytes.load_u64_le(bytes, 0) != id ||
+            std.bytes.load_u64_le(bytes, 8) >= id || std.bytes.load_u64_le(bytes, bytes.len - 8) != std.hash.xxh64(bytes[0..bytes.len - 8], 0) {
+            fail std.sys.io(.Invalid, path)
+        }
+        let pos = 16u64
+        while pos < bytes.len - 8 {
+            restore_proof(mut s.book, bytes[pos..pos + PROOF_BYTES], std.bytes.load_u64_le(bytes, pos + PROOF_BYTES), std.bytes.load_u16_le(bytes, pos + PROOF_BYTES + 8))?
+            pos += ARCHIVE_ROW
+        }
+        id = std.bytes.load_u64_le(bytes, 8)
+    }
+}
