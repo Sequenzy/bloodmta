@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Generate the landing page data from the published primary reports."""
+import argparse
+import csv
+from io import StringIO
+import json
+from math import isclose, isfinite
+from pathlib import Path
+from statistics import median
+
+HERE = Path(__file__).resolve().parent
+HOSTS = {
+    'laptop': dict(label='M1 Pro laptop', architecture='aarch64', cpus=8,
+                   setup='Apple M1 Pro laptop with eight cores, Linux arm64 and Btrfs.',
+                   kumo='2026.12.24-e632e0ea'),
+    'server': dict(label='AMD EPYC server', architecture='x86_64', cpus=4,
+                   setup='AMD EPYC Rome server with four vCPUs available in an isolated Ubuntu 24.04 x86-64 container on ext4.',
+                   kumo='2026.12.14-73ab3827')
+}
+WORKLOADS = (
+    ('plain', 'Unsigned', False, 2),
+    ('signed', 'DKIM · Two-prime RSA', True, 2),
+    ('three-primes', 'DKIM · Three-prime RSA', True, 3),
+)
+ROLES = {'blodmta': 'BloodMTA', 'kumod': 'KumoMTA', 'kumod-sync': 'KumoMTA force_sync'}
+HTTP_CASES = {'text': 'Text', 'html': 'HTML', 'attachment': 'Attachment'}
+HTTP_ROLES = {'bloodmta': 'BloodMTA', 'kumod': 'KumoMTA'}
+COLUMNS = ('host,protocol,workload,body_bytes,round,server,messages,delivered_per_s,confirmed_per_s,'
+           'peak_mib,cpu_s,delivered_s,avg_cpu_cores,cpu_us_per_message,confirmed_s,signatures_per_message,'
+           'pending_responses,receipt_requests,verified_ids,verified_deliveries,verified_signatures,'
+           'post_p50_ms,post_p99_ms,request_bytes,write_bytes_per_message')
+
+
+def check(ok, context):
+    if not ok:
+        raise ValueError(f'Inconsistent or incomplete benchmark data: {context}')
+
+
+def summary(rows):
+    return dict(rate=round(median(r['delivered_per_s'] for r in rows)),
+                peak=round(median(r['peak_bytes'] / 2**20 for r in rows), 1),
+                cores=round(median(r['cpu_s'] / r['delivered_s'] for r in rows), 2),
+                us=round(median(r['cpu_s_per_message'] * 1e6 for r in rows), 1))
+
+
+def http_summary(rows):
+    return dict(rate=round(median(r['confirmed_per_s'] for r in rows)),
+                peak=round(median(r['peak_mib'] for r in rows), 1),
+                cores=round(median(r['cpu_cores'] for r in rows), 2),
+                us=round(median(r['cpu_us'] for r in rows), 1))
+
+
+def http_series(machine, folder, mode, hashes, cpus, output):
+    path = folder / f'http-{mode}-full.json'
+    report = json.loads(path.read_text())
+    n = 1024
+    cases = [key + suffix for suffix in ('', ':2') for key in HTTP_CASES]
+    async_mode = mode == 202
+    check(report['complete'] is True and report.get('finished') and 'error' not in report, path)
+    check(report['smoke'] is False and report['cases'] == cases and report['roles'] == list(HTTP_ROLES)
+          and report['clients'] == 1 and report['rounds'] == 3 and report['messages'] == n, path)
+    check(report['architecture'] == machine['architecture'] and report['cpus'] == cpus
+          and report['sha256']['bloodmta'] == hashes['blodmta'] and report['sha256']['kumod'] == hashes['kumod'], path)
+    check(report['http_transport'] == 'stream' and report['keep_alive'] is True
+          and report['journal_receipts'] is True and report['sign_on_delivery'] is True
+          and report['kumo_defer_generation'] is True and report['deferred_spool'] is False
+          and report['local_disk_flush'] == 'default' and report['policy'] == 'synthetic'
+          and report['resource_window'] == 'confirmed' and report['cpu_clock'] == 'process_cputime', path)
+    check(report['respond_async'] is async_mode and report['async_pipeline'] is False
+          and (report['async_group'], report['async_delay_ms'], report['receipt_batch']) ==
+          ((64, 10, 128) if async_mode else (None, None, None)), path)
+    rows = {(r['case'], r['round'], r['role']): r for r in report['trials']}
+    check(len(report['trials']) == len(rows) == len(cases) * 3 * len(HTTP_ROLES), path)
+    workloads = []
+    for case in cases:
+        body, _, extra = case.partition(':')
+        signatures = 2 if extra else 1
+        by_role = {role: [] for role in HTTP_ROLES}
+        for i in range(1, 4):
+            for role, name in HTTP_ROLES.items():
+                context = path, case, i, role
+                r = rows.get((case, i, role))
+                check(r is not None, context)
+                blood = role == 'bloodmta'
+                check(r['verified_deliveries'] == n and r['signatures'] == signatures
+                      and r['verified_signatures'] == n * signatures and r['verified_ids'] == (n if blood else 0), context)
+                pending = r['pending_responses']
+                if async_mode and blood:
+                    check(0 < pending <= n and r['receipt_requests'] == 1 + (pending + 126) // 128, context)
+                else:
+                    check(pending == r['receipt_requests'] == 0, context)
+                cpu = r['cpu_ns'] / 1e9
+                elapsed = r['confirmed_seconds']
+                check(all(isfinite(v) and v > 0 for v in (r['seconds'], elapsed, cpu, r['peak_mib']))
+                      and elapsed >= r['seconds'] and isclose(r['delivered_per_s'] * r['seconds'], n)
+                      and isclose(r['confirmed_per_s'] * elapsed, n) and isclose(r['cpu_cores'] * elapsed, cpu)
+                      and isclose(r['cpu_us'] * n, cpu * 1e6), context)
+                by_role[role].append(r)
+                output.writerow((machine['label'], f'HTTP {mode}', case, '', i, name, n,
+                                 r['delivered_per_s'], r['confirmed_per_s'], r['peak_mib'], cpu, r['seconds'],
+                                 r['cpu_cores'], r['cpu_us'], elapsed, signatures, pending, r['receipt_requests'],
+                                 r['verified_ids'], r['verified_deliveries'], r['verified_signatures'],
+                                 r['p50_ms'], r['p99_ms'], r['request_bytes'], r['write_bytes_per_message']))
+        ratios = [b['confirmed_per_s'] / k['confirmed_per_s']
+                  for b, k in zip(by_role['bloodmta'], by_role['kumod'], strict=True)]
+        label = f"{HTTP_CASES[body]} · {signatures} DKIM signature{'s' if extra else ''}"
+        workloads.append({'label': label, 'blood': http_summary(by_role['bloodmta']),
+                          f'http{mode}': dict(**http_summary(by_role['kumod']), ratio=round(median(ratios), 2),
+                                             hits=sum(n >= 2 for n in ratios))})
+    return workloads, report['sha256']
+
+
+def dataset(host, folder, output, http_folder=None):
+    machine = HOSTS[host]
+    workloads = []
+    hashes, cpus = None, None
+    for series, label, signed, primes in WORKLOADS:
+        path = folder / f'smtp-{series}.json'
+        report = json.loads(path.read_text())
+        m = report['metadata']
+        check(report['complete'] is True and report.get('finished') and 'error' not in report, path)
+        check((m['messages'], m['connections'], m['out'], m['rounds'], m['key_primes']) ==
+              (20000, 200, 50, 3, primes) and m['blodmta_workers'] == 1 and not m['unique_bodies'], path)
+        check(machine['architecture'] in m['platform'] and len(set(m['cpus'])) == machine['cpus'], path)
+        current = {k: v['sha256'] for k, v in m['files'].items() if k != 'baseline'}
+        check('blodmta' in current and 'kumod' in current and current['blodmta'] != current['kumod'], path)
+        check(not hashes or (hashes == current and cpus == m['cpus']), path)
+        hashes, cpus = current, m['cpus']
+        check([c['size'] for c in report['cases']] == [5000, 50000], path)
+        for case in report['cases']:
+            size, rounds = case['size'], case['rounds']
+            check(case['dkim'] is signed and len(rounds) == 3, path)
+            for i, trial in enumerate(rounds, 1):
+                for key, name in ROLES.items():
+                    r = trial[key]
+                    check(r['instances'] == 1 and r['messages'] == 20000 and r['dkim'] is signed
+                          and r['size'] == size and not r['unique_bodies'], (path, key, i))
+                    rate, elapsed, cpu = r['delivered_per_s'], r['delivered_s'], r['cpu_s']
+                    check(all(isfinite(n) and n > 0 for n in (rate, elapsed, cpu, r['peak_bytes']))
+                          and isclose(cpu, r['cpu_ticks'] / m['clock_ticks_per_s'])
+                          and isclose(cpu, r['messages'] * r['cpu_s_per_message'])
+                          and isclose(rate * elapsed, r['messages']), (path, key, i))
+                    output.writerow((machine['label'], 'SMTP', series, size, i, name, r['messages'], rate, '',
+                                     r['peak_bytes'] / 2**20, cpu, elapsed, cpu / elapsed,
+                                     r['cpu_s_per_message'] * 1e6, '', int(signed), *([''] * 9)))
+            workload = dict(label=f'{size // 1000} KB · {label}', blood=summary([t['blodmta'] for t in rounds]))
+            for policy, key in [('forced', 'kumod-sync'), ('default', 'kumod')]:
+                ratios = [t['blodmta']['delivered_per_s'] / t[key]['delivered_per_s'] for t in rounds]
+                check(isclose(median(ratios), case['comparisons'][key]['median_speedup']), (path, key))
+                workload[policy] = dict(**summary([t[key] for t in rounds]), ratio=round(median(ratios), 2),
+                                        hits=sum(n >= 2 for n in ratios))
+            workloads.append(workload)
+    http_folder = http_folder or HERE / host
+    durable, first = http_series(machine, http_folder, 201, hashes, cpus, output)
+    provisional, second = http_series(machine, http_folder, 202, hashes, cpus, output)
+    check(first == second, f'{host} HTTP inputs changed between modes')
+    return dict(label=machine['label'], conditions=machine['setup'] + ' KumoMTA ' + machine['kumo'] + '.',
+                rows=workloads, http201=durable, http202=provisional)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--laptop', type=Path, default=HERE / 'laptop')
+    parser.add_argument('--server', type=Path, default=HERE / 'server')
+    parser.add_argument('--laptop-http', type=Path, default=HERE / 'laptop')
+    parser.add_argument('--server-http', type=Path)
+    parser.add_argument('--output', type=Path, required=True, help='existing output directory')
+    args = parser.parse_args()
+    if any((args.output / file).exists() for file in ('benchmarks.json', 'trials.csv')):
+        parser.error('Choose an output directory without previous results')
+    stream = StringIO()
+    writer = csv.writer(stream, lineterminator='\n')
+    writer.writerow(COLUMNS.split(','))
+    data = {host: dataset(host, getattr(args, host), writer, getattr(args, host + '_http') or getattr(args, host))
+            for host in HOSTS}
+    # Validate both sets completely before touching the files served to visitors.
+    (args.output / 'benchmarks.json').write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+    (args.output / 'trials.csv').write_text(stream.getvalue())
+    for name in HOSTS:
+        for policy in ('forced', 'default', 'http201', 'http202'):
+            rows = data[name].get(policy, data[name]['rows'])
+            print(name, policy, 'paired medians', [r[policy]['ratio'] for r in rows],
+                  '2x pairs', sum(r[policy]['hits'] for r in rows), 'of 18')
+
+
+if __name__ == '__main__':
+    main()

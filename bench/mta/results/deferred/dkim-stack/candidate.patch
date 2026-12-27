@@ -1,0 +1,1780 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index be327ac5fe1835a1ed7c839f17699253cec06dd9..ffbd2ac2bb04ca482b595c32b0abea5f815f3688 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -64,6 +64,31 @@ could keep the finish and lose the bounce.
+ `spool.finish` is written after the remote server accepts the message. A crash between
+ the two repeats the delivery, which is the safe direction.
+ 
++## DKIM signing
++
++The Blood DKIM package handles message canonicalization and key selection.
++The OpenSSL adapter keeps up to eight exclusive contexts per RSA key. If
++all slots are busy, a call can use a separate EVP context. Signing takes
++one SHA-256 digest at a time.
++
++On little-endian AArch64, eligible RSA-2048 keys have a second implementation
++in [rsa_fast.h](pkg/ossl/rsa_fast.h) and [rsa_lanes.h](pkg/ossl/rsa_lanes.h).
++It processes two factors together in NEON and a third factor, if present,
++with scalar operations. Key load compares actual signatures with EVP and
++keeps the accelerated path only if they agree and it wins the startup timing.
++The adapter uses OpenSSL blinding, renews inherited state after a process ID
++change and checks the full encoded block with the public key before writing
++the signature. On failure it discards that context and retries with EVP.
++Unsupported keys and builds with `RSA_NO_LANES` use EVP.
++
++This path is experimental. The [interoperability tests](tests/rsa_fast.c)
++check arithmetic, signing, fault handling and concurrent use. They do not
++establish side-channel resistance or replace independent review.
++
++For [SMTP placement](docs/configuration.md#signing-on-mixed-speed-linux-cpus),
++custom implementations of `server.Placement` need `fast_cores()` and `pin_fast()`.
++Return zero and false respectively to retain ordinary scheduling.
++
+ ## Parallel smart-host relay
+ 
+ A dispatcher hands accepted sockets from all SMTP listeners to bounded worker
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 3bb48603e8c3f9a81c7c056cdb1455ae26c0b1f9..450dce6892b4bbb9e809924b9d705bbbe5a1873f 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -40,6 +40,20 @@ When a body no longer fits, the server discards it through the DATA terminator o
+ the current BDAT chunk and replies `452`. If even the incoming read cannot fit, it replies
+ `421` and closes the connection. In both cases the client can retry later.
+ 
++## Signing on mixed-speed Linux CPUs
++
++For a single SMTP worker with DKIM enabled and HTTP disabled, BloodMTA checks
++the CPUs allowed by the inherited affinity mask. When at least three physical
++cores share the top speed and form a strict majority of a mixed-speed set,
++the socket loop and signing threads use those fast cores. The signer count
++is capped at one fewer than the number of fast physical cores. The kernel
++can move each thread within that set. Eligible SMT siblings stay available.
++
++A uniform or unknown topology keeps ordinary scheduling. A thread that cannot
++narrow its mask keeps its original mask, with the same signer cap. The server
++restores each borrowed thread's mask on exit. Multi-worker relay uses its own
++worker budget. HTTP has [separate placement rules](../API.md#optional-cpu-placement-on-linux).
++
+ ## Authenticated SMTP submission
+ 
+ To require login for all clients, set `relay_from = []` at the top level. Otherwise the listed
+diff --git a/pkg/ossl/rsa_fast.h b/pkg/ossl/rsa_fast.h
+index e9f351347db36556a88b58ae7bec31aa793b53ec..bd9113d3c056758c19f1f67f7f5ad2049306936a 100644
+--- a/pkg/ossl/rsa_fast.h
++++ b/pkg/ossl/rsa_fast.h
+@@ -10,13 +10,16 @@
+ #include <openssl/core_names.h>
+ #include <openssl/crypto.h>
+ #include <openssl/evp.h>
++#include <unistd.h>
+ 
+ /* The values of one key. Never changes once made, so signers can share it. */
+ typedef struct {
+     int primes, limbs, bits;
+-    lanes_pair pair[2];
++    BN_ULONG pub_e;
++    lanes_pair pair;
++    scalar_prime scalar3;
+     uint64_t n[33];
+-    uint64_t others[3][32];  /* n divided by each prime */
++    uint64_t others[3][22];  /* n divided by each prime */
+     BIGNUM *modulus, *exponent;
+     BN_MONT_CTX *mont;
+ } fast_key;
+@@ -25,6 +28,7 @@ typedef struct {
+ typedef struct {
+     BN_CTX *ctx;
+     BN_BLINDING *blinding;
++    pid_t blind_pid;
+     BIGNUM *m, *s, *check;
+     lanes_work work;
+     lanes_num part[2];
+@@ -35,6 +39,10 @@ typedef struct {
+ #define RSA_FAST_FAULT(state) ((void)0)
+ #endif
+ 
++#ifndef RSA_FAST_VERIFY_FAULT
++#define RSA_FAST_VERIFY_FAULT(sig) ((void)(sig))
++#endif
++
+ static void fast_key_free(fast_key *k) {
+     if (!k) return;
+     BN_free(k->modulus); BN_free(k->exponent); BN_MONT_CTX_free(k->mont);
+@@ -44,7 +52,7 @@ static void fast_key_free(fast_key *k) {
+ static void fast_state_free(fast_state *s) {
+     if (!s) return;
+     BN_BLINDING_free(s->blinding);
+-    BN_clear_free(s->m); BN_clear_free(s->s); BN_free(s->check);
++    BN_clear_free(s->m); BN_clear_free(s->s); BN_clear_free(s->check);
+     BN_CTX_free(s->ctx);
+     OPENSSL_clear_free(s, sizeof(*s));
+ }
+@@ -75,6 +83,28 @@ static int fast_lane(lanes_pair *out, int lane, int limbs, const BIGNUM *prime,
+     return ok;
+ }
+ 
++/* Fills in the 64-bit scalar representation for the 3rd prime of a 3-prime key. */
++static int fast_scalar(scalar_prime *out, const BIGNUM *prime, const BIGNUM *exponent, const BIGNUM *other, BN_CTX *ctx) {
++    BN_CTX_start(ctx);
++    BIGNUM *r = BN_CTX_get(ctx), *t = BN_CTX_get(ctx), *u = BN_CTX_get(ctx), *p = BN_CTX_get(ctx);
++    int ok = p != NULL && BN_copy(p, prime) != NULL;
++    if (ok) { BN_set_flags(p, BN_FLG_CONSTTIME); BN_set_flags(t, BN_FLG_CONSTTIME); }
++    ok = ok && BN_set_bit(r, SCALAR_LIMBS * 64)
++        && BN_nnmod(t, r, p, ctx) && BN_bn2lebinpad(t, (unsigned char *)out->one, sizeof(out->one)) >= 0
++        && BN_mod_mul(u, t, t, p, ctx) && BN_bn2lebinpad(u, (unsigned char *)out->square, sizeof(out->square)) >= 0
++        && BN_bn2lebinpad(p, (unsigned char *)out->modulus, sizeof(out->modulus)) >= 0
++        && BN_nnmod(t, other, p, ctx) && BN_mod_inverse(u, t, p, ctx) && BN_bn2lebinpad(u, (unsigned char *)out->share, sizeof(out->share)) >= 0
++        && BN_bn2lebinpad(exponent, (unsigned char *)out->exponent, sizeof(out->exponent)) >= 0;
++    if (ok) {
++        uint64_t inv = 1, n0 = out->modulus[0];
++        for (int i = 0; i < 6; ++i) inv *= 2 - n0 * inv;
++        out->n0_inv = 0 - inv;
++    }
++    if (p) { BN_clear(r); BN_clear(t); BN_clear(u); BN_clear(p); }
++    BN_CTX_end(ctx);
++    return ok;
++}
++
+ /* NULL for any key this code does not cover. */
+ static fast_key *fast_key_new(EVP_PKEY *pkey) {
+     static const char *const FACTOR[] = { OSSL_PKEY_PARAM_RSA_FACTOR1, OSSL_PKEY_PARAM_RSA_FACTOR2, OSSL_PKEY_PARAM_RSA_FACTOR3, OSSL_PKEY_PARAM_RSA_FACTOR4 };
+@@ -82,8 +112,8 @@ static fast_key *fast_key_new(EVP_PKEY *pkey) {
+     BIGNUM *prime[4] = { NULL }, *exponent[3] = { NULL };
+     BN_CTX *ctx = BN_CTX_secure_new();
+     fast_key *k = OPENSSL_zalloc(sizeof(*k));
+-    BIGNUM *t = BN_new(), *u = BN_new();
+-    int ok = ctx && k && t && u && EVP_PKEY_get_bits(pkey) == 2048
++    BIGNUM *t = BN_new();
++    int ok = ctx && k && t && EVP_PKEY_get_bits(pkey) == 2048
+         && EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &k->modulus)
+         && EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &k->exponent)
+         && BN_num_bits(k->modulus) == 2048 && BN_is_odd(k->modulus) && BN_is_odd(k->exponent)
+@@ -93,6 +123,7 @@ static fast_key *fast_key_new(EVP_PKEY *pkey) {
+         ok = k->primes == 2 || k->primes == 3;
+     }
+     if (ok) {
++        k->pub_e = BN_get_word(k->exponent);
+         k->limbs = k->primes == 2 ? LIMBS_1024 : LIMBS_683;
+         k->bits = k->primes == 2 ? 1024 : 685;
+         ok = BN_one(t);
+@@ -109,20 +140,33 @@ static fast_key *fast_key_new(EVP_PKEY *pkey) {
+         ok = BN_one(t);
+         for (int j = 0; ok && j < k->primes; ++j) if (j != i) ok = BN_mul(t, t, prime[j], ctx);
+         ok = ok && BN_bn2lebinpad(t, (unsigned char *)k->others[i], sizeof(k->others[i])) >= 0
+-            && fast_lane(&k->pair[i / 2], i % 2, k->limbs, prime[i], exponent[i], t, ctx)
+-            && (i != 2 || fast_lane(&k->pair[1], 1, k->limbs, prime[i], exponent[i], t, ctx));
++            && (i < 2 ? fast_lane(&k->pair, i, k->limbs, prime[i], exponent[i], t, ctx)
++                      : fast_scalar(&k->scalar3, prime[i], exponent[i], t, ctx));
+     }
+     for (int i = 0; i < 4; ++i) BN_clear_free(prime[i]);
+     for (int i = 0; i < 3; ++i) BN_clear_free(exponent[i]);
+-    BN_clear_free(t); BN_clear_free(u); BN_CTX_free(ctx);
++    BN_clear_free(t); BN_CTX_free(ctx);
+     if (!ok) { fast_key_free(k); return NULL; }
+     return k;
+ }
+ 
++/* The child must never use blinding state inherited from the parent. Keep
++ * OpenSSL's normal renewal schedule within each process. */
++static int fast_blinding(const fast_key *k, fast_state *s) {
++    pid_t pid = getpid();
++    if (s->blinding && s->blind_pid == pid) return 1;
++    BN_BLINDING *fresh = BN_BLINDING_create_param(NULL, k->exponent, k->modulus, s->ctx, BN_mod_exp_mont, k->mont);
++    if (!fresh) return 0;
++    BN_BLINDING_free(s->blinding);
++    s->blinding = fresh;
++    s->blind_pid = pid;
++    return 1;
++}
++
+ static fast_state *fast_state_new(const fast_key *k) {
+     fast_state *s = OPENSSL_zalloc(sizeof(*s));
+     if (s && (s->ctx = BN_CTX_secure_new()) && (s->m = BN_new()) && (s->s = BN_new()) && (s->check = BN_new())
+-            && (s->blinding = BN_BLINDING_create_param(NULL, k->exponent, k->modulus, s->ctx, BN_mod_exp_mont, k->mont))) return s;
++            && fast_blinding(k, s)) return s;
+     fast_state_free(s);
+     return NULL;
+ }
+@@ -130,12 +174,15 @@ static fast_state *fast_state_new(const fast_key *k) {
+ /* out = in^d mod n, in constant time. Each prime's part comes back multiplied by its share, so
+  * the result is the sum of part * (n / prime), less n as often as it fits. */
+ static void fast_private(const fast_key *k, fast_state *s, uint64_t out[32]) {
+-    lanes_power(s->part[0], s->in, &k->pair[0], k->limbs, k->bits, &s->work);
+-    if (k->primes == 3) lanes_power(s->part[1], s->in, &k->pair[1], k->limbs, k->bits, &s->work);
++    if (k->primes == 3) lanes_power_3prime(s->part[0], s->part[1], s->in, &k->pair, &k->scalar3, k->bits, &s->work);
++    else lanes_power(s->part[0], s->in, &k->pair, k->limbs, k->bits, &s->work);
+     RSA_FAST_FAULT(s);
++    /* Fixed sizes for each supported key shape. The extra word allows loose limbs.
++     * Each row's last carry goes at most to index 33. */
++    const int pwords = k->primes == 2 ? 17 : 12;
++    const int owords = 34 - pwords;
+     memset(s->sum, 0, sizeof(s->sum));
+     for (int i = 0; i < k->primes; ++i) {
+-        /* the part as 17 words; its limbs can be loose */
+         uint64_t part[17] = { 0 };
+         unsigned __int128 acc = 0;
+         int held = 0, at = 0;
+@@ -144,15 +191,15 @@ static void fast_private(const fast_key *k, fast_state *s, uint64_t out[32]) {
+             held += LIMB;
+             if (held >= 64) { part[at++] = (uint64_t)acc; acc >>= 64; held -= 64; }
+         }
+-        if (at < 17) part[at] = (uint64_t)acc;
++        if (at < pwords) part[at] = (uint64_t)acc;
+         memset(s->term, 0, sizeof(s->term));
+-        for (int a = 0; a < 17; ++a) {
++        for (int a = 0; a < pwords; ++a) {
+             uint64_t carry = 0;
+-            for (int b = 0; b < 32 && a + b < 34; ++b) {
++            for (int b = 0; b < owords; ++b) {
+                 unsigned __int128 v = (unsigned __int128)part[a] * k->others[i][b] + s->term[a + b] + carry;
+                 s->term[a + b] = (uint64_t)v; carry = (uint64_t)(v >> 64);
+             }
+-            if (a + 32 < 34) s->term[a + 32] = carry;
++            s->term[a + owords] = carry;
+         }
+         uint64_t carry = 0;
+         for (int w = 0; w < 34; ++w) { unsigned __int128 v = (unsigned __int128)s->sum[w] + s->term[w] + carry; s->sum[w] = (uint64_t)v; carry = (uint64_t)(v >> 64); }
+@@ -166,12 +213,24 @@ static void fast_private(const fast_key *k, fast_state *s, uint64_t out[32]) {
+         for (int w = 0; w < 33; ++w) s->sum[w] = (s->sum[w] & keep) | (s->term[w] & ~keep);
+     }
+     memcpy(out, s->sum, 32 * sizeof(uint64_t));
+-    OPENSSL_cleanse(&s->work, sizeof(s->work));
++    OPENSSL_cleanse(&s->work, k->primes == 3 ? sizeof(s->work) : offsetof(lanes_work, stable));
+     OPENSSL_cleanse(s->part, sizeof(s->part));
+     OPENSSL_cleanse(s->sum, sizeof(s->sum));
+     OPENSSL_cleanse(s->term, sizeof(s->term));
+ }
+ 
++/* Public check only. For 65537 and 3 the last multiply by the original
++ * signature also converts the result out of Montgomery form. */
++static int fast_verify_power(const fast_key *k, fast_state *s) {
++    if (k->pub_e != 65537 && k->pub_e != 3)
++        return BN_mod_exp_mont(s->check, s->s, k->exponent, k->modulus, s->ctx, k->mont);
++    if (!BN_to_montgomery(s->check, s->s, k->mont, s->ctx)) return 0;
++    int squares = k->pub_e == 65537 ? 16 : 1;
++    for (int i = 0; i < squares; ++i)
++        if (!BN_mod_mul_montgomery(s->check, s->check, s->check, k->mont, s->ctx)) return 0;
++    return BN_mod_mul_montgomery(s->check, s->check, s->s, k->mont, s->ctx);
++}
++
+ /* Signs a SHA-256 digest. Returns 1 only for a signature the public key accepts. */
+ static int fast_sign(const fast_key *k, fast_state *s, const uint8_t digest[32], uint8_t out[256]) {
+     static const uint8_t PREFIX[] = { 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20 };
+@@ -183,21 +242,25 @@ static int fast_sign(const fast_key *k, fast_state *s, const uint8_t digest[32],
+     memcpy(block + 256 - 32 - sizeof(PREFIX), PREFIX, sizeof(PREFIX));
+     memcpy(block + 256 - 32, digest, 32);
+     /* The blinding factor squares itself on every use and is made afresh every 32. */
+-    int ok = BN_bin2bn(block, sizeof(block), s->m) != NULL
++    int ok = fast_blinding(k, s) && BN_bin2bn(block, sizeof(block), s->m) != NULL
+         && BN_BLINDING_convert_ex(s->m, NULL, s->blinding, s->ctx)
+         && BN_bn2lebinpad(s->m, (unsigned char *)s->in, sizeof(s->in)) >= 0;
+     if (ok) {
+         fast_private(k, s, result);
+         ok = BN_lebin2bn((const unsigned char *)result, sizeof(result), s->s) != NULL
+-            && BN_BLINDING_invert_ex(s->s, NULL, s->blinding, s->ctx)
+-            && BN_mod_exp_mont(s->check, s->s, k->exponent, k->modulus, s->ctx, k->mont)
++            && BN_BLINDING_invert_ex(s->s, NULL, s->blinding, s->ctx);
++    }
++    if (ok) {
++        RSA_FAST_VERIFY_FAULT(s->s);
++        ok = !BN_is_negative(s->s) && BN_ucmp(s->s, k->modulus) < 0
++            && fast_verify_power(k, s)
+             && BN_bn2binpad(s->check, made, sizeof(made)) == (int)sizeof(made)
+             && CRYPTO_memcmp(made, block, sizeof(block)) == 0
+             && BN_bn2binpad(s->s, out, 256) == 256;
+     }
+     OPENSSL_cleanse(result, sizeof(result));
+     OPENSSL_cleanse(s->in, sizeof(s->in));
+-    BN_clear(s->m);
++    BN_clear(s->m); BN_clear(s->s); BN_clear(s->check);
+     return ok;
+ }
+ #endif
+diff --git a/pkg/ossl/rsa_lanes.h b/pkg/ossl/rsa_lanes.h
+index db9b5ce0b558a83e0ffeaad773c164abae7132bc..fdf8507b350141b04525a1e907d07e946cef7b9e 100644
+--- a/pkg/ossl/rsa_lanes.h
++++ b/pkg/ossl/rsa_lanes.h
+@@ -1,22 +1,17 @@
+-/* The RSA-2048 private operation, two primes at a time in NEON lanes.
++/* The RSA-2048 private operation: two primes at a time in NEON lanes, plus scalar 64-bit
++ * Montgomery arithmetic for the third prime of three-prime keys.
+  *
+- * x^d mod n is computed modulo each prime and put together again (CRT). The primes of a
+- * two-prime key have equal length, so both exponentiations run the same instructions. A
+- * three-prime key takes two passes, with its third prime in both lanes of the second.
++ * x^d mod n is computed modulo each prime and put together again (CRT). Two-prime keys run
++ * both 1024-bit primes in parallel in NEON lanes. Three-prime keys run primes 1 and 2 in
++ * NEON lanes and prime 3 (<= 685 bits = 11 x 64-bit limbs) in scalar 64-bit arithmetic.
+  *
+- * Numbers are arrays of 29-bit limbs, lowest first, each limb holding one value per lane.
+- * Products of limbs are summed per column in 64 bits without carrying. Reduction is
+- * Montgomery's with R = 2^(29 n) and whole-number products, so no step waits for the
+- * digit before it.
++ * A loose digit is at most 2^29 + 128 after lanes_carry. Karatsuba's middle
++ * product on sums can wrap modulo 2^64. Subtract both outer products before
++ * carrying. Each reconstructed column then has at most 36 loose products,
++ * below 0.57 * 2^64. The Montgomery radix is at least 2^11 times the prime.
+  *
+- * Constant time: loop bounds and addresses depend only on the length of the primes. The
+- * window lookup reads every table entry. There are no branches on key or message data.
+- *
+- * Bounds. A limb is "loose" when it is at most 2^29 + 2^7, which lanes_carry establishes for
+- * any 64-bit columns. A column sums at most 36 products of loose limbs, below 0.57 * 2^64,
+- * and what is added to that stays below 2^39. R is at least 2^11 times each prime N. For
+- * a < 1.01 R and b < 2.01 N the product a * b / R + q * N / R is below 2.04 N, and below
+- * 1.01 N when a is such a result as well. It is not reduced further before the end. */
++ * Constant time: loop bounds and addresses depend only on the length of the primes. Every
++ * window lookup reads all 32 table entries unconditionally. No branches on key or message data. */
+ #ifndef BLODMTA_RSA_LANES_H
+ #define BLODMTA_RSA_LANES_H
+ #if !defined(RSA_NO_LANES) && defined(__aarch64__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
+@@ -27,13 +22,14 @@
+ #include <string.h>
+ 
+ #define LANES_INLINE static inline __attribute__((always_inline))
++#define LANES_NOINLINE static __attribute__((noinline))
+ #ifdef __clang__
+ #define LANES_UNROLL _Pragma("clang loop unroll(full)")
+ #else
+ #define LANES_UNROLL _Pragma("GCC unroll 128")
+ #endif
+ 
+-enum { LIMB = 29, LIMBS_1024 = 36, LIMBS_683 = 24, MAX_LIMBS = 36, WINDOW = 5, ENTRIES = 1 << WINDOW, TOGETHER = 6 };
++enum { LIMB = 29, LIMBS_1024 = 36, LIMBS_683 = 24, MAX_LIMBS = 36, WINDOW = 5, ENTRIES = 1 << WINDOW, TOGETHER = 8, SCALAR_LIMBS = 11 };
+ typedef uint32_t lanes_num[MAX_LIMBS][2];
+ 
+ /* Everything about a pair of primes. Reversed numbers have limb i at n - 1 - i. */
+@@ -46,43 +42,28 @@ typedef struct {
+     uint64_t exponent[2][17];
+ } lanes_pair;
+ 
++/* Everything about the 3rd prime of a 3-prime key in 64-bit limbs (R64 = 2^704 >= 2^19 * N). */
++typedef struct {
++    uint64_t one[SCALAR_LIMBS];      /* R64 mod N */
++    uint64_t square[SCALAR_LIMBS];   /* R64^2 mod N */
++    uint64_t modulus[SCALAR_LIMBS];  /* N */
++    uint64_t share[SCALAR_LIMBS];    /* (p1 * p2)^-1 mod N */
++    uint64_t exponent[SCALAR_LIMBS]; /* d3 */
++    uint64_t n0_inv;                 /* -N^-1 mod 2^64 */
++} scalar_prime;
++
+ typedef struct {
+     lanes_num table[ENTRIES], x, y;
++    uint64_t stable[ENTRIES][12];
++    uint64_t sx[12], sy[12];
+ } lanes_work;
+ 
+ LANES_INLINE int lanes_max(int a, int b) { return a > b ? a : b; }
+ LANES_INLINE int lanes_min(int a, int b) { return a < b ? a : b; }
+ LANES_INLINE uint32x4_t lanes_load(const uint32_t p[2]) { return vld1q_u32(p); }
+ 
+-/* Columns k0 .. k0 + TOGETHER - 1 of x * y, given y reversed. Handled together because they
+- * share most loads. With `half` set, only the products x[i] * y[j] with i < j. */
+-LANES_INLINE void lanes_columns(uint64x2_t *restrict out, int k0, int n, const lanes_num x, const lanes_num y_rev, int half) {
+-    uint64x2_t low[TOGETHER], high[TOGETHER];
+-    LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) low[c] = high[c] = vdupq_n_u64(0);
+-    LANES_UNROLL for (int at = 0; at < n; at += 2) {
+-        if (at + 1 < k0 - n + 1 || at > k0 + TOGETHER - 1) continue;
+-        uint32x4_t a = lanes_load(x[at]);
+-        LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) {
+-            int k = k0 + c, from = lanes_max(0, k - n + 1), to = half ? (k + 1) / 2 : lanes_min(k, n - 1) + 1;
+-            int first = from <= at && at < to, second = from <= at + 1 && at + 1 < to, j = n - 1 - k + at;
+-            if (first && second) {
+-                uint32x4_t b = lanes_load(y_rev[j]);
+-                low[c] = vmlal_u32(low[c], vget_low_u32(a), vget_low_u32(b));
+-                high[c] = vmlal_high_u32(high[c], a, b);
+-            } else if (first) {
+-                low[c] = vmlal_u32(low[c], vget_low_u32(a), vld1_u32(y_rev[j]));
+-            } else if (second) {
+-                high[c] = vmlal_u32(high[c], vget_high_u32(a), vld1_u32(y_rev[j + 1]));
+-            }
+-        }
+-    }
+-    LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) out[c] = vaddq_u64(low[c], high[c]);
+-}
+-
+ typedef struct { uint64x2_t first, second, even; } lanes_carries;
+ 
+-/* Makes one column a loose limb. Carries of up to 35 bits go one limb up, and what is left
+- * of them after that addition one limb further. */
+ LANES_INLINE uint64x2_t lanes_carry(lanes_carries *c, uint64x2_t v) {
+     const uint64x2_t mask = vdupq_n_u64((1u << LIMB) - 1);
+     uint64x2_t x = vaddq_u64(vandq_u64(v, mask), c->first);
+@@ -92,44 +73,133 @@ LANES_INLINE uint64x2_t lanes_carry(lanes_carries *c, uint64x2_t v) {
+     return y;
+ }
+ 
+-/* Stores limbs k - 1 and k together once k is odd. Later loads take both at once, and could
+- * not be served from two separate stores still in flight. */
+ LANES_INLINE void lanes_store(lanes_num r, int k, lanes_carries *c, uint64x2_t limb) {
+     if (k % 2 == 0) c->even = limb;
+     else vst1q_u32(r[k - 1], vuzp1q_u32(vreinterpretq_u32_u64(c->even), vreinterpretq_u32_u64(limb)));
+ }
+ 
+-/* r = a * b / R mod N, loosely reduced. With `same` set b is ignored and r = a * a / R. */
+-LANES_INLINE void lanes_product(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p, int n, int same) {
+-    const uint64x2_t zero = vdupq_n_u64(0);
+-    lanes_num rev, twice, low, q;
+-    uint64x2_t high[MAX_LIMBS], t[TOGETHER];
+-    LANES_UNROLL for (int i = 0; i < n; i += 2) {
+-        uint32x4_t v = lanes_load(same ? a[i] : b[i]);
+-        vst1q_u32(rev[n - 2 - i], vextq_u32(v, v, 2));
+-        if (same) vst1q_u32(twice[i], vshlq_n_u32(v, 1));
+-    }
+-    /* t = a * b, as `low` + R * `high` */
+-    lanes_carries c = { zero, zero, zero };
+-    LANES_UNROLL for (int k0 = 0; k0 < 2 * n; k0 += TOGETHER) {
+-        if (same) lanes_columns(t, k0, n, twice, rev, 1); else lanes_columns(t, k0, n, a, rev, 0);
+-        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) {
+-            int k = k0 + i;
+-            if (k >= 2 * n) break;
+-            if (same && k % 2 == 0) t[i] = vmlal_u32(t[i], vld1_u32(a[k / 2]), vld1_u32(a[k / 2]));
+-            uint64x2_t limb = lanes_carry(&c, t[i]);
+-            if (k < n) lanes_store(low, k, &c, limb); else high[k - n] = limb;
++/* Single-accumulator columns with separated umlal / umlal2 passes (zero low+high adds, no RAW stall). */
++LANES_INLINE void lanes_columns(uint64x2_t *restrict out, int k0, int n, const lanes_num x, const lanes_num y_rev, int half) {
++    uint64x2_t acc[TOGETHER];
++    LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) acc[c] = vdupq_n_u64(0);
++    LANES_UNROLL for (int at = 0; at < n; at += 2) {
++        if (at + 1 < k0 - n + 1 || at > k0 + TOGETHER - 1) continue;
++        uint32x4_t a = lanes_load(x[at]);
++        uint32x4_t bv[TOGETHER];
++        LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) {
++            int k = k0 + c, from = lanes_max(0, k - n + 1), to = half ? (k + 1) / 2 : lanes_min(k, n - 1) + 1;
++            int first = from <= at && at < to, second = from <= at + 1 && at + 1 < to, j = n - 1 - k + at;
++            if (first && second) {
++                bv[c] = lanes_load(y_rev[j]);
++                acc[c] = vmlal_u32(acc[c], vget_low_u32(a), vget_low_u32(bv[c]));
++            } else if (first) {
++                acc[c] = vmlal_u32(acc[c], vget_low_u32(a), vld1_u32(y_rev[j]));
++            }
++        }
++        LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) {
++            int k = k0 + c, from = lanes_max(0, k - n + 1), to = half ? (k + 1) / 2 : lanes_min(k, n - 1) + 1;
++            int first = from <= at && at < to, second = from <= at + 1 && at + 1 < to, j = n - 1 - k + at;
++            if (first && second) {
++                acc[c] = vmlal_high_u32(acc[c], a, bv[c]);
++            } else if (second) {
++                acc[c] = vmlal_u32(acc[c], vget_high_u32(a), vld1_u32(y_rev[j + 1]));
++            }
+         }
+     }
+-    /* q = low * (-1/N) mod R */
+-    c.first = c.second = zero;
++    LANES_UNROLL for (int c = 0; c < TOGETHER; ++c) out[c] = acc[c];
++}
++
++/* Half-width square on nine pairs of limbs. */
++LANES_NOINLINE void lanes_raw_sqr_18(uint64x2_t out[35], const uint32_t in[18][2]) {
++    uint32x4_t A[9], AS[9];
++    LANES_UNROLL for (int i = 0; i < 9; ++i) { A[i] = lanes_load(in[2 * i]); AS[i] = vextq_u32(A[i], A[i], 2); }
++    LANES_UNROLL for (int p0 = 0; p0 < 18; p0 += 4) {
++        uint64x2_t acc[8];
++        LANES_UNROLL for (int c = 0; c < 8; ++c) acc[c] = vdupq_n_u64(0);
++        LANES_UNROLL for (int i = 0; i < 9; ++i) {
++            LANES_UNROLL for (int g = 0; g < 4; ++g) {
++                int p = p0 + g;
++                if (p >= 18) break;
++                int j = p - i;
++                if (j > i && j < 9) {
++                    acc[2 * g] = vmlal_u32(acc[2 * g], vget_low_u32(A[i]), vget_low_u32(A[j]));
++                    acc[2 * g + 1] = vmlal_u32(acc[2 * g + 1], vget_low_u32(AS[i]), vget_low_u32(A[j]));
++                }
++            }
++            LANES_UNROLL for (int g = 0; g < 4; ++g) {
++                int p = p0 + g;
++                if (p >= 18) break;
++                int j = p - i;
++                if (j > i && j < 9) acc[2 * g + 1] = vmlal_high_u32(acc[2 * g + 1], AS[i], A[j]);
++                else if (j == i && j < 9) acc[2 * g + 1] = vmlal_high_u32(acc[2 * g + 1], AS[i], A[i]);
++                if (j - 1 > i && j - 1 < 9) acc[2 * g] = vmlal_high_u32(acc[2 * g], A[i], A[j - 1]);
++            }
++        }
++        LANES_UNROLL for (int g = 0; g < 4; ++g) {
++            int p = p0 + g;
++            if (p >= 18) break;
++            uint64x2_t e = vaddq_u64(acc[2 * g], acc[2 * g]);
++            if (p % 2 == 0) e = vmlal_u32(e, vget_low_u32(A[p / 2]), vget_low_u32(A[p / 2]));
++            else e = vmlal_high_u32(e, A[p / 2], A[p / 2]);
++            out[2 * p] = e;
++            if (2 * p + 1 < 35) out[2 * p + 1] = vaddq_u64(acc[2 * g + 1], acc[2 * g + 1]);
++        }
++    }
++}
++
++/* Half-width multiply kernels for Karatsuba. */
++#define DEFINE_RAW_MUL(H, HP) \
++LANES_NOINLINE void lanes_raw_mul_##H(uint64x2_t out[2 * H - 1], const uint32_t a_in[H][2], const uint32_t b_in[H][2]) { \
++    uint32x4_t A[HP], AS[HP]; \
++    LANES_UNROLL for (int i = 0; i < HP; ++i) { A[i] = lanes_load(a_in[2 * i]); AS[i] = vextq_u32(A[i], A[i], 2); } \
++    LANES_UNROLL for (int p0 = 0; p0 < H; p0 += 4) { \
++        uint64x2_t acc[8]; \
++        LANES_UNROLL for (int c = 0; c < 8; ++c) acc[c] = vdupq_n_u64(0); \
++        LANES_UNROLL for (int j = 0; j < HP; ++j) { \
++            int i_lo = p0 - j, i_hi = lanes_min(H - 1, p0 + 3) - j; \
++            if (i_hi < 0 || i_lo - 1 >= HP) continue; \
++            uint32x4_t bj = lanes_load(b_in[2 * j]); \
++            LANES_UNROLL for (int g = 0; g < 4; ++g) { \
++                int p = p0 + g; \
++                if (p >= H) break; \
++                int i = p - j; \
++                if (i >= 0 && i < HP) { \
++                    acc[2 * g] = vmlal_u32(acc[2 * g], vget_low_u32(A[i]), vget_low_u32(bj)); \
++                    acc[2 * g + 1] = vmlal_u32(acc[2 * g + 1], vget_low_u32(AS[i]), vget_low_u32(bj)); \
++                } \
++            } \
++            LANES_UNROLL for (int g = 0; g < 4; ++g) { \
++                int p = p0 + g; \
++                if (p >= H) break; \
++                int i = p - j; \
++                if (i >= 0 && i < HP) acc[2 * g + 1] = vmlal_high_u32(acc[2 * g + 1], AS[i], bj); \
++                if (i - 1 >= 0 && i - 1 < HP) acc[2 * g] = vmlal_high_u32(acc[2 * g], A[i - 1], bj); \
++            } \
++        } \
++        LANES_UNROLL for (int g = 0; g < 4; ++g) { \
++            int p = p0 + g; \
++            if (p >= H) break; \
++            out[2 * p] = acc[2 * g]; \
++            if (2 * p + 1 < 2 * H - 1) out[2 * p + 1] = acc[2 * g + 1]; \
++        } \
++    } \
++}
++
++DEFINE_RAW_MUL(18, 9)
++DEFINE_RAW_MUL(12, 6)
++
++/* q = low * (-1/N) mod R. The low half of t + q*N divides exactly by R.
++ * Columns below n-2 contribute less than 2^-22 in units of R. Adding
++ * 2^-20 in their place gives the same whole carry after rounding down. */
++LANES_INLINE void lanes_reduce_inline(lanes_num r, const lanes_num low, const uint64x2_t high[MAX_LIMBS], const lanes_pair *p, int n) {
++    const uint64x2_t zero = vdupq_n_u64(0);
++    lanes_num q;
++    uint64x2_t t[TOGETHER];
++    lanes_carries c = { zero, zero, zero };
+     LANES_UNROLL for (int k0 = 0; k0 < n; k0 += TOGETHER) {
+         lanes_columns(t, k0, n, low, p->inverse_rev, 0);
+         LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) if (k0 + i < n) lanes_store(q, k0 + i, &c, lanes_carry(&c, t[i]));
+     }
+-    /* r = (t + q * N) / R. The division is exact, so all that is needed of the lower half is
+-     * its carry. The columns below n - 2 add less than 2^-22 to that whole number, measured
+-     * in units of R. Leaving them out and adding 2^-20 instead rounds down to it. */
+     uint64x2_t carry = zero;
+     c.first = c.second = zero;
+     LANES_UNROLL for (int k0 = n - 2; k0 < 2 * n; k0 += TOGETHER) {
+@@ -149,15 +219,494 @@ LANES_INLINE void lanes_product(lanes_num r, const lanes_num a, const lanes_num
+     }
+ }
+ 
+-#define LANES_NOINLINE static __attribute__((noinline))
+-LANES_NOINLINE void lanes_mul_1024(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p) { lanes_product(r, a, b, p, LIMBS_1024, 0); }
+-LANES_NOINLINE void lanes_sqr_1024(lanes_num r, const lanes_num a, const lanes_pair *p) { lanes_product(r, a, a, p, LIMBS_1024, 1); }
+-LANES_NOINLINE void lanes_mul_683(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p) { lanes_product(r, a, b, p, LIMBS_683, 0); }
+-LANES_NOINLINE void lanes_sqr_683(lanes_num r, const lanes_num a, const lanes_pair *p) { lanes_product(r, a, a, p, LIMBS_683, 1); }
++/* Direct-column Karatsuba for 36 limbs (sqr & mul) and 24 limbs (mul). */
++#define DEFINE_KPROD(N, H, HP, HAS_SQR) \
++LANES_INLINE void lanes_kproduct_##N(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p, int same) { \
++    const uint64x2_t zero = vdupq_n_u64(0), mask = vdupq_n_u64((1u << LIMB) - 1); \
++    uint32_t sa[H][2], sb[H][2]; \
++    uint64x2_t p0[2 * H - 1], p1[2 * H - 1], p2[2 * H - 1], high[MAX_LIMBS]; \
++    lanes_num low; \
++    LANES_UNROLL for (int i = 0; i < HP; ++i) { \
++        vst1q_u32(sa[2 * i], vaddq_u32(lanes_load(a[2 * i]), lanes_load(a[H + 2 * i]))); \
++        if (!same) vst1q_u32(sb[2 * i], vaddq_u32(lanes_load(b[2 * i]), lanes_load(b[H + 2 * i]))); \
++    } \
++    if (HAS_SQR && same) { \
++        lanes_raw_sqr_18(p0, a); \
++        lanes_raw_sqr_18(p2, a + H); \
++        lanes_raw_sqr_18(p1, sa); \
++    } else { \
++        lanes_raw_mul_##H(p0, a, b); \
++        lanes_raw_mul_##H(p2, a + H, b + H); \
++        lanes_raw_mul_##H(p1, sa, sb); \
++    } \
++    lanes_carries c = { zero, zero, zero }; \
++    LANES_UNROLL for (int k = 0; k < 2 * N; ++k) { \
++        uint64x2_t col; \
++        if (k < H) col = p0[k]; \
++        else if (k < 2 * H - 1) col = vaddq_u64(p0[k], vsubq_u64(vsubq_u64(p1[k - H], p0[k - H]), p2[k - H])); \
++        else if (k == 2 * H - 1) col = vsubq_u64(vsubq_u64(p1[H - 1], p0[H - 1]), p2[H - 1]); \
++        else if (k < 3 * H - 1) col = vaddq_u64(p2[k - N], vsubq_u64(vsubq_u64(p1[k - H], p0[k - H]), p2[k - H])); \
++        else if (k < 2 * N - 1) col = p2[k - N]; \
++        else col = zero; \
++        if (k < N) { \
++            lanes_store(low, k, &c, lanes_carry(&c, col)); \
++        } else { \
++            uint64x2_t h = vaddq_u64(vandq_u64(col, mask), c.first); \
++            if (k == N) h = vaddq_u64(h, c.second); \
++            c.first = vshrq_n_u64(col, LIMB); \
++            high[k - N] = h; \
++        } \
++    } \
++    lanes_reduce_inline(r, low, high, p, N); \
++}
++
++DEFINE_KPROD(36, 18, 9, 1)
++
++LANES_INLINE void lanes_mul_body_24(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p) {
++    const uint64x2_t zero = vdupq_n_u64(0), mask = vdupq_n_u64((1u << LIMB) - 1);
++    uint32_t sa[12][2], sb[12][2];
++    uint64x2_t p0[23], p1[23], p2[23], high[MAX_LIMBS];
++    lanes_num low;
++    LANES_UNROLL for (int i = 0; i < 6; ++i) {
++        vst1q_u32(sa[2 * i], vaddq_u32(lanes_load(a[2 * i]), lanes_load(a[12 + 2 * i])));
++        vst1q_u32(sb[2 * i], vaddq_u32(lanes_load(b[2 * i]), lanes_load(b[12 + 2 * i])));
++    }
++    lanes_raw_mul_12(p0, a, b);
++    lanes_raw_mul_12(p2, a + 12, b + 12);
++    lanes_raw_mul_12(p1, sa, sb);
++    lanes_carries c = { zero, zero, zero };
++    LANES_UNROLL for (int k = 0; k < 48; ++k) {
++        uint64x2_t col;
++        if (k < 12) col = p0[k];
++        else if (k < 23) col = vaddq_u64(p0[k], vsubq_u64(vsubq_u64(p1[k - 12], p0[k - 12]), p2[k - 12]));
++        else if (k == 23) col = vsubq_u64(vsubq_u64(p1[11], p0[11]), p2[11]);
++        else if (k < 35) col = vaddq_u64(p2[k - 24], vsubq_u64(vsubq_u64(p1[k - 12], p0[k - 12]), p2[k - 12]));
++        else if (k < 47) col = p2[k - 24];
++        else col = zero;
++        if (k < 24) {
++            lanes_store(low, k, &c, lanes_carry(&c, col));
++        } else {
++            uint64x2_t h = vaddq_u64(vandq_u64(col, mask), c.first);
++            if (k == 24) h = vaddq_u64(h, c.second);
++            c.first = vshrq_n_u64(col, LIMB);
++            high[k - 24] = h;
++        }
++    }
++    lanes_reduce_inline(r, low, high, p, 24);
++}
++
++/* Direct single-accumulator squaring for 683-bit (24 limbs): fewer NEON ops than 24-limb Karatsuba sqr. */
++LANES_INLINE void lanes_sqr_body_24(lanes_num r, const lanes_num a, const lanes_pair *p) {
++    const uint64x2_t zero = vdupq_n_u64(0), mask = vdupq_n_u64((1u << LIMB) - 1);
++    lanes_num rev, twice, low;
++    uint64x2_t high[MAX_LIMBS], t[TOGETHER];
++    LANES_UNROLL for (int i = 0; i < LIMBS_683; i += 2) {
++        uint32x4_t v = lanes_load(a[i]);
++        vst1q_u32(rev[LIMBS_683 - 2 - i], vextq_u32(v, v, 2));
++        vst1q_u32(twice[i], vshlq_n_u32(v, 1));
++    }
++    lanes_carries c = { zero, zero, zero };
++    LANES_UNROLL for (int k0 = 0; k0 < 2 * LIMBS_683; k0 += TOGETHER) {
++        lanes_columns(t, k0, LIMBS_683, twice, rev, 1);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) {
++            int k = k0 + i;
++            if (k >= 2 * LIMBS_683) break;
++            if (k % 2 == 0) t[i] = vmlal_u32(t[i], vld1_u32(a[k / 2]), vld1_u32(a[k / 2]));
++            if (k < LIMBS_683) {
++                lanes_store(low, k, &c, lanes_carry(&c, t[i]));
++            } else {
++                uint64x2_t h = vaddq_u64(vandq_u64(t[i], mask), c.first);
++                if (k == LIMBS_683) h = vaddq_u64(h, c.second);
++                c.first = vshrq_n_u64(t[i], LIMB);
++                high[k - LIMBS_683] = h;
++            }
++        }
++    }
++    lanes_reduce_inline(r, low, high, p, LIMBS_683);
++}
++
++LANES_NOINLINE void lanes_mul_1024(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p) { lanes_kproduct_36(r, a, b, p, 0); }
++LANES_NOINLINE void lanes_sqr_1024(lanes_num r, const lanes_num a, const lanes_pair *p) { lanes_kproduct_36(r, a, a, p, 1); }
++LANES_NOINLINE void lanes_mul_683(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p) { lanes_mul_body_24(r, a, b, p); }
++LANES_NOINLINE void lanes_sqr_683(lanes_num r, const lanes_num a, const lanes_pair *p) { lanes_sqr_body_24(r, a, p); }
+ /* n is public: it only tells two-prime keys from three-prime ones. */
+ static void lanes_mul(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p, int n) { if (n == LIMBS_1024) lanes_mul_1024(r, a, b, p); else lanes_mul_683(r, a, b, p); }
+ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n) { if (n == LIMBS_1024) lanes_sqr_1024(r, a, p); else lanes_sqr_683(r, a, p); }
+ 
++/* ======================== Scalar 64-bit 11-limb Montgomery (3-prime p3) ======================== */
++
++/* AArch64 11-limb multiply-accumulate. Accumulators are early clobbers
++ * because the multiplier and pointer inputs are read after the first stores.
++ * All operand counts stay <= 29 (within GCC's 30-operand asm limit) with zero hardcoded regs. */
++#define SCALAR_MULADD11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11, mult, ptr) do { \
++    uint64_t _u0, _u1; \
++    __asm__( \
++        "ldp  %12, %13, [%15, #0]\n\t" \
++        "mul  %12, %14, %12\n\t" \
++        "mul  %13, %14, %13\n\t" \
++        "adds %0,  %0,  %12\n\t" \
++        "adcs %1,  %1,  %13\n\t" \
++        "ldp  %12, %13, [%15, #16]\n\t" \
++        "mul  %12, %14, %12\n\t" \
++        "mul  %13, %14, %13\n\t" \
++        "adcs %2,  %2,  %12\n\t" \
++        "adcs %3,  %3,  %13\n\t" \
++        "ldp  %12, %13, [%15, #32]\n\t" \
++        "mul  %12, %14, %12\n\t" \
++        "mul  %13, %14, %13\n\t" \
++        "adcs %4,  %4,  %12\n\t" \
++        "adcs %5,  %5,  %13\n\t" \
++        "ldp  %12, %13, [%15, #48]\n\t" \
++        "mul  %12, %14, %12\n\t" \
++        "mul  %13, %14, %13\n\t" \
++        "adcs %6,  %6,  %12\n\t" \
++        "adcs %7,  %7,  %13\n\t" \
++        "ldp  %12, %13, [%15, #64]\n\t" \
++        "mul  %12, %14, %12\n\t" \
++        "mul  %13, %14, %13\n\t" \
++        "adcs %8,  %8,  %12\n\t" \
++        "adcs %9,  %9,  %13\n\t" \
++        "ldr  %12, [%15, #80]\n\t" \
++        "mul  %12, %14, %12\n\t" \
++        "adcs %10, %10, %12\n\t" \
++        "adc  %11, xzr, xzr\n\t" \
++        "ldp  %12, %13, [%15, #0]\n\t" \
++        "umulh %12, %14, %12\n\t" \
++        "umulh %13, %14, %13\n\t" \
++        "adds %1,  %1,  %12\n\t" \
++        "adcs %2,  %2,  %13\n\t" \
++        "ldp  %12, %13, [%15, #16]\n\t" \
++        "umulh %12, %14, %12\n\t" \
++        "umulh %13, %14, %13\n\t" \
++        "adcs %3,  %3,  %12\n\t" \
++        "adcs %4,  %4,  %13\n\t" \
++        "ldp  %12, %13, [%15, #32]\n\t" \
++        "umulh %12, %14, %12\n\t" \
++        "umulh %13, %14, %13\n\t" \
++        "adcs %5,  %5,  %12\n\t" \
++        "adcs %6,  %6,  %13\n\t" \
++        "ldp  %12, %13, [%15, #48]\n\t" \
++        "umulh %12, %14, %12\n\t" \
++        "umulh %13, %14, %13\n\t" \
++        "adcs %7,  %7,  %12\n\t" \
++        "adcs %8,  %8,  %13\n\t" \
++        "ldp  %12, %13, [%15, #64]\n\t" \
++        "umulh %12, %14, %12\n\t" \
++        "umulh %13, %14, %13\n\t" \
++        "adcs %9,  %9,  %12\n\t" \
++        "adcs %10, %10, %13\n\t" \
++        "ldr  %12, [%15, #80]\n\t" \
++        "umulh %12, %14, %12\n\t" \
++        "adc  %11, %11, %12\n\t" \
++        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4), "+&r"(t5), \
++          "+&r"(t6), "+&r"(t7), "+&r"(t8), "+&r"(t9), "+&r"(t10), "=&r"(t11), \
++          "=&r"(_u0), "=&r"(_u1) \
++        : "r"(mult), "r"(ptr), "m"(*(const uint64_t (*)[11])(ptr)) \
++        : "cc" \
++    ); \
++} while (0)
++
++/* Montgomery reduction step: (c_hi, t0..t10) = (t0..t10 + t11*2^704 + q*n[0..10]) >> 64,
++ * adding carries out of t10 into c_hi (t11 is read-only). */
++#define SCALAR_REDUCE11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10, c_hi, t11_in, q, nptr) do { \
++    uint64_t _u0, _u1; \
++    __asm__( \
++        "ldp  %12, %13, [%16, #0]\n\t" \
++        "mul  %12, %15, %12\n\t" \
++        "mul  %13, %15, %13\n\t" \
++        "adds xzr, %0,  %12\n\t" \
++        "adcs %0,  %1,  %13\n\t" \
++        "ldp  %12, %13, [%16, #16]\n\t" \
++        "mul  %12, %15, %12\n\t" \
++        "mul  %13, %15, %13\n\t" \
++        "adcs %1,  %2,  %12\n\t" \
++        "adcs %2,  %3,  %13\n\t" \
++        "ldp  %12, %13, [%16, #32]\n\t" \
++        "mul  %12, %15, %12\n\t" \
++        "mul  %13, %15, %13\n\t" \
++        "adcs %3,  %4,  %12\n\t" \
++        "adcs %4,  %5,  %13\n\t" \
++        "ldp  %12, %13, [%16, #48]\n\t" \
++        "mul  %12, %15, %12\n\t" \
++        "mul  %13, %15, %13\n\t" \
++        "adcs %5,  %6,  %12\n\t" \
++        "adcs %6,  %7,  %13\n\t" \
++        "ldp  %12, %13, [%16, #64]\n\t" \
++        "mul  %12, %15, %12\n\t" \
++        "mul  %13, %15, %13\n\t" \
++        "adcs %7,  %8,  %12\n\t" \
++        "adcs %8,  %9,  %13\n\t" \
++        "ldr  %12, [%16, #80]\n\t" \
++        "mul  %12, %15, %12\n\t" \
++        "adcs %9,  %10, %12\n\t" \
++        "adcs %10, %14, xzr\n\t" \
++        "adc  %11, %11, xzr\n\t" \
++        "ldp  %12, %13, [%16, #0]\n\t" \
++        "umulh %12, %15, %12\n\t" \
++        "umulh %13, %15, %13\n\t" \
++        "adds %0,  %0,  %12\n\t" \
++        "adcs %1,  %1,  %13\n\t" \
++        "ldp  %12, %13, [%16, #16]\n\t" \
++        "umulh %12, %15, %12\n\t" \
++        "umulh %13, %15, %13\n\t" \
++        "adcs %2,  %2,  %12\n\t" \
++        "adcs %3,  %3,  %13\n\t" \
++        "ldp  %12, %13, [%16, #32]\n\t" \
++        "umulh %12, %15, %12\n\t" \
++        "umulh %13, %15, %13\n\t" \
++        "adcs %4,  %4,  %12\n\t" \
++        "adcs %5,  %5,  %13\n\t" \
++        "ldp  %12, %13, [%16, #48]\n\t" \
++        "umulh %12, %15, %12\n\t" \
++        "umulh %13, %15, %13\n\t" \
++        "adcs %6,  %6,  %12\n\t" \
++        "adcs %7,  %7,  %13\n\t" \
++        "ldp  %12, %13, [%16, #64]\n\t" \
++        "umulh %12, %15, %12\n\t" \
++        "umulh %13, %15, %13\n\t" \
++        "adcs %8,  %8,  %12\n\t" \
++        "adcs %9,  %9,  %13\n\t" \
++        "ldr  %12, [%16, #80]\n\t" \
++        "umulh %12, %15, %12\n\t" \
++        "adcs %10, %10, %12\n\t" \
++        "adc  %11, %11, xzr\n\t" \
++        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4), "+&r"(t5), \
++          "+&r"(t6), "+&r"(t7), "+&r"(t8), "+&r"(t9), "+&r"(t10), "+&r"(c_hi), \
++          "=&r"(_u0), "=&r"(_u1) \
++        : "r"(t11_in), "r"(q), "r"(nptr), "m"(*(const uint64_t (*)[11])(nptr)) \
++        : "cc" \
++    ); \
++} while (0)
++
++/* Constant-time CIOS 11-limb Montgomery multiplication: r = a * b * 2^-704 mod p->modulus. */
++LANES_NOINLINE void scalar_mul_683(uint64_t r[SCALAR_LIMBS], const uint64_t a[SCALAR_LIMBS], const uint64_t b[SCALAR_LIMBS], const scalar_prime *p) {
++    const uint64_t *n = p->modulus;
++    const uint64_t n0_inv = p->n0_inv;
++    uint64_t t0=0,t1=0,t2=0,t3=0,t4=0,t5=0,t6=0,t7=0,t8=0,t9=0,t10=0,t11=0;
++    LANES_UNROLL for (int i = 0; i < SCALAR_LIMBS; ++i) {
++        SCALAR_MULADD11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11, a[i], b);
++        uint64_t q = t0 * n0_inv, c_hi = 0;
++        SCALAR_REDUCE11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10, c_hi, t11, q, n);
++    }
++    r[0]=t0; r[1]=t1; r[2]=t2; r[3]=t3; r[4]=t4; r[5]=t5; r[6]=t6; r[7]=t7; r[8]=t8; r[9]=t9; r[10]=t10;
++}
++
++/* One CIOS iteration for scalar 11-limb multiply: t = (t + sa[si]*sb + q*sn) >> 64. */
++#define SCALAR_CIOS_STEP(si) do { \
++    SCALAR_MULADD11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11, sa[si], sb); \
++    uint64_t sq = t0 * sn0_inv, c_hi = 0; \
++    SCALAR_REDUCE11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10, c_hi, t11, sq, sn); \
++} while (0)
++
++/* One SOS Montgomery reduction step for scalar 11-limb square. */
++#define SCALAR_SQR_RED_STEP(si) do { \
++    uint64_t wi = sw[SCALAR_LIMBS + (si)]; \
++    uint64_t t11 = wi + carry_hi; \
++    uint64_t c_next = (uint64_t)(t11 < carry_hi); \
++    uint64_t sq = t0 * sn0_inv; \
++    SCALAR_REDUCE11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10, c_next, t11, sq, sn); \
++    carry_hi = c_next; \
++} while (0)
++
++/* Interleaved NEON 683-bit squaring (p1, p2 on FP/NEON pipes) + scalar 64-bit 11-limb squaring (p3 on INT pipes).
++ * Scalar work is distributed proportionally to each NEON column group's umlal weight so both pipes stay busy. */
++LANES_NOINLINE void lanes_sqr_683_p3(lanes_num r, const lanes_num a, const lanes_pair *p,
++        uint64_t sr[SCALAR_LIMBS], const uint64_t sa[SCALAR_LIMBS], const scalar_prime *sp) {
++    const uint64x2_t zero = vdupq_n_u64(0), mask = vdupq_n_u64((1u << LIMB) - 1);
++    const uint64_t *sn = sp->modulus;
++    const uint64_t sn0_inv = sp->n0_inv;
++    lanes_num rev, twice, low, q;
++    uint64x2_t high[MAX_LIMBS], t[TOGETHER];
++    uint64_t sw[22] = { 0 };
++    uint64_t t0=0,t1=0,t2=0,t3=0,t4=0,t5=0,t6=0,t7=0,t8=0,t9=0,t10=0, carry_hi=0;
++
++    LANES_UNROLL for (int i = 0; i < LIMBS_683; i += 2) {
++        uint32x4_t v = lanes_load(a[i]);
++        vst1q_u32(rev[LIMBS_683 - 2 - i], vextq_u32(v, v, 2));
++        vst1q_u32(twice[i], vshlq_n_u32(v, 1));
++    }
++    /* Step 1: 6 NEON groups (umlal weights: 20, 52, 84, 84, 52, 12) */
++    lanes_carries c = { zero, zero, zero };
++    LANES_UNROLL for (int g = 0; g < 6; ++g) {
++        int k0 = g * TOGETHER;
++        lanes_columns(t, k0, LIMBS_683, twice, rev, 1);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) {
++            int k = k0 + i;
++            if (k % 2 == 0) t[i] = vmlal_u32(t[i], vld1_u32(a[k / 2]), vld1_u32(a[k / 2]));
++            if (k < LIMBS_683) {
++                lanes_store(low, k, &c, lanes_carry(&c, t[i]));
++            } else {
++                uint64x2_t h = vaddq_u64(vandq_u64(t[i], mask), c.first);
++                if (k == LIMBS_683) h = vaddq_u64(h, c.second);
++                c.first = vshrq_n_u64(t[i], LIMB);
++                high[k - LIMBS_683] = h;
++            }
++        }
++        if (g == 0) {
++            LANES_UNROLL for (int i = 0; i < 2; ++i) {
++                uint64_t ai = sa[i], scarry = 0;
++                LANES_UNROLL for (int j = i + 1; j < SCALAR_LIMBS; ++j) {
++                    unsigned __int128 prod = (unsigned __int128)ai * sa[j] + sw[i + j] + scarry;
++                    sw[i + j] = (uint64_t)prod; scarry = (uint64_t)(prod >> 64);
++                }
++                sw[i + SCALAR_LIMBS] = scarry;
++            }
++            __asm__ volatile("" : "+w"(c.first), "+r"(sw[1]));
++        } else if (g == 1) {
++            LANES_UNROLL for (int i = 2; i < 5; ++i) {
++                uint64_t ai = sa[i], scarry = 0;
++                LANES_UNROLL for (int j = i + 1; j < SCALAR_LIMBS; ++j) {
++                    unsigned __int128 prod = (unsigned __int128)ai * sa[j] + sw[i + j] + scarry;
++                    sw[i + j] = (uint64_t)prod; scarry = (uint64_t)(prod >> 64);
++                }
++                sw[i + SCALAR_LIMBS] = scarry;
++            }
++            __asm__ volatile("" : "+w"(c.first), "+r"(sw[5]));
++        } else if (g == 2) {
++            LANES_UNROLL for (int i = 5; i < 10; ++i) {
++                uint64_t ai = sa[i], scarry = 0;
++                LANES_UNROLL for (int j = i + 1; j < SCALAR_LIMBS; ++j) {
++                    unsigned __int128 prod = (unsigned __int128)ai * sa[j] + sw[i + j] + scarry;
++                    sw[i + j] = (uint64_t)prod; scarry = (uint64_t)(prod >> 64);
++                }
++                sw[i + SCALAR_LIMBS] = scarry;
++            }
++            uint64_t dcarry = 0;
++            LANES_UNROLL for (int k = 0; k < 22; ++k) { uint64_t wk = sw[k]; sw[k] = (wk << 1) | dcarry; dcarry = wk >> 63; }
++            uint64_t acarry = 0;
++            LANES_UNROLL for (int i = 0; i < SCALAR_LIMBS; ++i) {
++                unsigned __int128 sq = (unsigned __int128)sa[i] * sa[i];
++                unsigned __int128 s0 = (unsigned __int128)sw[2 * i] + (uint64_t)sq + acarry;
++                sw[2 * i] = (uint64_t)s0;
++                unsigned __int128 s1 = (unsigned __int128)sw[2 * i + 1] + (uint64_t)(sq >> 64) + (uint64_t)(s0 >> 64);
++                sw[2 * i + 1] = (uint64_t)s1; acarry = (uint64_t)(s1 >> 64);
++            }
++            t0=sw[0]; t1=sw[1]; t2=sw[2]; t3=sw[3]; t4=sw[4]; t5=sw[5]; t6=sw[6]; t7=sw[7]; t8=sw[8]; t9=sw[9]; t10=sw[10];
++            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
++        } else if (g == 3) {
++            SCALAR_SQR_RED_STEP(0);
++            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
++        } else if (g == 4) {
++            SCALAR_SQR_RED_STEP(1);
++            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
++        }
++    }
++    /* Step 2: 3 NEON groups (umlal weights: 36, 100, 164) interleaved with scalar red steps 2..6 */
++    c.first = c.second = zero;
++    LANES_UNROLL for (int g = 0; g < 3; ++g) {
++        int k0 = g * TOGETHER;
++        lanes_columns(t, k0, LIMBS_683, low, p->inverse_rev, 0);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) lanes_store(q, k0 + i, &c, lanes_carry(&c, t[i]));
++        if (g == 0) {
++            SCALAR_SQR_RED_STEP(2);
++        } else if (g == 1) {
++            SCALAR_SQR_RED_STEP(3);
++            SCALAR_SQR_RED_STEP(4);
++        } else {
++            SCALAR_SQR_RED_STEP(5);
++            SCALAR_SQR_RED_STEP(6);
++        }
++        __asm__ volatile("" : "+w"(c.first), "+r"(t0));
++    }
++    /* Step 3: 4 NEON groups (umlal weights: 176, 116, 52, 2) interleaved with scalar red steps 7..10 */
++    uint64x2_t carry = zero;
++    c.first = c.second = zero;
++    LANES_UNROLL for (int g = 0; g < 4; ++g) {
++        int k0 = (LIMBS_683 - 2) + g * TOGETHER;
++        lanes_columns(t, k0, LIMBS_683, q, p->modulus_rev, 0);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) {
++            int k = k0 + i;
++            if (k >= 2 * LIMBS_683) break;
++            if (k < LIMBS_683) {
++                uint64x2_t sum = vaddq_u64(vaddw_u32(t[i], vld1_u32(low[k])), k == LIMBS_683 - 2 ? vdupq_n_u64(1ull << (2 * LIMB - 20)) : carry);
++                carry = vshrq_n_u64(sum, LIMB);
++            } else {
++                uint64x2_t sum = vaddq_u64(t[i], high[k - LIMBS_683]);
++                if (k == LIMBS_683) sum = vaddq_u64(sum, carry);
++                lanes_store(r, k - LIMBS_683, &c, lanes_carry(&c, sum));
++            }
++        }
++        if (g == 0) {
++            SCALAR_SQR_RED_STEP(7);
++            SCALAR_SQR_RED_STEP(8);
++            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
++        } else if (g == 1) {
++            SCALAR_SQR_RED_STEP(9);
++            SCALAR_SQR_RED_STEP(10);
++            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
++        }
++    }
++    sr[0]=t0; sr[1]=t1; sr[2]=t2; sr[3]=t3; sr[4]=t4; sr[5]=t5; sr[6]=t6; sr[7]=t7; sr[8]=t8; sr[9]=t9; sr[10]=t10;
++}
++
++/* Interleaved NEON 683-bit multiply (p1, p2) + scalar 64-bit 11-limb CIOS multiply (p3), weight-balanced. */
++LANES_NOINLINE void lanes_mul_683_p3(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p,
++        uint64_t sr[SCALAR_LIMBS], const uint64_t sa[SCALAR_LIMBS], const uint64_t sb[SCALAR_LIMBS], const scalar_prime *sp) {
++    const uint64x2_t zero = vdupq_n_u64(0), mask = vdupq_n_u64((1u << LIMB) - 1);
++    const uint64_t *sn = sp->modulus;
++    const uint64_t sn0_inv = sp->n0_inv;
++    lanes_num rev, low, q;
++    uint64x2_t high[MAX_LIMBS], t[TOGETHER];
++    uint64_t t0=0,t1=0,t2=0,t3=0,t4=0,t5=0,t6=0,t7=0,t8=0,t9=0,t10=0,t11=0;
++
++    LANES_UNROLL for (int i = 0; i < LIMBS_683; i += 2) {
++        uint32x4_t v = lanes_load(b[i]);
++        vst1q_u32(rev[LIMBS_683 - 2 - i], vextq_u32(v, v, 2));
++    }
++    /* Step 1: 6 NEON groups (umlal weights: 36, 100, 164, 164, 100, 36) interleaved with CIOS steps 0..5 */
++    lanes_carries c = { zero, zero, zero };
++    LANES_UNROLL for (int g = 0; g < 6; ++g) {
++        int k0 = g * TOGETHER;
++        lanes_columns(t, k0, LIMBS_683, a, rev, 0);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) {
++            int k = k0 + i;
++            if (k < LIMBS_683) {
++                lanes_store(low, k, &c, lanes_carry(&c, t[i]));
++            } else {
++                uint64x2_t h = vaddq_u64(vandq_u64(t[i], mask), c.first);
++                if (k == LIMBS_683) h = vaddq_u64(h, c.second);
++                c.first = vshrq_n_u64(t[i], LIMB);
++                high[k - LIMBS_683] = h;
++            }
++        }
++        if (g == 1) { SCALAR_CIOS_STEP(0); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++        else if (g == 2) { SCALAR_CIOS_STEP(1); SCALAR_CIOS_STEP(2); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++        else if (g == 3) { SCALAR_CIOS_STEP(3); SCALAR_CIOS_STEP(4); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++        else if (g == 4) { SCALAR_CIOS_STEP(5); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++    }
++    /* Step 2: 3 NEON groups (weights: 36, 100, 164) interleaved with CIOS steps 6..7 */
++    c.first = c.second = zero;
++    LANES_UNROLL for (int g = 0; g < 3; ++g) {
++        int k0 = g * TOGETHER;
++        lanes_columns(t, k0, LIMBS_683, low, p->inverse_rev, 0);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) lanes_store(q, k0 + i, &c, lanes_carry(&c, t[i]));
++        if (g == 1) { SCALAR_CIOS_STEP(6); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++        else if (g == 2) { SCALAR_CIOS_STEP(7); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++    }
++    /* Step 3: 4 NEON groups (weights: 176, 116, 52, 2) interleaved with CIOS steps 8..10 */
++    uint64x2_t carry = zero;
++    c.first = c.second = zero;
++    LANES_UNROLL for (int g = 0; g < 4; ++g) {
++        int k0 = (LIMBS_683 - 2) + g * TOGETHER;
++        lanes_columns(t, k0, LIMBS_683, q, p->modulus_rev, 0);
++        LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) {
++            int k = k0 + i;
++            if (k >= 2 * LIMBS_683) break;
++            if (k < LIMBS_683) {
++                uint64x2_t sum = vaddq_u64(vaddw_u32(t[i], vld1_u32(low[k])), k == LIMBS_683 - 2 ? vdupq_n_u64(1ull << (2 * LIMB - 20)) : carry);
++                carry = vshrq_n_u64(sum, LIMB);
++            } else {
++                uint64x2_t sum = vaddq_u64(t[i], high[k - LIMBS_683]);
++                if (k == LIMBS_683) sum = vaddq_u64(sum, carry);
++                lanes_store(r, k - LIMBS_683, &c, lanes_carry(&c, sum));
++            }
++        }
++        if (g == 0) { SCALAR_CIOS_STEP(8); SCALAR_CIOS_STEP(9); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++        else if (g == 1) { SCALAR_CIOS_STEP(10); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
++    }
++    sr[0]=t0; sr[1]=t1; sr[2]=t2; sr[3]=t3; sr[4]=t4; sr[5]=t5; sr[6]=t6; sr[7]=t7; sr[8]=t8; sr[9]=t9; sr[10]=t10;
++}
++
+ /* One limb of a little-endian number, starting at `bit` */
+ static uint32_t lanes_limb(const uint64_t *v, int words, int bit) {
+     if (bit / 64 >= words) return 0;
+@@ -165,6 +714,81 @@ static uint32_t lanes_limb(const uint64_t *v, int words, int bit) {
+     return (uint32_t)(low | (next << 1) << (63 - bit % 64)) & ((1u << LIMB) - 1);
+ }
+ 
++/* Simultaneous 3-prime exponentiation: NEON (p1, p2) interleaved with scalar 64-bit (p3). */
++static void lanes_power_3prime(lanes_num r0, lanes_num r1, const uint64_t m[32], const lanes_pair *p, const scalar_prime *sp, int bits, lanes_work *w) {
++    /* Horner reduction for NEON (p1, p2) */
++    int pieces = (2048 + LIMBS_683 * LIMB - 1) / (LIMBS_683 * LIMB);
++    memset(w->x, 0, sizeof(w->x));
++    for (int piece = pieces - 1; piece >= 0; --piece) {
++        for (int i = 0; i < LIMBS_683; ++i) for (int l = 0; l < 2; ++l) w->x[i][l] += lanes_limb(m, 32, (piece * LIMBS_683 + i) * LIMB);
++        lanes_carries c = { vdupq_n_u64(0), vdupq_n_u64(0), vdupq_n_u64(0) };
++        for (int i = 0; i < LIMBS_683 - 1; ++i) vst1_u32(w->x[i], vmovn_u64(lanes_carry(&c, vmovl_u32(vld1_u32(w->x[i])))));
++        vst1_u32(w->x[LIMBS_683 - 1], vmovn_u64(vaddq_u64(vaddq_u64(vmovl_u32(vld1_u32(w->x[LIMBS_683 - 1])), c.first), c.second)));
++        lanes_mul_683(w->x, w->x, p->square, p);
++    }
++    /* Horner reduction for scalar p3 */
++    memset(w->sx, 0, sizeof(w->sx));
++    memcpy(w->sx, m + 22, 10 * sizeof(uint64_t));
++    scalar_mul_683(w->sx, w->sx, sp->square, sp);
++    for (int piece = 1; piece >= 0; --piece) {
++        const uint64_t *chunk = m + piece * SCALAR_LIMBS;
++        uint64_t carry = 0;
++        for (int i = 0; i < SCALAR_LIMBS; ++i) {
++            unsigned __int128 s = (unsigned __int128)w->sx[i] + chunk[i] + carry;
++            w->sx[i] = (uint64_t)s; carry = (uint64_t)(s >> 64);
++        }
++        uint64_t msk = 0 - carry;
++        carry = 0;
++        for (int i = 0; i < SCALAR_LIMBS; ++i) {
++            unsigned __int128 s = (unsigned __int128)w->sx[i] + (sp->one[i] & msk) + carry;
++            w->sx[i] = (uint64_t)s; carry = (uint64_t)(s >> 64);
++        }
++        scalar_mul_683(w->sx, w->sx, sp->square, sp);
++    }
++    /* Precompute both 32-entry tables simultaneously */
++    memcpy(w->table[0], p->one, sizeof(lanes_num));
++    memcpy(w->table[1], w->x, sizeof(lanes_num));
++    memset(w->stable, 0, sizeof(w->stable));
++    memcpy(w->stable[0], sp->one, SCALAR_LIMBS * sizeof(uint64_t));
++    memcpy(w->stable[1], w->sx, SCALAR_LIMBS * sizeof(uint64_t));
++    for (int i = 2; i < ENTRIES; ++i) {
++        if (i & 1) lanes_mul_683_p3(w->table[i], w->table[i - 1], w->table[1], p, w->stable[i], w->stable[i - 1], w->stable[1], sp);
++        else lanes_sqr_683_p3(w->table[i], w->table[i / 2], p, w->stable[i], w->stable[i / 2], sp);
++    }
++    /* Simultaneous 5-bit fixed-window exponentiation */
++    const int top = (bits - 1) / WINDOW * WINDOW;
++    for (int bit = top; bit >= 0; bit -= WINDOW) {
++        if (bit != top) {
++            for (int i = 0; i < WINDOW; ++i) lanes_sqr_683_p3(w->x, w->x, p, w->sx, w->sx, sp);
++        }
++        /* Constant-time sequential vbslq table lookup for both NEON (12 Q-regs) and scalar p3 (6 Q-regs). */
++        uint32_t digit[2] = { lanes_limb(p->exponent[0], 17, bit) % ENTRIES, lanes_limb(p->exponent[1], 17, bit) % ENTRIES };
++        uint32x4_t wanted = vcombine_u32(vld1_u32(digit), vld1_u32(digit));
++        uint64_t sdigit = lanes_limb(sp->exponent, SCALAR_LIMBS, bit) % ENTRIES;
++        uint64x2_t swanted = vdupq_n_u64(sdigit);
++        uint32x4_t acc[12];
++        uint64x2_t sacc[6];
++        LANES_UNROLL for (int j = 0; j < 12; ++j) acc[j] = vdupq_n_u32(0);
++        LANES_UNROLL for (int j = 0; j < 6; ++j) sacc[j] = vdupq_n_u64(0);
++        for (uint32_t e = 0; e < ENTRIES; ++e) {
++            uint32x4_t m = vceqq_u32(wanted, vdupq_n_u32(e));
++            uint64x2_t sm = vceqq_u64(swanted, vdupq_n_u64((uint64_t)e));
++            LANES_UNROLL for (int j = 0; j < 12; ++j) acc[j] = vbslq_u32(m, lanes_load(w->table[e][2 * j]), acc[j]);
++            LANES_UNROLL for (int j = 0; j < 6; ++j) sacc[j] = vbslq_u64(sm, vld1q_u64(&w->stable[e][2 * j]), sacc[j]);
++        }
++        LANES_UNROLL for (int j = 0; j < 12; ++j) vst1q_u32(w->y[2 * j], acc[j]);
++        LANES_UNROLL for (int j = 0; j < 6; ++j) vst1q_u64(&w->sy[2 * j], sacc[j]);
++        /* The first full-table lookup is already in Montgomery form. */
++        if (bit == top) {
++            memcpy(w->x, w->y, LIMBS_683 * sizeof(w->x[0]));
++            memcpy(w->sx, w->sy, sizeof(w->sx));
++        } else lanes_mul_683_p3(w->x, w->x, w->y, p, w->sx, w->sx, w->sy, sp);
++    }
++    lanes_mul_683_p3(r0, w->x, p->share, p, w->sy, w->sx, sp->share, sp);
++    memset(r1, 0, sizeof(lanes_num));
++    for (int l = 0; l < LIMBS_683; ++l) r1[l][0] = lanes_limb(w->sy, SCALAR_LIMBS, l * LIMB);
++}
++
+ /* For each lane, r = (m mod N)^d * share mod N, below 2.01 N. m has 32 words. */
+ static void lanes_power(lanes_num r, const uint64_t m[32], const lanes_pair *p, int n, int bits, lanes_work *w) {
+     /* m mod N in Montgomery form, by Horner's rule on pieces of the size of R */
+@@ -183,23 +807,20 @@ static void lanes_power(lanes_num r, const uint64_t m[32], const lanes_pair *p,
+         if (i & 1) lanes_mul(w->table[i], w->table[i - 1], w->table[1], p, n);
+         else lanes_sqr(w->table[i], w->table[i / 2], p, n);
+     }
+-    memcpy(w->x, p->one, sizeof(lanes_num));
+-    for (int bit = (bits - 1) / WINDOW * WINDOW; bit >= 0; bit -= WINDOW) {
+-        if (bit != (bits - 1) / WINDOW * WINDOW) for (int i = 0; i < WINDOW; ++i) lanes_sqr(w->x, w->x, p, n);
++    const int top = (bits - 1) / WINDOW * WINDOW;
++    for (int bit = top; bit >= 0; bit -= WINDOW) {
++        if (bit != top) for (int i = 0; i < WINDOW; ++i) lanes_sqr(w->x, w->x, p, n);
+         uint32_t digit[2] = { lanes_limb(p->exponent[0], 17, bit) % ENTRIES, lanes_limb(p->exponent[1], 17, bit) % ENTRIES };
+-        uint32x4_t wanted = vcombine_u32(vld1_u32(digit), vld1_u32(digit)), match[ENTRIES];
+-        for (uint32_t e = 0; e < ENTRIES; ++e) match[e] = vceqq_u32(wanted, vdupq_n_u32(e));
+-        for (int i = 0; i < n; i += 2) {
+-            uint32x4_t a = vdupq_n_u32(0), b = a, c = a, d = a;
+-            for (int e = 0; e < ENTRIES; e += 4) {
+-                a = vorrq_u32(a, vandq_u32(match[e], lanes_load(w->table[e][i])));
+-                b = vorrq_u32(b, vandq_u32(match[e + 1], lanes_load(w->table[e + 1][i])));
+-                c = vorrq_u32(c, vandq_u32(match[e + 2], lanes_load(w->table[e + 2][i])));
+-                d = vorrq_u32(d, vandq_u32(match[e + 3], lanes_load(w->table[e + 3][i])));
+-            }
+-            vst1q_u32(w->y[i], vorrq_u32(vorrq_u32(a, b), vorrq_u32(c, d)));
++        uint32x4_t wanted = vcombine_u32(vld1_u32(digit), vld1_u32(digit));
++        uint32x4_t acc[18];
++        LANES_UNROLL for (int j = 0; j < 18; ++j) acc[j] = vdupq_n_u32(0);
++        for (uint32_t e = 0; e < ENTRIES; ++e) {
++            uint32x4_t m = vceqq_u32(wanted, vdupq_n_u32(e));
++            LANES_UNROLL for (int j = 0; j < 18; ++j) acc[j] = vbslq_u32(m, lanes_load(w->table[e][2 * j]), acc[j]);
+         }
+-        lanes_mul(w->x, w->x, w->y, p, n);
++        LANES_UNROLL for (int j = 0; j < 18; ++j) vst1q_u32(w->y[2 * j], acc[j]);
++        if (bit == top) memcpy(w->x, w->y, sizeof(w->x));
++        else lanes_mul(w->x, w->x, w->y, p, n);
+     }
+     /* `share` is not in Montgomery form, so this also leaves it */
+     lanes_mul(r, w->x, p->share, p, n);
+diff --git a/pkg/server/dispatch.blood b/pkg/server/dispatch.blood
+index 5f8f6aaa29c7b56555b9564b8ddd0c6ecbf75d70..91c245ad6401b93442060cdce39cb6893363dee9 100644
+--- a/pkg/server/dispatch.blood
++++ b/pkg/server/dispatch.blood
+@@ -91,9 +91,11 @@ priv fn settle_dispatch(mut s: Server, mut active: Vec<Waiting>, now: u64, jobs:
+ @inline pub fn Server.run_dispatch(mut s: Server, incoming: std.sync.Channel<std.os.Fd>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+     if s.config.worker == 0 || s.config.api is .Some(_) { fail std.sys.io(.Invalid, "dispatch requires an SMTP-only worker") }
+     let budget = std.num.min(std.num.min(s.config.worker_signers, std.tasks.Tasks.width()), std.tasks.Tasks.carrier_limit().saturating_sub(2))
+-    with_signers(mut s, budget, 0, { mut server, work, signed, threshold =>
+-        try dispatch_turns(mut server, incoming, work, signed, threshold, { mut current => finished(mut current) })
+-    })?
++    provide { Unpinned } {
++        with_signers(mut s, budget, 0, false, { mut server, work, signed, threshold =>
++            try dispatch_turns(mut server, incoming, work, signed, threshold, { mut current => finished(mut current) })
++        })?
++    }
+ }
+ 
+ @inline priv fn dispatch_turns(mut s: Server, incoming: std.sync.Channel<std.os.Fd>, work: std.sync.Channel<Work>, signed: std.sync.Channel<Prepared>, threshold: std.sync.Atomic<u64>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+diff --git a/pkg/server/package.blood b/pkg/server/package.blood
+index 442a475e077b397050c7b3f81ab965e9206a203a..76b71d7e48e9edbb96e5d0ca6beb272c17bd4b25 100644
+--- a/pkg/server/package.blood
++++ b/pkg/server/package.blood
+@@ -4,7 +4,7 @@ Package {
+     caps: [.Net, .Clock, .Fs, .Random]
+     test_caps: [.Net, .Clock, .Fs, .Random, .Scheduler]
+     ffi: Ffi {
+-        symbols: ["bloodmta_allowed", "bloodmta_pin", "bloodmta_unpin", "bloodmta_capacity", "bloodmta_cluster", "bloodmta_siblings", "bloodmta_claim", "bloodmta_relax", "bloodmta_unlimited"]
++        symbols: ["bloodmta_allowed", "bloodmta_pin", "bloodmta_unpin", "bloodmta_capacity", "bloodmta_cluster", "bloodmta_siblings", "bloodmta_claim", "bloodmta_relax", "bloodmta_unlimited", "bloodmta_fast_cores", "bloodmta_pin_fast"]
+         common: Link { c_sources: ["placement.c"], c_flags: ["-Wall", "-Wextra", "-Werror"] }
+     }
+     deps: [
+diff --git a/pkg/server/placement.blood b/pkg/server/placement.blood
+index 0b07f00da95aec535d6becff6f2935a284834402..58b7964aede7e8115174ba025c60258332b9e217 100644
+--- a/pkg/server/placement.blood
++++ b/pkg/server/placement.blood
+@@ -13,6 +13,8 @@ pub shareable extern service NativePlacement {
+     priv fn unlimited() -> i32 = "bloodmta_unlimited";
+     priv fn relax() = "bloodmta_relax";
+     priv fn claim() -> i32 = "bloodmta_claim";
++    priv fn fast_cores() -> i32 = "bloodmta_fast_cores";
++    priv fn pin_fast() -> i32 = "bloodmta_pin_fast";
+ }
+ 
+ pub shareable service Placement {
+@@ -21,6 +23,10 @@ pub shareable service Placement {
+     fn allowed(cpu: u32) -> bool;
+     fn pin(cpu: u32) -> bool;
+     fn unpin() -> bool;
++    /// Fast physical core count on hybrid CPUs when fast cores form a majority, else 0.
++    fn fast_cores() -> u64;
++    /// Restrict this thread to the fast CPUs within its inherited mask. Restored by unpin().
++    fn pin_fast() -> bool;
+     /// One allowed logical CPU per physical core when topology is available.
+     /// Empty when another instance on this host already placed itself.
+     fn cores() -> Vec<Core>;
+@@ -40,6 +46,8 @@ pub layer SystemPlacement: Placement needs { NativePlacement } {
+     fn allowed(cpu: u32) -> bool { NativePlacement.allowed(cpu) != 0 }
+     fn pin(cpu: u32) -> bool { NativePlacement.pin(cpu) != 0 }
+     fn unpin() -> bool { NativePlacement.unpin() != 0 }
++    fn fast_cores() -> u64 { std.num.max(NativePlacement.fast_cores(), 0).to_u64() }
++    fn pin_fast() -> bool { NativePlacement.pin_fast() != 0 }
+     fn cores() -> Vec<Core> {
+         if NativePlacement.claim() == 0 { return [] }
+         let out = Vec.new<Core>()
+@@ -66,6 +74,8 @@ priv layer Unpinned: Placement {
+     fn allowed(cpu: u32) -> bool { false }
+     fn pin(cpu: u32) -> bool { false }
+     fn unpin() -> bool { false }
++    fn fast_cores() -> u64 { 0 }
++    fn pin_fast() -> bool { false }
+     fn cores() -> Vec<Core> { [] }
+ }
+ 
+diff --git a/pkg/server/placement.c b/pkg/server/placement.c
+index 0e5e1bfd074e611fc214fa4b7dff64aca8cde423..de15f2d4078ff89c9cf5f91b224be2ad48fdcc91 100644
+--- a/pkg/server/placement.c
++++ b/pkg/server/placement.c
+@@ -106,6 +106,49 @@ int32_t bloodmta_unpin(void) {
+     bound = 0;
+     return 1;
+ }
++
++/* On hybrid CPUs where the fastest physical cores form a majority (>= 3), fill
++ * `out` (if non-NULL) with all allowed logical CPUs at the top capacity and
++ * return the fast physical core count. Otherwise return 0. */
++static int32_t fast_cpu_set(const cpu_set_t *allowed, cpu_set_t *out) {
++    int32_t capacity[CPU_SETSIZE] = {0};
++    int32_t fastest = 0, fast = 0, total = 0;
++    for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
++        if (!CPU_ISSET(cpu, allowed)) continue;
++        int32_t cap = bloodmta_capacity(cpu);
++        int32_t group = bloodmta_siblings(cpu);
++        if (cap <= 0 || group < 0 || group >= CPU_SETSIZE) return 0;
++        if (capacity[group] && capacity[group] != cap) return 0;
++        if (cap > fastest) {
++            fastest = cap;
++            fast = 0;
++            if (out) CPU_ZERO(out);
++        }
++        /* Count a physical core only once, but allow every permitted sibling. */
++        if (cap == fastest && out) CPU_SET(cpu, out);
++        if (!capacity[group]) {
++            capacity[group] = cap;
++            ++total;
++            if (cap == fastest) ++fast;
++        }
++    }
++    return fast >= 3 && fast < total && fast > total - fast ? fast : 0;
++}
++
++int32_t bloodmta_fast_cores(void) {
++    cpu_set_t allowed;
++    if (sched_getaffinity(0, sizeof(allowed), &allowed)) return 0;
++    return fast_cpu_set(&allowed, NULL);
++}
++
++int32_t bloodmta_pin_fast(void) {
++    cpu_set_t mask;
++    if (bound || sched_getaffinity(0, sizeof(previous), &previous)) return 0;
++    if (fast_cpu_set(&previous, &mask) == 0) return 0;
++    if (sched_setaffinity(0, sizeof(mask), &mask)) return 0;
++    bound = 1;
++    return 1;
++}
+ #else
+ int32_t bloodmta_unlimited(void) { return 0; }
+ int32_t bloodmta_claim(void) { return 0; }
+@@ -115,6 +158,8 @@ int32_t bloodmta_cluster(uint32_t cpu) { (void)cpu; return -1; }
+ int32_t bloodmta_allowed(uint32_t cpu) { (void)cpu; return 0; }
+ int32_t bloodmta_pin(uint32_t cpu) { (void)cpu; return 0; }
+ int32_t bloodmta_unpin(void) { return 0; }
++int32_t bloodmta_fast_cores(void) { return 0; }
++int32_t bloodmta_pin_fast(void) { return 0; }
+ #endif
+ 
+ void bloodmta_relax(void) {
+diff --git a/pkg/server/placement_tests.blood b/pkg/server/placement_tests.blood
+index fa0d595b1c54d9f61187d8ff49077b58e17db921..9c136f10057239bcf54ba313c9fefebc98813d95 100644
+--- a/pkg/server/placement_tests.blood
++++ b/pkg/server/placement_tests.blood
+@@ -7,6 +7,8 @@ priv layer RejectedPlacement(reject: u32): Placement {
+     fn allowed(cpu: u32) -> bool { true }
+     fn pin(cpu: u32) -> bool { cpu != reject }
+     fn unpin() -> bool { reject != 3 }
++    fn fast_cores() -> u64 { 0 }
++    fn pin_fast() -> bool { false }
+     fn cores() -> Vec<Core> { machine([[485, 0], [1024, 1], [1024, 1], [1024, 1]]) }
+ }
+ 
+@@ -123,6 +125,8 @@ priv layer UniformPlacement(reject: u32): Placement {
+     fn allowed(cpu: u32) -> bool { true }
+     fn pin(cpu: u32) -> bool { cpu != reject }
+     fn unpin() -> bool { true }
++    fn fast_cores() -> u64 { 0 }
++    fn pin_fast() -> bool { false }
+     fn cores() -> Vec<Core> { machine([[1024, 0], [1024, 0], [1024, 1], [1024, 1]]) }
+ }
+ 
+@@ -184,3 +188,64 @@ test "only strict automatic single-key placement can warm an equal core" {
+         assert cpus.len() == 4 && spare is .None
+     }
+ }
++
++priv layer HybridSignerPlacement(fast: u64, allow_pin: bool, allow_unpin: bool, attempts: std.sync.Shared<std.sync.Atomic<u64>>, unpinned: std.sync.Shared<std.sync.Atomic<u64>>): Placement {
++    fn unlimited() -> bool { true }
++    fn relax() {}
++    fn allowed(_cpu: u32) -> bool { true }
++    fn pin(_cpu: u32) -> bool { false }
++    fn unpin() -> bool {
++        unpinned.with({ count => let _ = count.fetch_add(1, .AcqRel) })
++        allow_unpin
++    }
++    fn fast_cores() -> u64 { fast }
++    fn pin_fast() -> bool {
++        attempts.with({ count => let _ = count.fetch_add(1, .AcqRel) })
++        allow_pin
++    }
++    fn cores() -> Vec<Core> { [] }
++}
++
++priv fn expect_hybrid_signers(mut s: Server, expected: u64, success: bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } {
++    let seen_signers: u64 = 0
++    let result = try s.run_ready(0, 0, { => }, { mut state => seen_signers = state.signers; true })
++    assert seen_signers == expected
++    assert (result is .Ok(_)) == success
++    assert s.signers == 0 && s.reserved == 0
++}
++
++test "hybrid SMTP signing pins workers to fast cores and restores affinity" {
++    let key = [7u8; 32]
++    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
++              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
++              std.tasks.PoolTasks, CaptureJournal, NoPendingLookups, dkim.Ed25519Signer(key) } {
++        let budget = signing_budget(0)
++        if budget == 0 { return }
++        // A failed automatic placement is optional. Every successful bind
++        // must be restored. Equal cores and inline HTTP never request a bind.
++        for (fast, allow_pin, allow_unpin, http) in [(3u64, true, true, false), (3, true, false, false),
++                (3, false, false, false), (0, true, false, false), (3, true, false, true)] {
++            let active = fast == 3 && !http
++            let expected = std.num.min(budget, if active { 2u64 } else { 16u64 })
++            let requested: u64 = if active { expected + 1 } else { 0 }
++            let restored: u64 = if allow_pin { requested } else { 0 }
++            let attempts = std.sync.Shared.new_atomic<u64>(0)
++            defer std.sync.Shared.release_atomic(move attempts)
++            let unpinned = std.sync.Shared.new_atomic<u64>(0)
++            defer std.sync.Shared.release_atomic(move unpinned)
++            let config = signing_config(16)
++            if http { config.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 4 }) }
++            let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
++            defer s.stop_now()
++            let p = attempts.share()
++            defer std.sync.Shared.release_atomic(move p)
++            let u = unpinned.share()
++            defer std.sync.Shared.release_atomic(move u)
++            provide { HybridSignerPlacement(fast, allow_pin, allow_unpin, p, u) } {
++                expect_hybrid_signers(mut s, expected, restored == 0 || allow_unpin)
++            }
++            assert attempts.with({ c => c.load(.Acquire) }) == requested
++            assert unpinned.with({ c => c.load(.Acquire) }) == restored
++        }
++    }
++}
+diff --git a/pkg/server/signing.blood b/pkg/server/signing.blood
+index 521bd4f3efd038d2b702895e1841cd89533e3eaf..81d7fa90041e9d0d3dee14742c88a9852f0c8591 100644
+--- a/pkg/server/signing.blood
++++ b/pkg/server/signing.blood
+@@ -55,9 +55,16 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
+     let warmer = new_warmer(spare)
+     defer release_warmer(move warmer)
+     let extra: u64 = if spare is .Some(_) { 1 } else { 0 }
++    // On hybrid CPUs, an RSA signature costs more CPU time on a slow core.
++    // Let Linux schedule the SMTP loop and workers across the fast cores.
++    // HTTP has its own delivery placement, including when it signs inline.
++    let signer_budget = budget - http - sealers
++    let fast: u64 = if s.config.api is .None && !s.config.signing.is_empty() && signer_budget > 0 { Placement.fast_cores() } else { 0 }
++    let fast_only = fast >= 3
++    if fast_only { signer_budget = std.num.min(signer_budget, fast - 1) }
+     with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, { mut outer, sealed, disk_wake =>
+         try with_http(mut outer, http, { mut current, submits, results, wake =>
+-            try with_signers(mut current, budget - http - sealers, reserved + http + sealers + extra, { mut server, jobs, done, threshold =>
++            try with_signers(mut current, signer_budget, reserved + http + sealers + extra, fast_only, { mut server, jobs, done, threshold =>
+                 let burst = Burst {}
+                 started()
+                 loop {
+@@ -117,7 +124,7 @@ priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.
+ 
+ /// The owner allocates the process-wide carrier budget across loops. All
+ /// signing jobs stay charged to the submitting loop, including during sync.
+-@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>, std.sync.Atomic<u64>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks } fails { std.sys.IoError } {
++@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, fast_only: bool, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>, std.sync.Atomic<u64>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks, Placement } fails { std.sys.IoError } {
+     let width: u64 = if s.config.signing.is_empty() { 0 } else { std.num.min(budget, s.config.max_inbound) }
+     let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
+     s.reserved = reserved + width
+@@ -128,16 +135,39 @@ priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.
+     let jobs = std.sync.Channel.new<Work>(0)
+     let done = std.sync.Channel.new<Prepared>(0)
+     let stopping = std.sync.Atomic.new(false)
++    let failed = std.sync.Atomic.new(false)
++    let ready = std.sync.Barrier.new(width + 1)
+     let result: Result<(), std.sys.IoError> = .Ok(())
+     scope {
+         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+-        for _ in 0..width { workers.push_linear(fork { sign_forever(jobs, done, signing, host, stopping, threshold, wake) }) }
++        for _ in 0..width {
++            workers.push_linear(fork {
++                let pinned = false
++                if fast_only {
++                    // Wait until every signer has its carrier before narrowing any mask,
++                    // so newly spawned carriers never inherit a narrowed affinity mask.
++                    let _ = ready.wait()
++                    pinned = Placement.pin_fast()
++                    let _ = ready.wait()
++                }
++                sign_forever(jobs, done, signing, host, stopping, threshold, wake)
++                if pinned && !Placement.unpin() { failed.store(true, .Release) }
++            })
++        }
++        let bound = false
++        if fast_only && width > 0 {
++            let _ = ready.wait()
++            let _ = ready.wait()
++            bound = Placement.pin_fast()
++        }
+         result = run(mut s, jobs, done, threshold)
++        if bound && !Placement.unpin() { failed.store(true, .Release) }
+         // On a forced stop, queued jobs have not been staged or acknowledged.
+         stopping.store(true, .Release)
+         std.sync.Channel.close(jobs)
+         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+     }
++    if failed.load(.Acquire) && result is .Ok(_) { result = .Err(std.sys.io(.Invalid, "restore CPU affinity")) }
+     s.reserved = 0
+     s.signers = 0
+     match move wake { .Some(w) => w.release(), .None => {} }
+diff --git a/tests/rsa_fast.c b/tests/rsa_fast.c
+index 6c3e342995d4bc346e1b9841db27fbce51dd80b6..4b68831a5a1dba089241b46c38dd3ffcbf223c3e 100644
+--- a/tests/rsa_fast.c
++++ b/tests/rsa_fast.c
+@@ -3,11 +3,25 @@
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <openssl/bn.h>
+ #include <openssl/rand.h>
+-/* Flips one bit of one limb. The second pass only uses its first lane. */
++/* The third prime's result occupies the first lane of part[1]. */
+ static __thread int fault __attribute__((unused));
+ #define RSA_FAST_FAULT(state) do { if (fault) (state)->part[fault > 100][fault % LIMBS_683][fault > 100 ? 0 : fault % 2] ^= 1u << (fault % LIMB); } while (0)
++/* Simulate a bad result immediately before public verification. */
++static __thread int verify_fault __attribute__((unused));
++#define RSA_FAST_VERIFY_FAULT(sig) do { \
++    if (verify_fault) { ++verify_fault; if (!BN_add_word((sig), 1)) abort(); } \
++} while (0)
++/* Count only the signer's requests for fresh OpenSSL state. */
++static __thread unsigned blind_starts __attribute__((unused));
++static __thread int fail_blinding __attribute__((unused));
++#define BN_BLINDING_create_param(...) (++blind_starts, fail_blinding ? NULL : BN_BLINDING_create_param(__VA_ARGS__))
+ #include "../pkg/ossl/ossl_shim.c"
++#undef BN_BLINDING_create_param
+ #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+ 
+ static EVP_PKEY *generate(unsigned bits, unsigned primes, unsigned long e) {
+@@ -49,24 +63,100 @@ static void raw_operation(EVP_PKEY *key, const fast_key *k, fast_state *s, int r
+         CHECK(BN_lebin2bn((unsigned char *)out, 256, got) && BN_mod_exp(want, m, d, k->modulus, ctx));
+         CHECK(BN_cmp(got, k->modulus) < 0 && BN_cmp(got, want) == 0);
+     }
+-    BN_free(d); BN_free(m); BN_free(want); BN_free(got); BN_free(p); BN_CTX_free(ctx);
++    BN_clear_free(d); BN_clear_free(m); BN_clear_free(want); BN_clear_free(got); BN_clear_free(p); BN_CTX_free(ctx);
+ }
+ /* Every limb at its loosest, so sums that could overflow would. */
+ static void loose_limbs(const fast_key *k) {
+     lanes_num a, b, r; const uint32_t top = (1u << LIMB) + (1u << 7);
+     memset(a, 0, sizeof a); memset(b, 0, sizeof b);
+     for (int i = 0; i < k->limbs - 1; ++i) for (int l = 0; l < 2; ++l) a[i][l] = b[i][l] = top;
+-    lanes_mul(r, a, b, &k->pair[0], k->limbs); lanes_num q; lanes_sqr(q, a, &k->pair[0], k->limbs);
++    lanes_mul(r, a, b, &k->pair, k->limbs); lanes_num q; lanes_sqr(q, a, &k->pair, k->limbs);
+     BN_CTX *ctx = BN_CTX_new(); BIGNUM *A = BN_new(), *N = BN_new(), *R = BN_new(), *x = BN_new(), *y = BN_new();
+     for (int l = 0; l < 2; ++l) {
+         BN_zero(A); BN_zero(N); BN_zero(R); BN_zero(x);
+         for (int i = k->limbs - 1; i >= 0; --i) {
+-            CHECK(BN_lshift(A, A, LIMB) && BN_add_word(A, a[i][l]) && BN_lshift(N, N, LIMB) && BN_add_word(N, k->pair[0].modulus_rev[k->limbs - 1 - i][l]));
++            CHECK(BN_lshift(A, A, LIMB) && BN_add_word(A, a[i][l]) && BN_lshift(N, N, LIMB) && BN_add_word(N, k->pair.modulus_rev[k->limbs - 1 - i][l]));
+             CHECK(BN_lshift(x, x, LIMB) && BN_add_word(x, r[i][l])); CHECK(r[i][l] == q[i][l] && r[i][l] <= top);
+         }
+         CHECK(BN_set_bit(R, k->limbs * LIMB) && BN_mod_mul(x, x, R, N, ctx) && BN_mod_mul(y, A, A, N, ctx) && BN_cmp(x, y) == 0);
+     }
+-    BN_free(A); BN_free(N); BN_free(R); BN_free(x); BN_free(y); BN_CTX_free(ctx);
++    if (k->primes == 3) {
++        /* Use all ones up to the third prime's bit length. This exercises
++         * carries across every scalar word while keeping the input below 2N. */
++        const scalar_prime *p = &k->scalar3;
++        uint64_t sa[SCALAR_LIMBS], sr[SCALAR_LIMBS], sq[SCALAR_LIMBS];
++        CHECK(BN_lebin2bn((const unsigned char *)p->modulus, sizeof p->modulus, N));
++        BN_zero(A); BN_zero(R);
++        CHECK(BN_set_bit(A, BN_num_bits(N)) && BN_sub_word(A, 1));
++        CHECK(BN_bn2lebinpad(A, (unsigned char *)sa, sizeof sa) == (int)sizeof sa);
++        /* Match the signer's in-place square and multiply. Compare both
++         * vector lanes to the checked results above and the scalar to BN. */
++        memcpy(sq, sa, sizeof sq);
++        lanes_sqr_683_p3(a, a, &k->pair, sq, sq, p);
++        CHECK(memcmp(a, q, LIMBS_683 * sizeof *a) == 0);
++        memcpy(sr, sa, sizeof sr);
++        lanes_mul_683_p3(b, b, b, &k->pair, sr, sr, sa, p);
++        CHECK(memcmp(b, r, LIMBS_683 * sizeof *b) == 0 && memcmp(sr, sq, sizeof sr) == 0);
++        CHECK(BN_lebin2bn((const unsigned char *)sr, sizeof sr, x));
++        CHECK(BN_set_bit(R, 64 * SCALAR_LIMBS) && BN_mod_mul(x, x, R, N, ctx));
++        CHECK(BN_mod_mul(y, A, A, N, ctx) && BN_cmp(x, y) == 0);
++        OPENSSL_cleanse(sr, sizeof sr); OPENSSL_cleanse(sq, sizeof sq);
++    }
++    BN_free(A); BN_clear_free(N); BN_free(R); BN_clear_free(x); BN_clear_free(y); BN_CTX_free(ctx);
++}
++/* Fork before starting threads. Only the child should reinitialize blinding. */
++static void fork_blinding(EVP_PKEY *key, const fast_key *k, fast_state *s) {
++    uint8_t digest[32] = { 7 }, a[256], b[256];
++    plain(key, digest, b, sizeof b);
++    CHECK(fast_sign(k, s, digest, a) && memcmp(a, b, sizeof a) == 0);
++    CHECK(s->blinding && s->blind_pid == getpid());
++    unsigned before = blind_starts;
++    memset(a, 0, sizeof a);
++    pid_t pid = fork();
++    CHECK(pid >= 0);
++    if (pid == 0) {
++        if (!fast_sign(k, s, digest, a) || memcmp(a, b, sizeof a)) _exit(1);
++        if (!s->blinding || s->blind_pid != getpid() || blind_starts != before + 1) _exit(2);
++        _exit(0);
++    }
++    int status;
++    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
++    CHECK(fast_sign(k, s, digest, a) && memcmp(a, b, sizeof a) == 0);
++    CHECK(s->blind_pid == getpid() && blind_starts == before);
++}
++/* Release no bytes on a failed check. The public entry point must discard
++ * the failed state and return exactly the signature produced by EVP. */
++static void checked_output(const fast_key *k, fast_state *s, uint64_t raw,
++                           const uint8_t digest[32], const uint8_t expected[256]) {
++    uint8_t out[256], untouched[256];
++    memset(untouched, 0xa5, sizeof untouched);
++    memcpy(out, untouched, sizeof out);
++    verify_fault = 1;
++    CHECK(!fast_sign(k, s, digest, out) && verify_fault == 2);
++    CHECK(memcmp(out, untouched, sizeof out) == 0);
++    CHECK(blodmta_rsa_sign(raw, digest, 32, out, sizeof out) == 256 && verify_fault == 3);
++    verify_fault = 0;
++    CHECK(!((rsa_key *)(uintptr_t)raw)->slots[0].fast);
++    CHECK(memcmp(out, expected, sizeof out) == 0);
++    CHECK(blodmta_rsa_verify(raw, digest, 32, out, sizeof out) == 1);
++    out[0] ^= 1;
++    CHECK(blodmta_rsa_verify(raw, digest, 32, out, sizeof out) == 0);
++}
++static void failed_refresh(uint64_t raw, const uint8_t digest[32], const uint8_t expected[256]) {
++    rsa_key *held = (rsa_key *)(uintptr_t)raw;
++    uint8_t out[256];
++    CHECK(blodmta_rsa_sign(raw, digest, 32, out, sizeof out) == 256 && memcmp(out, expected, sizeof out) == 0);
++    CHECK(held->slots[0].fast && held->slots[0].fast->blind_pid == getpid());
++    held->slots[0].fast->blind_pid = 0;
++    unsigned before = blind_starts;
++    memset(out, 0, sizeof out);
++    fail_blinding = 1;
++    CHECK(blodmta_rsa_sign(raw, digest, 32, out, sizeof out) == 256);
++    fail_blinding = 0;
++    CHECK(blind_starts == before + 1 && !held->slots[0].fast);
++    CHECK(memcmp(out, expected, sizeof out) == 0);
++    CHECK(blodmta_rsa_sign(raw, digest, 32, out, sizeof out) == 256 && memcmp(out, expected, sizeof out) == 0);
++    CHECK(held->slots[0].fast && held->slots[0].fast->blind_pid == getpid());
+ }
+ #endif
+ typedef struct { uint64_t raw; EVP_PKEY *key; unsigned seed; } job;
+@@ -82,10 +172,12 @@ int main(int argc, char **argv) {
+     int keys = argc > 1 ? atoi(argv[1]) : 6, signatures = 0, faults = 0;
+     uint8_t digest[32], a[512], b[512];
+ #ifdef RSA_LANES
++    static const unsigned long EXPS[] = { 65537, 3, 17 };
+     for (int n = 0; n < keys; ++n) {
+-        EVP_PKEY *key = generate(2048, n % 2 ? 3 : 2, n % 3 == 2 ? 3 : 65537);
++        EVP_PKEY *key = generate(2048, n % 2 ? 3 : 2, EXPS[(n / 2) % 3]);
+         fast_key *k = fast_key_new(key); CHECK(k && k->primes == (n % 2 ? 3 : 2));
+         fast_state *s = fast_state_new(k); CHECK(s);
++        if (n == 0) fork_blinding(key, k, s);
+         raw_operation(key, k, s, 40); loose_limbs(k);
+         for (int i = 0; i < 80; ++i, ++signatures) { /* past two renewals of the blinding */
+             if (i < 2) memset(digest, i ? 0xff : 0, 32); else CHECK(RAND_bytes(digest, 32) == 1);
+@@ -96,22 +188,37 @@ int main(int argc, char **argv) {
+         /* through the front door a fault turns into OpenSSL's signature */
+         uint64_t raw = load(key, 2048); rsa_key *held = (rsa_key *)(uintptr_t)raw;
+         if (!held->fast) held->fast = fast_key_new(key);
+-        CHECK(held->fast); fault = 7; CHECK(blodmta_rsa_sign(raw, digest, 32, a, 256) == 256 && memcmp(a, b, 256) == 0); fault = 0;
++        CHECK(held->fast);
++        memset(a, 0, 256);
++        fault = 7;
++        CHECK(blodmta_rsa_sign(raw, digest, 32, a, 256) == 256 && memcmp(a, b, 256) == 0);
++        fault = 0;
++        CHECK(!held->slots[0].fast);
++        checked_output(k, s, raw, digest, b); ++faults;
++        failed_refresh(raw, digest, b);
+         pthread_t t[12]; job j[12]; /* more than there are slots */
+         for (unsigned i = 0; i < 12; ++i) { j[i] = (job){ raw, key, i }; CHECK(!pthread_create(&t[i], NULL, parallel, &j[i])); }
+         for (unsigned i = 0; i < 12; ++i) CHECK(!pthread_join(t[i], NULL));
+         blodmta_rsa_free(raw); fast_state_free(s); fast_key_free(k); EVP_PKEY_free(key);
+     }
++#else
++    keys = 0;
+ #endif
+-    static const unsigned OTHER[] = { 1024, 2040, 3072 };
+-    for (unsigned i = 0; i < 3; ++i) { /* these stay with OpenSSL */
++    static const unsigned OTHER[] = { 1024, 2040, 3072,
++#ifndef RSA_LANES
++        2048,
++#endif
++    };
++    for (unsigned i = 0; i < sizeof OTHER / sizeof OTHER[0]; ++i) { /* these stay with OpenSSL */
+         EVP_PKEY *key = generate(OTHER[i], 2, 65537); uint64_t raw = load(key, OTHER[i]); size_t size = OTHER[i] / 8;
+ #ifdef RSA_LANES
+         CHECK(!((rsa_key *)(uintptr_t)raw)->fast);
+ #endif
+         memset(digest, 5, 32); CHECK(blodmta_rsa_sign(raw, digest, 32, a, sizeof a) == (int64_t)size); plain(key, digest, b, size); CHECK(memcmp(a, b, size) == 0);
++        CHECK(blodmta_rsa_verify(raw, digest, 32, a, size) == 1);
+         blodmta_rsa_free(raw); EVP_PKEY_free(key);
+     }
+-    printf("ok %d keys, %d signatures equal to OpenSSL's, %d faults caught\n", keys, signatures, faults);
++    printf("ok %d accelerated keys, %d signatures equal to OpenSSL's, %d faults caught, %zu EVP keys\n",
++           keys, signatures, faults, sizeof OTHER / sizeof OTHER[0]);
+     return 0;
+ }
+diff --git a/tests/test_placement.py b/tests/test_placement.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c8fff5f9b26c000bb86c8d9664f20d7241f3426
+--- /dev/null
++++ b/tests/test_placement.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""Exercise SMTP placement on the real Linux CPU topology in isolated children."""
++import ctypes
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++
++SOURCE = Path(__file__).resolve().parents[1] / "pkg/server/placement.c"
++
++
++def probe(library, mask, expected, count):
++    # Never change the affinity of the process running the test suite.
++    check = unittest.TestCase()
++    check.assertTrue(set(mask) <= os.sched_getaffinity(0))
++    try:
++        os.sched_setaffinity(0, mask)
++    except PermissionError:
++        return 77
++    check.assertEqual(os.sched_getaffinity(0), set(mask))
++    native = ctypes.CDLL(library)
++    check.assertEqual(native.bloodmta_fast_cores(), count)
++    check.assertEqual(native.bloodmta_pin_fast(), int(count > 0))
++    check.assertEqual(os.sched_getaffinity(0), set(expected))
++    # A second pin must never replace the saved mask.
++    check.assertEqual(native.bloodmta_pin_fast(), 0)
++    if count:
++        check.assertEqual(native.bloodmta_pin(expected[0]), 0)
++    check.assertEqual(native.bloodmta_unpin(), int(count > 0))
++    check.assertEqual(os.sched_getaffinity(0), set(mask))
++    check.assertEqual(native.bloodmta_unpin(), 0)
++    return 0
++
++
++@unittest.skipUnless(sys.platform == "linux" and hasattr(os, "sched_setaffinity"), "Linux affinity required")
++class Placement(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
++        if not compiler:
++            raise unittest.SkipTest("no C compiler")
++        work = tempfile.TemporaryDirectory()
++        cls.addClassCleanup(work.cleanup)
++        cls.library = Path(work.name) / "placement.so"
++        subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-shared",
++                        SOURCE, "-o", cls.library], check=True)
++        cls.allowed = sorted(os.sched_getaffinity(0))
++        if cls.allowed[-1] >= 1024:
++            raise unittest.SkipTest("mask exceeds the native CPU set")
++
++    def check_mask(self, mask, fast=(), count=0):
++        result = subprocess.run([sys.executable, "-B", __file__, "--probe", self.library,
++                                 json.dumps([mask, fast or mask, count])],
++                                capture_output=True, text=True, timeout=15)
++        if result.returncode == 77:
++            self.skipTest("affinity changes denied")
++        self.assertEqual(result.returncode, 0, result.stderr)
++
++    def test_single_cpu_keeps_its_mask(self):
++        self.check_mask(self.allowed[-1:])
++
++    def test_hybrid_masks(self):
++        cores = {}
++        for cpu in self.allowed:
++            root = Path(f"/sys/devices/system/cpu/cpu{cpu}")
++            try:
++                capacity = int((root / "cpu_capacity").read_text())
++                siblings = (root / "topology/thread_siblings_list").read_text().strip()
++            except (OSError, ValueError):
++                self.skipTest("CPU capacity or sibling groups unavailable")
++            speed, group = cores.setdefault(siblings, (capacity, []))
++            if speed <= 0 or speed != capacity or not siblings:
++                self.skipTest("inconsistent CPU topology")
++            group.append(cpu)
++        fastest = max(speed for speed, _ in cores.values())
++        fast = [group for speed, group in cores.values() if speed == fastest]
++        slow = [group for speed, group in cores.values() if speed < fastest]
++        if len(fast) < 3 or not slow:
++            self.skipTest("need three fast cores and one slower core")
++
++        # Count physical cores and keep every permitted fast SMT sibling.
++        all_fast = [cpu for group in fast for cpu in group]
++        self.check_mask(all_fast)
++        if len(fast) > len(slow):
++            self.check_mask(self.allowed, all_fast, len(fast))
++        else:
++            self.check_mask(self.allowed)
++            self.check_mask(all_fast + slow[0][:1], all_fast, len(fast))
++        # Prefer nonconsecutive IDs and the last permitted sibling per core.
++        sparse = [group[-1] for group in (fast[::2] + fast[1::2])[:3]]
++        self.check_mask(sparse + slow[0][:1], sparse, 3)
++        self.check_mask(sparse[:2] + slow[0][:1])
++        tie = min(3, len(slow))
++        self.check_mask(sparse[:tie] + [group[0] for group in slow[:tie]])
++
++
++if __name__ == "__main__":
++    if sys.argv[1:2] == ["--probe"]:
++        sys.exit(probe(sys.argv[2], *json.loads(sys.argv[3])))
++    unittest.main()
