@@ -14,8 +14,8 @@ const policies = byId('options').children;
 const metricPicker = byId('metric');
 const buildPicker = byId('build');
 const methods = {
-  forced: byId('method').textContent,
-  default: 'BloodMTA waits for disk sync. KumoMTA uses the default RocksDB sync policy, which can acknowledge mail before sync.',
+  forced: 'Both servers wait for disk sync before acknowledging mail. KumoMTA uses forced sync and 32 SMTP server threads.',
+  default: byId('method').textContent,
   http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
   http201v7tuned: 'Tuned v7 uses the original stream client. BloodMTA waits for disk sync before returning 201.',
@@ -25,7 +25,7 @@ const methods = {
 };
 const reports = byId('raw').href;
 let host = 'server';
-let mode = 'http201';
+let mode = 'default';
 
 function render(data) {
   const chooseBuild = host === 'server' && mode === 'http201';

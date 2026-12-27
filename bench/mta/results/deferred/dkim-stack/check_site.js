@@ -47,11 +47,11 @@ for (const [group, param] of [
   });
   assert.deepEqual(
     elements[group].children.map((button) => button.dataset[param]),
-    param === 'host' ? ['server', 'laptop'] : ['http201', 'http202', 'default', 'forced'],
+    param === 'host' ? ['server', 'laptop'] : ['default', 'forced', 'http201', 'http202'],
   );
 }
 assert(html.includes('data-host="server" aria-pressed="true"'));
-assert(html.includes('data-policy="http201" aria-pressed="true"'));
+assert(html.includes('data-policy="default" aria-pressed="true"'));
 const policies = ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'];
 function values(id) {
   const block = html.split('<select id="' + id + '">')[1].split('</select>')[0];
@@ -178,6 +178,8 @@ setImmediate(() => {
     assert.equal(data.laptop[key], undefined);
     assert.equal(data.server[key].length, 6);
   }
+  inspect(0, 1, 'rate');
+  elements.options.children[2].onclick();
   inspect(0, 6, 'rate');
   for (const hostIndex of [1, 0]) {
     elements.hosts.children[hostIndex].onclick();
@@ -197,7 +199,7 @@ setImmediate(() => {
       }
     }
   }
-  elements.options.children[0].onclick();
+  elements.options.children[2].onclick();
   for (const build of builds) {
     elements.build.value = build;
     elements.build.onchange();
