@@ -47,7 +47,7 @@ for (const [group, param] of [
   });
   assert.deepEqual(
     elements[group].children.map((button) => button.dataset[param]),
-    param === 'host' ? ['server', 'laptop'] : ['forced', 'default', 'http201', 'http202'],
+    param === 'host' ? ['server', 'laptop'] : ['forced', 'default', 'http201', 'http202', 'http201v7'],
   );
 }
 assert(html.includes('data-host="server" aria-pressed="true"'));
@@ -73,26 +73,27 @@ function inspect(hostIndex, policyIndex, metric) {
   const host = elements.hosts.children[hostIndex].dataset.host;
   const policy = elements.options.children[policyIndex].dataset.policy;
   const http = policyIndex >= 2;
+  const reserved = policy === 'http201v7';
   assert.equal(elements.hosts.children[hostIndex]['aria-pressed'], 'true');
   assert.equal(elements.options.children[policyIndex]['aria-pressed'], 'true');
   assert.equal(elements.hosts.children[1 - hostIndex]['aria-pressed'], 'false');
-  for (const [i, button] of elements.options.children.entries())
+  for (const [i, button] of elements.options.children.entries()) {
     assert.equal(button['aria-pressed'], String(i === policyIndex));
+    assert.equal(button.hidden, host === 'laptop' && i === 4);
+  }
   assert.equal(elements.metric.value, metric);
-  assert(
-    elements.raw.href.endsWith(
-      '/dkim-stack/' + host + (http ? '/http-' + policy.slice(4) + '-full.json' : ''),
-    ),
-  );
+  const report = ['', '', '/http-201-full.json', '/http-202-full.json', '/http-201-reserved.json'][policyIndex];
+  assert(elements.raw.href.endsWith('/dkim-stack/' + host + report));
   assert(elements.raw.href.includes(http ? '/blob/main/' : '/tree/main/'));
   assert.equal(elements.conditions.textContent, data[host].conditions);
   assert(
     elements.method.textContent.includes(
-      ['forced sync', 'default RocksDB', 'HTTP 201', 'provisional'][policyIndex],
+      ['forced sync', 'default RocksDB', 'HTTP 201', 'provisional', 'experimental v7'][policyIndex],
     ),
   );
   assert.equal(elements['smtp-setup'].hidden, http);
   assert.equal(elements['http-setup'].hidden, !http);
+  assert.equal(elements['reserved-setup'].hidden, !reserved);
   assert.equal(elements.confirmation.hidden, !http);
   assert.equal(elements['extra-checks'].hidden, host !== 'laptop' || policy !== 'http201');
   assert(
@@ -105,6 +106,7 @@ function inspect(hostIndex, policyIndex, metric) {
       }[metric],
     ),
   );
+  if (metric !== 'rate') assert(elements.notice.textContent.includes(reserved ? 'six' : 'three'));
   assert.equal(elements.chart.children.length, 18);
   assert.equal(elements['cpu-note'].hidden, metric === 'peak');
   const rows = http ? data[host][policy] : data[host].rows;
@@ -115,7 +117,7 @@ function inspect(hostIndex, policyIndex, metric) {
     const cap = elements.chart.children[j * 3];
     assert.equal(cap.children[0].textContent, g.label);
     if (metric === 'rate')
-      assert.equal(cap.children[1].textContent, g[policy].ratio.toFixed(2) + '× · ' + g[policy].hits + '/3');
+      assert.equal(cap.children[1].textContent, g[policy].ratio.toFixed(2) + '× · ' + g[policy].hits + (reserved ? '/6' : '/3'));
     else assert.equal(cap.children.length, 1);
     for (let k = 1; k <= 2; k++) {
       const bar = elements.chart.children[j * 3 + k],
@@ -144,10 +146,14 @@ setImmediate(() => {
   assert.equal(elements['benchmark-controls'].hidden, false);
   assert(html.includes('dkim-stack/candidate.patch'));
   assert(html.includes('dkim-stack/HTTP.md'));
+  assert(html.includes('dkim-stack/RESERVED.md'));
+  assert(html.includes('reserved_journal = true'));
+  assert.equal(data.laptop.http201v7, undefined);
+  assert.equal(data.server.http201v7.length, 6);
   inspect(0, 0, 'rate');
   for (const hostIndex of [1, 0]) {
     elements.hosts.children[hostIndex].onclick();
-    for (const policyIndex of [1, 3, 2, 0]) {
+    for (const policyIndex of hostIndex === 0 ? [1, 3, 2, 0, 4] : [1, 3, 2, 0]) {
       elements.options.children[policyIndex].onclick();
       for (const metric of metrics) {
         elements.metric.value = metric;
@@ -156,7 +162,16 @@ setImmediate(() => {
       }
     }
   }
+  for (const metric of metrics) {
+    elements.metric.value = metric;
+    elements.options.children[4].onclick();
+    inspect(0, 4, metric);
+    elements.hosts.children[1].onclick();
+    inspect(1, 2, metric);
+    elements.hosts.children[0].onclick();
+    inspect(0, 2, metric);
+  }
   console.log(
-    'Both hosts, two SMTP policies, HTTP 201 and 202, all four metrics, ratios, hits, all bars and links passed.',
+    'Both hosts, server-only 201 v7, laptop transition, all 36 views, ratios, hits, bars and links passed.',
   );
 });

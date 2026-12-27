@@ -46,6 +46,11 @@ Native builds can differ across compilers, CPUs and library versions.
 
 ## Run one series at a time
 
+The steps below cover the original candidate on both machines. For the
+separate server-only **HTTP 201 v7** series, see [the second patch and
+reproduction guide](RESERVED.md). That build requires a fresh spool with
+`reserved_journal = true`. Each series includes its own KumoMTA controls.
+
 For HTTP, install Python 3.11+ with `dkimpy==1.1.8`, `multidict==7.3.0`
 and `uvloop==0.24.0`. Change to `"$REPORT/http-bundle"` and follow the
 [HTTP instructions](http-bundle/README.md) with the variables above.
@@ -92,12 +97,19 @@ ratios against the older build. They retain its measurements.
 From the repository root, run `python3 bench/mta/results/deferred/dkim-stack/chart_data.py`
 with `--output` pointing to an empty directory. Compare the resulting
 `benchmarks.json` and `trials.csv` with the files in [site](../../../../../site).
-The CSV contains the 252 trials plotted on the site. The previous binary,
-extra laptop diagnostics and small smoke checks are outside that chart.
+The CSV contains 324 plotted trials. The 252 original trials retain their
+labels. The 72 rows marked `HTTP 201 v7` come exclusively from the
+[server v7 report](server/http-201-reserved.json), including its own 36
+KumoMTA trials. The raw file contains two full runs in chronological order.
+The CSV numbers the second run’s three rounds 4–6. The generator verifies the separate runner hash and
+requires the same KumoMTA, policy and harness helpers as the original server
+comparison. Prior builds, extra diagnostics and smoke checks are outside
+that chart.
 
 Run `node bench/mta/results/deferred/dkim-stack/check_site.js` from the
 repository root to check the default server selection, links, metric values
-and bar lengths across both machines and all four policies. CPU usage is
+and bar lengths across the five server and four laptop options. Selecting
+the laptop from HTTP 201 v7 returns the chart to HTTP 201. CPU usage is
 the median of process CPU seconds divided by elapsed time and the number of
 available logical CPUs, expressed as a percentage. Use CPU time per email
 to compare work at different throughputs.
