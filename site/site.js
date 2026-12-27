@@ -12,6 +12,7 @@ theme.onclick = () => setTheme(theme.getAttribute('aria-pressed') !== 'true');
 const hosts = byId('hosts').children;
 const policies = byId('options').children;
 const metricPicker = byId('metric');
+const buildPicker = byId('build');
 const methods = {
   forced: byId('method').textContent,
   default: 'BloodMTA waits for disk sync. KumoMTA uses the default RocksDB sync policy, which can acknowledge mail before sync.',
@@ -24,10 +25,12 @@ const methods = {
 };
 const reports = byId('raw').href;
 let host = 'server';
-let policy = 'forced';
+let mode = 'http201';
 
 function render(data) {
-  if (host === 'laptop' && policy.startsWith('http201v7')) policy = 'http201';
+  const chooseBuild = host === 'server' && mode === 'http201';
+  const policy = chooseBuild ? buildPicker.value : mode;
+  byId('series').hidden = !chooseBuild;
   const reserved = policy.startsWith('http201v7');
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
@@ -42,8 +45,7 @@ function render(data) {
     : Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
   for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
   for (const button of policies) {
-    button.hidden = button.dataset.policy.startsWith('http201v7') && host !== 'server';
-    button.setAttribute('aria-pressed', button.dataset.policy === policy);
+    button.setAttribute('aria-pressed', button.dataset.policy === mode);
   }
   byId('conditions').textContent = data[host].conditions;
   byId('method').textContent = methods[policy];
@@ -54,6 +56,16 @@ function render(data) {
   byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
   const framed = policy.endsWith('framed');
   const tuned = policy.startsWith('http201v7tuned');
+  const comparison = byId('comparison');
+  comparison.hidden = mode !== 'http201';
+  if (!comparison.hidden) {
+    const hits = rows.reduce((sum, row) => sum + row[policy].hits, 0);
+    const trials = rows.length * (reserved ? 6 : 3);
+    const version = tuned ? 'Latest experimental build.' : reserved ? 'Earlier v7 experiment.' : 'Original v6 baseline.';
+    const setup = framed ? 'The client prepares requests for both MTAs before timing. A separate process receives SMTP mail.'
+      : 'Both MTAs use the original stream client.';
+    comparison.textContent = version + ' ' + setup + ' BloodMTA reached 2× KumoMTA in ' + hits + ' of ' + trials + ' pairs.';
+  }
   byId('tuned-setup').hidden = !tuned;
   byId('framed-setup').hidden = !framed;
   const report = tuned ? 'http-201-tuned-' + (framed ? 'prebuilt' : 'stream') + '.json'
@@ -110,8 +122,9 @@ fetch('./benchmarks.json')
   .then(response => response.json())
   .then(data => {
     for (const button of hosts) button.onclick = () => { host = button.dataset.host; render(data); };
-    for (const button of policies) button.onclick = () => { policy = button.dataset.policy; render(data); };
+    for (const button of policies) button.onclick = () => { mode = button.dataset.policy; render(data); };
     metricPicker.onchange = () => render(data);
+    buildPicker.onchange = () => render(data);
     render(data);
     byId('benchmark-controls').hidden = false;
   })

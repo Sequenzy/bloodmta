@@ -47,11 +47,20 @@ for (const [group, param] of [
   });
   assert.deepEqual(
     elements[group].children.map((button) => button.dataset[param]),
-    param === 'host' ? ['server', 'laptop'] : ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'],
+    param === 'host' ? ['server', 'laptop'] : ['http201', 'http202', 'default', 'forced'],
   );
 }
 assert(html.includes('data-host="server" aria-pressed="true"'));
-const metrics = [...html.matchAll(/<option value="([a-z]+)">/g)].map((m) => m[1]);
+assert(html.includes('data-policy="http201" aria-pressed="true"'));
+const policies = ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'];
+function values(id) {
+  const block = html.split('<select id="' + id + '">')[1].split('</select>')[0];
+  return [...block.matchAll(/<option value="([a-z0-9]+)">/g)].map((m) => m[1]);
+}
+const builds = values('build');
+assert.deepEqual(builds, [policies[6], policies[7], policies[4], policies[5], policies[2]]);
+elements.build.value = builds[0];
+const metrics = values('metric');
 assert.deepEqual(metrics, ['rate', 'cpu', 'us', 'peak']);
 elements.metric.value = metrics[0];
 elements.method.textContent = html.split('<p id="method">')[1].split('</p>')[0];
@@ -71,15 +80,24 @@ vm.runInNewContext(fs.readFileSync(path.join(site, 'site.js'), 'utf8'), {
 });
 function inspect(hostIndex, policyIndex, metric) {
   const host = elements.hosts.children[hostIndex].dataset.host;
-  const policy = elements.options.children[policyIndex].dataset.policy;
+  const policy = policies[policyIndex];
+  const mode = policy.startsWith('http201') ? 'http201' : policy;
+  assert.equal(elements.series.hidden, host !== 'server' || mode !== 'http201');
+  assert.equal(elements.comparison.hidden, mode !== 'http201');
+  if (mode === 'http201') {
+    if (host === 'server') assert.equal(elements.build.value, policy);
+    const build = policyIndex >= 6 ? 'Latest experimental' : policyIndex >= 4 ? 'Earlier v7' : 'Original v6';
+    assert(elements.comparison.textContent.includes(build));
+    const hits = data[host][policy].reduce((sum, row) => sum + row[policy].hits, 0);
+    assert(elements.comparison.textContent.includes(hits + ' of ' + (policyIndex >= 4 ? 36 : 18) + ' pairs.'));
+    assert(elements.comparison.textContent.includes(policy.endsWith('framed') ? 'before timing' : 'stream client'));
+  }
   const http = policyIndex >= 2;
   const reserved = policy.startsWith('http201v7');
   assert.equal(elements.hosts.children[hostIndex]['aria-pressed'], 'true');
-  assert.equal(elements.options.children[policyIndex]['aria-pressed'], 'true');
   assert.equal(elements.hosts.children[1 - hostIndex]['aria-pressed'], 'false');
-  for (const [i, button] of elements.options.children.entries()) {
-    assert.equal(button['aria-pressed'], String(i === policyIndex));
-    assert.equal(button.hidden, host === 'laptop' && i >= 4);
+  for (const button of elements.options.children) {
+    assert.equal(button['aria-pressed'], String(button.dataset.policy === mode));
   }
   assert.equal(elements.metric.value, metric);
   const report = ['', '', '/http-201-full.json', '/http-202-full.json', '/http-201-reserved.json', '/http-201-framed.json', '/http-201-tuned-stream.json', '/http-201-tuned-prebuilt.json'][policyIndex];
@@ -160,28 +178,34 @@ setImmediate(() => {
     assert.equal(data.laptop[key], undefined);
     assert.equal(data.server[key].length, 6);
   }
-  inspect(0, 0, 'rate');
+  inspect(0, 6, 'rate');
   for (const hostIndex of [1, 0]) {
     elements.hosts.children[hostIndex].onclick();
-    for (const policyIndex of hostIndex === 0 ? [1, 3, 2, 0, 4, 5, 6, 7] : [1, 3, 2, 0]) {
-      elements.options.children[policyIndex].onclick();
-      for (const metric of metrics) {
-        elements.metric.value = metric;
-        elements.metric.onchange();
-        inspect(hostIndex, policyIndex, metric);
+    for (const tab of elements.options.children) {
+      tab.onclick();
+      const buildOptions = !elements.series.hidden ? builds : [tab.dataset.policy];
+      for (const build of buildOptions) {
+        if (!elements.series.hidden) {
+          elements.build.value = build;
+          elements.build.onchange();
+        }
+        for (const metric of metrics) {
+          elements.metric.value = metric;
+          elements.metric.onchange();
+          inspect(hostIndex, policies.indexOf(build), metric);
+        }
       }
     }
   }
-  for (const metric of metrics) {
-    elements.metric.value = metric;
-    elements.options.children[4].onclick();
-    inspect(0, 4, metric);
-    elements.options.children[5].onclick();
-    inspect(0, 5, metric);
+  elements.options.children[0].onclick();
+  for (const build of builds) {
+    elements.build.value = build;
+    elements.build.onchange();
+    inspect(0, policies.indexOf(build), 'peak');
     elements.hosts.children[1].onclick();
-    inspect(1, 2, metric);
+    inspect(1, 2, 'peak');
     elements.hosts.children[0].onclick();
-    inspect(0, 2, metric);
+    inspect(0, policies.indexOf(build), 'peak');
   }
   console.log(
     'Both hosts, server-only 201 v7, laptop transition, both HTTP clients, all 48 views, ratios, hits, bars and links passed.',
