@@ -11,7 +11,7 @@ theme.onclick = () => setTheme(theme.getAttribute('aria-pressed') !== 'true');
 
 const hosts = byId('hosts').children;
 const policies = byId('options').children;
-const peak = byId('peak');
+const metricPicker = byId('metric');
 const methods = {
   forced: byId('method').textContent,
   default: 'BloodMTA waits for disk sync. KumoMTA uses the default RocksDB sync policy, which can acknowledge mail before sync.',
@@ -19,16 +19,21 @@ const methods = {
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
 };
 const reports = byId('raw').href;
-let host = 'laptop';
+let host = 'server';
 let policy = 'forced';
 
 function render(data) {
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
-  const metric = peak.checked ? 'peak' : 'rate';
-  const unit = peak.checked ? 'Peak resident memory in MiB · lower is better'
-    : http ? 'Confirmed messages per second' : 'Delivered messages per second';
-  const maximum = Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
+  const metric = metricPicker.value;
+  const unit = {
+    rate: http ? 'Confirmed messages per second' : 'Delivered messages per second',
+    cpu: 'Average CPU usage · share of ' + data[host].cpus + ' available CPUs',
+    us: 'CPU time per email in µs · lower is better',
+    peak: 'Peak resident memory in MiB · lower is better',
+  }[metric];
+  const maximum = metric === 'cpu' ? 100
+    : Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
   for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
   for (const button of policies) button.setAttribute('aria-pressed', button.dataset.policy === policy);
   byId('conditions').textContent = data[host].conditions;
@@ -41,9 +46,9 @@ function render(data) {
     ? reports.replace('/tree/', '/blob/') + '/' + host + '/http-' + policy.slice(4) + '-full.json'
     : reports + '/' + host;
   byId('unit').textContent = unit;
-  byId('notice').textContent = peak.checked ? 'Median of three trials per workload'
+  byId('notice').textContent = metric !== 'rate' ? 'Median of three trials per workload'
     : 'Paired median vs KumoMTA · rounds reaching 2×';
-  byId('cpu-note').hidden = peak.checked;
+  byId('cpu-note').hidden = metric === 'peak';
   const chart = byId('chart');
   chart.replaceChildren();
   for (const row of rows) {
@@ -52,7 +57,7 @@ function render(data) {
     const title = document.createElement('strong');
     title.textContent = row.label;
     caption.append(title);
-    if (!peak.checked) {
+    if (metric === 'rate') {
       const ratio = document.createElement('span');
       ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + '/3';
       caption.append(ratio);
@@ -66,11 +71,18 @@ function render(data) {
       const fill = document.createElement('i');
       fill.style.width = 100 * stats[metric] / maximum + '%';
       track.append(fill);
-      bar.append(name, track, stats[metric].toLocaleString('en-US', { minimumFractionDigits: peak.checked ? 1 : 0 }));
-      if (!peak.checked) {
+      const cpu = stats.cpu.toFixed(1) + '%';
+      const time = stats.us.toLocaleString('en-US', { minimumFractionDigits: 1 });
+      const value = metric === 'cpu' ? cpu : stats[metric].toLocaleString('en-US', {
+        minimumFractionDigits: metric === 'rate' ? 0 : 1,
+      });
+      bar.append(name, track, value);
+      if (metric !== 'peak') {
         const usage = document.createElement('span');
         usage.className = 'cpu';
-        usage.textContent = stats.cores.toFixed(2) + ' cores · ' + stats.us.toLocaleString('en-US', { minimumFractionDigits: 1 }) + ' µs/msg';
+        const cores = stats.cores.toFixed(2) + ' cores';
+        usage.textContent = metric === 'us' ? cpu + ' CPU · ' + cores
+          : (metric === 'cpu' ? cores : cpu + ' CPU') + ' · ' + time + ' µs/msg';
         bar.append(usage);
       }
       chart.append(bar);
@@ -83,7 +95,7 @@ fetch('./benchmarks.json')
   .then(data => {
     for (const button of hosts) button.onclick = () => { host = button.dataset.host; render(data); };
     for (const button of policies) button.onclick = () => { policy = button.dataset.policy; render(data); };
-    peak.onchange = () => render(data);
+    metricPicker.onchange = () => render(data);
     render(data);
     byId('benchmark-controls').hidden = false;
   })
