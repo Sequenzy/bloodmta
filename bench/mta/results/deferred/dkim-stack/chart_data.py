@@ -2,6 +2,7 @@
 """Generate the landing page data from the published loopback reports."""
 import argparse
 import csv
+from hashlib import sha256
 from datetime import datetime
 from io import StringIO
 import json
@@ -32,6 +33,7 @@ HTTP_ROLES = {'bloodmta': 'BloodMTA', 'kumod': 'KumoMTA'}
 HTTP_RUNNER = '9530b79caf66cf7e7e343788f7a9d67816e1e620ccdbc089b1ca8a448c005f89'
 RESERVED_RUNNER = '936ac29e1a1cb96bfa1eaf4c3d3b0308252640bf65a5a935f83e627b29a4544e'
 RESERVED_BUILD = '66ce194248d2091f68f324a7fe058a67872e86c249230edbcc5eb4de683c180c'
+TUNED_BUILD = '0df06c7064a01bbbe23528537b9524f0ba26a930df4eafb8e78865b7959cb1f7'
 COLUMNS = ('host,protocol,workload,body_bytes,round,server,messages,delivered_per_s,confirmed_per_s,'
            'peak_mib,cpu_s,delivered_s,avg_cpu_cores,cpu_us_per_message,confirmed_s,signatures_per_message,'
            'pending_responses,receipt_requests,verified_ids,verified_deliveries,verified_signatures,'
@@ -77,10 +79,20 @@ def combined_runs(reports, path):
                 trials=first['trials'] + [dict(r, round=r['round'] + 3) for r in second['trials']])
 
 
-def http_series(machine, folder, mode, hashes, cpus, output, *, reserved=False):
+def http_series(machine, folder, mode, hashes, cpus, output, *, reserved=False, framed=False, tuned=False):
     path = folder / ('http-201-reserved.json' if reserved else f'http-{mode}-full.json')
     policy = 'http201v7' if reserved else f'http{mode}'
     protocol = 'HTTP 201 v7' if reserved else f'HTTP {mode}'
+    if framed:
+        check(reserved and mode == 201, path)
+        path = folder / 'http-201-framed.json'
+        policy = 'http201v7framed'
+        protocol = 'HTTP 201 v7 prebuilt'
+    if tuned:
+        check(reserved and mode == 201, path)
+        path = folder / ('http-201-tuned-prebuilt.json' if framed else 'http-201-tuned-stream.json')
+        policy = 'http201v7tunedframed' if framed else 'http201v7tuned'
+        protocol = 'HTTP 201 v7 tuned ' + ('prebuilt' if framed else 'stream')
     report = json.loads(path.read_text())
     rounds = 6 if reserved else 3
     if reserved:
@@ -92,13 +104,20 @@ def http_series(machine, folder, mode, hashes, cpus, output, *, reserved=False):
     check(report['smoke'] is False and report['cases'] == cases and report['roles'] == list(HTTP_ROLES)
           and report['clients'] == 1 and report['rounds'] == rounds and report['messages'] == n, path)
     inputs = report['sha256']
+    build = TUNED_BUILD if tuned else RESERVED_BUILD if reserved else hashes['blodmta']
+    if tuned:
+        check(report.get('prefill_journal') is True and report.get('single_key_placement') == [4, 7]
+              and report.get('dual_key_placement') == 'auto', path)
     check(report['architecture'] == machine['architecture'] and report['cpus'] == cpus
           and inputs['kumod'] == hashes['kumod'] and inputs['bloodmta'] != inputs['kumod']
           and re.fullmatch('[0-9a-f]{64}', inputs['bloodmta'])
-          and inputs['bloodmta'] == (RESERVED_BUILD if reserved else hashes['blodmta'])
+          and inputs['bloodmta'] == build
           and inputs['runner'] == (RESERVED_RUNNER if reserved else HTTP_RUNNER)
           and report.get('reserved_journal', reserved) is reserved, path)
-    check(report['http_transport'] == 'stream' and report['keep_alive'] is True
+    if framed:
+        check(report.get('smtp_receiver') == 'independent' and report.get('reserved_journal') is True, path)
+    check(report['http_transport'] == ('preframed_blocking_socket' if framed else 'stream')
+          and report['keep_alive'] is True
           and report['journal_receipts'] is True and report['sign_on_delivery'] is True
           and report['kumo_defer_generation'] is True and report['deferred_spool'] is False
           and report['local_disk_flush'] == 'default' and report['policy'] == 'synthetic'
@@ -199,6 +218,17 @@ def dataset(host, folder, output, http_folder=None):
         data['http201v7'], extra = http_series(machine, http_folder, 201, hashes, cpus, output, reserved=True)
         check(extra == dict(first, runner=RESERVED_RUNNER, bloodmta=RESERVED_BUILD),
               'server v7 changed shared inputs')
+        data['http201v7framed'], other = http_series(machine, http_folder, 201, hashes, cpus, output,
+                                                    reserved=True, framed=True)
+        client = {label: sha256((HERE / 'code' / f'epyc_{file}.py').read_bytes()).hexdigest()
+                  for label, file in [('split_receiver', 'split'), ('transport', 'framed'), ('base_client', 'client')]}
+        check(other == dict(extra, **client), 'v7 client comparison changed shared inputs')
+        matrix = sha256((HERE / 'code' / 'epyc_tuned.py').read_bytes()).hexdigest()
+        expected = dict(other, bloodmta=TUNED_BUILD, matrix=matrix)
+        for key, framed in [('http201v7tuned', False), ('http201v7tunedframed', True)]:
+            data[key], measured = http_series(machine, http_folder, 201, hashes, cpus, output,
+                                              reserved=True, framed=framed, tuned=True)
+            check(measured == expected, 'tuned v7 changed shared inputs')
     return data
 
 
@@ -221,12 +251,12 @@ def main():
     (args.output / 'benchmarks.json').write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
     (args.output / 'trials.csv').write_text(stream.getvalue())
     for name in HOSTS:
-        for policy in ('forced', 'default', 'http201', 'http202', 'http201v7'):
-            if policy == 'http201v7' and name != 'server':
+        for policy in ('forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'):
+            if policy.startswith('http201v7') and name != 'server':
                 continue
             rows = data[name].get(policy, data[name]['rows'])
             print(name, policy, 'paired medians', [r[policy]['ratio'] for r in rows],
-                  '2x pairs', sum(r[policy]['hits'] for r in rows), 'of', 36 if policy == 'http201v7' else 18)
+                  '2x pairs', sum(r[policy]['hits'] for r in rows), 'of', 36 if policy.startswith('http201v7') else 18)
 
 
 if __name__ == '__main__':

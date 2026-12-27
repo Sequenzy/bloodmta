@@ -1,12 +1,14 @@
 # Experimental v7 journal on Linux with durable HTTP 201
 
+[Tuned v7 with both clients](TUNED.md)
+
 **BloodMTA confirmed more messages per second than KumoMTA in all 36 pairs.
 It reached 2× in 25 and 4× in none.** All 11 misses were text or HTML with
 one signature. The median of the paired ratios was 2.635×. This requires
 a [second experimental patch](reserved.patch) on top of the original
 [candidate](candidate.patch). The default executable is unchanged.
 
-[Longer runs and queue limits](#longer-runs-and-ready-queue-capacity) · [Both complete runs](server/http-201-reserved.json) · [Original 201 and opt-in 202](HTTP.md) · [Chart trials](../../../../../site/trials.csv)
+[Prebuilt client comparison](FRAMED.md) · [Longer runs and queue limits](#longer-runs-and-ready-queue-capacity) · [Both complete runs](server/http-201-reserved.json) · [Original 201 and opt-in 202](HTTP.md) · [Chart trials](../../../../../site/trials.csv)
 
 ## Confirmed delivery
 

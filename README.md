@@ -28,6 +28,18 @@ This server-only trial requires a [second patch and fresh spool](bench/mta/resul
 Preparing the first 8 MiB segment happens before timing starts. Each
 submission still waits for disk sync.
 
+The [tuned v7 build](bench/mta/results/deferred/dkim-stack/TUNED.md) adds a third
+patch and uses one signer for single-key mail. With the original client
+it reached 2× in 30/36 Linux pairs. Single-key HTML still missed at
+1.928× by median. The prebuilt client reached 2× in 36/36 pairs on this
+build. Each series has its own KumoMTA controls.
+
+A separate [prebuilt client test](bench/mta/results/deferred/dkim-stack/FRAMED.md)
+cleared 2× in 35 of 36 pairs, with one miss at 1.765×. Both MTAs used
+preassembled requests, a blocking socket and an independent SMTP receiver.
+The MTA binaries stayed the same. Median CPU usage at each server’s own
+rate was 44.8% for BloodMTA and 49.4% for KumoMTA.
+
 The original 201 candidate was slower than KumoMTA in 9 of 18 laptop
 pairs and 6 of 18 server pairs.
 The opt-in 202 mode reached 2× in all 36 pairs through confirmation.
@@ -53,6 +65,9 @@ ratios. See [per-workload results, misses and reproduction steps](bench/mta/resu
 | Host and BloodMTA response | Confirmed/s | Speed | ≥2× | ≥4× | CPU µs/msg | Avg cores | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | AMD EPYC server, [durable 201 v7](bench/mta/results/deferred/dkim-stack/RESERVED.md) | 1,005 / 373 | 2.635× | 25/36 | 0/36 | 1,921.7 / 5,134.6 | 1.71 / 1.97 | 10.4 / 149.7 |
+| AMD EPYC server, [201 v7, prebuilt client](bench/mta/results/deferred/dkim-stack/FRAMED.md) | 1,110 / 367 | 2.825× | 35/36 | 0/36 | 1,797.2 / 5,311.9 | 1.79 / 1.98 | 10.5 / 151.0 |
+| AMD EPYC server, [201 v7 tuned, stream](bench/mta/results/deferred/dkim-stack/TUNED.md) | 1,033 / 373 | 2.616× | 30/36 | 0/36 | 1,785.2 / 5,256.6 | 1.55 / 1.97 | 10.5 / 152.2 |
+| AMD EPYC server, [201 v7 tuned, prebuilt](bench/mta/results/deferred/dkim-stack/TUNED.md) | 1,089 / 374 | 2.861× | 36/36 | 0/36 | 1,596.8 / 5,188.2 | 1.65 / 1.96 | 10.7 / 152.3 |
 | AMD EPYC server, original 201 | 490 / 374 | 1.317× | 0/18 | 0/18 | 2,987.5 / 4,959.7 | 1.32 / 1.94 | 10.3 / 148.7 |
 | AMD EPYC server, opt-in 202 | 1,877 / 378 | 4.485× | 18/18 | 10/18 | 1,601.9 / 5,107.3 | 2.43 / 1.97 | 11.4 / 151.5 |
 | Apple M1 Pro laptop, durable 201 | 1,349 / 1,294 | 1.002× | 1/18 | 0/18 | 1,548.3 / 3,561.6 | 1.97 / 4.56 | 13.2 / 155.6 |

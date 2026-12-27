@@ -47,7 +47,7 @@ for (const [group, param] of [
   });
   assert.deepEqual(
     elements[group].children.map((button) => button.dataset[param]),
-    param === 'host' ? ['server', 'laptop'] : ['forced', 'default', 'http201', 'http202', 'http201v7'],
+    param === 'host' ? ['server', 'laptop'] : ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'],
   );
 }
 assert(html.includes('data-host="server" aria-pressed="true"'));
@@ -73,27 +73,29 @@ function inspect(hostIndex, policyIndex, metric) {
   const host = elements.hosts.children[hostIndex].dataset.host;
   const policy = elements.options.children[policyIndex].dataset.policy;
   const http = policyIndex >= 2;
-  const reserved = policy === 'http201v7';
+  const reserved = policy.startsWith('http201v7');
   assert.equal(elements.hosts.children[hostIndex]['aria-pressed'], 'true');
   assert.equal(elements.options.children[policyIndex]['aria-pressed'], 'true');
   assert.equal(elements.hosts.children[1 - hostIndex]['aria-pressed'], 'false');
   for (const [i, button] of elements.options.children.entries()) {
     assert.equal(button['aria-pressed'], String(i === policyIndex));
-    assert.equal(button.hidden, host === 'laptop' && i === 4);
+    assert.equal(button.hidden, host === 'laptop' && i >= 4);
   }
   assert.equal(elements.metric.value, metric);
-  const report = ['', '', '/http-201-full.json', '/http-202-full.json', '/http-201-reserved.json'][policyIndex];
+  const report = ['', '', '/http-201-full.json', '/http-202-full.json', '/http-201-reserved.json', '/http-201-framed.json', '/http-201-tuned-stream.json', '/http-201-tuned-prebuilt.json'][policyIndex];
   assert(elements.raw.href.endsWith('/dkim-stack/' + host + report));
   assert(elements.raw.href.includes(http ? '/blob/main/' : '/tree/main/'));
   assert.equal(elements.conditions.textContent, data[host].conditions);
   assert(
     elements.method.textContent.includes(
-      ['forced sync', 'default RocksDB', 'HTTP 201', 'provisional', 'experimental v7'][policyIndex],
+      ['forced sync', 'default RocksDB', 'HTTP 201', 'provisional', 'experimental v7', 'prebuilt HTTP', 'original stream', 'prebuilt HTTP'][policyIndex],
     ),
   );
   assert.equal(elements['smtp-setup'].hidden, http);
   assert.equal(elements['http-setup'].hidden, !http);
   assert.equal(elements['reserved-setup'].hidden, !reserved);
+  assert.equal(elements['framed-setup'].hidden, policyIndex !== 5 && policyIndex !== 7);
+  assert.equal(elements['tuned-setup'].hidden, policyIndex < 6);
   assert.equal(elements.confirmation.hidden, !http);
   assert.equal(elements['extra-checks'].hidden, host !== 'laptop' || policy !== 'http201');
   assert(
@@ -150,10 +152,18 @@ setImmediate(() => {
   assert(html.includes('reserved_journal = true'));
   assert.equal(data.laptop.http201v7, undefined);
   assert.equal(data.server.http201v7.length, 6);
+  assert.equal(data.laptop.http201v7framed, undefined);
+  assert.equal(data.server.http201v7framed.length, 6);
+  assert(html.includes('dkim-stack/FRAMED.md'));
+  assert(html.includes('dkim-stack/TUNED.md'));
+  for (const key of ['http201v7tuned', 'http201v7tunedframed']) {
+    assert.equal(data.laptop[key], undefined);
+    assert.equal(data.server[key].length, 6);
+  }
   inspect(0, 0, 'rate');
   for (const hostIndex of [1, 0]) {
     elements.hosts.children[hostIndex].onclick();
-    for (const policyIndex of hostIndex === 0 ? [1, 3, 2, 0, 4] : [1, 3, 2, 0]) {
+    for (const policyIndex of hostIndex === 0 ? [1, 3, 2, 0, 4, 5, 6, 7] : [1, 3, 2, 0]) {
       elements.options.children[policyIndex].onclick();
       for (const metric of metrics) {
         elements.metric.value = metric;
@@ -166,12 +176,14 @@ setImmediate(() => {
     elements.metric.value = metric;
     elements.options.children[4].onclick();
     inspect(0, 4, metric);
+    elements.options.children[5].onclick();
+    inspect(0, 5, metric);
     elements.hosts.children[1].onclick();
     inspect(1, 2, metric);
     elements.hosts.children[0].onclick();
     inspect(0, 2, metric);
   }
   console.log(
-    'Both hosts, server-only 201 v7, laptop transition, all 36 views, ratios, hits, bars and links passed.',
+    'Both hosts, server-only 201 v7, laptop transition, both HTTP clients, all 48 views, ratios, hits, bars and links passed.',
   );
 });

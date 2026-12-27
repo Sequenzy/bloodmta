@@ -17,6 +17,9 @@ const methods = {
   default: 'BloodMTA waits for disk sync. KumoMTA uses the default RocksDB sync policy, which can acknowledge mail before sync.',
   http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
+  http201v7tuned: 'Tuned v7 uses the original stream client. BloodMTA waits for disk sync before returning 201.',
+  http201v7tunedframed: 'Tuned v7 uses prebuilt HTTP requests, a blocking connection and an independent SMTP receiver for both MTAs. BloodMTA waits for disk sync before returning 201.',
+  http201v7framed: 'Both MTAs use prebuilt HTTP requests on a blocking connection and a separate SMTP receiver process. The same experimental v7 build syncs before each 201. This tests the client change.',
   http201v7: 'The experimental v7 journal prepares disk space in advance. BloodMTA still syncs each submission before returning HTTP 201.',
 };
 const reports = byId('raw').href;
@@ -24,8 +27,8 @@ let host = 'server';
 let policy = 'forced';
 
 function render(data) {
-  if (host === 'laptop' && policy === 'http201v7') policy = 'http201';
-  const reserved = policy === 'http201v7';
+  if (host === 'laptop' && policy.startsWith('http201v7')) policy = 'http201';
+  const reserved = policy.startsWith('http201v7');
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
   const metric = metricPicker.value;
@@ -39,7 +42,7 @@ function render(data) {
     : Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
   for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
   for (const button of policies) {
-    button.hidden = button.dataset.policy === 'http201v7' && host !== 'server';
+    button.hidden = button.dataset.policy.startsWith('http201v7') && host !== 'server';
     button.setAttribute('aria-pressed', button.dataset.policy === policy);
   }
   byId('conditions').textContent = data[host].conditions;
@@ -49,7 +52,12 @@ function render(data) {
   byId('reserved-setup').hidden = !reserved;
   byId('confirmation').hidden = !http;
   byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
-  const report = reserved ? 'http-201-reserved.json' : 'http-' + policy.slice(4) + '-full.json';
+  const framed = policy.endsWith('framed');
+  const tuned = policy.startsWith('http201v7tuned');
+  byId('tuned-setup').hidden = !tuned;
+  byId('framed-setup').hidden = !framed;
+  const report = tuned ? 'http-201-tuned-' + (framed ? 'prebuilt' : 'stream') + '.json'
+    : framed ? 'http-201-framed.json' : reserved ? 'http-201-reserved.json' : 'http-' + policy.slice(4) + '-full.json';
   byId('raw').href = http
     ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
     : reports + '/' + host;
