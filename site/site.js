@@ -9,76 +9,83 @@ setTheme(system.matches);
 theme.hidden = false;
 theme.onclick = () => setTheme(theme.getAttribute('aria-pressed') !== 'true');
 
-const options = byId('options');
-const forcedMethod = byId('method').textContent;
-const units = [
-  'Delivered messages per second',
-  'Delivered messages per second',
-  'Peak resident memory in MiB · lower is better'
-];
+const hosts = byId('hosts').children;
+const policies = byId('options').children;
+const peak = byId('peak');
+const methods = {
+  forced: byId('method').textContent,
+  default: 'BloodMTA waits for disk sync. KumoMTA uses the default RocksDB sync policy, which can acknowledge mail before sync.',
+  http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
+  http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
+};
+const reports = byId('raw').href;
+let host = 'laptop';
+let policy = 'forced';
 
-function number(value) {
-  const clean = String(value).trim().replaceAll(',', '').replace(/[×x]$/, '');
-  return /^\d+(\.\d+)?$/.test(clean) ? Number(clean) : null;
-}
-
-function render(rows, index) {
-  [...options.children].forEach((button, i) => button.setAttribute('aria-pressed', i === index));
-  byId('method').textContent = index === 0
-    ? forcedMethod
-    : 'Each trial sends 20,000 messages with repeated bodies over 200 connections. BloodMTA waits for disk sync. KumoMTA uses its default SMTP policy, which can acknowledge mail before sync. Signed runs use DKIM with RSA-2048.';
-  byId('unit').textContent = units[index];
-  byId('cpu-note').hidden = !rows.some(row => row.cpu);
+function render(data) {
+  const http = policy.startsWith('http');
+  const rows = http ? data[host][policy] : data[host].rows;
+  const metric = peak.checked ? 'peak' : 'rate';
+  const unit = peak.checked ? 'Peak resident memory in MiB · lower is better'
+    : http ? 'Confirmed messages per second' : 'Delivered messages per second';
+  const maximum = Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
+  for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
+  for (const button of policies) button.setAttribute('aria-pressed', button.dataset.policy === policy);
+  byId('conditions').textContent = data[host].conditions;
+  byId('method').textContent = methods[policy];
+  byId('smtp-setup').hidden = http;
+  byId('http-setup').hidden = !http;
+  byId('confirmation').hidden = !http;
+  byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
+  byId('raw').href = http
+    ? reports.replace('/tree/', '/blob/') + '/' + host + '/http-' + policy.slice(4) + '-full.json'
+    : reports + '/' + host;
+  byId('unit').textContent = unit;
+  byId('notice').textContent = peak.checked ? 'Median of three trials per workload'
+    : 'Paired median vs KumoMTA · rounds reaching 2×';
+  byId('cpu-note').hidden = peak.checked;
   const chart = byId('chart');
   chart.replaceChildren();
-  const max = Math.max(...rows.flatMap(row => [number(row.blood), number(row.kumo)]));
-  let pending = false;
   for (const row of rows) {
     const caption = document.createElement('div');
     caption.className = 'caption';
     const title = document.createElement('strong');
     title.textContent = row.label;
     caption.append(title);
-    const complete = number(row.blood) !== null && number(row.kumo) !== null;
-    if (complete && number(row.ratio) !== null) {
+    if (!peak.checked) {
       const ratio = document.createElement('span');
-      ratio.textContent = number(row.ratio) + '×';
+      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + '/3';
       caption.append(ratio);
     }
     chart.append(caption);
-    for (const [name, key] of [['BloodMTA', 'blood'], ['KumoMTA', 'kumo']]) {
-      const value = row[key];
+    for (const [name, stats] of [['BloodMTA', row.blood], ['KumoMTA', row[policy]]]) {
       const bar = document.createElement('div');
       bar.className = 'bar';
       const track = document.createElement('div');
       track.className = 'track';
       const fill = document.createElement('i');
-      fill.style.width = (complete && max ? 100 * number(value) / max : 0) + '%';
+      fill.style.width = 100 * stats[metric] / maximum + '%';
       track.append(fill);
-      bar.append(name, track, complete ? number(value).toLocaleString('en-US') : '—');
-      const cpu = row.cpu?.[key];
-      if (cpu) {
+      bar.append(name, track, stats[metric].toLocaleString('en-US', { minimumFractionDigits: peak.checked ? 1 : 0 }));
+      if (!peak.checked) {
         const usage = document.createElement('span');
         usage.className = 'cpu';
-        usage.textContent = cpu.cores.toFixed(2) + ' cores · ' + cpu.us.toLocaleString('en-US') + ' µs/msg';
+        usage.textContent = stats.cores.toFixed(2) + ' cores · ' + stats.us.toLocaleString('en-US', { minimumFractionDigits: 1 }) + ' µs/msg';
         bar.append(usage);
       }
       chart.append(bar);
     }
-    pending ||= !complete;
   }
-  byId('notice').textContent = pending ? '— Measurements pending.' :
-    index === 2 ? '' : 'Median paired ratio · BloodMTA / KumoMTA';
 }
 
 fetch('./benchmarks.json')
   .then(response => response.json())
-  .then(groups => {
-    render(groups[0], 0);
-    [...options.children].forEach((button, i) => {
-      button.onclick = () => render(groups[i], i);
-    });
-    options.hidden = false;
+  .then(data => {
+    for (const button of hosts) button.onclick = () => { host = button.dataset.host; render(data); };
+    for (const button of policies) button.onclick = () => { policy = button.dataset.policy; render(data); };
+    peak.onchange = () => render(data);
+    render(data);
+    byId('benchmark-controls').hidden = false;
   })
   .catch(() => {
     byId('notice').textContent = 'Chart unavailable. See the raw results or serve this directory over HTTP.';
