@@ -1,5 +1,9 @@
 # Serial HTTP submission through confirmed delivery
 
+The [experimental v7 journal](RESERVED.md) has a separate six-round Linux
+server comparison with fresh KumoMTA trials. This report covers the original
+candidate and includes the laptop repeats below.
+
 See the [candidate build and host details](../../../../../README.md#loopback-benchmarks)
 and [reproduction instructions](http-bundle/README.md). Use Python 3.11+
 and uvloop 0.18 or newer.

@@ -21,8 +21,15 @@ applies to [BloodMTA `41b3d01`](https://github.com/Sequenzy/bloodmta/commit/41b3
 with Blood 0.0.23. See [build commands and reproduction steps](bench/mta/results/deferred/dkim-stack/REPRODUCE.md)
 and [download the chart data](site/trials.csv).
 
-**Durable HTTP fell short of 2× on both hosts.** In the primary runs it
-was slower than KumoMTA in 9 of 18 laptop pairs and 6 of 18 server pairs.
+**The experimental v7 journal beat KumoMTA in all 36 Linux server pairs
+with durable HTTP 201.** The median paired ratio was **2.635×**. It passed
+2× in 25 pairs. All 11 misses were text or HTML with one DKIM signature.
+This server-only trial requires a [second patch and fresh spool](bench/mta/results/deferred/dkim-stack/RESERVED.md).
+Preparing the first 8 MiB segment happens before timing starts. Each
+submission still waits for disk sync.
+
+The original 201 candidate was slower than KumoMTA in 9 of 18 laptop
+pairs and 6 of 18 server pairs.
 The opt-in 202 mode reached 2× in all 36 pairs through confirmation.
 Its initial response has a weaker durability guarantee.
 
@@ -38,13 +45,15 @@ LocalDisk flush policy and synthetic Lua. The two servers use different
 domains for the second signature. The harness verifies every delivery,
 BloodMTA receipt and DKIM signature.
 
-Paired medians show **BloodMTA / KumoMTA**. Speed is the median of 18 paired
-rate ratios across six workloads and three rounds. Hit counts use unrounded
+Paired medians show **BloodMTA / KumoMTA**. Speed is the median of paired
+rate ratios across six workloads. The v7 journal has six rounds and its own
+KumoMTA controls. Other series have three rounds. Hit counts use unrounded
 ratios. See [per-workload results, misses and reproduction steps](bench/mta/results/deferred/dkim-stack/HTTP.md).
 
 | Host and BloodMTA response | Confirmed/s | Speed | ≥2× | ≥4× | CPU µs/msg | Avg cores | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| AMD EPYC server, durable 201 | 490 / 374 | 1.317× | 0/18 | 0/18 | 2,987.5 / 4,959.7 | 1.32 / 1.94 | 10.3 / 148.7 |
+| AMD EPYC server, [durable 201 v7](bench/mta/results/deferred/dkim-stack/RESERVED.md) | 1,005 / 373 | 2.635× | 25/36 | 0/36 | 1,921.7 / 5,134.6 | 1.71 / 1.97 | 10.4 / 149.7 |
+| AMD EPYC server, original 201 | 490 / 374 | 1.317× | 0/18 | 0/18 | 2,987.5 / 4,959.7 | 1.32 / 1.94 | 10.3 / 148.7 |
 | AMD EPYC server, opt-in 202 | 1,877 / 378 | 4.485× | 18/18 | 10/18 | 1,601.9 / 5,107.3 | 2.43 / 1.97 | 11.4 / 151.5 |
 | Apple M1 Pro laptop, durable 201 | 1,349 / 1,294 | 1.002× | 1/18 | 0/18 | 1,548.3 / 3,561.6 | 1.97 / 4.56 | 13.2 / 155.6 |
 | Apple M1 Pro laptop, opt-in 202 | 4,323 / 1,184 | 3.747× | 18/18 | 6/18 | 1,060.9 / 3,584.9 | 4.59 / 4.37 | 14.2 / 152.9 |

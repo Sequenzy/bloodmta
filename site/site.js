@@ -17,12 +17,15 @@ const methods = {
   default: 'BloodMTA waits for disk sync. KumoMTA uses the default RocksDB sync policy, which can acknowledge mail before sync.',
   http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
+  http201v7: 'The experimental v7 journal prepares disk space in advance. BloodMTA still syncs each submission before returning HTTP 201.',
 };
 const reports = byId('raw').href;
 let host = 'server';
 let policy = 'forced';
 
 function render(data) {
+  if (host === 'laptop' && policy === 'http201v7') policy = 'http201';
+  const reserved = policy === 'http201v7';
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
   const metric = metricPicker.value;
@@ -35,18 +38,23 @@ function render(data) {
   const maximum = metric === 'cpu' ? 100
     : Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
   for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
-  for (const button of policies) button.setAttribute('aria-pressed', button.dataset.policy === policy);
+  for (const button of policies) {
+    button.hidden = button.dataset.policy === 'http201v7' && host !== 'server';
+    button.setAttribute('aria-pressed', button.dataset.policy === policy);
+  }
   byId('conditions').textContent = data[host].conditions;
   byId('method').textContent = methods[policy];
   byId('smtp-setup').hidden = http;
   byId('http-setup').hidden = !http;
+  byId('reserved-setup').hidden = !reserved;
   byId('confirmation').hidden = !http;
   byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
+  const report = reserved ? 'http-201-reserved.json' : 'http-' + policy.slice(4) + '-full.json';
   byId('raw').href = http
-    ? reports.replace('/tree/', '/blob/') + '/' + host + '/http-' + policy.slice(4) + '-full.json'
+    ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
     : reports + '/' + host;
   byId('unit').textContent = unit;
-  byId('notice').textContent = metric !== 'rate' ? 'Median of three trials per workload'
+  byId('notice').textContent = metric !== 'rate' ? 'Median of ' + (reserved ? 'six' : 'three') + ' trials per workload'
     : 'Paired median vs KumoMTA · rounds reaching 2×';
   byId('cpu-note').hidden = metric === 'peak';
   const chart = byId('chart');
@@ -59,7 +67,7 @@ function render(data) {
     caption.append(title);
     if (metric === 'rate') {
       const ratio = document.createElement('span');
-      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + '/3';
+      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + (reserved ? '/6' : '/3');
       caption.append(ratio);
     }
     chart.append(caption);
