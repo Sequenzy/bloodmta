@@ -1,0 +1,1069 @@
+diff --git a/app/auth.blood b/app/auth.blood
+index b79cd215af5fb45ab62e271cf7324ee34a2dd8cc..cc3ab10e653a60ae2262f4bd770d18c92f089c32 100644
+--- a/app/auth.blood
++++ b/app/auth.blood
+@@ -29,7 +29,7 @@ priv fn parse_account(t: toml.Value, section: str) -> server.Login fails { Confi
+ 
+ priv fn parse_api(doc: toml.Value, logins: Vec<server.Login>) -> Option<server.ApiConfig> fails { ConfigError } {
+     let .Some(t) = doc.get("api") else { return .None }
+-    only(t, "api.", ["port", "username", "token_sha256", "sender_domains", "max_receipts", "message_rate", "group_receipts", "journal_receipts", "reserved_journal", "keep_alive", "sign_on_delivery", "async_submissions", "async_pipeline", "async_group", "async_delay_ms", "delivery_cpus"])?
++    only(t, "api.", ["port", "username", "token_sha256", "sender_domains", "max_receipts", "message_rate", "group_receipts", "journal_receipts", "reserved_journal", "prefill_journal", "keep_alive", "sign_on_delivery", "async_submissions", "async_pipeline", "async_group", "async_delay_ms", "delivery_cpus"])?
+     let login = parse_account(t, "api")?
+     if logins.any({ a => a.username == login.username }) { fail bad("use a separate api.username for the API tenant") }
+     if logins.any({ a => std.crypto.ct_eq_fixed(a.token_sha256, login.token_sha256) }) {
+@@ -44,6 +44,10 @@ priv fn parse_api(doc: toml.Value, logins: Vec<server.Login>) -> Option<server.A
+     let reserved_journal = if t.get("reserved_journal") is .Some(_) {
+         t.get_bool("reserved_journal") ?? { fail bad("api.reserved_journal must be true or false") }
+     } else { false }
++    let prefill_journal = if t.get("prefill_journal") is .Some(_) {
++        t.get_bool("prefill_journal") ?? { fail bad("api.prefill_journal must be true or false") }
++    } else { false }
++    if prefill_journal && !reserved_journal { fail bad("api.prefill_journal requires reserved_journal") }
+     let keep_alive = if t.get("keep_alive") is .Some(_) {
+         t.get_bool("keep_alive") ?? { fail bad("api.keep_alive must be true or false") }
+     } else { false }
+@@ -85,7 +89,7 @@ priv fn parse_api(doc: toml.Value, logins: Vec<server.Login>) -> Option<server.A
+     if journal && grouped { fail bad("choose either journal_receipts or group_receipts") }
+     .Some(server.ApiConfig {
+         port: number(t, "port", 8000, 1, 65_535)?.to_u16(), login,
+-        reserved_journal,
++        reserved_journal, prefill_journal,
+         group_receipts: grouped, journal_receipts: journal, keep_alive, sign_on_delivery, delivery_cpus, auto_placement, async_submissions, async_pipeline,
+         async_group: number(t, "async_group", 8, 2, 64)?,
+         async_delay_ms: number(t, "async_delay_ms", 2, 1, 10)?,
+diff --git a/app/workers_tests.blood b/app/workers_tests.blood
+index cf4886773b8191b4f7d93328fc14fd655133d1c7..c92a1f5717076a8812b0afcc28d4c434804928ad 100644
+--- a/app/workers_tests.blood
++++ b/app/workers_tests.blood
+@@ -128,7 +128,11 @@ test "reserved journal requires synchronous journal receipts and delivery signin
+         let journal = "journal_receipts = true\nsign_on_delivery = true\n"
+         let reserve = "reserved_journal = true\n"
+         assert parse_config("$setup$journal")?.server.api is .Some(a) && !a.reserved_journal
+-        assert parse_config("$setup$journal$reserve")?.server.api is .Some(a) && a.reserved_journal
++        assert parse_config("$setup$journal$reserve")?.server.api is .Some(a) && a.reserved_journal && !a.prefill_journal
++        let ahead = "prefill_journal = true\n"
++        assert parse_config("$setup$journal$reserve$ahead")?.server.api is .Some(a) && a.prefill_journal
++        assert (try parse_config("$setup$journal$ahead")) is .Err(_)
++        assert (try parse_config("$setup$journal${reserve}prefill_journal = 1\n")) is .Err(_)
+         let pipeline = "async_submissions = true\nasync_pipeline = true\n"
+         assert parse_config("$setup$journal${pipeline}reserved_journal = false\n")?.server.api is .Some(a) && !a.reserved_journal
+         for extra in ["", "journal_receipts = true", "sign_on_delivery = true",
+diff --git a/pkg/mta/engine.blood b/pkg/mta/engine.blood
+index ba748d88e257de9a1c50402f41c9b3021d8a56eb..40c0e5fc9e026636325a7b633436a99c02f4d5ec 100644
+--- a/pkg/mta/engine.blood
++++ b/pkg/mta/engine.blood
+@@ -510,3 +510,12 @@ pub fn Engine.has_ready(e: Engine, site: u32) -> bool { e.scheduler.has_ready(si
+ pub fn Engine.reserve_first(mut e: Engine) needs { std.sys.Fs, spool.Hardware } fails { std.sys.IoError } {
+     e.store.reserve_first()?
+ }
++
++/// Only the event loop may hand work to the reservation thread and take it back.
++pub fn Engine.take_prefill(mut e: Engine) -> Option<spool.Prefill> needs { std.sys.Fs } {
++    e.store.take_prefill()
++}
++
++pub fn Engine.accept_prefill(mut e: Engine, move job: spool.Prefill) needs { std.sys.Fs } {
++    e.store.accept_prefill(move job)
++}
+diff --git a/pkg/server/api.blood b/pkg/server/api.blood
+index 2bc51ce21462003db6effd1a26975f9f358d3408..1c34b4cebc1eef2454c84f3ba128642052a20137 100644
+--- a/pkg/server/api.blood
++++ b/pkg/server/api.blood
+@@ -8,6 +8,8 @@ pub struct ApiConfig {
+     pub max_receipts: u64
+     pub journal_receipts: bool = false
+     pub reserved_journal: bool = false
++    /// Prepare at most one future segment off the socket loop in v7.
++    pub prefill_journal: bool = false
+     pub sign_on_delivery: bool = false
+     /// Optional Linux loop CPU followed by one CPU per delivery signer.
+     pub delivery_cpus: Vec<u32> = []
+diff --git a/pkg/server/inject.blood b/pkg/server/inject.blood
+index 1a4aa920bdd5bbf2ad884f1ad16dfbc637bc40cc..76237d5265bc91a431420c644f2a6c07251d57e7 100644
+--- a/pkg/server/inject.blood
++++ b/pkg/server/inject.blood
+@@ -7,6 +7,7 @@ pub struct Submission {
+     pub recipients: Vec<str>
+     /// A complete message in CRLF form, without SMTP dot-stuffing or terminator.
+     pub body: std.bytes.Bytes
++    priv headers: HeaderSummary
+ }
+ 
+ /// Stable names only. Neither field ever contains client-supplied text.
+@@ -109,8 +110,19 @@ priv fn read_content(mut p: std.json.Pull, json: [u8]) -> Content fails { std.js
+     content
+ }
+ 
++/// Facts collected during validation, using offsets in the normalized message.
++/// Folded continuation lines and body lines are never new fields.
++@derive(Copy)
++priv struct HeaderSummary {
++    priv end: u64 = 0
++    priv received: u64 = 0
++    priv have_date: bool = false
++    priv have_id: bool = false
++}
++
+ @derive(Copy)
+ priv struct Headers {
++    priv summary: HeaderSummary = HeaderSummary {}
+     priv fields: u64 = 0
+     priv in_from: bool = false
+     priv have_from: bool = false
+@@ -135,6 +147,12 @@ priv fn validate_header(mut h: Headers, line: [u8]) fails { InvalidSubmission }
+         if h.in_from {
+             if h.have_from { fail invalid("content", "invalid_from") }
+             h.have_from = true
++        } else if colon == 8 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "received") {
++            h.summary.received += 1
++        } else if colon == 4 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "date") {
++            h.summary.have_date = true
++        } else if colon == 10 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "message-id") {
++            h.summary.have_id = true
+         }
+         value = colon + 1
+     }
+@@ -146,7 +164,7 @@ priv fn check_size(n: u64, recipients: u64, max_message: u64) fails { InvalidSub
+     if n > MAX_FANOUT_BYTES / recipients { fail invalid("recipients", "fanout_too_large") }
+ }
+ 
+-priv fn render(sender: str, move content: Content, recipients: u64, max_message: u64) -> std.bytes.Bytes fails { InvalidSubmission } {
++priv fn render(sender: str, move content: Content, recipients: u64, max_message: u64) -> (std.bytes.Bytes, HeaderSummary) fails { InvalidSubmission } {
+     let source = content.text.view_of()
+     check_size(source.len, recipients, max_message)?
+     let out = std.bytes.Bytes.new()
+@@ -160,6 +178,7 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
+         in_headers = false
+     }
+     let headers = Headers {}
++    if !in_headers { headers.summary.end = out.len() - 2 }
+     // A raw message in CRLF form can keep its decoded JSON allocation.
+     // Allocate a replacement only if a newline needs normalization.
+     let from = 0u64
+@@ -172,7 +191,10 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
+             if line.len == 0 {
+                 if !headers.from_text { fail invalid("content", "invalid_from") }
+                 in_headers = false
+-            } else { validate_header(mut headers, line)? }
++            } else {
++                validate_header(mut headers, line)?
++                headers.summary.end += line.len + 2
++            }
+         }
+         if end < source.len && source[end] == '\r' {
+             if end + 1 == source.len || source[end + 1] != '\n' { fail invalid("content", "invalid_content") }
+@@ -189,10 +211,10 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
+         }
+     }
+     if in_headers { fail invalid("content", "invalid_content") }
+-    if out.is_empty() { return move content.text }
++    if out.is_empty() { return (move content.text, headers.summary) }
+     if from < source.len { out.push_bytes(source[from..source.len]) }
+     check_size(out.len(), recipients, max_message)?
+-    out
++    (move out, headers.summary)
+ }
+ 
+ priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_message: u64) -> Submission fails { std.json.Bad, InvalidSubmission } {
+@@ -219,8 +241,8 @@ priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_me
+     if sender.is_empty() { fail invalid("envelope_sender", "invalid_schema") }
+     if recipients.is_empty() { fail invalid("recipients", "invalid_schema") }
+     let .Some(value) = content else { fail invalid("content", "invalid_schema") }
+-    let body = render(sender, move value, recipients.len(), max_message)?
+-    Submission { sender, recipients, body }
++    let (body, headers) = render(sender, move value, recipients.len(), max_message)?
++    Submission { sender, recipients, body, headers }
+ }
+ 
+ /// Parse one bounded UTF-8 request. The caller supplies the authenticated
+diff --git a/pkg/server/inject_tests.blood b/pkg/server/inject_tests.blood
+index f590b445706ae505175c337ac29a96dac96f3069..5f665413f686de6385b43d4a7619a7f3b30d8fdf 100644
+--- a/pkg/server/inject_tests.blood
++++ b/pkg/server/inject_tests.blood
+@@ -159,3 +159,21 @@ test "raw MIME validates NUL, line lengths and normalized size after JSON buffer
+     let plain = parse_submission(single("{\"text\": \"café 雪\"  , \"subject\":\"s\"}"), ["example.org"], 1024)?
+     assert plain.body.to_str()?.ends_with("8bit\r\n\r\ncafé 雪\r\n")
+ }
++
++test "submission records normalized header facts without counting continuations or body text" {
++    let repeated = std.text.repeat("rEcEiVeD: by x\n", 101)
++    let cases = [
++        raw_message("From: a@b\n dAte: x\r\n\tMessage-ID: x\n\nReceived: body\n"),
++        raw_message("FROM: a@b\r\nReceived: one\ndAtE: x\nMESSAGE-id: <id>\r\nReceived: two\r\n\r\n"),
++        raw_message("From: a@b\n${repeated}X: a\r\n\r\nDate: x\r\nMessage-Id: y\r\n"),
++        single("{\"subject\":\"hi\",\"text\":\"Received: body\\nDate: body\\nMessage-ID: body\"}"),
++    ]
++    for json in cases {
++        let parsed = parse_submission(json, ["example.org"], 100_000)?
++        let message = parsed.body.view_of()
++        assert parsed.headers.end == mail.header_end(message)
++        assert parsed.headers.received == mail.count_fields(message, "received")
++        assert parsed.headers.have_id == (mail.count_fields(message, "message-id") > 0)
++        assert parsed.headers.have_date == (mail.count_fields(message, "date") > 0)
++    }
++}
+diff --git a/pkg/server/placement_tests.blood b/pkg/server/placement_tests.blood
+index c7b3cb1754c8d8c585d2f4ea362e30201671633b..975c1560b3eacd1276d0be6b6b2a64d8c936d920 100644
+--- a/pkg/server/placement_tests.blood
++++ b/pkg/server/placement_tests.blood
+@@ -198,19 +198,27 @@ test "only strict automatic single-key placement can warm an equal core" {
+     }
+ }
+ 
+-priv layer HybridSignerPlacement(fast: u64, allow_pin: bool, allow_unpin: bool, attempts: std.sync.Shared<std.sync.Atomic<u64>>, unpinned: std.sync.Shared<std.sync.Atomic<u64>>): Placement {
++priv struct HybridOptions {
++    priv fast: u64
++    priv allow_pin: bool
++    priv allow_unpin: bool
++    priv attempts: std.sync.Shared<std.sync.Atomic<u64>>
++    priv unpinned: std.sync.Shared<std.sync.Atomic<u64>>
++}
++
++priv layer HybridSignerPlacement(options: HybridOptions): Placement {
+     fn unlimited() -> bool { true }
+     fn relax() {}
+     fn allowed(_cpu: u32) -> bool { true }
+     fn pin(_cpu: u32) -> bool { false }
+     fn unpin() -> bool {
+-        unpinned.with({ count => let _ = count.fetch_add(1, .AcqRel) })
+-        allow_unpin
++        options.unpinned.with({ count => let _ = count.fetch_add(1, .AcqRel) })
++        options.allow_unpin
+     }
+-    fn fast_cores() -> u64 { fast }
++    fn fast_cores() -> u64 { options.fast }
+     fn pin_fast() -> bool {
+-        attempts.with({ count => let _ = count.fetch_add(1, .AcqRel) })
+-        allow_pin
++        options.attempts.with({ count => let _ = count.fetch_add(1, .AcqRel) })
++        options.allow_pin
+     }
+     fn cores() -> Vec<Core> { [] }
+ }
+@@ -246,13 +254,13 @@ test "hybrid SMTP signing pins workers to fast cores and restores affinity" {
+             if http { config.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 4 }) }
+             let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+             defer s.stop_now()
+-            let p = attempts.share()
+-            defer std.sync.Shared.release_atomic(move p)
+-            let u = unpinned.share()
+-            defer std.sync.Shared.release_atomic(move u)
+-            provide { HybridSignerPlacement(fast, allow_pin, allow_unpin, p, u) } {
++            let options = HybridOptions { fast, allow_pin, allow_unpin, attempts: attempts.share(), unpinned: unpinned.share() }
++            provide { HybridSignerPlacement(options) } {
+                 expect_hybrid_signers(mut s, expected, restored == 0 || allow_unpin)
+             }
++            let HybridOptions { attempts: p, unpinned: u, .. } = move options
++            std.sync.Shared.release_atomic(move p)
++            std.sync.Shared.release_atomic(move u)
+             assert attempts.with({ c => c.load(.Acquire) }) == requested
+             assert unpinned.with({ c => c.load(.Acquire) }) == restored
+         }
+diff --git a/pkg/server/routes.blood b/pkg/server/routes.blood
+index 64bfa3dc514c889469ba93c7f7260ce5422c6c4e..b997e0d4818686628449eaa62f9882be850811ba 100644
+--- a/pkg/server/routes.blood
++++ b/pkg/server/routes.blood
+@@ -157,12 +157,14 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
+     let message = parse_submission(request.body, api.login.sender_domains.view_of(), limit) catch {
+         error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+     }
+-    if mail.is_looping(message.body.view_of()) { fail problem(422, "too_many_hops", "content", false) }
+-    if mail.count_fields(message.body.view_of(), "date") == 0 {
++    if message.headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
++    let header_end = message.headers.end
++    if !message.headers.have_date {
+         let dated = std.bytes.Bytes.with_capacity(message.body.len() + 64)
+         dated.push_str("Date: ")
+         mail.push_date(mut dated, now)
+         dated.push_str("\r\n")
++        header_end += dated.len()
+         dated.push_bytes(message.body.view_of())
+         message.body = move dated
+     }
+@@ -176,9 +178,8 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
+     // becomes durable. Oversized header blocks and fan-out use normal signing.
+     let later = api.sign_on_delivery && !validate && count == 1
+     if later {
+-        let (found, end) = mail.count_and_end(message.body.view_of(), "message-id")
+-        if end > 8192 { later = false }
+-        else if found == 0 {
++        if header_end > 8192 { later = false }
++        else if !message.headers.have_id {
+             let prefixed = std.bytes.Bytes.with_capacity(message.body.len() + 128)
+             mail.push_message_id(mut prefixed, now, "$round.api", config.hostname)
+             prefixed.push_bytes(message.body.view_of())
+diff --git a/pkg/server/sealing.blood b/pkg/server/sealing.blood
+index 8659882828e1bb36e9a632ccad887b1905fe27aa..9f2f33c9f995aff56f392e6dbfa64b789eaf89de 100644
+--- a/pkg/server/sealing.blood
++++ b/pkg/server/sealing.blood
+@@ -155,7 +155,7 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
+     if !s.seals.is_empty() { fail std.sys.io(.Invalid, "delivery signer") }
+ }
+ 
+-@inline priv fn with_sealers(mut s: Server, width: u64, cpus: Vec<u32>, warmer: Warmer, crew: Crew, armed: std.sync.Atomic<bool>, run: |mut Server, std.sync.Channel<Sealed>, Option<std.sys.Waker>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement } fails { std.sys.IoError } {
++@inline priv fn with_sealers(mut s: Server, width: u64, cpus: Vec<u32>, warmer: Warmer, crew: Crew, armed: std.sync.Atomic<bool>, ahead: bool, run: |mut Server, std.sync.Channel<Sealed>, Option<std.sys.Waker>, Prefiller| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement } fails { std.sys.IoError } {
+     let wake: Option<std.sys.Waker> = if width > 0 { .Some(s.waker()?) } else { .None }
+     let done = std.sync.Channel.new<Sealed>(0)
+     let signing = s.config.signing.clone()
+@@ -166,11 +166,13 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
+     let result: Result<(), std.sys.IoError> = .Ok(())
+     let participants = if warmer.cpu is .Some(_) { width + 2 } else { width + 1 }
+     let ready = std.sync.Barrier.new(participants)
++    let prefill = Prefiller { jobs: std.sync.Channel.new<spool.Prefill>(1), done: std.sync.Channel.new<spool.Prefill>(1) }
+     let failed = std.sync.Atomic.new(false)
+     scope {
+         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+         let started = true
+         let bound = false
++        if ahead { workers.push_linear(fork { run_prefiller(prefill) }) }
+         if cpus.is_empty() {
+             for i in 0..width { workers.push_linear(fork { sealer(crew, i, done, armed, wake, signing, policy) }) }
+         } else {
+@@ -207,16 +209,59 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
+             started = bound || !strict
+         }
+         if started {
+-            result = run(mut s, done, wake)
++            result = run(mut s, done, wake, prefill)
+             if bound && !Placement.unpin() { failed.store(true, .Release) }
+         } else { result = .Err(std.sys.io(.Invalid, "api.delivery_cpus")) }
++        std.sync.Channel.close(prefill.jobs)
+         stop_warmer(warmer)
+         close_crew(crew)
+         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+     }
+     if failed.load(.Acquire) && result is .Ok(_) { result = .Err(std.sys.io(.Invalid, "restore CPU affinity")) }
++    release_prefiller(mut s, move prefill)
+     s.async_seals = false
+     match move wake { .Some(w) => w.release(), .None => {} }
+     for answer in move std.sync.Channel.into_vec(move done) { finish_seal(mut s, move answer, now_ms(), false) }
+     result?
+ }
++
++/// One private sibling can be in flight. Its completion never releases a
++/// receipt. If a submission reaches rollover first it uses ordinary setup.
++priv struct Prefiller {
++    priv jobs: std.sync.Channel<spool.Prefill>
++    priv done: std.sync.Channel<spool.Prefill>
++}
++
++priv fn run_prefiller(worker: Prefiller) needs { std.sys.Fs, spool.Hardware } {
++    loop {
++        let job = worker.jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
++        job.prepare()
++        match worker.done.try_send(move job) {
++            .Ok(_) => {}
++            .Err(error) => match move error {
++                .Full { item } => item.abort()
++                .Closed { item } => item.abort()
++            }
++        }
++    }
++}
++
++priv fn service_prefill(mut s: Server, worker: Prefiller, request: bool) needs { std.sys.Fs } {
++    if worker.done.try_recv() is .Ok(finished) { s.engine.accept_prefill(move finished) }
++    if !request { return }
++    if s.engine.take_prefill() is .Some(job) {
++        match worker.jobs.try_send(move job) {
++            .Ok(_) => {}
++            .Err(error) => match move error {
++                .Full { item } => s.engine.accept_prefill(move item)
++                .Closed { item } => s.engine.accept_prefill(move item)
++            }
++        }
++    }
++}
++
++priv fn release_prefiller(mut s: Server, move prefill: Prefiller) needs { std.sys.Fs } {
++    let Prefiller { jobs, done: completed } = move prefill
++    std.sync.Channel.close_drain(move jobs) { move job => s.engine.accept_prefill(move job) }
++    std.sync.Channel.close_drain(move completed) { move job => s.engine.accept_prefill(move job) }
++}
+diff --git a/pkg/server/server.blood b/pkg/server/server.blood
+index 1b45821ae4f4baea8cedf179269a2b9392f13be0..9af3ff8219d8d8d0a2925b7f9294cede3dd25e17 100644
+--- a/pkg/server/server.blood
++++ b/pkg/server/server.blood
+@@ -253,6 +253,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings)
+     settings.journal = config.api is .Some(a) && a.journal_receipts
+     settings.reserved_journal = config.api is .Some(a) && a.reserved_journal
+     if config.api is .Some(a) && (a.async_group < 2 || a.async_group > 64 || a.async_delay_ms < 1 || a.async_delay_ms > 10 ||
++        (a.prefill_journal && !a.reserved_journal) ||
+         (a.reserved_journal && (!a.journal_receipts || !a.sign_on_delivery || a.async_submissions || a.async_pipeline)) ||
+         (a.async_submissions && !a.sign_on_delivery) ||
+         (!a.async_submissions && (a.async_pipeline || a.async_group != ASYNC_GROUP || a.async_delay_ms != ASYNC_DELAY_MS))) {
+diff --git a/pkg/server/signing.blood b/pkg/server/signing.blood
+index 30848078c880e2e45081e799cf0d60f25cd41cb7..bcdc4f0dd135ed5e223556d5342cdf584448c795 100644
+--- a/pkg/server/signing.blood
++++ b/pkg/server/signing.blood
+@@ -63,9 +63,12 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
+     let fast: u64 = if s.config.api is .None && !s.config.signing.is_empty() && signer_budget > 0 { Placement.fast_cores() } else { 0 }
+     let fast_only = fast >= 3
+     if fast_only { signer_budget = std.num.min(signer_budget, fast - 1) }
+-    with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, { mut outer, sealed, disk_wake =>
++    let available = std.tasks.Tasks.carrier_limit().saturating_sub(reserved + http + sealers + extra + signer_budget)
++    let ahead = use_prefill(s, sealers, available)
++    let reserved_total = reserved + http + sealers + extra + if ahead { 1u64 } else { 0u64 }
++    with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, ahead, { mut outer, sealed, disk_wake, prefill =>
+         try with_http(mut outer, http, { mut current, submits, results, wake =>
+-            try with_signers(mut current, signer_budget, reserved + http + sealers + extra, fast_only, { mut server, jobs, done, threshold =>
++            try with_signers(mut current, signer_budget, reserved_total, fast_only, { mut server, jobs, done, threshold =>
+                 let burst = Burst {}
+                 started()
+                 loop {
+@@ -92,6 +95,10 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
+                     if result is .Ok(_) && !server.pending_api.is_empty() && disk_wake is .Some(signal) {
+                         result = try pipeline(mut server, to_sign, sealed, armed, signal)
+                     }
++                    if ahead && result is .Ok(_) && !server.stopping {
++                        let committed = server.receipt_count > before
++                        service_prefill(mut server, prefill, committed)
++                    }
+                     if extra != 0 && server.receipt_count > before {
+                         let now = std.sys.Clock.now()
+                         if burst_active(mut burst, now) { extend_warmth(warmer, now.saturating_add(WARM_GAP_NS)) }
+@@ -240,3 +247,7 @@ priv fn restore_body(mut s: Server, w: Waiting, move body: std.bytes.Bytes) -> b
+     let _ = s.inbound[w.at].session.exchange_body(move body)
+     true
+ }
++
++priv fn use_prefill(s: Server, sealers: u64, available: u64) -> bool {
++    sealers > 0 && available >= 3 && s.config.api is .Some(cfg) && cfg.prefill_journal
++}
+diff --git a/pkg/spool/prefill_tests.blood b/pkg/spool/prefill_tests.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..181dd2f8a7e309cbb79e3314472fc99097f9e463
+--- /dev/null
++++ b/pkg/spool/prefill_tests.blood
+@@ -0,0 +1,372 @@
++namespace spool
++
++priv fn expect_no_prefill(mut s: Store) needs { std.sys.Fs } {
++    if s.take_prefill() is .Some(job) { job.abort(); assert false }
++}
++
++priv fn prefill_start(mut s: Store) -> Prefill needs { Hardware, std.sys.Fs } fails { Error } {
++    expect_no_prefill(mut s)
++    for i in 1..3u64 {
++        expect_no_prefill(mut s)
++        let _ = v7_submit(mut s, i, 128)?
++        s.commit()?
++    }
++    assert s.disk_bytes() == 16_384
++    let .Some(job) = s.take_prefill() else { fail .BadRef }
++    expect_no_prefill(mut s)
++    assert s.disk_bytes() == 32_768 && s.segment_count() == 1
++    move job
++}
++
++priv fn prefill_finish(mut s: Store) needs { Hardware, std.sys.Fs } fails { Error } {
++    for n in 3..5u64 {
++        let _ = v7_submit(mut s, n, 128)?
++        s.commit()?
++    }
++    assert s.segment_count() == 2 && s.disk_bytes() == 32_768 && s.prefill is .None
++    for n in 1..5u64 { v7_live(s, n, 128)? }
++}
++
++test "v7 prefill waits for rollover before linking the exact last committed length and next ID" {
++    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
++        let _ = std.sim.Disk.run(.Reset)?
++        {
++            let (s, _) = open("/q", v7_options())?
++            defer s.abandon()
++            let job = prefill_start(mut s)?
++            let identity = job.identity
++            job.prepare()
++            assert job.ready
++            s.accept_prefill(move job)
++            assert s.prefill is .Some(r) && r.done is .Some(_)
++            assert !std.sys.Fs.exists(segment_path("/q", 2))?
++            assert s.proof_count() == 2 && s.disk_bytes() == 32_768
++            prefill_finish(mut s)?
++            assert std.sys.Fs.lstat(segment_path("/q", 2))?.file_id() == .Some(identity)
++            assert !std.sys.Fs.list("/q")?.any { item => reserved_temp(item.name) }
++        }
++        std.sim.Disk.crash(221)
++        for _ in 0..2 {
++            with_store("/q", v7_options()) { mut s, report => try {
++                assert s.next_id == 9 && s.proof_count() == 4 && report.damage.is_empty() && !report.receipts_uncertain
++                for n in 1..5u64 { v7_live(s, n, 128)? }
++            } }?
++        }
++    }
++}
++
++test "v7 prefill rejects a wrong spool and closes unpublished files on abandon or worker abort" {
++    provide { Hardware, std.sys.MemFs } {
++        {
++            let (a, _) = open("/a", v7_options())?
++            defer a.abandon()
++            let (b, _) = open("/b", v7_options())?
++            defer b.abandon()
++            let foreign = prefill_start(mut a)?
++            let own = prefill_start(mut b) catch { why => { foreign.abort(); fail why } }
++            foreign.prepare()
++            b.accept_prefill(move foreign)
++            assert b.prefill is .Some(r) && r.done is .None
++            let identity = own.identity
++            own.prepare()
++            b.accept_prefill(move own)
++            prefill_finish(mut b)?
++            assert std.sys.Fs.stat(segment_path("/b", 2))?.file_id() == .Some(identity)
++            assert !std.sys.Fs.exists(segment_path("/a", 2))?
++        }
++        with_store("/c", v7_options()) { mut s, _ => try {
++            let job = prefill_start(mut s)?
++            job.prepare()
++            job.abort()
++        } }?
++        with_store("/d", v7_options()) { mut s, _ => try {
++            let job = prefill_start(mut s)?
++            job.prepare()
++            s.accept_prefill(move job)
++        } }?
++        for dir in ["/a", "/b", "/c", "/d"] {
++            assert !std.sys.Fs.list(dir)?.any { item => reserved_temp(item.name) }
++            with_store(dir, v7_options()) { mut s, report => try {
++                assert report.damage.is_empty() && !report.receipts_uncertain
++                v7_live(s, 1, 128)?
++                v7_live(s, 2, 128)?
++            } }?
++        }
++    }
++}
++
++test "v7 prefill stays optional on old layouts and refuses unprepared or mismatched jobs" {
++    provide { Hardware, std.sys.MemFs } {
++        with_store("/old", Options { reserved: false, ..v7_options() }) { mut s, _ => try {
++            let _ = v7_submit(mut s, 1, 12_000)?
++            s.commit()?
++            expect_no_prefill(mut s)
++        } }?
++        for variant in 0..5u64 {
++            with_store("/q$variant", v7_options()) { mut s, _ => try {
++                let job = prefill_start(mut s)?
++                if variant != 0 { job.prepare() }
++                match variant {
++                    1 => job.id += 1
++                    2 => job.allocation += BLOCK_BYTES
++                    3 => job.salt += 1
++                    4 => job.dir = "/another"
++                    _ => {}
++                }
++                s.accept_prefill(move job)
++                assert s.prefill is .None && s.disk_bytes() == 16_384
++                expect_no_prefill(mut s)
++                prefill_finish(mut s)?
++            } }?
++        }
++        with_store("/large", v7_options()) { mut s, _ => try {
++            let job = prefill_start(mut s)?
++            job.prepare()
++            s.accept_prefill(move job)
++            let _ = v7_submit(mut s, 3, 24_000)?
++            s.commit()?
++            assert s.segment_count() == 2 && s.prefill is .None && s.segments[1].allocation > 16_384
++            assert s.disk_bytes() == 16_384 + s.segments[1].allocation
++            v7_live(s, 3, 24_000)?
++        } }?
++    }
++}
++
++test "v7 prefill never replaces an existing target or publishes a truncated or substituted extent" {
++    provide { Hardware, std.sys.MemFs } {
++        for variant in 0..4u64 {
++            let dir = "/q$variant"
++            let (s, _) = open(dir, v7_options())?
++            defer s.abandon()
++            let job = prefill_start(mut s)?
++            job.prepare()
++            let path = segment_path(dir, 2)
++            s.accept_prefill(move job)
++            if variant == 0 { std.sys.write_text(path, "keep")? }
++            else if variant == 1 {
++                if s.prefill is .Some(r) && r.done is .Some(ready) { std.sys.Fs.truncate(ready.fd, BLOCK_BYTES)? }
++            } else {
++                for entry in std.sys.Fs.list(dir)? {
++                    if !reserved_temp(entry.name) { continue }
++                    let name = std.path.join(dir, entry.name)
++                    std.sys.Fs.remove(name)?
++                    if variant == 2 { std.sys.Fs.symlink(segment_path(dir, 1), name)? }
++                    else { std.sys.Fs.write(name, std.sys.Fs.read(segment_path(dir, 1))?)? }
++                }
++            }
++            let _ = v7_submit(mut s, 3, 3800)?
++            assert (try s.commit()) is .Err(.Io { .. })
++            assert s.proof_count() == 2 && s.prefill is .None && s.disk_bytes() == 16_384
++            if variant == 0 {
++                assert std.sys.Fs.read_text(path)? == "keep"
++                std.sys.Fs.remove(path)?
++            } else { assert !std.sys.Fs.exists(path)? }
++            let _ = append_pair(mut s, "a")?
++            s.commit()?
++            v7_live(s, 1, 128)?
++            v7_live(s, 2, 128)?
++            check_published(s, "a", 7)?
++        }
++    }
++}
++
++test "v7 prefill a stale native descriptor has no authority after abandon even with identical options" {
++    provide { Hardware, std.sys.SystemFs, std.sys.SystemEnv } {
++        let tmp = std.r#test.TempDir.with_prefix("v7-stale")?
++        defer tmp.close_quiet()
++        let dir = std.path.join(tmp.path(), "spool")
++        let stale = {
++            let (s, _) = open(dir, v7_options())?
++            defer s.abandon()
++            prefill_start(mut s)?
++        }
++        let current = try {
++            // Recreate a fresh private test spool under the same name.
++            std.sys.Fs.rename(dir, std.path.join(tmp.path(), "previous"))?
++            open(dir, v7_options()) catch { error => fail as_io(error) }
++        }
++        let .Ok((s, _)) = move current else { stale.abort(); assert false; return }
++        defer s.abandon()
++        let job = prefill_start(mut s) catch { error => { stale.abort(); fail error } }
++        assert job.id == stale.id && job.salt == stale.salt && job.identity != stale.identity
++        let identity = job.identity
++        stale.prepare()
++        s.accept_prefill(move stale)
++        assert s.prefill is .Some(r) && r.done is .None
++        job.prepare()
++        s.accept_prefill(move job)
++        prefill_finish(mut s)?
++        assert std.sys.Fs.stat(segment_path(dir, 2))?.file_id() == .Some(identity)
++        assert !std.sys.Fs.list(dir)?.any { item => reserved_temp(item.name) }
++    }
++}
++
++test "v7 prefill accounts a renamed reservation until its removal is durable" {
++    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
++        let hits: u64 = 0
++        for at in 1..48u64 {
++            let _ = std.sim.Disk.run(.Reset)?
++            let (s, _) = open("/q", v7_options())?
++            defer s.abandon()
++            let job = prefill_start(mut s)?
++            job.prepare()
++            s.accept_prefill(move job)
++            let _ = v7_submit(mut s, 3, 3800)?
++            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
++            let committed = try s.commit()
++            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
++            if s.strays.is_empty() {
++                assert s.disk_bytes() == s.segment_count() * 16_384
++                continue
++            }
++            hits += 1
++            assert committed is .Err(.Io { .. }) && s.strays == [2u64] && s.segment_count() == 1
++            assert s.disk_bytes() == 32_768 && s.proof_count() == 2 && s.len() == 4
++            assert !s.reclaim_one()? && s.disk_bytes() == 16_384 && s.strays.is_empty()
++            assert !std.sys.Fs.exists(segment_path("/q", 2))?
++            v7_live(s, 1, 128)?
++            v7_live(s, 2, 128)?
++        }
++        assert hits == 1
++    }
++}
++
++test "v7 prefill a late completion cannot replace a successful foreground rollover" {
++    provide { Hardware, std.sys.MemFs } {
++        let (s, _) = open("/q", v7_options())?
++        defer s.abandon()
++        let job = prefill_start(mut s)?
++        let identity = job.identity
++        let pending = try {
++            for n in 3..6u64 {
++                let _ = v7_submit(mut s, n, 128)?
++                s.commit()?
++            }
++        }
++        assert pending is .Ok(_)
++        assert s.segment_count() == 2 && s.disk_bytes() == 49_152
++        expect_no_prefill(mut s)
++        job.prepare()
++        s.accept_prefill(move job)
++        assert s.prefill is .None && s.disk_bytes() == 32_768
++        assert std.sys.Fs.stat(segment_path("/q", 2))?.file_id() != .Some(identity)
++        assert !std.sys.Fs.list("/q")?.any { item => reserved_temp(item.name) }
++        for n in 1..6u64 { v7_live(s, n, 128)? }
++        let .Some(fresh) = s.take_prefill() else { assert false; return }
++        assert fresh.id == 3
++        s.accept_prefill(move fresh)
++    }
++}
++
++test "v7 prefill a completed reservation lets a quiet spool retry a finish after ENOSPC" {
++    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
++        let _ = std.sim.Disk.run(.Reset)?
++        {
++            let (s, _) = open("/q", v7_options())?
++            defer s.abandon()
++            let job = prefill_start(mut s)?
++            job.prepare()
++            assert job.ready
++            let staged = try {
++                let _ = v7_submit(mut s, 3, 128)?
++                s.commit()?
++                s.finish(s.refs()[0])?
++            }
++            assert staged is .Ok(_)
++            // Enough disk for the active and speculative reservation,
++            // but insufficient for a second synchronous prefill.
++            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 32_768 })
++            assert (try s.commit()) is .Err(.Io { .. })
++            assert s.active is .None && s.staged.len() == 1 && s.len() == 6
++            s.accept_prefill(move job)
++            assert s.prefill is .Some(r) && r.done is .Some(_)
++            s.commit()?
++            assert s.disk_bytes() == 32_768 && s.len() == 5 && s.staged.is_empty()
++            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
++        }
++        std.sim.Disk.crash(782)
++        with_store("/q", v7_options()) { mut s, report => try {
++            assert s.len() == 5 && s.proof_count() == 3 && !report.receipts_uncertain && report.damage.is_empty()
++            assert v7_proof(s, 1)?.slots[0] == std.u32.MAX
++            v7_live(s, 2, 128)?
++            v7_live(s, 3, 128)?
++        } }?
++    }
++}
++
++test "v7 prefill failed writes and syncs are retired without retrying a dirty reservation" {
++    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
++        let failures: u64 = 0
++        for at in 0..48u64 {
++            let _ = std.sim.Disk.run(.Reset)?
++            let (s, _) = open("/q", v7_options())?
++            defer s.abandon()
++            let job = prefill_start(mut s)?
++            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: if at == 0 { 20_480 } else { 0 }, drop_dirty_on_sync_eio: true })
++            job.prepare()
++            let ok = job.ready
++            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
++            job.prepare()
++            assert job.ready == ok
++            s.accept_prefill(move job)
++            if at == 0 { assert !ok }
++            if !ok {
++                failures += 1
++                assert s.prefill is .None && s.disk_bytes() == 16_384
++                assert !std.sys.Fs.list("/q")?.any { entry => reserved_temp(entry.name) }
++                expect_no_prefill(mut s)
++            }
++            prefill_finish(mut s)?
++        }
++        assert failures >= 3
++    }
++}
++
++/// Cut before and after each mutation, including the speculative sync,
++/// final header, rename, directory sync, group write and final barrier.
++priv layer PrefillSweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
++    fn setup() fails { std.sys.IoError } { Witness.reset() }
++    fn run() fails { std.sys.IoError } {
++        with_store("/q", v7_options()) { mut s, _ => try {
++            for n in 1..5u64 {
++                let refs = v7_submit(mut s, n, 128)?
++                commit_and_ack(mut s, refs)?
++                if n == 2 && s.take_prefill() is .Some(job) {
++                    job.prepare()
++                    s.accept_prefill(move job)
++                }
++            }
++        } } catch { e => fail as_io(e) }
++    }
++    fn verify() -> bool fails { std.sys.IoError } {
++        let owed = Witness.owed()
++        let previous = Vec.new<u64>()
++        for pass in 0..2 {
++            with_store("/q", v7_options()) { mut s, report => try {
++                assert !report.lost_data()
++                let live = Vec.new<u64>()
++                for n in 1..5u64 {
++                    if s.proof(numbered_binding(n).name) is .Some(p) && p.count > 0 {
++                        v7_live(s, n, 128)?
++                        live.push(p.first)
++                        live.push(p.first + 1)
++                    }
++                }
++                assert s.len() == live.len()
++                for id in owed { assert live.contains(id) }
++                if pass == 0 { previous = move live } else { assert previous == live }
++            } } catch { e => fail as_io(e) }
++            assert !std.sys.Fs.list("/q")?.any { entry => reserved_temp(entry.name) }
++        }
++        true
++    }
++}
++
++test "v7 prefill simulated cuts across preparation and publication preserve every acknowledged group" {
++    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, PrefillSweep } {
++        let sweep = std.sim.sim_fs_cut_sweep()?
++        assert sweep.baseline() && sweep.edges() > 20
++        assert sweep.first_bad() == (0, false)
++        assert sweep.passed()
++    }
++}
+diff --git a/pkg/spool/reserved.blood b/pkg/spool/reserved.blood
+index 5dae4ac0252aaa2e7666e868b5aeb3503c964a15..55130e30d7fbe44a3ce9da7b3e4fff61eada1720 100644
+--- a/pkg/spool/reserved.blood
++++ b/pkg/spool/reserved.blood
+@@ -53,15 +53,24 @@ priv fn pad_to(mut bytes: std.bytes.Bytes, end: u64, salt: u64, batch: u32, allo
+     put_record_header(mut bytes, at, r, salt)
+ }
+ 
+-/// A short write or a crash during setup must never publish a partially
+-/// initialized segment. The directory lock excludes other writers.
+-priv fn prepare_reserved(path: str, move header: std.bytes.Bytes, salt: u64, allocation: u64) -> std.sys.AtomicFile needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
++priv fn require_absent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+     let info = try std.sys.Fs.lstat(path)
+     if info is .Ok(_) { fail std.sys.io(.Exists, path) }
+     if info is .Err(why) { if why.kind != .NotFound { fail why } }
+-    pad_to(mut header, BLOCK_BYTES, salt, 0, allocation.to_u32())
++}
++
++priv fn padding_window(salt: u64) -> std.bytes.Bytes needs { Hardware } {
+     let pages = std.bytes.Bytes.with_capacity(WINDOW)
+     for i in 1u64..=(WINDOW / BLOCK_BYTES) { pad_to(mut pages, i * BLOCK_BYTES, salt, 0, 0) }
++    move pages
++}
++
++/// A short write or a crash during setup must never publish a partially
++/// initialized segment. The directory lock excludes other writers.
++priv fn prepare_reserved(path: str, move header: std.bytes.Bytes, salt: u64, allocation: u64) -> std.sys.AtomicFile needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
++    require_absent(path)?
++    pad_to(mut header, BLOCK_BYTES, salt, 0, allocation.to_u32())
++    let pages = padding_window(salt)
+     let file = std.sys.AtomicFile.create(path, 384)?
+     file.write_all(header.view_of()) catch { why => { file.abort(); fail why } }
+     let left = allocation - BLOCK_BYTES
+@@ -73,6 +82,154 @@ priv fn prepare_reserved(path: str, move header: std.bytes.Bytes, salt: u64, all
+     move file
+ }
+ 
++/// The store owns the name and the only handle that can publish it.
++/// The worker gets a separate descriptor to the same temporary file.
++/// A late worker cannot be redirected to a new segment, even on a
++/// restart with the same options.
++priv struct Reservation {
++    priv file: std.sys.AtomicFile
++    priv writer: i32
++    priv identity: std.sys.FileId
++    priv done: Option<Prefill> = .None
++}
++
++pub linear struct Prefill {
++    priv fd: std.os.Fd
++    priv identity: std.sys.FileId
++    priv dir: str
++    priv id: u64
++    priv salt: u64
++    priv allocation: u64
++    priv attempted: bool = false
++    priv ready: bool = false
++}
++
++/// For worker shutdown only. Normally return even a failed or unsent
++/// job to [[Store.accept_prefill]] to retire its reservation immediately.
++pub fn Prefill.abort(move job: Prefill) needs { std.sys.Fs } {
++    let Prefill { fd, .. } = move job
++    std.sys.close_quiet(move fd)
++}
++
++priv fn discard_reservation(move r: Reservation) needs { std.sys.Fs } {
++    let Reservation { file, done, .. } = move r
++    match move done { .Some(job) => job.abort(), .None => {} }
++    file.abort()
++}
++
++/// stat_os is the lossless lstat operation. Require an actual file
++/// identity, even on a filesystem that can omit device numbers.
++priv fn staging_writer(file: std.sys.AtomicFile) -> (std.os.Fd, std.sys.FileId) needs { std.sys.Fs } fails { std.sys.IoError } {
++    let path = file.temp_path()
++    let named = std.sys.Fs.stat_os(path)?
++    let .Some(identity) = named.file_id() else { fail std.sys.io(.Invalid, "") }
++    if named.kind != .File || named.nlink > 1 || named.len != 0 { fail std.sys.io(.Invalid, "") }
++    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteNoFollow, 384)?
++    errdefer std.sys.close_quiet(move fd)
++    let opened = std.sys.Fs.stat_fd(fd)?
++    if opened.file_id() != .Some(identity) || opened.len != 0 { fail std.sys.io(.Invalid, "") }
++    (move fd, identity)
++}
++
++/// Optional. Try once per active v7 segment after three fifths is
++/// committed. Allocation failures leave normal rollover available.
++pub fn Store.take_prefill(mut s: Store) -> Option<Prefill> needs { std.sys.Fs } {
++    if !s.options.reserved || s.active is .None || s.lock is .None || s.syncing != 0 ||
++        s.prefill is .Some(_) || s.prefill_tried == s.last_segment || s.last_segment >= std.u32.MAX.to_u64() { return .None }
++    let current = s.segments[s.segments.len() - 1]
++    let allocation = s.options.segment_bytes
++    if current.len <= BLOCK_BYTES || current.len * 5 < allocation * 3 { return .None }
++    s.prefill_tried = s.last_segment
++    let id = s.last_segment + 1
++    let path = segment_path(s.dir, id)
++    if (try require_absent(path)) is .Err(_) { return .None }
++    let .Ok(file) = try std.sys.AtomicFile.create(path, 384) else { return .None }
++    let .Ok((fd, identity)) = try staging_writer(file) else { file.abort(); return .None }
++    let reservation = Reservation { file, identity, writer: fd.borrow().raw_fd() }
++    match std.mem.replace(mut s.prefill, .Some(move reservation)) { .Some(old) => discard_reservation(move old), .None => {} }
++    .Some(Prefill { fd, identity, dir: s.dir.clone(), id, allocation, salt: std.hash.mix64(s.options.salt.wrapping_add(id)) })
++}
++
++/// An unpublished image consists entirely of checksummed padding, even
++/// where the final header will go. No message, receipt or link to a
++/// previous segment is available to this worker.
++priv fn write_padding(job: Prefill) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
++    if std.sys.Fs.size(job.fd)? != 0 { fail std.sys.io(.Invalid, job.dir) }
++    let pages = padding_window(job.salt)
++    let left = job.allocation
++    while left != 0 {
++        let n = std.num.min(left, WINDOW)
++        std.sys.Fs.write_all(job.fd, pages.view_range(0, n))?
++        left -= n
++    }
++    std.sys.Fs.sync(job.fd, .Stable)?
++}
++
++/// Call on the worker. A retry can never mask a failed write or sync.
++pub fn Prefill.prepare(mut job: Prefill) needs { std.sys.Fs, Hardware } {
++    if job.attempted { return }
++    job.attempted = true
++    job.ready = (try write_padding(job)) is .Ok(_)
++}
++
++priv fn matches_prefill(s: Store, job: Prefill) -> bool {
++    s.options.reserved && s.lock is .Some(_) && s.syncing == 0 &&
++        job.dir == s.dir && job.id == s.last_segment + 1 &&
++        job.salt == std.hash.mix64(s.options.salt.wrapping_add(job.id)) &&
++        job.allocation == s.options.segment_bytes && job.ready
++}
++
++/// Only the issuing store may accept this exact, still-open descriptor.
++/// A late completion cannot displace another worker's reservation.
++pub fn Store.accept_prefill(mut s: Store, move job: Prefill) needs { std.sys.Fs } {
++    if !(s.prefill is .Some(r) && r.writer == job.fd.borrow().raw_fd() && r.identity == job.identity && r.done is .None) { job.abort(); return }
++    let .Some(r) = std.mem.replace(mut s.prefill, .None) else { job.abort(); return }
++    if !matches_prefill(s, job) { job.abort(); discard_reservation(move r); return }
++    match std.mem.replace(mut r.done, .Some(move job)) { .Some(old) => old.abort(), .None => {} }
++    match std.mem.replace(mut s.prefill, .Some(move r)) { .Some(old) => discard_reservation(move old), .None => {} }
++}
++
++/// Finish just the first block with the current high water mark and the
++/// previous segment's committed length. The regular AtomicFile commit
++/// still syncs this inode, renames it and syncs the directory.
++priv fn write_reserved_header(move job: Prefill, file: std.sys.AtomicFile, move header: std.bytes.Bytes) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
++    let Prefill { fd, identity, dir, salt, allocation, .. } = move job
++    {
++        errdefer std.sys.close_quiet(move fd)
++        let named = std.sys.Fs.stat_os(file.temp_path())?
++        let opened = std.sys.Fs.stat_fd(fd)?
++        if named.kind != .File || named.nlink > 1 || named.file_id() != .Some(identity) ||
++            opened.file_id() != .Some(identity) || opened.len != allocation || named.len != allocation {
++            fail std.sys.io(.Invalid, dir)
++        }
++        pad_to(mut header, BLOCK_BYTES, salt, 0, allocation.to_u32())
++        if std.sys.Fs.write_at(fd, 0, header.view_of())? != BLOCK_BYTES { fail std.sys.io(.Invalid, dir) }
++    }
++    std.sys.Fs.close(move fd)?
++}
++
++priv fn next_reserved(mut s: Store, path: str, move header: std.bytes.Bytes, salt: u64, allocation: u64) -> std.sys.AtomicFile needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
++    // Keep an outstanding job charged against disk usage until it
++    // returns. A failed foreground allocation may still need that job
++    // for the next retry. A successful one invalidates it by segment ID.
++    if s.prefill is .Some(pending) && pending.done is .None {
++        return prepare_reserved(path, move header, salt, allocation)?
++    }
++    if std.mem.replace(mut s.prefill, .None) is .Some(r) {
++        let Reservation { file, done, .. } = move r
++        if move done is .Some(job) {
++            if matches_prefill(s, job) && job.salt == salt && job.allocation == allocation {
++                require_absent(path) catch { why => { job.abort(); file.abort(); fail why } }
++                write_reserved_header(move job, file, move header) catch { why => { file.abort(); fail why } }
++                return move file
++            }
++            job.abort()
++        }
++        file.abort()
++    }
++    prepare_reserved(path, move header, salt, allocation)?
++}
++
+ /// Reserve only the first segment of a brand new queue. Existing queues
+ /// must remain readable even when space for another segment is unavailable.
+ pub fn Store.reserve_first(mut s: Store) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
+diff --git a/pkg/spool/store.blood b/pkg/spool/store.blood
+index b3611ef4d2f6458427fa77dad37c4202e68d8e7f..8ce187469628c4d88225e2a471b97b7a86156a5d 100644
+--- a/pkg/spool/store.blood
++++ b/pkg/spool/store.blood
+@@ -121,8 +121,14 @@ pub linear struct Store {
+     priv active: Option<std.os.Fd>
+     priv segments: Vec<Segment>
+     priv last_segment: u64
++    /// One explicitly requested, unpublished v7 reservation at a time.
++    priv prefill: Option<Reservation> = .None
++    priv prefill_tried: u64 = 0
+     /// Files left by a segment that could not be created. They hold no mail.
+     priv strays: Vec<u64>
++    /// v7 removes strays before each publication, so only one renamed
++    /// reservation can still be waiting for a durable removal.
++    priv reserved_stray: u64 = 0
+     /// The oldest segment was removed or quarantined, but the directory
+     /// still needs a successful sync before any newer file can go.
+     priv removed_oldest: bool = false
+@@ -181,11 +187,12 @@ priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+ /// Messages held, including staged ones. A finished message counts until its commit.
+ pub fn Store.len(s: Store) -> u64 { s.live }
+ 
+-/// Bytes in segment files, live or not.
++/// Bytes in segment files, live or not. Charge an in-progress v7
++/// reservation at its full size before the worker starts writing.
+ pub fn Store.disk_bytes(s: Store) -> u64 {
+-    let total: u64 = 0
++    let total = if s.prefill is .Some(_) { s.options.segment_bytes } else { 0 }
+     for g in s.segments { total += std.num.max(g.len, g.allocation) }
+-    total
++    total + s.reserved_stray
+ }
+ 
+ pub fn Store.segment_count(s: Store) -> u64 { s.segments.len() }
+@@ -654,13 +661,15 @@ priv fn start_segment(mut s: Store) needs { std.sys.Fs, Hardware } fails { std.s
+         // Only a published file belongs to us. A failed prefill cannot
+         // consume IDs or leave phantom strays blocking reclamation.
+         drop_strays(mut s)?
+-        let file = prepare_reserved(path, move header, salt, allocation)?
++        let file = next_reserved(mut s, path, move header, salt, allocation)?
+         file.commit_durable_staged(.Stable) catch { why => {
+-            if why is .SyncDir { .. } { s.strays.push(id) }
++            if why is .SyncDir { .. } { s.strays.push(id); s.reserved_stray = allocation }
+             fail why.into_io_error()
+         } }
+         s.strays.push(id)
++        s.reserved_stray = allocation
+         let fresh = std.sys.Fs.open(path, .ReadWriteNoFollow)?
++        s.reserved_stray = 0
+         s.last_segment = id
+         move fresh
+     } else {
+@@ -914,6 +923,7 @@ priv fn drop_strays(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError }
+         // The name can already be absent after a failed directory sync.
+         sync_dir(s.dir)?
+         s.strays.truncate(s.strays.len() - 1)
++        s.reserved_stray = 0
+     }
+ }
+ 
+@@ -983,7 +993,8 @@ pub fn Store.close(move s: Store) needs { Hardware, std.sys.Fs } fails { Error }
+ /// Closes without committing, as a crash would. Staged work is dropped.
+ pub fn Store.abandon(move s: Store) needs { std.sys.Fs } {
+     seal_active(mut s)
+-    let Store { lock, active, .. } = move s
++    let Store { lock, active, prefill, .. } = move s
++    match move prefill { .Some(r) => discard_reservation(move r), .None => {} }
+     match move active {
+         .Some(fd) => std.sys.close_quiet(move fd)
+         .None => {}
