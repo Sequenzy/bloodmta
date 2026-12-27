@@ -44,10 +44,10 @@ ratios. See [per-workload results, misses and reproduction steps](bench/mta/resu
 
 | Host and BloodMTA response | Confirmed/s | Speed | ≥2× | ≥4× | CPU µs/msg | Avg cores | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Apple M1 Pro laptop, durable 201 | 1,349 / 1,294 | 1.002× | 1/18 | 0/18 | 1,548.3 / 3,561.6 | 1.97 / 4.56 | 13.2 / 155.6 |
-| Apple M1 Pro laptop, opt-in 202 | 4,323 / 1,184 | 3.747× | 18/18 | 6/18 | 1,060.9 / 3,584.9 | 4.59 / 4.37 | 14.2 / 152.9 |
 | AMD EPYC server, durable 201 | 490 / 374 | 1.317× | 0/18 | 0/18 | 2,987.5 / 4,959.7 | 1.32 / 1.94 | 10.3 / 148.7 |
 | AMD EPYC server, opt-in 202 | 1,877 / 378 | 4.485× | 18/18 | 10/18 | 1,601.9 / 5,107.3 | 2.43 / 1.97 | 11.4 / 151.5 |
+| Apple M1 Pro laptop, durable 201 | 1,349 / 1,294 | 1.002× | 1/18 | 0/18 | 1,548.3 / 3,561.6 | 1.97 / 4.56 | 13.2 / 155.6 |
+| Apple M1 Pro laptop, opt-in 202 | 4,323 / 1,184 | 3.747× | 18/18 | 6/18 | 1,060.9 / 3,584.9 | 4.59 / 4.37 | 14.2 / 152.9 |
 
 See [laptop 201 diagnostics](bench/mta/results/deferred/dkim-stack/HTTP.md#laptop-201-diagnostics) for the repeat and scheduler experiment.
 
@@ -74,6 +74,66 @@ Costs cover the MTA process alone. CPU time includes user and kernel time
 across all threads. Average cores equal CPU seconds divided by delivery
 seconds at each server's own rate. Peak RAM is the median of the process
 high-water marks (Linux `VmHWM`).
+
+### AMD EPYC server
+
+Linux on Ubuntu 24.04 x86-64, virtual EPYC-Rome CPU, ext4, KumoMTA `2026.12.14-73ab3827`.
+The client, MTA and sink shared four vCPUs in an isolated container.
+The [interactive benchmarks](https://blood-mta.com/#benchmarks) open on this server.
+The CPU usage chart shows the MTA’s share of available CPU time.
+One fully used core counts as 25% on the server and 12.5% on the laptop.
+CPU time per email measures the work required at each MTA’s own rate.
+This x86-64 build uses OpenSSL for RSA signing. The candidate's
+accelerated signer is available only on supported Arm systems.
+
+BloodMTA reached 2× in **15/18** pairs against default KumoMTA and
+**18/18** against forced sync. It used less CPU time per message and
+less peak RAM in every comparison with KumoMTA.
+The strict check failed for RSA-2048 and three-prime RSA-2048.
+
+#### Delivered messages per second
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync | vs. default | vs. forced sync |
+|---|---:|---:|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 15,091 | 2,650 | 2,142 | 5.58× (3/3) | 6.79× (3/3) |
+| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 9,731 | 1,797 | 946 | 5.41× (3/3) | 10.29× (3/3) |
+| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 4,099 | 2,023 | 1,772 | 2.03× (2/3) | 2.31× (3/3) |
+| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 3,811 | 1,508 | 793 | 2.54× (3/3) | 4.81× (3/3) |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3,934 | 1,950 | 1,695 | 1.99× (1/3) | 2.32× (3/3) |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3,676 | 1,469 | 821 | 2.53× (3/3) | 4.42× (3/3) |
+
+#### CPU time per message (µs)
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
+|---|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 72.5 | 945.0 | 1,033.0 |
+| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 128.0 | 1,305.5 | 1,798.5 |
+| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 803.5 | 1,632.5 | 1,701.5 |
+| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 885.5 | 2,076.5 | 2,777.0 |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 842.0 | 1,713.5 | 1,767.5 |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 930.5 | 2,111.0 | 2,726.0 |
+
+#### Average CPU cores in use
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
+|---|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 1.08 | 2.50 | 2.21 |
+| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 1.30 | 2.33 | 1.70 |
+| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 3.29 | 3.30 | 2.99 |
+| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 3.38 | 3.13 | 2.21 |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3.31 | 3.33 | 3.00 |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3.38 | 3.10 | 2.24 |
+
+#### Peak RAM (MiB)
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
+|---|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 13.4 | 261.9 | 339.4 |
+| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 30.6 | 564.5 | 1,095.5 |
+| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 12.5 | 514.4 | 655.4 |
+| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 26.4 | 1,089.5 | 1,387.4 |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 12.7 | 517.3 | 627.1 |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 26.4 | 1,068.4 | 1,416.9 |
 
 ### Apple M1 Pro laptop
 
@@ -132,62 +192,6 @@ three medians against that build.
 | [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/laptop/smtp-signed.json) | 47.5 | 1,117.9 | 1,465.5 |
 | [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/laptop/smtp-three-primes.json) | 19.1 | 550.2 | 587.7 |
 | [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/laptop/smtp-three-primes.json) | 45.8 | 1,122.9 | 1,393.6 |
-
-### AMD EPYC server
-
-Ubuntu 24.04 x86-64, virtual EPYC-Rome CPU, ext4, KumoMTA `2026.12.14-73ab3827`.
-The client, MTA and sink shared four vCPUs in an isolated container.
-This x86-64 build uses OpenSSL for RSA signing. The candidate's
-accelerated signer is available only on supported Arm systems.
-
-BloodMTA reached 2× in **15/18** pairs against default KumoMTA and
-**18/18** against forced sync. It used less CPU time per message and
-less peak RAM in every comparison with KumoMTA.
-The strict check failed for RSA-2048 and three-prime RSA-2048.
-
-#### Delivered messages per second
-
-| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync | vs. default | vs. forced sync |
-|---|---:|---:|---:|---:|---:|
-| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 15,091 | 2,650 | 2,142 | 5.58× (3/3) | 6.79× (3/3) |
-| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 9,731 | 1,797 | 946 | 5.41× (3/3) | 10.29× (3/3) |
-| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 4,099 | 2,023 | 1,772 | 2.03× (2/3) | 2.31× (3/3) |
-| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 3,811 | 1,508 | 793 | 2.54× (3/3) | 4.81× (3/3) |
-| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3,934 | 1,950 | 1,695 | 1.99× (1/3) | 2.32× (3/3) |
-| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3,676 | 1,469 | 821 | 2.53× (3/3) | 4.42× (3/3) |
-
-#### CPU time per message (µs)
-
-| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
-|---|---:|---:|---:|
-| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 72.5 | 945.0 | 1,033.0 |
-| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 128.0 | 1,305.5 | 1,798.5 |
-| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 803.5 | 1,632.5 | 1,701.5 |
-| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 885.5 | 2,076.5 | 2,777.0 |
-| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 842.0 | 1,713.5 | 1,767.5 |
-| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 930.5 | 2,111.0 | 2,726.0 |
-
-#### Average CPU cores in use
-
-| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
-|---|---:|---:|---:|
-| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 1.08 | 2.50 | 2.21 |
-| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 1.30 | 2.33 | 1.70 |
-| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 3.29 | 3.30 | 2.99 |
-| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 3.38 | 3.13 | 2.21 |
-| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3.31 | 3.33 | 3.00 |
-| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 3.38 | 3.10 | 2.24 |
-
-#### Peak RAM (MiB)
-
-| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
-|---|---:|---:|---:|
-| [5 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 13.4 | 261.9 | 339.4 |
-| [50 KB, unsigned](bench/mta/results/deferred/dkim-stack/server/smtp-plain.json) | 30.6 | 564.5 | 1,095.5 |
-| [5 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 12.5 | 514.4 | 655.4 |
-| [50 KB, RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-signed.json) | 26.4 | 1,089.5 | 1,387.4 |
-| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 12.7 | 517.3 | 627.1 |
-| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/dkim-stack/server/smtp-three-primes.json) | 26.4 | 1,068.4 | 1,416.9 |
 
 These runs exclude Internet latency, MX lookups, TLS and slow receivers.
 The hardware, storage and KumoMTA builds differ, so compare servers within

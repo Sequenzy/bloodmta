@@ -36,16 +36,18 @@ def check(ok, context):
         raise ValueError(f'Inconsistent or incomplete benchmark data: {context}')
 
 
-def summary(rows):
+def summary(rows, cpus):
     return dict(rate=round(median(r['delivered_per_s'] for r in rows)),
                 peak=round(median(r['peak_bytes'] / 2**20 for r in rows), 1),
+                cpu=round(100 * median(r['cpu_s'] / r['delivered_s'] for r in rows) / cpus, 1),
                 cores=round(median(r['cpu_s'] / r['delivered_s'] for r in rows), 2),
                 us=round(median(r['cpu_s_per_message'] * 1e6 for r in rows), 1))
 
 
-def http_summary(rows):
+def http_summary(rows, cpus):
     return dict(rate=round(median(r['confirmed_per_s'] for r in rows)),
                 peak=round(median(r['peak_mib'] for r in rows), 1),
+                cpu=round(100 * median(r['cpu_cores'] for r in rows) / cpus, 1),
                 cores=round(median(r['cpu_cores'] for r in rows), 2),
                 us=round(median(r['cpu_us'] for r in rows), 1))
 
@@ -104,8 +106,8 @@ def http_series(machine, folder, mode, hashes, cpus, output):
         ratios = [b['confirmed_per_s'] / k['confirmed_per_s']
                   for b, k in zip(by_role['bloodmta'], by_role['kumod'], strict=True)]
         label = f"{HTTP_CASES[body]} · {signatures} DKIM signature{'s' if extra else ''}"
-        workloads.append({'label': label, 'blood': http_summary(by_role['bloodmta']),
-                          f'http{mode}': dict(**http_summary(by_role['kumod']), ratio=round(median(ratios), 2),
+        workloads.append({'label': label, 'blood': http_summary(by_role['bloodmta'], len(cpus)),
+                          f'http{mode}': dict(**http_summary(by_role['kumod'], len(cpus)), ratio=round(median(ratios), 2),
                                              hits=sum(n >= 2 for n in ratios))})
     return workloads, report['sha256']
 
@@ -143,18 +145,18 @@ def dataset(host, folder, output, http_folder=None):
                     output.writerow((machine['label'], 'SMTP', series, size, i, name, r['messages'], rate, '',
                                      r['peak_bytes'] / 2**20, cpu, elapsed, cpu / elapsed,
                                      r['cpu_s_per_message'] * 1e6, '', int(signed), *([''] * 9)))
-            workload = dict(label=f'{size // 1000} KB · {label}', blood=summary([t['blodmta'] for t in rounds]))
+            workload = dict(label=f'{size // 1000} KB · {label}', blood=summary([t['blodmta'] for t in rounds], len(cpus)))
             for policy, key in [('forced', 'kumod-sync'), ('default', 'kumod')]:
                 ratios = [t['blodmta']['delivered_per_s'] / t[key]['delivered_per_s'] for t in rounds]
                 check(isclose(median(ratios), case['comparisons'][key]['median_speedup']), (path, key))
-                workload[policy] = dict(**summary([t[key] for t in rounds]), ratio=round(median(ratios), 2),
+                workload[policy] = dict(**summary([t[key] for t in rounds], len(cpus)), ratio=round(median(ratios), 2),
                                         hits=sum(n >= 2 for n in ratios))
             workloads.append(workload)
     http_folder = http_folder or HERE / host
     durable, first = http_series(machine, http_folder, 201, hashes, cpus, output)
     provisional, second = http_series(machine, http_folder, 202, hashes, cpus, output)
     check(first == second, f'{host} HTTP inputs changed between modes')
-    return dict(label=machine['label'], conditions=machine['setup'] + ' KumoMTA ' + machine['kumo'] + '.',
+    return dict(label=machine['label'], cpus=len(cpus), conditions=machine['setup'] + ' KumoMTA ' + machine['kumo'] + '.',
                 rows=workloads, http201=durable, http202=provisional)
 
 

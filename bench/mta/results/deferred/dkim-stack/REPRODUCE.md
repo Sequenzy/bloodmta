@@ -94,3 +94,10 @@ with `--output` pointing to an empty directory. Compare the resulting
 `benchmarks.json` and `trials.csv` with the files in [site](../../../../../site).
 The CSV contains the 252 trials plotted on the site. The previous binary,
 extra laptop diagnostics and small smoke checks are outside that chart.
+
+Run `node bench/mta/results/deferred/dkim-stack/check_site.js` from the
+repository root to check the default server selection, links, metric values
+and bar lengths across both machines and all four policies. CPU usage is
+the median of process CPU seconds divided by elapsed time and the number of
+available logical CPUs, expressed as a percentage. Use CPU time per email
+to compare work at different throughputs.
