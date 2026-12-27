@@ -15,30 +15,76 @@ An opt-in [HTTP 202](API.md#pending-responses) is provisional and can be lost.
 
 ## Loopback benchmarks
 
-Synthetic SMTP messages per second on one eight-core Apple M1 Pro laptop running Linux arm64.
-The client, server and receiver shared the machine. Each row links to raw trials.
-Ratios are medians of paired BloodMTA and KumoMTA trials. Each trial sends
-20,000 messages with repeated bodies over 200 connections. See the
-[load generator](bench/mta/load.py) and [KumoMTA policy](bench/mta/kumomta.lua).
+Each trial sent 20,000 synthetic messages with repeated bodies over 200 SMTP
+connections. The client, mail server and sink shared one eight-core Apple M1 Pro
+laptop running Linux arm64. Each value is the median of three rounds.
+Workload links open the raw measurements.
 
-| Workload | BloodMTA | KumoMTA | Ratio |
+BloodMTA syncs to disk before SMTP acceptance. **KumoMTA forced sync** uses
+`msg:set_force_sync(true)` and 32 SMTP server threads. KumoMTA's default
+durability allows acceptance before sync. See the [policy](bench/mta/kumomta.lua)
+and [load generator](bench/mta/load.py).
+
+### Delivered messages per second
+
+The last two columns divide BloodMTA's rate by each KumoMTA rate within
+the same round, then take the median. The unsigned 5 KB comparison with
+forced sync varied most, from 3.88× to 12.28×.
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync | vs. default | vs. forced sync |
+|---|---:|---:|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 28,275 | 11,809 | 3,532 | 2.37× | 8.01× |
+| [50 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 19,577 | 7,579 | 1,022 | 2.64× | 18.87× |
+| [5 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 11,511 | 5,777 | 4,638 | 1.91× | 2.48× |
+| [50 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 10,125 | 4,265 | 1,065 | 2.33× | 9.51× |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 14,637 | 6,260 | 4,755 | 2.33× | 3.05× |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 11,847 | 4,342 | 1,116 | 2.73× | 10.40× |
+
+### CPU time per message (µs)
+
+Server CPU time includes user and kernel time across all threads. Lower
+values mean less CPU work per delivery. All resource figures exclude the
+load generator and sink.
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
 |---|---:|---:|---:|
-| [SMTP 5 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 28,275 | 11,809 | 2.37× |
-| [SMTP 50 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 19,577 | 7,579 | 2.64× |
-| [SMTP 5 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 11,511 | 5,777 | 1.91× |
-| [SMTP 50 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 10,125 | 4,265 | 2.33× |
-| [SMTP 5 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 14,637 | 6,260 | 2.33× |
-| [SMTP 50 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 11,847 | 4,342 | 2.73× |
+| [5 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 30.0 | 464.5 | 754.0 |
+| [50 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 69.5 | 666.5 | 1,175.0 |
+| [5 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 503.0 | 1,155.5 | 1,180.5 |
+| [50 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 563.0 | 1,475.0 | 2,353.5 |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 363.0 | 1,048.5 | 1,092.0 |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 424.5 | 1,392.0 | 2,118.0 |
 
-**SMTP** measures delivery to a local sink. BloodMTA syncs before acceptance.
-The table uses KumoMTA's default durability (`kumod`). The raw reports also
-include [forced sync](bench/mta/README.md) (`kumod-sync`). Peak server memory
-for unsigned 5 KB mail was 17.5 MiB for BloodMTA and 287.8 MiB
-for KumoMTA. Earlier disturbed trials remain archived alongside the clean runs
-in [bench/mta/results/deferred/rsa](bench/mta/results/deferred/rsa).
+### Average CPU cores in use
+
+Server CPU seconds divided by elapsed delivery seconds. A value of 1.00
+means one fully occupied core on average. Each server ran at its own rate.
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
+|---|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 0.84 | 5.40 | 2.66 |
+| [50 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 1.36 | 5.04 | 1.20 |
+| [5 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 5.79 | 6.78 | 5.47 |
+| [50 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 5.66 | 6.29 | 2.44 |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 5.34 | 6.57 | 5.20 |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 4.93 | 6.04 | 2.33 |
+
+### Peak RAM (MiB)
+
+Each trial records the server process's peak resident memory (Linux `VmHWM`).
+
+| SMTP workload | BloodMTA | KumoMTA default | KumoMTA forced sync |
+|---|---:|---:|---:|
+| [5 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 17.5 | 287.8 | 320.5 |
+| [50 KB, unsigned](bench/mta/results/deferred/rsa/smtp-plain.json) | 36.3 | 477.5 | 1,213.1 |
+| [5 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 17.7 | 531.3 | 613.3 |
+| [50 KB, RSA-2048](bench/mta/results/deferred/rsa/smtp-signed.json) | 45.7 | 1,089.8 | 1,375.3 |
+| [5 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 17.8 | 543.1 | 599.0 |
+| [50 KB, three-prime RSA-2048](bench/mta/results/deferred/rsa/smtp-three-primes.json) | 43.5 | 1,123.1 | 1,488.1 |
 
 These runs exclude Internet latency, MX lookups, TLS and slow receivers.
-CPU masks on the same laptop cannot predict performance on other machines.
+Results on other hardware may differ. The [archive](bench/mta/results/deferred/rsa)
+includes earlier disturbed trials excluded from these medians.
 See the [SMTP run guide](bench/mta/RUN.md) and [earlier results](bench/mta/RESULTS.md).
 
 ## Try it on loopback
