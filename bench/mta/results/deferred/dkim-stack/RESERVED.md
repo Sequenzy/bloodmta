@@ -6,7 +6,7 @@ one signature. The median of the paired ratios was 2.635×. This requires
 a [second experimental patch](reserved.patch) on top of the original
 [candidate](candidate.patch). The default executable is unchanged.
 
-[Both complete runs](server/http-201-reserved.json) · [Original 201 and opt-in 202](HTTP.md) · [Chart trials](../../../../../site/trials.csv)
+[Longer runs and queue limits](#longer-runs-and-ready-queue-capacity) · [Both complete runs](server/http-201-reserved.json) · [Original 201 and opt-in 202](HTTP.md) · [Chart trials](../../../../../site/trials.csv)
 
 ## Confirmed delivery
 
@@ -158,3 +158,84 @@ The raw JSON array retains both original reports, with the binary, script
 and policy hashes in each. Our x86-64 executable's SHA-256 was
 `66ce194248d2091f68f324a7fe058a67872e86c249230edbcc5eb4de683c180c`.
 Native binaries may differ across build environments.
+
+## Longer runs and ready queue capacity
+
+We repeated the two single-signature workloads that most often missed
+2× with 12,288 messages per trial. Each trial crosses multiple journal
+segments. We kept the original policy for the first four pairs. We then
+set `max_ready = 80000` in KumoMTA’s synthetic egress path and repeated
+all four pairs. The second policy applies to every path handled by the
+same Lua hook. The LocalDisk flush policy stayed at its default, with
+deferred generation enabled and deferred spooling disabled in both series.
+
+[Both raw reports](server/http-201-reserved-long.json) are in run order.
+The data below is separate from the six-round chart. The executable hashes
+match the primary comparison. Each series used fresh test keys. We restarted
+the disposable container between series. Both used only loopback, one MTA
+process at a time, one persistent connection and one outstanding request.
+
+Cells give BloodMTA / KumoMTA. The POST phase ends at the last HTTP
+response. Total time also includes finishing SMTP delivery. The speed
+column always compares confirmed rates in the same pair. CPU usage is
+averaged across the entire interval, including time waiting for delivery.
+
+### Original policy
+
+| Case and round | Confirmed/s | Speed | POST phase s | Total s | CPU % | CPU µs/msg | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Text 1 | 1,002 / 165 | 6.079× | 12.27 / 14.78 | 12.27 / 74.58 | 35.8 / 18.0 | 1,430.2 / 4,367.7 | 11.7 / 273.7 |
+| Text 2 | 1,006 / 168 | 5.978× | 12.22 / 14.33 | 12.22 / 73.06 | 36.4 / 18.3 | 1,448.3 / 4,341.0 | 11.7 / 269.9 |
+| HTML 1 | 1,041 / 166 | 6.277× | 11.80 / 14.18 | 11.80 / 74.06 | 35.9 / 18.0 | 1,377.3 / 4,341.0 | 11.6 / 286.8 |
+| HTML 2 | 979 / 165 | 5.926× | 12.55 / 15.29 | 12.55 / 74.38 | 34.5 / 17.9 | 1,409.6 / 4,337.9 | 11.6 / 274.2 |
+
+Median paired speed was 6.029×. 4/4 reached 2× and 4/4 reached 4×.
+KumoMTA needed 58.72–59.88 s after the last HTTP response to finish delivery.
+
+### Larger ready queue
+
+| Case and round | Confirmed/s | Speed | POST phase s | Total s | CPU % | CPU µs/msg | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Text 1 | 1,033 / 485 | 2.130× | 11.89 / 13.96 | 11.89 / 25.33 | 36.0 / 51.6 | 1,395.6 / 4,257.1 | 11.7 / 278.7 |
+| Text 2 | 1,132 / 489 | 2.318× | 10.85 / 15.76 | 10.85 / 25.15 | 35.0 / 50.0 | 1,237.6 / 4,095.2 | 11.7 / 291.1 |
+| HTML 1 | 1,049 / 493 | 2.129× | 11.71 / 15.76 | 11.71 / 24.93 | 35.7 / 51.6 | 1,359.1 / 4,189.1 | 11.6 / 297.4 |
+| HTML 2 | 960 / 492 | 1.954× | 12.79 / 14.70 | 12.80 / 25.00 | 34.0 / 51.7 | 1,416.9 / 4,208.1 | 11.4 / 318.6 |
+
+Median paired speed was 2.130×. 3/4 reached 2× and 0/4 reached 4×.
+KumoMTA needed 9.17–11.37 s after the last HTTP response to finish delivery.
+
+### What this shows
+
+The delay between HTTP acceptance and final delivery depends heavily on
+the configured KumoMTA queue size in this test. Increasing capacity
+shortened that delay in all four comparisons. The original long-run
+ratio includes that wait and would overstate the difference under the
+larger queue setting. The two series ran sequentially, so machine load
+and run order can also contribute. We did not record internal queue
+counters and cannot attribute each delay to a specific queue.
+
+The receiver verified all 196,608 deliveries and signatures across the
+two series. The client verified 98,304 BloodMTA receipts. Each row uses
+a new spool, so this run exercises rollover without testing multi-day
+receipt retention or production traffic.
+
+### Repeat the longer runs
+
+After reproducing v7 above, stay in the same shell and use fresh output
+paths. Only the message count, round count and workload list change in
+the runner. The second directory also changes the ready queue limit.
+
+```bash
+cd "$RUN/v7"
+mkdir long room
+sed -e 's/else (1024, 3)/else (12288, 2)/' -e 's/else LABELS$/else LABELS[:2]/' \
+  reserved_http.py >long/long_http.py
+cp long/long_http.py room/
+cp synthetic.lua long/
+sed '/^    connection_limit = 50,$/a\    max_ready = 80000,' synthetic.lua >room/synthetic.lua
+sha256sum long/{long_http.py,synthetic.lua} room/{long_http.py,synthetic.lua}
+for suite in long room; do
+    python3 -B "$suite/long_http.py" --bloodmta "$BLOODMTA" --kumod "$KUMOD" \
+      --root "$RUN/spools" --mode 201 --output "$RUN/v7/$suite.json"
+done
+```
