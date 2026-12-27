@@ -1,0 +1,435 @@
+# Local submission and the KumoMTA API review
+
+Use the [local setup and client guide](tools/README.md) to submit to a test sink.
+The [OpenAPI document](openapi.yaml) describes the eight implemented endpoints. This is an
+experimental contract. KumoMTA clients need an adapter.
+
+## What we learned from KumoMTA
+
+We evaluated the public contract and the local KumoMTA source at `e632e0ea`.
+KumoMTA's [HTTP API](https://docs.kumomta.com/reference/http/kumod/) covers injection,
+queue and message inspection, suspension, bouncing, rebinding, tracing and more. Its
+[request schema](https://docs.kumomta.com/reference/http/kumod/schemas/InjectV1Request/)
+supports raw or structured content, substitutions per recipient, attachments, metadata
+and deferred generation. For bulk personalized messages it has a clear feature lead.
+
+The main design question for an automated client is what it can safely do after a timeout.
+The [documented injection response](https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/)
+reports successes, failures, failed recipients and errors. The success count is zero for
+deferred generation. We found no request-level idempotency key and receipt lookup in that
+injection contract. Operators can add their own policy and tracking. A client with a lost
+response cannot infer the original result from those counts alone.
+
+| Task | BloodMTA decision | Remaining gap |
+|---|---|---|
+| Discover how to submit | Read limits and supported content through `GET /v1/capabilities` | One account per listener |
+| Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
+| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. No templates, deferred generation or per-recipient substitutions |
+| Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
+| Observe deliveries | Inspect one receipt's remaining queue entries, match IDs to JSON events and read Prometheus gauges | No delivery-history API, unrestricted queue browsing or administrative controls |
+| Operate from an agent | The client validates by default, submits explicitly, returns JSON, and never resends automatically | No privilege separation between validation, read access and submission |
+
+A [client-side attachment builder](tools/README.md#add-local-attachments) turns a
+structured request and explicitly selected local files into raw MIME for this same
+API. The server never accepts filesystem paths. Save the generated JSON before
+submitting so a retry uses the same bytes.
+
+By default two durable receipt writes surround each queue commit. New spools can
+use the [inline receipt journal](#inline-receipt-journal) with a single commit. Independent submissions can share
+one commit. The loop gives parsing, signing and receipt writes to available Blood tasks
+and waits for the group before replying. Slow storage can still delay SMTP clients.
+An optional [pending response](#pending-responses) lets a cooperating client
+send the next request while the previous write awaits a shared sync.
+
+## Configure an existing local test instance
+
+The API is off by default. To enable it, append this section and restart. Generate a fresh
+token using the [setup guide](tools/README.md), then compute the digest in a private shell.
+
+```sh
+python3 -c 'import hashlib, os; print(hashlib.sha256(os.environ["BLOODMTA_TOKEN"].encode()).hexdigest())'
+```
+
+```toml
+[api]
+port = 8000
+username = "demo"
+sender_domains = ["example.org"]
+token_sha256 = "<64 hexadecimal digits from the command above>"
+max_receipts = 100000
+```
+
+Keep the spool private. The listener binds to `127.0.0.1` only and uses plain HTTP.
+Use it on a trusted host. Do not expose it through a proxy or container port forwarding.
+Send `Authorization: Bearer <token>` on every request. SMTP and HTTP credentials must differ.
+The username identifies the queue tenant and scopes receipts. Keeping it unchanged across
+token rotations preserves lookup access. Configure `relay_from = []` at the top level to
+disable independent IP-based SMTP relay. Domain permissions govern the envelope sender.
+Raw message authors control the visible From field and any other headers, including Bcc.
+Only give the account to a trusted sender. Prefer structured content when headers are untrusted.
+
+## Per-account limits
+
+The optional setting `message_rate = "100/min"` inside `[api]` allows a burst of 100 recipients.
+A token bucket refills continuously and resets to full on restart. A request spends one
+credit per recipient when staged. A failed commit can have an ambiguous outcome and keeps
+that debit. Receipt reads, validation and replays are free. Validation checks the static
+batch size, irrespective of how much credit is available now.
+
+`GET /v1/capabilities` reports the smaller of the configured burst and 100 as
+`max_recipients`. An oversized batch gets 422 `recipient_batch_too_large` when it
+exceeds the configured burst. Divide it into smaller requests with independent keys.
+For HTTP 429 `rate_limited`, wait at least the `Retry-After` seconds before retrying
+the identical bytes with the same key. The CLI exposes this as `retry_after_seconds`.
+
+## Request contract
+
+By default each HTTP/1.1 connection serves one request. Supply Host, Content-Length and
+`Content-Type: application/json` for POST. Headers may occupy 8 KiB and the UTF-8 request
+body 1 MiB. The server rejects duplicate framing headers, transfer encodings, Expect and
+bytes following a complete request in the same buffer. It allows up to 16 connections and
+sets a ten-second deadline starting at accept. Excess connections can close without a reply.
+
+Set `keep_alive = true` in `[api]` to reuse an authenticated connection after a successful
+request. The client must read the entire response before sending another request and
+authenticate on every request. Errors and `Connection: close` end the connection. Each
+successful request starts a new ten-second deadline. Idle connections occupy the same
+16 slots, so leave room for other clients and monitoring.
+
+Use a bare `envelope_sender`, a list of 1–100 distinct `{"email":"..."}` recipients and one
+`content` value. Domain comparison ignores ASCII case. A raw string must have a header
+section with exactly one nonempty From field and a blank line before the body. An object
+with `subject` and `text` produces UTF-8 plain text addressed to undisclosed recipients.
+Each line may occupy up to 998 bytes. LF becomes CRLF. Bare CR, NUL, malformed headers,
+unknown properties and repeated JSON keys fail validation. A missing Date and Message-ID
+are added before signing. Normalized message bytes including Date, multiplied by the number
+of recipients, must fit in 32 MiB. Queue records have separate space for trace, signatures
+and envelope metadata.
+
+## Submission and recovery
+
+1. Save a unique key and immutable request bytes before calling `POST /v1/submissions`.
+   Use 1–128 ASCII letters, digits, underscores or hyphens for `Idempotency-Key`.
+2. HTTP 201 means the spool and receipt were committed. HTTP 200 on an identical replay
+   returns the same receipt. A receipt records queue acceptance. Delivery can still fail,
+   and a crash after a downstream SMTP acceptance can lead to another delivery attempt.
+   Only clients that opt into [pending responses](#pending-responses) can receive
+   HTTP 202. Keep the saved request until a confirmed receipt is available.
+3. After a lost response, use `GET /v1/submissions/{key}`. Check the digest, including all
+   original whitespace. A 404 may race the original request. Keep the original key, account,
+   spool and bytes together. Never use a fresh key to resolve an uncertain send.
+4. A 409 with `idempotency_conflict` means the key belongs to other bytes. A 409 with
+   `outcome_unknown` means a pending, unreadable or damaged receipt. Stop automation and
+   reconcile against the queue and event logs. In particular a crash between spool commit
+   and receipt completion can leave mail queued under a pending intent.
+5. Errors have `code`, `field` and `retryable`. Correct malformed inputs and permission
+   errors before submitting. Use bounded backoff only on retryable failures.
+
+With file-based receipts each key consumes a directory entry in `receipts/` under the spool lock. It stores a digest, IDs or a
+pending marker, and a checksum bound to the account and key. Receipts persist through
+delivery and restart. New keys are refused once `max_receipts` is reached. The configurable
+limit is 1–1,000,000. There is no automatic expiration. Plan space and raise the limit before
+exhaustion. Removing receipts, changing usernames, or restoring the spool separately from its
+receipts can allow duplicates.
+
+## Concurrent submissions
+
+The default writer keeps individual v1 intents and v2 completed receipts. It can group a
+contiguous run of authorized submissions with distinct keys, with up to 16 clients and
+1 MiB of combined request bodies. The group stops at a repeated key, read, validation,
+expired connection or receipt capacity boundary. A login with a recipient quota uses
+the serial path. Large fan-outs can trigger separate commits within a group.
+
+For a new deployment, setting `group_receipts = true` in `[api]` also allows immutable
+v3 receipt files. A ready burst of at least two submissions can collect more requests
+for up to 600 microseconds of polling. An isolated submission has no collection delay.
+The loop still waits for durable intents, a successful queue commit, and durable
+completed receipts in that order. Never retry a 409 automatically.
+
+Each v3 file holds up to 16 checksummed, key-bound records and is capped at 4 KiB.
+The server publishes one directory entry per key using hard links. Individual files
+are used when a group is too large or linking is unavailable. Replacements use new
+files and atomic rename. Editing a shared file in place can invalidate several keys.
+A write failure can leave several outcomes unknown. Keep the whole directory with
+the spool, including pending records, when backing up and restoring.
+
+The option defaults to false. Disabling it stops new v3 writes and retains read support
+for existing v3 files. **Downgrade caveat** — older binaries cannot replay v3 receipts
+and return an unknown outcome for those keys. Keep a v3-capable binary for rollback.
+
+## Inline receipt journal
+
+Use a **new empty private spool** with these optional settings in the existing `[api]`
+section. Both default to false.
+
+```toml
+journal_receipts = true
+keep_alive = true
+```
+
+Set `workers = 1` or leave the worker setting out. Omit `group_receipts`.
+The journal uses `LOCK/v5` by default, or `LOCK/v6` for [signing on delivery](#sign-on-delivery).
+It refuses an existing file-based spool and
+prevents an older writer from opening the new queue. No in-place upgrade or downgrade
+is provided. Switching to an empty directory resets the idempotency history. Keep
+the original spool and keys together for replay and drain any outstanding mail.
+Never resubmit an old key to a new queue to resolve an uncertain outcome.
+
+Each submission stores the account/key digest, request digest, first ID and recipient
+count immediately before the recipient records. HTTP 201 follows a successful sync
+of the whole batch. A replay returns the same IDs even after delivery. Before deleting
+an old segment, the server writes a checksummed `receipts-*.log` archive. Back up
+the entire directory, including locks, segments, archives and any recovery markers,
+as a single consistent snapshot. The receipt limit still applies. Plan memory for
+an in-process index of all retained keys and recipient slot hints. The 64-entry
+first-attempt message cache holds up to another 4 MiB of payloads.
+
+A failed queue sync returns 409 and blocks new keys until restart. Recovery can still
+find a whole submission whose sender never saw a reply. A surviving receipt marker
+with missing recipients reserves that key as unknown. Only complete groups can enter
+delivery. A damaged marker with identifiable recipients, a broken archive chain or
+detected permanent segment corruption can prevent startup. If an unreadable gap
+could conceal an entire key, the server persists `receipts-uncertain`, reports itself
+unready and returns 409 for unknown keys. Existing verified receipts remain readable.
+Preserve the spool and reconcile it with independent records before resuming.
+Removal of an entire tail without a trace is indistinguishable from an earlier
+snapshot. This journal cannot replace backups.
+
+For an unmetered HTTP-only sender with `relay_from = []` and no SMTP logins, available
+Blood tasks prepare distinct submissions while the loop serves sockets. Independent
+requests can finish out of order. Duplicate keys, reads and quota checks remain
+ordered. Metered accounts retain serial admission. A configured smart host can
+reuse outbound sessions across gaps up to 50 ms.
+
+## Sign on delivery
+
+For a sender submitting one message at a time, use a **new empty private spool**
+with `relay_from = []`, no SMTP logins, and at least one configured DKIM key
+for every permitted envelope sender domain. Set these options in the existing
+`[api]` section.
+
+```toml
+journal_receipts = true
+keep_alive = true
+sign_on_delivery = true
+```
+
+`sign_on_delivery` defaults to false. It requires the journal. Connection reuse
+is independent. The resulting `LOCK/v6` queue cannot be opened in v5 mode, even
+after draining. Do not edit the marker. Preserve the entire old spool for replay.
+
+HTTP 201 still waits for the receipt and message to reach the same durable commit.
+For single-recipient messages with up to 8 KiB of normalized headers before any
+generated Message-ID, the commit includes the signing requirement. The server
+adds missing Date and Message-ID fields before storage. On each delivery attempt
+it signs the original message with the acceptance timestamp, then sends the
+envelope and content. Signing can overlap the next submission. Multiple recipients
+and larger header blocks use the original signing path before commit.
+`POST /v1/validate` always tests signing immediately.
+
+**A successful submission can now precede a signing failure.** The server defers
+that delivery without sending any content. Normal retry and expiry rules apply.
+Monitor deferred events for `DKIM signing failed`. Before rotating keys, drain
+all outstanding work that requires signing. The server checks the ordered DKIM
+configuration, including the exact PEM file bytes, on restart. A mismatch blocks
+startup with `BadOption`. Restore the original keys and configuration to drain
+the queue. Back them up separately from the spool.
+
+
+### Optional CPU placement on Linux
+
+With `sign_on_delivery = true`, the server can place the socket and journal
+loop and delivery signers on separate Linux CPUs. It considers only CPUs
+inside the inherited mask and uses one allowed sibling per physical core
+when Linux reports SMT topology. It needs at least four cores and room for
+two signers in the runtime's CPU and carrier budgets. The startup log names
+the chosen CPUs.
+
+On mixed-speed machines the loop gets a fast core. Signers take slow cores
+first, then fast cores in other clusters, leaving at least one core free.
+On equal cores, the server normally leaves one core free when five or
+more are available. Four equal cores can run the loop and three signers.
+If Linux reports no `cpu_capacity` values, the server assumes equal speeds. Partial
+speed data, `async_pipeline`, and non-Linux hosts leave affinity unchanged.
+If Linux refuses a chosen CPU, that thread keeps its inherited mask.
+
+Only one instance per host places itself. Later ones use ordinary scheduling
+while it runs. Containers with separate network namespaces cannot see each
+other, so give each its own CPU set or set `delivery_cpus = []`. On equal
+cores, a CPU quota or `BLOOD_THREADS` below the core count also turns
+automatic placement off.
+
+On four or more equal cores, automatic placement can keep a spare core
+awake during sustained durable HTTP submissions. This can shorten journal
+syncs but **costs up to one additional CPU core under load**. The worker
+sleeps until eight successive commits arrive less than 4 ms apart and goes
+back to sleep after 4 ms without another commit. It prefers a neighbour of
+the loop. On four cores this leaves two delivery signers.
+
+This applies only to journal receipts with one signing key per domain,
+`async_submissions` off and enough runtime capacity. It requires a Linux
+cgroup v2 hierarchy with no visible CPU quota. Mixed-speed systems and
+explicit CPU lists keep the existing signer plan without this worker.
+
+**Set `delivery_cpus = []` in `[api]` for ordinary scheduling**, for example
+when several busy services share the machine. Placed threads cannot move away
+from a CPU that another process is using.
+
+To choose the CPUs yourself, set for example `delivery_cpus = [5, 0, 1, 2, 3]`.
+The first runs the loop. Each other CPU runs one signer, and the first idle
+signer in the list gets the next message. The list limits signer count even if
+more threads are available.
+
+An explicit list needs 2 to 17 distinct CPU IDs from 0 to 1023 inside the process's allowed
+Linux CPU set. Run `bloodmta check` with the same affinity and
+`BLOOD_THREADS` as `serve`. The runtime needs at least as many threads as
+listed CPUs and enough carriers after reserving any DNS workers. Startup
+fails if a thread in an explicit list cannot bind. Linux can pass a narrowed mask to later
+threads, including a background sync worker with `async_pipeline`.
+Placement neither reserves CPUs exclusively nor changes the spool format,
+signing policy or acknowledgement rules. A restart can change the list
+with outstanding deliveries.
+
+## Pending responses
+
+**HTTP 202 is provisional. Power loss can erase a pending submission.** If the
+sender cannot retain and reconcile every pending request, keep using HTTP 201.
+This option defaults to false. It requires the [v6 configuration](#sign-on-delivery).
+On an existing v6 spool it uses the same disk format. Enable it in `[api]` with
+`async_submissions = true`. The bundled submission CLI continues to use durable replies.
+
+A client must also send one `Prefer: respond-async` header on each eligible
+`POST /v1/submissions`. Keep authenticating every request. This is especially
+useful for a stream of unique keys over one persistent connection. A client
+waiting for confirmation after each message gains little from this mode.
+
+1. Save each exact JSON request, account, spool and key before sending it.
+   A new submission can still return **201** with a durable receipt, including
+   for fan-out, large headers, a group that fills up or concurrent submissions.
+   A confirmed replay returns **200**.
+2. **202** includes `Preference-Applied: respond-async` and a JSON object with
+   `state` set to `pending` and the lowercase hexadecimal `request_sha256`.
+   No queue IDs are assigned to the caller yet. The server has validated the
+   request and written the journal records. It can still fail to sync them.
+   Check the hash and keep the original bytes. You may send the next request.
+3. After a burst, use [batch receipt lookup](#batch-receipt-lookup) or fetch
+   `GET /v1/submissions/{key}` for **each** pending key. A lookup forces the
+   current group to finish. Verify each returned digest
+   before discarding the saved request. An identical POST also forces a decision
+   for that key. After a 404, retry only the same key and bytes on the same spool.
+   Stop on 409 and follow [the recovery rules](#submission-and-recovery).
+   Never infer success for another key from a different receipt.
+
+By default the loop starts a sync on the eighth key, at 1 MiB of staged
+records or when the oldest pending write reaches its two-millisecond timer.
+With `async_submissions = true`, the following settings under `[api]` tune
+commit timing for senders that keep a durable copy of every request.
+
+| Setting | Range | Default | Effect |
+| --- | --- | --- | --- |
+| `async_group` | 2–64 | 8 | The last key triggers a sync and gets a durable response on success. |
+| `async_delay_ms` | 1–10 | 2 | Time from the first pending write. Later submissions never reset the timer. |
+| `async_pipeline` | boolean | false | Allow a sync to start early and overlap independent provisional writes. Requires `async_submissions = true`. |
+
+A larger group saves syncs during a burst. It can leave up to
+`async_group - 1` provisional requests exposed to a power failure. A longer
+timer can delay delivery under light traffic. The 1 MiB trigger stays in
+effect. Reads, ordinary submissions, maintenance and shutdown can force earlier
+commits. This timer limits intentional waiting. It cannot bound disk or
+scheduling latency. Pending requests consume quota and receipt capacity.
+Signing and delivery start only after commit. A failed write or sync blocks
+unknown keys until restart and recovery. The journal may recover complete
+records from an unconfirmed tail. Keep replay state through that restart.
+
+With `async_pipeline = true`, the server may start a sync at half the key
+limit when the group holds less than 512 KiB. It needs a group limit of at
+least four and spare worker capacity. During that sync the server can append
+other eligible requests and return 202. The key and byte triggers apply to
+both groups together. Each group has its own timer and must complete its own
+sync before signing, delivery or durable confirmation. A request that fills
+the combined group waits for both syncs. A lookup, a repeated pending key
+or a strict submission also waits for earlier writes. Keep the same replay
+state and verify every receipt as above.
+
+An overlapping write or sync failure can leave either group on disk.
+The server stops processing that spool and requires recovery on restart.
+Preserve the spool and all unresolved requests. Never switch spools to
+retry an uncertain key.
+
+
+## Batch receipt lookup
+
+`POST /v1/receipts/lookup` reads up to 128 receipts for the authenticated
+journal account in one round trip. It takes no quota or receipt slots.
+`GET /v1/capabilities` reports `max_receipt_lookup_keys` as 128 for a journal
+and 0 for file-based receipts. A zero or absent limit means clients should
+use individual GETs. The batch endpoint returns 404 on file-based spools.
+
+Authenticate as usual and send a JSON array of 1–128 distinct, case-sensitive
+keys, for example `["invoice-31","invoice-32"]`. The usual key and HTTP body
+limits apply. Omit the `Idempotency-Key` header. Supplying it returns 400.
+Invalid JSON, invalid or duplicate keys and invalid array sizes return 422.
+
+A read forces pending writes to finish. A 200 response has one entry for
+every requested key in order. A non-null receipt has exactly the same fields
+as the individual GET. For example, a lookup can return one queued receipt and
+one key with no record yet.
+
+```json
+{
+  "receipts": [
+    {
+      "key": "invoice-31",
+      "receipt": {
+        "state": "queued",
+        "request_sha256": "035186b2e44e7c6f12b447b78c7b58851885d87492f886d703a20efabd3aa9aa",
+        "message_ids": ["120"]
+      }
+    },
+    {"key": "invoice-32", "receipt": null}
+  ]
+}
+```
+
+Check the count, key order and each receipt digest against the saved request.
+A null receipt has the same meaning as a 404 on an individual GET. The
+original request can still be in flight. Retain its exact bytes and key.
+If any outcome is uncertain, the entire lookup returns 409
+`outcome_unknown` with no partial results. Stop automatic submissions for
+the affected batch. Individual GETs can identify confirmed keys. Follow the
+[recovery rules](#submission-and-recovery) for the remainder.
+
+## Inspect one submission
+
+`GET /v1/submissions/{key}/queue` returns a read-only snapshot for an authenticated
+account's completed receipt. It takes no message IDs or addresses. Compare
+`request_sha256` to the stored request bytes. The `messages` array uses the original
+recipient order, with zero-based `recipient_index` and decimal string `message_id`.
+
+* `queued` indicates a live spool entry, including one currently in flight.
+  `attempts` counts recorded deferrals and `due_unix` gives the stored due time in
+  Unix seconds. Rate limits and connection delays can push the next attempt later.
+* `no_longer_queued_or_unknown` has null attempts and due time. Delivery, bounce,
+  expiry, damage or incomplete lookup can all produce this state. Consult the event
+  log before taking action. Never resubmit solely because an entry is absent.
+
+New v2 receipts add checksummed spool slot hints alongside IDs. A match requires
+the full ID and the correct account in the stored envelope. Old v1 receipts and
+misses after slot reuse or restart can require a fallback search. It inspects at
+most 4,096 slots per request. `lookup_limited` is true when the search reached
+this cap with unresolved IDs. Each lookup reads at most 100 matching envelopes
+and no bodies. Older binaries that only understand v1 will reject v2 receipts.
+
+An absent key returns 404. A damaged or pending receipt returns 409
+`outcome_unknown`. Inconsistent IDs, corrupt matching envelopes and account
+mismatches return 409 `queue_state_unknown`. A temporary spool read failure
+returns 503 `queue_unavailable`. Only retry the read if `retryable` is true.
+
+## Monitoring
+
+`GET /v1/health` returns JSON with `live` and `ready`. Readiness is false on detected spool
+damage at startup, the last failed commit or receipt write, or exhausted receipt capacity.
+It is an observation of local state, not an active probe of the next hop.
+`GET /v1/metrics` returns Prometheus text gauges for held messages, SMTP connections by
+direction, SMTP input buffer bytes and their limit, and receipt count. Neither endpoint
+includes message content or credentials.

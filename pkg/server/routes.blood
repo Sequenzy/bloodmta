@@ -1,0 +1,262 @@
+/// Authenticated local API. A validation follows the same parsing and signing
+/// path as a submit, without creating any intent, queue entry or delivery.
+namespace server
+
+priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock } {
+    let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    if !request.authorized {
+        return problem(401, "unauthorized", "authorization", false)
+    }
+    let asynchronous = api.async_submissions && request.prefer_async &&
+        request.method == "POST" && request.path == "/v1/submissions"
+    // A read, a duplicate, or a request for durable acceptance is an
+    // ordering barrier. The journal index contains confirmed keys only.
+    if !s.pending_api.is_empty() && (!asynchronous || s.pending_api.contains(request.key)) {
+        let _ = commit_journal(mut s, at_ms)
+    }
+    if request.method == "POST" && request.path == "/v1/receipts/lookup" {
+        if !api.journal_receipts { return problem(404, "not_found", "path", false) }
+        return lookup_receipts(s, request, api.login.username)
+    }
+    if request.method == "GET" {
+        if request.path == "/v1/capabilities" {
+            let limit = s.config.max_message
+            let max_rcpt = recipient_limit(api.login.message_rate.count)
+            let lookup = if api.journal_receipts { MAX_LOOKUP_KEYS } else { 0 }
+            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]}" }
+        }
+        if request.path == "/v1/health" { return health(s, api.max_receipts) }
+        if request.path == "/v1/metrics" { return metrics(s) }
+        if (try request.path.strip_prefix("/v1/submissions/")) is .Ok(rest) {
+            let key = rest.strip_suffix("/queue") ?? rest
+            if !valid_key(key) { return problem(400, "invalid_key", "idempotency_key", false) }
+            let name = receipt_name(api.login.username, key)
+            if api.journal_receipts {
+                let proof = journal_lookup(s, request, name)
+                if key != rest { return queue_for_receipt(s.engine, api.login.username, proof) }
+                return replay_receipt(proof, "") ?? problem(404, "not_found", "idempotency_key", false)
+            }
+            let path = std.path.join(s.receipts, name)
+            if key != rest { return receipt_queue(s.engine, api.login.username, path, name) }
+            return replay(path, name, "") ?? problem(404, "not_found", "idempotency_key", false)
+        }
+        return problem(404, "not_found", "path", false)
+    }
+    let intent = prepare_request(mut s, request, at_ms) catch { answer => return answer }
+    if api.journal_receipts {
+        let ids = stage_journal(mut s, intent, seconds(at_ms)) catch { answer => return answer }
+        if asynchronous && intent.incoming.sign_on_delivery &&
+            s.pending_api.len() + 1 < api.async_group && s.engine.staged_bytes() < HTTP_BODY_LIMIT {
+            return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
+        }
+        if !commit_journal(mut s, at_ms) { return unknown() }
+        return queued(201, ids, intent.hash)
+    }
+    let saved = save_receipt(intent.path, intent.name, intent.hash, [])
+    s.receipt_error = false
+    let staged = stage_submit(mut s, intent, saved, seconds(at_ms)) catch { answer => return answer }
+    if !commit_api(mut s, at_ms) { return unknown() }
+    let (answer, failed) = complete_receipt(staged)
+    s.receipt_error = failed
+    answer
+}
+
+priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Intent needs { std.sys.Fs, dkim.Signer, std.sys.Clock } fails { Answer } {
+    s.rounds = s.rounds.wrapping_add(1)
+    prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000)?
+}
+
+/// One read barrier covers all keys. Bound both the work on the loop and the
+/// response, including the maximum 100 recipient IDs per journal entry.
+priv const MAX_LOOKUP_KEYS: u64 = 128
+
+priv fn lookup_keys(body: str) -> Vec<str> fails { std.json.Bad, Answer } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if p.peek_kind()? != .Array { fail problem(422, "invalid_schema", "request", false) }
+    p.enter_array()?
+    let keys = Vec.new<str>()
+    let seen = std.Set.new<str>()
+    loop {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if keys.len() == MAX_LOOKUP_KEYS { fail problem(422, "invalid_key_count", "request", false) }
+        if kind != .Str { fail problem(422, "invalid_schema", "request", false) }
+        let key = p.read_str()?
+        if !valid_key(key) { fail problem(422, "invalid_key", "idempotency_key", false) }
+        if !seen.insert(key.clone()) { fail problem(422, "duplicate_key", "idempotency_key", false) }
+        keys.push(move key)
+    }
+    if !p.at_end() { fail problem(422, "invalid_json", "request", false) }
+    if keys.is_empty() { fail problem(422, "invalid_key_count", "request", false) }
+    keys
+}
+
+priv fn lookup_receipts(s: Server, request: HttpRequest, username: str) -> Answer {
+    if !request.key.is_empty() { return problem(400, "unexpected_key", "idempotency_key", false) }
+    let keys = lookup_keys(request.body) catch {
+        std.json.Bad { .. } => return problem(422, "invalid_json", "request", false)
+        answer => return answer
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + 176 * keys.len())
+    out.push_str("{\"receipts\":[")
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out, key)
+        out.push_str(",\"receipt\":")
+        let known = journal_lookup(s, request, receipt_name(username, key))
+        // An unknown outcome must never look like a missing key. Discard
+        // the entire partial response and allow individual reads to resolve it.
+        if replay_receipt(known, "") is .Some(answer) {
+            if answer.status != 200 { return answer }
+            out.push_str(answer.body)
+        } else { out.push_str("null") }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    Answer { status: 200, body: out.to_str() ?? { return unknown() } }
+}
+
+priv fn recipient_limit(bucket: u32) -> u64 {
+    if bucket == 0 { MAX_SUBMISSION_RECIPIENTS } else { std.num.min(bucket.to_u64(), MAX_SUBMISSION_RECIPIENTS) }
+}
+
+priv struct Intent {
+    priv path: str
+    priv name: str
+    priv hash: str
+    priv incoming: mta.Incoming
+    priv top: std.bytes.Bytes
+    priv body: std.bytes.Bytes
+    priv debit: Option<Debit>
+}
+
+priv struct PendingReceipt {
+    priv file: ReceiptWrite
+    priv answer: Answer
+}
+
+/// An early answer (including replay and successful validation) never stages
+/// mail. Every new key must have its own durable intent before entering the log.
+priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer } fails { Answer } {
+    let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
+    let limit = config.max_message
+    let bucket = api.login.message_rate.count
+    let max_rcpt = recipient_limit(bucket)
+    let validate = request.path == "/v1/validate"
+    if !validate && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
+    if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
+    let name = receipt_name(api.login.username, request.key)
+    let path = if api.journal_receipts { "" } else { std.path.join(directory, name) }
+    let hash = if validate { "" } else { fingerprint(request.body) }
+    if !validate {
+        let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
+        if prior is .Some(result) { fail result }
+        if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+    }
+    let message = parse_submission(request.body, api.login.sender_domains.view_of(), limit) catch {
+        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+    }
+    if mail.is_looping(message.body.view_of()) { fail problem(422, "too_many_hops", "content", false) }
+    if mail.count_fields(message.body.view_of(), "date") == 0 {
+        let dated = std.bytes.Bytes.with_capacity(message.body.len() + 64)
+        dated.push_str("Date: ")
+        mail.push_date(mut dated, now)
+        dated.push_str("\r\n")
+        dated.push_bytes(message.body.view_of())
+        message.body = move dated
+    }
+    let count = message.recipients.len()
+    check_size(message.body.len(), count, limit) catch { error => fail problem(422, error.code, error.field, false) }
+    if count > max_rcpt { fail quota_answer(.Split { max: bucket }) }
+    let debit: Option<Debit> = if validate { .None } else {
+        check_quota(quotas, api.login.username, count, ticks) catch { over => fail quota_answer(over) }
+    }
+    // Fix the identity and validate the headers before a deferred message
+    // becomes durable. Oversized header blocks and fan-out use normal signing.
+    let later = api.sign_on_delivery && !validate && count == 1
+    if later {
+        let (found, end) = mail.count_and_end(message.body.view_of(), "message-id")
+        if end > 8192 { later = false }
+        else if found == 0 {
+            let prefixed = std.bytes.Bytes.with_capacity(message.body.len() + 128)
+            mail.push_message_id(mut prefixed, now, "$round.api", config.hostname)
+            prefixed.push_bytes(message.body.view_of())
+            message.body = move prefixed
+        }
+    }
+    let body = message.body.view_of()
+    let top = if later {
+        let _ = dkim.body_of(body) catch { _ => fail problem(422, "invalid_headers", "content", false) }
+        std.bytes.Bytes.new()
+    } else {
+        mta.prepare(config.signing, config.hostname, "$round.api", message.sender, body, now) catch {
+            mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
+            _ => fail problem(422, "invalid_headers", "content", false)
+        }
+    }
+    if validate { fail Answer { status: 200, body: "{\"state\":\"valid\",\"recipient_count\":$count}" } }
+    let incoming = mta.Incoming {
+        sign_on_delivery: later,
+        binding: if api.journal_receipts { .Some(spool.Binding { name: name.clone(), hash: hash.clone() }) } else { .None },
+        sender: move message.sender, recipients: move message.recipients, utf8: true,
+        eight_bit: std.bytes.find_non_ascii(body, 0, body.len) < body.len,
+        helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant: api.login.username.clone(),
+    }
+    Intent { path, name, hash, incoming, top, body: move message.body, debit }
+}
+
+priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs } fails { Answer } {
+    let path = intent.path
+    if saved != .Durable { s.receipt_error = true }
+    if saved == .Unpublished { fail problem(503, "receipt_unavailable", "idempotency_key", true) }
+    s.receipt_count += 1
+    if saved == .Unsynced {
+        if !undo_intent(mut s, path) { fail unknown() }
+        fail problem(503, "receipt_unavailable", "idempotency_key", true)
+    }
+    let ids = s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now) catch {
+        why => {
+            // Rejection staged nothing. Never undo after an ambiguous commit.
+            if !undo_intent(mut s, path) { fail unknown() }
+            if s.receipt_error { fail problem(503, "receipt_unavailable", "idempotency_key", true) }
+            if why == .Busy { fail problem(503, "queue_busy", "request", true) }
+            fail problem(422, "cannot_store_message", "content", false)
+        }
+    }
+    charge_quota(mut s.quotas, intent.debit)
+    let slots = s.engine.arrival_slots(ids)
+    let file = ReceiptWrite { name: intent.name.clone(), path: path.clone(), data: encode_positions(intent.name, intent.hash, ids, slots) }
+    PendingReceipt { file, answer: queued(201, ids, intent.hash) }
+}
+
+priv fn commit_api(mut s: Server, at_ms: u64) -> bool needs { spool.Hardware, std.sys.Fs } {
+    s.last_commit_ms = at_ms
+    s.disk_error = (try s.engine.commit(seconds(at_ms))) is .Err(_)
+    !s.disk_error
+}
+
+priv fn complete_receipt(staged: PendingReceipt) -> (Answer, bool) needs { std.sys.Fs } {
+    if write_receipt(staged.file.path, staged.file.data) != .Durable { return (unknown(), true) }
+    (staged.answer.clone(), false)
+}
+
+priv fn health(s: Server, limit: u64) -> Answer {
+    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && s.receipt_count < limit
+    Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
+}
+
+priv fn metrics(s: Server) -> Answer {
+    let (a, b) = s.connections()
+    let held = s.engine.held()
+    let count = s.receipt_count
+    let used = s.inbound_bytes
+    let budget = s.config.max_inbound_bytes
+    let out = std.bytes.Bytes.new()
+    out.push_str("# TYPE blodmta_queued_messages gauge\nblodmta_queued_messages $held\n")
+    out.push_str("# TYPE blodmta_smtp_connections gauge\nblodmta_smtp_connections{direction=\"in\"} $a\nblodmta_smtp_connections{direction=\"out\"} $b\n")
+    out.push_str("# TYPE blodmta_smtp_buffer_bytes gauge\nblodmta_smtp_buffer_bytes $used\n")
+    out.push_str("# TYPE blodmta_smtp_buffer_limit_bytes gauge\nblodmta_smtp_buffer_limit_bytes $budget\n")
+    out.push_str("# TYPE blodmta_receipts gauge\nblodmta_receipts $count\n")
+    Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }
+}

@@ -1,0 +1,331 @@
+/// Ready mail must always lead somewhere: `connect`, `unresolved` or `wake_ms` has to offer it.
+namespace queue
+
+test "binding a queue still in line for a lookup does not cut off the ones behind it" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        let (a, b, c) = (s.queue("a"), s.queue("b"), s.queue("c"))
+        for (q, t) in [(a, 1u32), (b, 2), (c, 3)] { s.add(q, t, NOW) }
+        let _ = s.bind(b, "mx", Limits {}, NOW + 60)
+        assert s.unresolved() == .Some(a)
+        assert s.unresolved() == .Some(c)
+        assert s.unresolved() is .None
+        assert s.connect(NOW_MS) is .Some(_)
+        assert token_of(s.take(1, NOW_MS)) == 2
+        s.add(b, 4, NOW)
+        assert token_of(s.take(1, NOW_MS)) == 4
+    }
+}
+
+test "draining a queue still in line leaves it usable" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        let q = s.queue("a")
+        s.add(q, 1, NOW)
+        assert s.drain(q) == [1]
+        assert s.unresolved() is .None
+        s.add(q, 2, NOW)
+        assert s.unresolved() == .Some(q)
+        assert s.unresolved() is .None
+        assert s.drain(q) == [2]
+    }
+}
+
+test "raising a limit through an empty queue wakes the site" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["a"], Limits { max_connections: 0 })?
+        s.add(0, 1, NOW)
+        assert s.connect(NOW_MS) is .None
+        let other = s.queue("b")
+        let _ = s.bind(other, "mx", Limits { max_connections: 5 }, NOW + 60)
+        assert s.connect(NOW_MS) is .Some(_)
+    }
+}
+
+test "the wake-up covers a site that just failed, and mail that needs a lookup" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["a"], Limits { backoff_ms: 5000 })?
+        s.add(0, 1, NOW)
+        assert s.connect(NOW_MS) is .Some(_)
+        s.connect_failed(1, NOW_MS)
+        assert (s.wake_ms() ?? std.u64.MAX) <= NOW_MS + 5000
+        assert s.connect(NOW_MS) is .None
+        assert s.wake_ms() == .Some(NOW_MS + 5000)
+        let q = s.queue("b")
+        s.add(q, 2, NOW)
+        assert s.wake_ms() == .Some(0)
+    }
+}
+
+test "a success ends the pause that a parallel failure started" {
+    provide { std.sys.Random.Fixed } {
+        for asked_between in [false, true] {
+            let s = one_site(["a"], Limits { max_connections: 2 })?
+            for t in 0..9u32 { s.add(0, t, NOW) }
+            assert s.connect(NOW_MS) is .Some(_)
+            assert s.connect(NOW_MS) is .Some(_)
+            s.connect_failed(1, NOW_MS)
+            if asked_between { assert s.connect(NOW_MS) is .None }
+            s.connected(1)
+            assert s.connect(NOW_MS) is .Some(_)
+        }
+    }
+}
+
+test "a queue that never empties is still looked up again" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        let q = s.queue("a")
+        let _ = s.bind(q, "old", Limits {}, NOW + 60)
+        for t in 0..5u32 { s.add(q, t, NOW) }
+        assert token_of(s.take(1, NOW_MS)) == 0
+        s.advance(NOW + 60)
+        assert token_of(s.take(1, NOW_MS)) == 1
+        assert s.take(1, NOW_MS) is .Empty
+        assert s.unresolved() == .Some(q)
+        let _ = s.bind(q, "new", Limits {}, NOW + 120)
+        assert token_of(s.take(2, NOW_MS)) == 2
+        assert s.counts() == (0, 2)
+    }
+}
+
+test "an expired binding can be replaced at once" {
+    provide { std.sys.Random.Fixed } {
+        for has_mail in [false, true] {
+            let s = Scheduler.new(NOW)?
+            let q = s.queue("a")
+            let _ = s.bind(q, "old", Limits { max_connections: 0 }, NOW + 60)
+            if has_mail { s.add(q, 1, NOW) }
+            let _ = s.bind(q, "too soon", Limits {}, NOW + 90)
+            s.advance(NOW + 60)
+            let _ = s.bind(q, "new", Limits {}, NOW + 120)
+            if !has_mail { s.add(q, 1, NOW) }
+            assert s.unresolved() is .None
+            let site = s.connect(NOW_MS) ?? NIL
+            assert site == (s.site_names.get_cloned("new") ?? 0)
+            assert token_of(s.take(site, NOW_MS)) == 1
+        }
+    }
+}
+
+test "looser rates end the wait of the old ones, but not a pause" {
+    provide { std.sys.Random.Fixed } {
+        let slow = Rate { count: 1, per_ms: 3_600_000 }
+        for failed in [false, true] {
+            let s = one_site(["a"], Limits { connect_rate: slow, message_rate: slow, backoff_ms: 500 })?
+            for t in 0..9u32 { s.add(0, t, NOW) }
+            assert s.connect(NOW_MS) is .Some(_)
+            assert token_of(s.take(1, NOW_MS)) == 0
+            assert s.connect(NOW_MS) is .None
+            assert s.take(1, NOW_MS) is .Wait { .. }
+            if failed { s.connect_failed(1, NOW_MS) }
+            let other = s.queue("b")
+            let _ = s.bind(other, "mx", Limits { backoff_ms: 500 }, NOW + 60)
+            assert token_of(s.take(1, NOW_MS)) == 1
+            assert (s.connect(NOW_MS) is .Some(_)) == !failed
+            if failed { assert s.connect(NOW_MS + 500) is .Some(_) }
+        }
+    }
+}
+
+/// Sites 1 to `count` in one group, each with a queue of `each` messages.
+priv fn one_group(count: u32, each: u32, limits: Limits) -> Scheduler needs { std.sys.Random } fails { std.sys.IoError } {
+    let s = Scheduler.new(NOW)?
+    for i in 0..count {
+        let q = s.queue("q$i")
+        for t in 0..each { s.add(q, i * each + t, NOW) }
+        let site = s.bind(q, "mx$i", Limits {}, std.u32.MAX)
+        s.share(site, "big", limits)
+    }
+    s
+}
+
+test "sites that wait for a group's rate take turns" {
+    provide { std.sys.Random.Fixed } {
+        for limits in [Limits { max_connections: 5, connect_rate: Rate { count: 100, per_ms: 60_000 } }, Limits { max_connections: 5, message_rate: Rate { count: 1 } }] {
+            for count in [3u32, 4, 7] {
+                let s = one_group(count, 200, limits)?
+                let served = Vec.filled<u64>(count.to_u64() + 1, 0)
+                let now_ms = NOW_MS
+                let rounds: u64 = 0
+                while rounds < 100 {
+                    while s.connect(now_ms) is .Some(site) {
+                        rounds += 1
+                        served[site.to_u64()] = served[site.to_u64()] + 1
+                        s.connected(site)
+                        let _ = s.take(site, now_ms)
+                        s.closed(site)
+                    }
+                    now_ms = std.num.max(s.wake_ms() ?? std.u64.MAX, now_ms + 1)
+                }
+                for site in 1..count.to_u64() + 1 { assert served[site] >= 100 / count.to_u64() / 2 }
+            }
+        }
+    }
+}
+
+test "a site that is down does not use up the others' message rate" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_group(3, 5, Limits { message_rate: Rate { count: 6, per_ms: 3_600_000 } })?
+        let down = s.connect(NOW_MS) ?? NIL
+        // The others found nothing to do and wait for the next message's turn.
+        assert s.connect(NOW_MS) is .None
+        s.connect_failed(down, NOW_MS + 1)
+        let next = s.connect(NOW_MS + 1) ?? NIL
+        assert next != NIL && next != down
+        s.connected(next)
+        assert s.take(next, NOW_MS + 1) is .Message { .. }
+        // A failure later on gives no message for free.
+        s.closed(next)
+        for later in [2u64, 60_002, 590_000] { assert s.connect(NOW_MS + later) is .None }
+        assert s.connect(NOW_MS + 600_010) is .Some(_)
+    }
+}
+
+/// Three of the four sites share tight limits, except with every third seed.
+priv fn join(mut s: Scheduler, site: u32, seed: u64) {
+    let r = std.hash.mix64(seed + 77)
+    if seed % 3 == 0 || site % 4 == 0 { return }
+    s.share(site, "big", Limits {
+        max_connections: 1 + (r & 1).to_u32(), connect_rate: Rate { count: (r >> 8 & 3).to_u32() }, message_rate: Rate { count: (r >> 12 & 7).to_u32() },
+    })
+}
+
+test "a group's sites share its connections in turn" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        for i in 0..5u32 {
+            let q = s.queue("q$i")
+            for t in 0..4u32 { s.add(q, i * 4 + t, NOW) }
+            let site = s.bind(q, "mx$i", Limits {}, NOW + 600)
+            if i < 4 { s.share(site, "big", Limits { max_connections: 2 }) }
+        }
+        let first = Vec.new<u32>()
+        while s.connect(NOW_MS) is .Some(site) { first.push(site) }
+        // Two for the group. The site outside gets one for each of its messages.
+        assert first.count({ site => site <= 4 }) == 2 && first.count({ site => site == 5 }) == 4
+        for site in first { s.connected(site); if site == 5 { assert s.take(5, NOW_MS) is .Message { .. } } }
+        assert s.wake_ms() is .None
+        // Each connection carries one message, and still every site gets its turn.
+        let served = std.Set.new<u32>()
+        let open = first.filter({ site => site <= 4 })
+        for _ in 0..4 {
+            let site = open.remove(0)?
+            assert s.take(site, NOW_MS) is .Message { .. }
+            let _ = served.insert(site)
+            s.closed(site)
+            let next = s.connect(NOW_MS) ?? NIL
+            assert next != NIL && s.connect(NOW_MS) is .None
+            s.connected(next)
+            open.push(next)
+        }
+        assert served.len() == 4
+    }
+}
+
+test "a slow message rate does not cause idle connections" {
+    provide { std.sys.Random.Fixed } {
+        // The second rate lets ten messages go at once after a quiet time.
+        for (grouped, count) in [(false, 6u32), (true, 6), (false, 100), (true, 100)] {
+            let hourly = Limits { max_connections: 5, message_rate: Rate { count, per_ms: 3_600_000 } }
+            let s = one_site(["a"], if grouped { Limits {} } else { hourly })?
+            if grouped { s.share(1, "big", hourly) }
+            for t in 0..500u32 { s.add(0, t, NOW) }
+            let now_ms = NOW_MS
+            let (connections, messages, empty) = (0u64, 0u64, 0u64)
+            while now_ms < NOW_MS + 7_200_000 {
+                let open = Vec.new<u32>()
+                while s.connect(now_ms) is .Some(site) { open.push(site) }
+                for site in open {
+                    connections += 1
+                    s.connected(site)
+                    let before = messages
+                    // Like the server: a long wait is not worth an open connection.
+                    while s.take(site, now_ms) is .Message { .. } { messages += 1 }
+                    if messages == before { empty += 1 }
+                    s.closed(site)
+                }
+                now_ms = std.num.max(s.wake_ms() ?? std.u64.MAX, now_ms + 1)
+            }
+            let fair = 2 * count.to_u64()
+            // Only in the first burst can one connection take what several were opened for.
+            assert messages + 1 >= fair && messages <= fair + 10 && connections <= messages + 5 && empty <= 4
+        }
+    }
+}
+
+/// A caller that only follows the public contract, sleeping until `wake_ms`, must deliver
+/// everything, whatever limits, rates, groups, failures, early binds and rebinds come its way.
+test "following the documented loop always delivers everything" (seed: u64) {
+    provide { std.sys.Random.Fixed } {
+        let r = std.hash.mix64(seed + 901)
+        let s = Scheduler.new(NOW)?
+        let now_ms = NOW_MS
+        let total: u32 = 400
+        let added: u32 = 0
+        let done = Vec.filled<bool>(total.to_u64(), false)
+        let count: u32 = 0
+        let up = Vec.new<u32>()
+        let idle_rounds: u64 = 0
+        while count < total {
+            r = std.hash.mix64(r)
+            let now = (now_ms / 1000).to_u32()
+            s.advance(now)
+            for _ in 0..r % 6 {
+                if added == total { break }
+                r = std.hash.mix64(r)
+                let q = s.queue("q${r % 12}")
+                s.add(q, added, now + (r >> 8 & 63).to_u32())
+                added += 1
+                if r >> 20 & 7 == 0 { let site = s.bind(q, "s${r >> 30 & 3}", Limits {}, now + 5); join(mut s, site, seed) }
+            }
+            let progress = false
+            let given = Vec.new<u32>()
+            while s.unresolved() is .Some(q) {
+                r = std.hash.mix64(r)
+                progress = true
+                if r & 7 == 0 { for t in s.drain(q) { given.push(t) }; continue }
+                let limits = Limits {
+                    max_connections: 1 + (r >> 4 & 3).to_u32(), backoff_ms: 700,
+                    connect_rate: Rate { count: (r >> 8 & 7).to_u32() }, message_rate: Rate { count: (r >> 12 & 15).to_u32() },
+                }
+                let site = s.bind(q, "s${r >> 30 & 3}", limits, now + (r >> 40 & 31).to_u32())
+                join(mut s, site, seed)
+            }
+            while s.connect(now_ms) is .Some(site) {
+                r = std.hash.mix64(r)
+                progress = true
+                if r & 3 == 0 {
+                    s.connect_failed(site, now_ms)
+                    if r & 4 == 0 { for d in s.drain_site(site) { given.push(d.token) } }
+                } else { s.connected(site); up.push(site) }
+            }
+            for g in s.groups {
+                assert g.meter.open <= g.meter.limits.max_connections
+                assert g.meter.open == g.meter.limits.max_connections || g.blocked.is_empty()
+            }
+            if !s.groups.is_empty() { assert s.groups[0].meter.open == up.count({ site => s.sites[site.to_u64()].group == 0 }).to_u32() }
+            let wake = s.wake_ms() ?? std.u64.MAX
+            let open = Vec.new<u32>()
+            for site in up {
+                let keep = true
+                for _ in 0..3 {
+                    match s.take(site, now_ms) {
+                        .Message { token, .. } => { given.push(token); progress = true }
+                        .Wait { until_ms } => { assert until_ms > now_ms; wake = std.num.min(wake, until_ms); break }
+                        .Empty => { s.closed(site); keep = false; progress = true; break }
+                    }
+                }
+                if keep { open.push(site) }
+            }
+            up = open
+            for t in given { assert !done[t.to_u64()]; done[t.to_u64()] = true; count += 1 }
+            if progress || added < total { now_ms += r >> 50 & 255; idle_rounds = 0; continue }
+            // Nothing to do now: sleep exactly as long as we were told to.
+            idle_rounds += 1
+            assert wake != std.u64.MAX && wake > now_ms && idle_rounds < 5000
+            now_ms = wake
+        }
+        assert s.counts() == (0, 0)
+    }
+}

@@ -1,0 +1,162 @@
+namespace smtp
+
+priv struct Got { priv reader: DataReader, priv body: std.bytes.Bytes, priv used: u64 }
+
+priv fn read_data(input: [u8], limit: u64) -> Got {
+    let reader = DataReader.new(limit)
+    let body = std.bytes.Bytes.new()
+    let used: u64 = 0
+    reader.read(input, mut used, mut body)
+    Got { reader, body, used }
+}
+
+test "dots are removed and the end is found" {
+    let g = read_data(b"a\r\n..b\r\n.c\r\n\r\n.\r\nQUIT\r\n", 100)
+    assert g.reader.done && !g.reader.bare_newline && !g.reader.eight_bit
+    assert std.bytes.eq(g.body.view_of(), b"a\r\n.b\r\nc\r\n\r\n")
+    assert g.used == 17
+    let empty = read_data(b".\r\n", 100)
+    assert empty.reader.done && empty.body.is_empty()
+}
+
+test "false endings neither end the message nor pass as clean" {
+    for bad in ["a\n.\nMAIL", "a\r\n.\nMAIL", "a\n.\r\nMAIL", "a\r.\rMAIL", "a\r\n.\rMAIL", "a\r.\r\nMAIL", "a\r\r\n.x", "\n", "a\rb", ".\rx"] {
+        let g = read_data(std.bytes.of_str(bad), 100)
+        assert !g.reader.done && g.reader.bare_newline
+        assert has_bare_newline(g.body.view_of())
+    }
+    // The real end is still found after a false one.
+    let g = read_data(b"a\n.\nb\r\n.\r\nQUIT", 100)
+    assert g.reader.done && g.reader.bare_newline && g.used == 10
+}
+
+test "too much content is dropped but read to its end" {
+    for (limit, big) in [(6u64, false), (5, true)] {
+        let g = read_data(b"abcd\r\n.\r\n", limit)
+        assert g.reader.done && g.reader.too_big() == big && g.body.len() <= limit
+    }
+    assert !read_data(b".\r\n", 0).reader.too_big()
+}
+
+test "eight-bit content is noticed" {
+    assert read_data(b"caf\xc3\xa9\r\n.\r\n", 100).reader.eight_bit
+}
+
+test "encoding adds dots and a missing line end" {
+    for (message, want) in [("", ".\r\n"), (".a\r\n", "..a\r\n.\r\n"), ("a", "a\r\n.\r\n"), ("a\r\n.\r\n..\r\n", "a\r\n..\r\n...\r\n.\r\n"), ("a\r", "a\r\r\n.\r\n")] {
+        let out = std.bytes.Bytes.new()
+        push_data(mut out, std.bytes.of_str(message))
+        assert out.to_str()? == want
+    }
+}
+
+/// Text made of the characters that matter here.
+priv fn tricky(mut r: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..len {
+        r = std.hash.mix64(r)
+        match r >> 9 & 7 { 0 => out.push_byte('.'), 1 => out.push_byte('\r'), 2 => out.push_byte('\n'), 3 | 4 => out.push_str("\r\n"), _ => out.push_byte('x') }
+    }
+    out
+}
+
+test "clean content survives encoding and decoding" (seed: u64) {
+    let r = std.hash.mix64(seed + 31)
+    let tried: u64 = 0
+    for _ in 0..2000 {
+        let message = tricky(mut r, r % 24)
+        if has_bare_newline(message.view_of()) { continue }
+        tried += 1
+        let wire = std.bytes.Bytes.new()
+        push_data(mut wire, message.view_of())
+        let g = read_data(wire.view_of(), 1000)
+        assert g.reader.done && !g.reader.bare_newline && g.used == wire.len()
+        let same = std.bytes.eq(g.body.view_range(0, message.len()), message.view_of())
+        assert same && g.body.len() - message.len() <= 2
+    }
+    assert tried > 100
+}
+
+test "any split reads the same" (seed: u64) {
+    let r = std.hash.mix64(seed + 41)
+    for _ in 0..800 {
+        let input = tricky(mut r, 4 + r % 20)
+        let whole = read_data(input.view_of(), 12)
+        let reader = DataReader.new(12)
+        let body = std.bytes.Bytes.new()
+        let used: u64 = 0
+        while used < input.len() && !reader.done {
+            r = std.hash.mix64(r)
+            let to = std.num.min(used + 1 + r % 3, input.len())
+            let at: u64 = 0
+            reader.read(input.view_range(used, to), mut at, mut body)
+            used += at
+        }
+        assert used == whole.used && reader.done == whole.reader.done && reader.size == whole.reader.size
+        assert reader.bare_newline == whole.reader.bare_newline && (reader.too_big() || std.bytes.eq(body.view_of(), whole.body.view_of()))
+    }
+}
+
+test "bulk DATA handles a dot, non-ASCII and a pipelined command at every split" {
+    let wire = b"abc\r\n\r\n..z\r\n..\r\nx\xff\r\n.\r\nMAIL FROM:<>\r\n"
+    let want = b"abc\r\n\r\n.z\r\n.\r\nx\xff\r\n"
+    for split in 0..=wire.len() {
+        for limit in [want.len(), want.len() - 1] {
+            let reader = DataReader.new(limit)
+            let out = std.bytes.Bytes.new()
+            let at: u64 = 0
+            reader.read(wire[0..split], mut at, mut out)
+            if !reader.done { reader.read(wire, mut at, mut out) }
+            assert reader.done && !reader.bare_newline && reader.eight_bit
+            assert reader.size == want.len() && reader.too_big() == (limit < want.len())
+            assert out.len() <= limit && (reader.too_big() || std.bytes.eq(out.view_of(), want))
+            assert std.bytes.eq(wire[at..wire.len()], b"MAIL FROM:<>\r\n")
+        }
+    }
+}
+
+/// A single byte per call forces every transition through the non-vector path.
+priv fn compare_data_paths(wire: [u8]) needs { std.test.Asserts } {
+    let bulk = read_data(wire, 100_000)
+    let reader = DataReader.new(100_000)
+    let slow = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < wire.len && !reader.done {
+        let end = at + 1
+        reader.read(wire[0..end], mut at, mut slow)
+    }
+    assert at == bulk.used && reader.done == bulk.reader.done && reader.size == bulk.reader.size
+    assert reader.bare_newline == bulk.reader.bare_newline && reader.eight_bit == bulk.reader.eight_bit
+    assert reader.at == bulk.reader.at && std.bytes.eq(slow.view_of(), bulk.body.view_of())
+}
+
+test "DATA checks CRLF, leading dots and high bytes at every vector boundary" {
+    let tail = std.text.repeat("z", 161)
+    for n in 0..=265 {
+        let prefix = std.text.repeat("a", n)
+        for part in ["\r", "\n", "\r\n", "\r\r\n", "\r\n.\r", "\r\n..", "\r\n.\r\n", "\r\n.\n", "\r\n.\rx", "\r\n\r\n.", "é", "é\r\n.."] {
+            compare_data_paths("$prefix$part$tail\r\n.\r\nMAIL FROM:<雪@b.c>\r\n")
+        }
+        // A final CR or LF may be the last byte in a block and in this read.
+        compare_data_paths("$prefix\r")
+        compare_data_paths("$prefix\r\n")
+        compare_data_paths("$prefix\r\n.\r")
+    }
+    compare_data_paths(std.text.repeat("\r\n", 65))
+}
+
+test "long DATA runs and irregular input agree with a single-byte reader" (seed: u64) {
+    let r = std.hash.mix64(seed + 11)
+    for _ in 0..120 {
+        let wire = std.bytes.Bytes.new()
+        for _ in 0..4 {
+            r = std.hash.mix64(r)
+            wire.push_str(std.text.repeat("x", 32 + r % 90))
+            if r & 4 == 0 { wire.push_str("é") }
+            let piece = tricky(mut r, 1 + r % 20)
+            wire.push_bytes(piece.view_of())
+        }
+        wire.push_str("\r\n.\r\nNOOP\r\n")
+        compare_data_paths(wire.view_of())
+    }
+}

@@ -1,0 +1,229 @@
+namespace dns
+
+/// What the scripted servers saw and say.
+priv struct Script {
+    /// `server kind name -> behaviour`, one per line; a line for `*` matches any server.
+    priv rules: str
+    priv log: Vec<str>
+    priv clock: u64
+}
+
+priv service Control {
+    fn script(rules: str);
+    fn log() -> Vec<str>;
+}
+
+/// Behaviours: `timeout`, `dead`, `garbage`, `code:N`, `tc` (truncated over UDP), `none`, or
+/// records such as `mx:10=a.x`, `a:1`, `aaaa:1`, `alias`.
+priv layer Scripted(): Transport, Control {
+    let state: std.sync.Shared<std.sync.Mutex<Script>> = std.sync.Shared.new_mutex<Script>(Script { rules: "", log: [], clock: 1000 })
+    fn exchange(server: str, query: [u8], question: Question, tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { TransportError } {
+        let got: Result<std.bytes.Bytes, TransportError> = .Err(.Failed)
+        std.sync.Shared.with_mutex(state, { mut s => got = try script_exchange(mut s, server, question, tcp, timeout_ms) })
+        match move got { .Ok(b) => b, .Err(e) => fail e }
+    }
+    fn now_ms() -> u64 { let t: u64 = 0; std.sync.Shared.with_mutex(state, { mut s => t = s.clock }); t }
+    fn fresh_id() -> u16 { 7 }
+    fn script(rules: str) { std.sync.Shared.with_mutex(state, { mut s => s.rules = rules.clone() }) }
+    fn log() -> Vec<str> { let out = Vec.new<str>(); std.sync.Shared.with_mutex(state, { mut s => out = s.log.clone() }); out }
+}
+
+priv fn script_exchange(mut s: Script, server: str, q: Question, tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { TransportError } {
+    s.log.push("$server ${q.kind.label()} ${q.name}${if tcp { " tcp" } else { "" }}")
+    let what = "code:3"
+    for line in s.rules.split("|") {
+        let parts = line.trim().split(" ")
+        if parts.len() == 4 && (parts[0] == server || parts[0] == "*") && parts[1] == q.kind.label() && parts[2] == q.name { what = parts[3].clone(); break }
+    }
+    if what == "timeout" { s.clock += timeout_ms.to_u64(); fail .TimedOut }
+    if what == "dead" { fail .Failed }
+    if what == "garbage" { return std.bytes.Bytes.zeroed(20) }
+    if what.starts_with("slow,") { s.clock += 2000; what = what[5..what.len()].clone() }
+    if what.starts_with("tc,") {
+        if !tcp { return reply(q.name, q.kind, 0x8380, 0) }
+        what = what[3..what.len()].clone()
+    }
+    if what.starts_with("code:") { return reply(q.name, q.kind, 0x8180 + (std.num.parse_u64(what[5..what.len()]) ?? 2).to_u16(), 0) }
+    if what == "alias" {
+        let b = reply(q.name, q.kind, 0x8500, 1)
+        record(mut b, q.name, 5, 60, wire("elsewhere.x").view_of())
+        return b
+    }
+    if what == "none" { return reply(q.name, q.kind, 0x8180, 0) }
+    let items = what.split(",")
+    let b = reply(q.name, q.kind, 0x8180, items.len().to_u16())
+    for item in items {
+        let value = item[(item.find(":") ?? 0) + 1..item.len()]
+        if item.starts_with("mx:") {
+            let eq = value.find("=") ?? 0
+            let data = std.bytes.Bytes.new()
+            data.push_u16_be((std.num.parse_u64(value[0..eq]) ?? 0).to_u16())
+            if eq + 1 == value.len() { data.push_byte(0) } else { data.push_bytes(wire(value[eq + 1..value.len()]).view_of()) }
+            record(mut b, q.name, 15, 60, data.view_of())
+        } else {
+            let data = std.bytes.Bytes.zeroed(if q.kind == .A { 4 } else { 16 })
+            data.set(data.len() - 1, (std.num.parse_u64(value) ?? 0).to_u8())
+            record(mut b, q.name, kind_code(q.kind), 60, data.view_of())
+        }
+    }
+    b
+}
+
+priv fn servers() -> ResolverConfig { ResolverConfig { servers: ["s1", "s2"] } }
+priv fn v4(n: u32) -> Address { .V4 { bits: n } }
+priv fn v6(n: u64) -> Address { .V6 { high: 0, low: n } }
+
+priv struct Tried { priv result: Result<Route, NoRoute>, priv log: Vec<str> }
+
+priv fn try_route(rules: str, domain: str) -> Tried fails { std.sys.IoError } {
+    provide { std.sys.Random.Fixed, Scripted } {
+        Control.script(rules)
+        let cache = Cache.new(100)?
+        let result = try route(mut cache, servers(), domain, 5, 1000)
+        Tried { result: move result, log: Control.log() }
+    }
+}
+
+test "a server that fails is skipped, and the next one answers" {
+    for bad in ["timeout", "dead", "garbage", "code:2", "code:5", "tc,tc,none"] {
+        let t = try_route("s1 MX d.x $bad|s2 MX d.x mx:10=m.x|* A m.x a:1|* AAAA m.x none", "d.x")?
+        assert t.result is .Ok(r) && r.hosts == [Host { name: "m.x", addresses: [v4(1)] }]
+        assert t.log[0] == "s1 MX d.x" && t.log.contains("s2 MX d.x")
+    }
+}
+
+test "a truncated answer is asked again over TCP" {
+    let t = try_route("s1 MX d.x tc,mx:10=m.x|* A m.x a:1|* AAAA m.x none", "d.x")?
+    assert t.result is .Ok(_) && t.log[1] == "s1 MX d.x tcp"
+}
+
+test "temporary trouble is never mistaken for an answer" {
+    for bad in ["timeout", "dead", "garbage", "code:2", "alias"] {
+        let t = try_route("* MX d.x $bad|* A d.x a:1|* AAAA d.x none", "d.x")?
+        assert t.result is .Err(.Temporary { .. })
+        for line in t.log { assert !line.contains(" A d.x") }
+        assert t.log.len() == 4
+        let u = try_route("* MX d.x mx:10=m.x|* A m.x $bad|* AAAA m.x none", "d.x")?
+        assert u.result is .Err(.Temporary { .. })
+    }
+}
+
+test "every kind of dead end has its own answer" {
+    assert try_route("* MX d.x code:3", "d.x")?.result is .Err(.NoDomain)
+    assert try_route("* MX d.x mx:0=", "d.x")?.result is .Err(.NullMx)
+    assert try_route("* MX d.x mx:10=m.x|* A m.x none|* AAAA m.x code:3", "d.x")?.result is .Err(.NoAddress)
+    assert try_route("* MX d.x none|* A d.x none|* AAAA d.x none", "d.x")?.result is .Err(.NoAddress)
+    assert try_route("", "bad domain")?.result is .Err(.NoDomain)
+}
+
+test "without MX records the domain itself is the server" {
+    let t = try_route("* MX D.x none|* MX d.x none|* A d.x a:9|* AAAA d.x aaaa:8", "D.x")?
+    assert t.result is .Ok(r) && r == Route { hosts: [Host { name: "d.x", addresses: [v6(8), v4(9)] }], site: "d.x" }
+}
+
+test "servers are tried by preference, and one bad host does not matter" {
+    let t = try_route("* MX d.x mx:30=c.x,mx:10=a.x,mx:20=b.x,mx:40=a.x,mx:5=|* A a.x a:1|* A b.x timeout|* A c.x a:3|* AAAA a.x none|* AAAA b.x none|* AAAA c.x none", "d.x")?
+    assert t.result is .Ok(_)
+    if t.result is .Ok(r) {
+        assert r.hosts == [Host { name: "a.x", addresses: [v4(1)] }, Host { name: "c.x", addresses: [v4(3)] }]
+        assert r.site == "a.x,b.x,c.x"
+    }
+}
+
+test "equal preferences are shuffled, but the site stays the same" {
+    let a = [mx(10, "a.x"), mx(10, "b.x"), mx(10, "c.x"), mx(5, "first.x")]
+    let firsts = Vec.new<str>()
+    for random in 0..40u64 {
+        let names = by_preference(a, random)
+        assert names.len() == 4 && names[0] == "first.x" && site_name(names) == "a.x,b.x,c.x,first.x"
+        if !firsts.contains(names[1]) { firsts.push(names[1].clone()) }
+    }
+    assert firsts.len() == 3
+}
+
+test "local addresses are dropped from a route" {
+    for (address, local) in [(v4(0x7F00_0001), true), (v4(0), true), (v4(0xE000_0001), true), (v4(0xFFFF_FFFF), true), (v4(0x0A00_0001), false), (v4(0x0808_0808), false), (v6(0), true), (v6(1), true), (v6(2), true), (v4(0xA9FE_A9FE), true), (v4(0xA9FF_0001), false), (v6(0xFFFF_A9FE_A9FE), true), (v6(0xFFFF_0000_7F00_0001), true), (v6(0x7F00_0001), true), (v6(0x0808_0808), false), (.V6 { high: 0x0064_FF9B_0000_0000, low: 0x7F00_0001 }, true), (.V6 { high: 0x0064_FF9B_0000_0000, low: 0x0808_0808 }, false), (v6(0xFFFF_7F00_0001), true), (v6(0xFFFF_0808_0808), false), (.V6 { high: 0xFE80_0000_0000_0000, low: 1 }, true), (.V6 { high: 0x2001_0DB8_0000_0000, low: 1 }, false)] {
+        assert is_local(address) == local
+    }
+    let r = Route { hosts: [Host { name: "a", addresses: [v4(0x7F00_0001)] }, Host { name: "b", addresses: [v6(1), v4(9 << 24)] }], site: "s" }
+    assert r.only_remote()?.hosts == [Host { name: "b", addresses: [v4(9 << 24)] }]
+    assert (try Route { hosts: [Host { name: "a", addresses: [v6(1)] }], site: "s" }.only_remote()) is .Err(.NoAddress)
+}
+
+test "address literals" {
+    assert try_route("", "[192.0.2.1]")?.result is .Ok(r) && r.hosts[0].addresses == [v4(0xC000_0201)]
+    assert try_route("", "[IPv6:::7]")?.result is .Ok(r) && r.hosts[0].addresses == [v6(7)]
+    for bad in ["[", "[]", "[1.2.3]", "[1.2.3.256]", "[1.2.3.4", "[1.2..4]", "[IPv6:x]", "[+1.2.3.4]"] { assert try_route("", bad)?.result is .Err(.NoAddress) }
+}
+
+test "answers come from the cache until they expire" {
+    provide { std.sys.Random.Fixed, Scripted } {
+        Control.script("* A a.x a:1|* A gone.x code:3|* A shaky.x timeout")
+        let cache = Cache.new(100)?
+        for now in [1000u32, 1059] { assert resolve(mut cache, servers(), "A.x", .A, now)? is .Found { .. } }
+        assert Control.log().len() == 1
+        assert resolve(mut cache, servers(), "a.x", .A, 1060)? is .Found { .. }
+        assert Control.log().len() == 2
+        for now in [1000u32, 1004, 1005] { assert resolve(mut cache, servers(), "gone.x", .A, now)? == .NoName }
+        assert Control.log().len() == 4
+        // Trouble is not remembered.
+        for _ in 0..2 { assert (try resolve(mut cache, servers(), "shaky.x", .A, 1000)) is .Err(_) }
+        assert Control.log().len() == 12
+    }
+}
+
+test "the whole lookup has a deadline" {
+    provide { std.sys.Random.Fixed, Scripted } {
+        Control.script("* A a.x timeout")
+        let cache = Cache.new(10)?
+        let config = ResolverConfig { attempts: 5, deadline_ms: 7000, ..servers() }
+        assert (try resolve(mut cache, config, "a.x", .A, 0)) is .Err(_)
+        assert Transport.now_ms() == 8000 && Control.log().len() == 3
+    }
+}
+
+test "the switch to TCP does not get extra time" {
+    provide { std.sys.Random.Fixed, Scripted } {
+        Control.script("* A a.x slow,tc,a:1")
+        let cache = Cache.new(10)?
+        let config = ResolverConfig { servers: ["s1"], timeout_ms: 2000, deadline_ms: 2000 }
+        assert (try resolve(mut cache, config, "a.x", .A, 0)) is .Err(_)
+        assert Control.log().len() == 1 && Transport.now_ms() == 3000
+    }
+}
+
+test "refreshing one answer does not push out the others" {
+    provide { std.sys.Random.Fixed } {
+        let c = Cache.new(10)?
+        for i in 0..10u64 { c.put("keep$i", .A, .NoName, 3600, 0) }
+        for _ in 0..100 { c.put("keep9", .A, .NoName, 3600, 0); assert c.order.len() <= 20 }
+        assert c.len() == 10
+    }
+}
+
+test "many IPv6 addresses leave room for IPv4" {
+    let t = try_route("* MX d.x mx:1=m.x|* AAAA m.x aaaa:1,aaaa:2,aaaa:3,aaaa:4,aaaa:5,aaaa:6,aaaa:7,aaaa:8,aaaa:9|* A m.x a:1", "d.x")?
+    assert t.result is .Ok(_)
+    if t.result is .Ok(r) { assert r.hosts[0].addresses == [v6(1), v6(2), v6(3), v6(4), v4(1)] }
+}
+
+test "the cache stays small and keeps the newest" {
+    provide { std.sys.Random.Fixed } {
+        let c = Cache.new(10)?
+        for i in 0..1000u64 {
+            c.put("n$i", .A, .NoName, 60, 0)
+            c.put("same", .A, .NoData, 60, 0)
+            assert c.len() <= 10 && c.order.len() <= 20
+        }
+        assert c.get("n999", .A, 1) == .Some(.NoName) && c.get("SAME", .A, 1) == .Some(.NoData)
+        assert c.get("n1", .A, 1) is .None && c.get("n999", .Mx, 1) is .None
+        c.put("long", .A, .NoName, std.u32.MAX, 0)
+        assert c.get("long", .A, MAX_NEGATIVE_TTL - 1) is .Some(_) && c.get("long", .A, MAX_NEGATIVE_TTL) is .None
+    }
+}
+
+test "resolv.conf" {
+    let c = parse_resolv_conf("# hi\nnameserver 192.0.2.1 # main\n\tnameserver\t2001:db8::1 \nsearch x\noptions rotate timeout:9 attempts:0\nnameserver 3;x\nnameserver 4\n")
+    assert c == ResolverConfig { servers: ["192.0.2.1", "2001:db8::1", "3"], timeout_ms: 9000 }
+    assert parse_resolv_conf("").servers == ["127.0.0.1"]
+}

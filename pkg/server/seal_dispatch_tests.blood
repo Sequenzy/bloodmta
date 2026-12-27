@@ -1,0 +1,72 @@
+namespace server
+
+test "delivery signers share one wake per poll and notice an earlier result" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(delivery_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        for i in 0..4 {
+            assert route_api(mut s, submit_request("$i"), now).status == 201
+        }
+        let .Some((q, domain)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+        s.engine.connected(site)
+        let signal = s.waker()?
+        defer signal.release()
+        let armed = std.sync.Atomic.new(false)
+        let done = std.sync.Channel.new<Sealed>(0)
+        defer std.sync.Channel.release(move done)
+        assert seal_wait(done, armed, 0) == 0 && !claim_wake(armed)
+        for sleeping in [false, true] {
+            let crew = new_crew(1)
+            defer release_crew(move crew)
+            for i in 0..2 {
+                let .Sign { job } = s.engine.take(site, now) else { assert false; return }
+                s.seals.push(Seal { socket: Waiting { at: i, serial: 2 }, job: move job })
+            }
+            dispatch_seals(mut s, crew)?
+            assert s.seals.is_empty() && crew.backlog.len() == 2
+            close_crew(crew)
+            if sleeping { assert seal_wait(done, armed, 200) == 8 }
+            let wake: Option<std.sys.Waker> = .Some(signal.share())
+            sealer(crew, 0, done, armed, wake, s.config.signing, s.config.signing_policy)
+            match move wake { .Some(w) => w.release(), .None => {} }
+            // No wake during a commit. Just one wake for both completions
+            // when the poller might be asleep.
+            assert signal.signal_count() == if sleeping { 1 } else { 0 }
+            assert !claim_wake(armed)
+            assert seal_wait(done, armed, 200) == 0 && !claim_wake(armed)
+            armed.store(false, .Release)
+            for i in 0..2 {
+                assert done.try_recv() is .Ok(answer) && answer.socket.at == i && answer.result is .Ok(_)
+            }
+        }
+        assert seal_wait(done, armed, 1) == 1 && claim_wake(armed)
+    }
+}
+
+test "relay signer saturation resumes on a freed slot without a timer or another dial" {
+    provide { SigningEnv } {
+        let config = Config { hostname: "mx.test", listen: [], relay_from: [], reuse_relay: true }
+        let limits = queue.Limits { max_connections: 1 }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test", limits })?
+        defer s.stop_now()
+        let now = now_ms()
+        let (site, mail) = prime_relays(mut s, now, 1)?
+        let peer = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move peer)
+        s.engine.accept(mail, b"", b"Subject: next\r\n\r\nbody\r\n", seconds(now))?
+        s.engine.commit(seconds(now))?
+        assert s.engine.connect(now) is .None
+        s.sealing = MAX_SEALS
+        resume_paused(mut s, now + 50)
+        assert s.paused.len() == 1 && s.engine.has_ready(site)
+        assert time_to_wait(s, now + 50) == 50
+        s.sealing -= 1
+        assert time_to_wait(s, now + 50) == 0
+        resume_paused(mut s, now + 50)
+        assert read_replies(peer)? == "MAIL FROM:<>\r\n"
+        assert s.paused.is_empty() && !s.engine.has_ready(site)
+    }
+}

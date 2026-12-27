@@ -1,0 +1,234 @@
+/// The JSON submission format. Parse a single document in one pass so even a
+/// very long array can be rejected without allocating a tree for the request.
+namespace server
+
+pub struct Submission {
+    pub sender: str
+    pub recipients: Vec<str>
+    /// A complete message in CRLF form, without SMTP dot-stuffing or terminator.
+    pub body: std.bytes.Bytes
+}
+
+/// Stable names only. Neither field ever contains client-supplied text.
+@derive(Eq, Show)
+pub struct InvalidSubmission {
+    pub field: str
+    pub code: str
+}
+
+priv const MAX_FANOUT_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_SUBMISSION_RECIPIENTS: u64 = 100
+
+priv fn invalid(field: str, code: str) -> InvalidSubmission {
+    InvalidSubmission { field: field.clone(), code: code.clone() }
+}
+
+/// Require a valid SMTP mailbox and canonicalize only its domain. The local part
+/// can be quoted, contain @ signs, be case-sensitive, or require SMTPUTF8.
+priv fn mailbox(mut p: std.json.Pull, field: str) -> str fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Str { fail invalid(field, "invalid_schema") }
+    let email = p.read_str()?
+    if email.len() > 1024 { fail invalid(field, "invalid_address") }
+    let domain = smtp.domain_of(email)
+    if !std.text.is_ascii(domain) {
+        let .Ok(ascii) = try std.url.domain_to_ascii(domain) else { fail invalid(field, "invalid_address") }
+        let local = email[0..email.len() - domain.len()].clone()
+        email = "$local$ascii"
+        domain = smtp.domain_of(email)
+    }
+    if !smtp.is_utf8_address(email) { fail invalid(field, "invalid_address") }
+    "${email[0..email.len() - domain.len()]}${dns.to_lower(domain)}"
+}
+
+priv fn read_recipients(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Array { fail invalid("recipients", "invalid_schema") }
+    p.enter_array()?
+    let out = Vec.new<str>()
+    loop {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if out.len() == MAX_SUBMISSION_RECIPIENTS { fail invalid("recipients", "invalid_recipient_count") }
+        if kind != .Object { fail invalid("recipients", "invalid_schema") }
+        p.enter_object()?
+        let .Some(key) = p.next_field_key()? else { fail invalid("recipients", "invalid_schema") }
+        if !std.json.key_eq(key, "email") { fail invalid("recipients", "invalid_schema") }
+        let email = mailbox(mut p, "recipients")?
+        if p.next_field_key()? is .Some(_) { fail invalid("recipients", "invalid_schema") }
+        if out.contains(email) { fail invalid("recipients", "duplicate_recipient") }
+        out.push(email)
+    }
+    if out.is_empty() { fail invalid("recipients", "invalid_recipient_count") }
+    out
+}
+
+priv struct Content {
+    /// Absent for raw mail, which supplies its own headers.
+    priv subject: Option<str> = .None
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// An escaped JSON string decodes directly into the scratch buffer. Raw MIME
+/// always has escaped newlines. Plain text may instead borrow from the request.
+/// Bound speculative allocation if the field is short or the document is bad.
+priv fn content_bytes(mut p: std.json.Pull, json: [u8]) -> std.bytes.Bytes fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.with_capacity(std.num.min(json.len - p.offset(), READ_SIZE))
+    let n = p.read_str_bytes(mut scratch)?.len
+    if scratch.is_empty() && n > 0 {
+        // No escapes. The parser stopped immediately after the closing quote.
+        let end = p.offset() - 1
+        scratch.push_bytes(json[end - n..end])
+    }
+    scratch
+}
+
+priv fn read_content(mut p: std.json.Pull, json: [u8]) -> Content fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? == .Str { return Content { text: content_bytes(mut p, json)? } }
+    if p.peek_kind()? != .Object { fail invalid("content", "invalid_schema") }
+    p.enter_object()?
+    let content = Content {}
+    let have_text = false
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_eq(key, "subject") && content.subject is .None {
+            if p.peek_kind()? != .Str { fail invalid("content.subject", "invalid_schema") }
+            let subject = p.read_str()?
+            // "Subject: " plus the value must fit one RFC 5322 line.
+            if subject.len() > 989 { fail invalid("content.subject", "invalid_subject") }
+            let value: [u8] = subject
+            for c in value {
+                if c < 32 || c == 127 { fail invalid("content.subject", "invalid_subject") }
+            }
+            content.subject = .Some(subject)
+        } else if std.json.key_eq(key, "text") && !have_text {
+            if p.peek_kind()? != .Str { fail invalid("content.text", "invalid_schema") }
+            content.text = content_bytes(mut p, json)?
+            have_text = true
+        } else { fail invalid("content", "invalid_schema") }
+    }
+    if content.subject is .None { fail invalid("content.subject", "invalid_schema") }
+    if !have_text { fail invalid("content.text", "invalid_schema") }
+    content
+}
+
+@derive(Copy)
+priv struct Headers {
+    priv fields: u64 = 0
+    priv in_from: bool = false
+    priv have_from: bool = false
+    priv from_text: bool = false
+}
+
+/// Accept a folded field only after a real field. A syntactically invalid header
+/// must not gain a different interpretation when Received or Message-ID is added.
+priv fn validate_header(mut h: Headers, line: [u8]) fails { InvalidSubmission } {
+    for c in line {
+        if (c < 32 && c != '\t') || c == 127 { fail invalid("content", "invalid_content") }
+    }
+    let value: u64 = 0
+    if line[0] == ' ' || line[0] == '\t' {
+        if h.fields == 0 { fail invalid("content", "invalid_content") }
+    } else {
+        let colon = std.bytes.find_byte(line, 0, line.len, ':')
+        if colon == 0 || colon == line.len { fail invalid("content", "invalid_content") }
+        for c in line[0..colon] { if c <= 32 || c >= 127 { fail invalid("content", "invalid_content") } }
+        h.fields += 1
+        h.in_from = std.bytes.eq_ignore_ascii_case(line, 0, colon, "from")
+        if h.in_from {
+            if h.have_from { fail invalid("content", "invalid_from") }
+            h.have_from = true
+        }
+        value = colon + 1
+    }
+    if h.in_from && std.bytes.trim_ascii(line[value..line.len]).len > 0 { h.from_text = true }
+}
+
+priv fn check_size(n: u64, recipients: u64, max_message: u64) fails { InvalidSubmission } {
+    if n > max_message { fail invalid("content", "message_too_large") }
+    if n > MAX_FANOUT_BYTES / recipients { fail invalid("recipients", "fanout_too_large") }
+}
+
+priv fn render(sender: str, move content: Content, recipients: u64, max_message: u64) -> std.bytes.Bytes fails { InvalidSubmission } {
+    let source = content.text.view_of()
+    check_size(source.len, recipients, max_message)?
+    let out = std.bytes.Bytes.new()
+    let in_headers = true
+    if content.subject is .Some(subject) {
+        out = std.bytes.Bytes.with_capacity(source.len + 256)
+        // Every recipient gets the same message. Never publish the envelope list.
+        out.push_str("From: $sender\r\nTo: undisclosed-recipients:;\r\nSubject: $subject\r\n")
+        out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: ")
+        out.push_str(if std.bytes.find_non_ascii(source, 0, source.len) == source.len { "7bit\r\n\r\n" } else { "8bit\r\n\r\n" })
+        in_headers = false
+    }
+    let headers = Headers {}
+    // A raw message in CRLF form can keep its decoded JSON allocation.
+    // Allocate a replacement only if a newline needs normalization.
+    let from = 0u64
+    let at: u64 = 0
+    while at < source.len {
+        let end = std.bytes.find_byte3(source, at, source.len, '\r', '\n', 0)
+        let line = source[at..end]
+        if line.len > 998 || (end < source.len && source[end] == 0) { fail invalid("content", "invalid_content") }
+        if in_headers {
+            if line.len == 0 {
+                if !headers.from_text { fail invalid("content", "invalid_from") }
+                in_headers = false
+            } else { validate_header(mut headers, line)? }
+        }
+        if end < source.len && source[end] == '\r' {
+            if end + 1 == source.len || source[end + 1] != '\n' { fail invalid("content", "invalid_content") }
+            at = end + 2
+            // The initial check already covers an unchanged raw prefix.
+            if !out.is_empty() { check_size(out.len() + (at - from), recipients, max_message)? }
+        } else {
+            check_size(out.len() + (end - from) + 2, recipients, max_message)?
+            if out.is_empty() { out = std.bytes.Bytes.with_capacity(source.len + 256) }
+            out.push_bytes(source[from..end])
+            out.push_str("\r\n")
+            at = std.num.min(end + 1, source.len)
+            from = at
+        }
+    }
+    if in_headers { fail invalid("content", "invalid_content") }
+    if out.is_empty() { return move content.text }
+    if from < source.len { out.push_bytes(source[from..source.len]) }
+    check_size(out.len(), recipients, max_message)?
+    out
+}
+
+priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_message: u64) -> Submission fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Object { fail invalid("request", "invalid_schema") }
+    p.enter_object()?
+    let sender = ""
+    let recipients = Vec.new<str>()
+    let content: Option<Content> = .None
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_eq(key, "envelope_sender") && sender.is_empty() {
+            sender = mailbox(mut p, "envelope_sender")?
+            let domain = smtp.domain_of(sender)
+            if !domains.any({ allowed => std.text.eq_ignore_ascii_case(allowed, domain) }) {
+                fail invalid("envelope_sender", "sender_not_permitted")
+            }
+        } else if std.json.key_eq(key, "recipients") && recipients.is_empty() {
+            recipients = read_recipients(mut p)?
+        } else if std.json.key_eq(key, "content") && content is .None {
+            content = .Some(read_content(mut p, json)?)
+        } else { fail invalid("request", "invalid_schema") }
+    }
+    if !p.at_end() { fail invalid("request", "invalid_json") }
+    if sender.is_empty() { fail invalid("envelope_sender", "invalid_schema") }
+    if recipients.is_empty() { fail invalid("recipients", "invalid_schema") }
+    let .Some(value) = content else { fail invalid("content", "invalid_schema") }
+    let body = render(sender, move value, recipients.len(), max_message)?
+    Submission { sender, recipients, body }
+}
+
+/// Parse one bounded UTF-8 request. The caller supplies the authenticated
+/// account's sender domains and handles signing, storage and commit.
+pub fn parse_submission(json: str, domains: [str], max_message: u64) -> Submission fails { InvalidSubmission } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    read_submission(mut p, json, domains, max_message) catch {
+        std.json.Bad { .. } => fail invalid("request", "invalid_json")
+        InvalidSubmission { field, code } => fail InvalidSubmission { field, code }
+    }
+}

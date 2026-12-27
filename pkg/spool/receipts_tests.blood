@@ -1,0 +1,285 @@
+namespace spool
+
+priv fn journal_options() -> Options { Options { journal: true, share_bodies: true, ..disk_options() } }
+priv fn test_key(key: str) -> Binding { Binding { name: key.repeat(64), hash: "d".repeat(64) } }
+
+priv fn append_pair(mut s: Store, key: str) -> Vec<Ref> fails { Error } {
+    s.append_submission(test_key(key), [envelope("first"), envelope("second")], b"trace", bulk_body(1).view_of(), 8, "agent", 1)?
+}
+
+priv layer JournalSweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } { Witness.reset() }
+    fn run() fails { std.sys.IoError } {
+        with_store("/q", journal_options()) { mut s, _ => try {
+            let first = append_pair(mut s, "a")?
+            assert s.proof_count() == 0
+            assert (try append_pair(mut s, "a")) is .Err(.BatchFull)
+            commit_and_ack(mut s, first)?
+            for r in first { s.finish(r)? }
+            let second = append_pair(mut s, "b")?
+            commit_and_ack(mut s, second)?
+            assert s.reclaim()? == 1
+            let third = append_pair(mut s, "c")?
+            commit_and_ack(mut s, third)?
+            assert s.compact(100)?
+        } } catch { e => fail as_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ok = true
+        with_store("/q", journal_options()) { mut s, report => {
+            let refs = s.refs()
+            ok = !report.lost_data()
+            for id in Witness.owed() {
+                let key = if id <= 2 { "a" } else if id <= 4 { "b" } else { "c" }
+                ok = ok && s.proof(test_key(key).name) is .Some(p) && p.count == 2 && p.first == id - (id - 1) % 2
+                if id > 2 { ok = ok && refs.any({ r => r.id == id }) }
+            }
+            for r in refs {
+                let key = if r.id <= 2 { "a" } else if r.id <= 4 { "b" } else { "c" }
+                ok = ok && s.proof(test_key(key).name) is .Some(p) && p.count == 2 && p.first == r.id - (r.id - 1) % 2
+            }
+        .Ok(()) } } catch { e => fail as_io(e) }
+        ok
+    }
+}
+
+test "v5 preserves every acknowledged key through power loss at append, reclaim and compaction" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, JournalSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 10
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "v5 rejects a wrong writer, missing archive or damaged archive" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", journal_options()) { mut s, _ => try {
+            let first = append_pair(mut s, "a")?
+            s.commit()?
+            for ref in first { s.finish(ref)? }
+            let _ = append_pair(mut s, "b")?
+            s.commit()?
+            assert s.reclaim()? == 1
+        } }?
+        let old = Options { salt: 3, share_bodies: true }
+        assert (try with_store("/q", old, { mut _s, _ => .Ok(()) })) is .Err(_)
+        with_store("/q", journal_options()) { mut s, _ => {
+            assert s.len() == 2 && s.proof_count() == 2 && s.proof(test_key("a").name) is .Some(p) && p.first == 1
+            assert (try append_pair(mut s, "a")) is .Err(.BatchFull)
+        .Ok(()) } }?
+        let path = file_path("/q", "receipts-", 1)
+        let data = std.sys.Fs.read(path)?
+        data[19] = data[19] ^ 1
+        std.sys.Fs.write(path, data)?
+        assert (try with_store("/q", journal_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+        std.sys.Fs.remove(path)?
+        assert (try with_store("/q", journal_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+        with_store("/legacy", old) { mut _s, _ => .Ok(()) }?
+        assert (try with_store("/legacy", journal_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+    }
+}
+
+test "v5 ignores a torn recipient group on repeated recovery and reserves any complete marker" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", journal_options()) { mut s, _ => try {
+            let _ = append_pair(mut s, "a")?
+            s.commit()?
+        } }?
+        let path = segment_path("/q", 1)
+        let clean = std.sys.Fs.read(path)?
+        let marker = SEGMENT_HEADER + RECORD_HEADER + PROOF_BYTES
+        for cut in [marker - 1, marker, marker + 1, clean.len() - 1] {
+            std.sys.Fs.write(path, clean.slice(0, cut))?
+            std.sim.Disk.crash(cut)
+            with_store("/q", journal_options()) { mut s, _ => try {
+                assert s.len() == 0
+                if cut >= marker { assert s.proof(test_key("a").name) is .Some(p) && p.count == 0 }
+                let _ = s.append(b"env", b"body", 2)?
+                s.commit()?
+            } }?
+            with_store("/q", journal_options()) { mut s, report => {
+                assert !report.lost_data() && s.len() == 1
+                if cut >= marker { assert s.proof(test_key("a").name) is .Some(p) && p.count == 0 }
+            .Ok(()) } }?
+            std.sys.Fs.remove(segment_path("/q", 2))?
+        }
+    }
+}
+
+test "v5 never forgets a damaged key with intact members, even in the newest commit" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", journal_options()) { mut s, _ => try {
+            let _ = append_pair(mut s, "a")?
+            s.commit()?
+        } }?
+        let path = segment_path("/q", 1)
+        let clean = std.sys.Fs.read(path)?
+        for at in [SEGMENT_HEADER, SEGMENT_HEADER + RECORD_HEADER, SEGMENT_HEADER + RECORD_HEADER + 127] {
+            let data = clean.clone()
+            data[at] = data[at] ^ 1
+            std.sys.Fs.write(path, data)?
+            assert (try with_store("/q", journal_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+        }
+    }
+}
+
+test "v5 ambiguous tail preserves old receipts and freezes new keys through a rollover" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", journal_options()) { mut s, _ => try {
+            let _ = append_pair(mut s, "a")?
+            s.commit()?
+            let _ = append_pair(mut s, "b")?
+            s.commit()?
+        } }?
+        let path = segment_path("/q", 2)
+        let data = std.sys.Fs.read(path)?
+        for i in SEGMENT_HEADER..data.len() { data[i] = 0 }
+        std.sys.Fs.write(path, data)?
+        for _ in 0..2 {
+            with_store("/q", journal_options()) { mut s, report => try {
+                assert report.receipts_uncertain && s.len() >= 2 && s.proof(test_key("a").name) is .Some(p) && p.count == 2
+                assert (try append_pair(mut s, "b")) is .Err(.Corrupt)
+                let _ = s.append(b"env", b"non-api", 2)?
+                s.commit()?
+            } }?
+        }
+    }
+}
+
+/// Three distinct journal operations can cross the segment size target
+/// while the same prefix is still open. Cut power before and after each.
+priv layer PendingSweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } { Witness.reset() }
+    fn run() fails { std.sys.IoError } {
+        with_store("/q", Options { sign_on_delivery: true, ..journal_options() }) { mut s, _ => try {
+            let first = append_pair(mut s, "a")?
+            commit_and_ack(mut s, first)?
+            let second = append_pair(mut s, "b")?
+            s.write_pending()?
+            s.write_pending()?
+            assert s.proof_count() == 1 && s.proof(test_key("b").name) is .None
+            assert (try append_pair(mut s, "b")) is .Err(.BatchFull)
+            Witness.finishing(first[0].id)
+            s.finish(first[0])?
+            let third = append_pair(mut s, "c")?
+            assert s.entries[third[0].slot.to_u64()].shared
+            s.write_pending()?
+            assert s.proof_count() == 1 && s.proof(test_key("c").name) is .None
+            s.retry(first[1], 72, 3)?
+            commit_and_ack(mut s, second)?
+            for r in third { Witness.acked(r.id) }
+            assert s.proof_count() == 3 && s.segment_count() == 2
+            assert (try s.write_pending()) is .Err(.BadOption)
+        } } catch { e => fail as_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ok = true
+        with_store("/q", Options { sign_on_delivery: true, ..journal_options() }) { mut s, report => try {
+            let refs = s.refs()
+            ok = !report.lost_data()
+            for id in Witness.owed() { ok = ok && refs.any({ r => r.id == id }) }
+            let want = envelope("trace")
+            want.push_bytes(bulk_body(1).view_of())
+            for r in refs {
+                let key = if r.id <= 2 { "a" } else if r.id <= 4 { "b" } else { "c" }
+                let bytes = std.bytes.Bytes.new()
+                let got = s.load(r, mut bytes)?
+                ok = ok && std.bytes.eq(bytes.view_range(got.body_from, got.body_to), want.view_of())
+                ok = ok && s.proof(test_key(key).name) is .Some(p) && p.count == 2 && p.first == r.id - (r.id - 1) % 2
+                if r.id == 2 && Witness.owed().contains(6) { ok = ok && s.info(r)?.due == 72 && s.info(r)?.attempts == 3 }
+            }
+        } } catch { e => fail as_io(e) }
+        ok
+    }
+}
+
+test "v6 keeps written prefixes private and binds every recovered shared body to its receipt" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, PendingSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 10
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+priv fn numbered_binding(i: u64) -> Binding {
+    let name = std.bytes.Bytes.new()
+    name.push_str("0".repeat(48))
+    name.push_hex(i, 16, .Lower)
+    let key = name.to_str() ?? ""
+    Binding { name: key, hash: std.enc.hex_32(std.crypto.sha256("body$i")) }
+}
+
+test "packed receipt keys preserve every digest byte across growth, archive and slot reuse" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let options = Options { segment_bytes: 65536, ..journal_options() }
+        with_store("/q", options) { mut s, _ => try {
+            for i in 0..4097u64 {
+                let key = numbered_binding(i)
+                let _ = s.append_submission(key, [envelope("a")], b"", b"mail", 0, "t", 1)?
+                if i % 64 == 63 {
+                    s.commit()?
+                    for r in s.refs() { s.finish(r)? }
+                }
+            }
+            s.commit()?
+            assert s.proof_count() == 4097 && s.book.fanout.is_empty()
+            assert s.reclaim()? > 0
+            let last = numbered_binding(4096)
+            assert s.proof(last.name) is .Some(p) && p.slots.len() == 1 && p.first == 4097
+            for bad in ["A".repeat(64), "0".repeat(63), "0".repeat(65), "g".repeat(64)] {
+                assert s.proof(bad) is .None
+                for binding in [Binding { name: bad.clone(), hash: last.hash.clone() },
+                                Binding { hash: bad.clone(), name: numbered_binding(5000).name }] {
+                    assert (try s.append_submission(binding, [envelope("a")], b"", b"", 0, "t", 1)) is .Err(.BadOption)
+                }
+            }
+        } }?
+        with_store("/q", options) { mut s, report => try {
+            assert !report.lost_data() && s.proof_count() == 4097 && s.len() == 1
+            for i in 0..4097u64 {
+                let key = numbered_binding(i)
+                let .Some(p) = s.proof(key.name) else { fail Error.Corrupt }
+                assert p.first == i + 1 && p.count == 1 && p.binding.hash == key.hash && p.binding.name == key.name
+                if i == 4096 { assert p.slots == [0u32] } else { assert p.slots.is_empty() }
+                assert (try s.append_submission(key, [envelope("a")], b"", b"", 0, "t", 1)) is .Err(.BatchFull)
+            }
+        } }?
+    }
+}
+
+test "packed fanout offsets survive missing members and a standalone key" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", journal_options()) { mut s, _ => try {
+            let a = append_pair(mut s, "a")?
+            let b = s.append_submission(test_key("b"), [envelope("b")], b"", b"", 0, "t", 1)?
+            let c = append_pair(mut s, "c")?
+            s.commit()?
+            assert s.proof(test_key("a").name) is .Some(p) && p.slots == [a[0].slot, a[1].slot]
+            assert s.proof(test_key("b").name) is .Some(p) && p.slots == [b[0].slot]
+            assert s.proof(test_key("c").name) is .Some(p) && p.slots == [c[0].slot, c[1].slot]
+            s.finish(a[0])?
+            s.finish(c[1])?
+            s.commit()?
+        } }?
+        with_store("/q", journal_options()) { mut s, _ => try {
+            assert s.book.fanout.len() == 4 && s.len() == 3
+            for key in ["a", "b", "c"] {
+                let .Some(p) = s.proof(test_key(key).name) else { fail Error.Corrupt }
+                assert p.slots.len() == p.count.to_u64()
+                for i in 0..p.slots.len() {
+                    let id = p.first + i
+                    if id == 1 || id == 5 { assert p.slots[i] == std.u32.MAX }
+                    else { assert s.by_token(p.slots[i]) is .Some(r) && r.id == id }
+                }
+            }
+        } }?
+    }
+}

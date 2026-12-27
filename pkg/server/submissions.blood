@@ -1,0 +1,118 @@
+/// Only independent, already readable requests can share a queue commit.
+/// Stop at reads, repeated keys and any quota a preceding request could consume.
+namespace server
+
+priv fn submission_count(s: Server, now: u64) -> u64 {
+    let .Some(api) = s.config.api else { return 0 }
+    if api.login.message_rate.count != 0 || s.quotas.any({ q => q.username == api.login.username }) { return 0 }
+    let slots = api.max_receipts.saturating_sub(s.receipt_count)
+    let keys = Vec.new<str>()
+    let bytes = 0u64
+    for w in s.api_ready {
+        if keys.len() >= slots { break }
+        let c = s.api_clients[w.at]
+        if !c.link.live || c.link.serial != w.serial || now >= c.link.deadline_ms { break }
+        let .Some(r) = c.request else { break }
+        if !r.authorized || r.method != "POST" || r.path != "/v1/submissions" || r.key.is_empty() || keys.contains(r.key) { break }
+        bytes += r.body.len()
+        if bytes > HTTP_BODY_LIMIT { break }
+        keys.push(r.key.clone())
+    }
+    keys.len()
+}
+
+/// Parse and sign on available carriers, then sync distinct intents. Only the
+/// loop can allocate IDs, commit the log or publish the replies, in order.
+priv fn submit_group(mut s: Server, count: u64, now: u64) -> Vec<Answer> needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
+    let width = parallel_width(s)
+    let grain = (count + width - 1) / width
+    let config = s.config
+    let directory = s.receipts
+    let counted = s.receipt_count
+    let quotas = s.quotas
+    let clients = s.api_clients.view_of()
+    let ticks = std.sys.Clock.now() / 1_000_000
+    let base = s.rounds
+    s.rounds = s.rounds.wrapping_add(count)
+    let indices = Vec.with_capacity<u64>(count)
+    let waiting = s.api_ready.view_of()
+    let known = Vec.with_capacity<Option<Receipt>>(count)
+    for i in 0..count {
+        indices.push(i)
+        let client = clients[waiting[i].at]
+        known.push(if client.request is .Some(req) { journal_lookup(s, req, "") } else { .None })
+    }
+    let prepared: Vec<Result<Intent, Answer>> = std.tasks.par_map_dynamic(indices.view_of(), grain) { i =>
+        let .Some(request) = clients[waiting[i].at].request else { return Result.Err(unknown()) }
+        try prepare_submit(config, directory, counted, quotas, request, known[i], base.wrapping_add(i + 1), seconds(now), ticks)
+    }
+    if config.api is .Some(api) && api.journal_receipts { return submit_journal(mut s, move prepared, now) }
+    let grouped = config.api is .Some(api) && api.group_receipts
+    let files = Vec.with_capacity<Option<ReceiptWrite>>(count)
+    for result in prepared {
+        match result {
+            .Err(_) => files.push(.None)
+            .Ok(intent) => files.push(.Some(ReceiptWrite {
+                path: intent.path.clone(), name: intent.name.clone(), data: encode_receipt(intent.name, intent.hash, []),
+            }))
+        }
+    }
+    let saved = write_set(directory, files, width, grouped)
+    let replies = Vec.with_capacity<Answer>(count)
+    let staged = Vec.new<Result<PendingReceipt, Answer>>()
+    let cost = 0u64
+    let touched = false
+    let log_failed = false
+    let index = 0u64
+    for result in move prepared {
+        match move result {
+            .Err(answer) => staged.push(.Err(move answer))
+            .Ok(intent) => {
+                if !touched { s.receipt_error = false; touched = true }
+                let bytes = (intent.body.len() + intent.top.len()) * intent.incoming.recipients.len()
+                if cost > 0 && cost + bytes > MAX_FANOUT_BYTES {
+                    publish_group(mut s, staged, now, width, grouped, mut replies)
+                    if s.disk_error { log_failed = true }
+                    staged.clear()
+                    cost = 0
+                }
+                let previous = s.receipt_error
+                s.receipt_error = false
+                staged.push(try stage_submit(mut s, intent, saved[index], seconds(now)))
+                if previous { s.receipt_error = true }
+                cost += bytes
+            }
+        }
+        index += 1
+    }
+    publish_group(mut s, staged, now, width, grouped, mut replies)
+    if log_failed { s.disk_error = true }
+    replies
+}
+
+priv fn publish_group(mut s: Server, staged: Vec<Result<PendingReceipt, Answer>>, now: u64, width: u64, grouped: bool, mut replies: Vec<Answer>) needs { spool.Hardware, std.sys.Fs, std.tasks.Tasks } {
+    let committed = staged.any({ item => item is .Ok(_) }) && commit_api(mut s, now)
+    if !committed {
+        for item in staged {
+            match item { .Err(answer) => replies.push(answer.clone()), .Ok(_) => replies.push(unknown()) }
+        }
+        return
+    }
+    let files = Vec.with_capacity<Option<ReceiptWrite>>(staged.len())
+    for item in staged {
+        match item {
+            .Err(_) => files.push(.None)
+            .Ok(receipt) => files.push(.Some(receipt.file.clone()))
+        }
+    }
+    let installed = write_set(s.receipts, files, width, grouped)
+    for i in 0..staged.len() {
+        match staged[i] {
+            .Err(answer) => replies.push(answer.clone())
+            .Ok(receipt) => {
+                if installed[i] == .Durable { replies.push(receipt.answer.clone()) }
+                else { s.receipt_error = true; replies.push(unknown()) }
+            }
+        }
+    }
+}

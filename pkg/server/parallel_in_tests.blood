@@ -1,0 +1,81 @@
+namespace server
+
+priv fn send_burst_data(fd: std.os.Fd, i: u64, bad: u64, split: u64, command: u64, large: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let initial = read_replies(fd)?
+    if i != command { assert initial.ends_with("354 End data with <CR><LF>.<CR><LF>\r\n") }
+    let wire = if i == 0 { "..hi\r\n.\r\nNOOP\r\n" }
+        else if i == bad { "bad\n.\nMAIL FROM:<evil@z.test>\r\n.\r\nNOOP\r\n" }
+        else if i == split { "body\r\n.\r" }
+        else if i == command { "NOOP\r\n" }
+        else { "$i\r\n$large.\r\n" }
+    std.sys.Net.send(fd, std.bytes.of_str(wire))?
+}
+
+priv fn close_burst_clients(clients: Vec<i32>) needs { std.sys.Net } {
+    for raw in clients { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+test "a DATA burst honors the shared cap and leaves per-client framing and replies intact" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let config = Config { hostname: "mx.test", listen: [], relay_from: ["127.0.0.1"] }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let clients = Vec.new<i32>()
+        defer close_burst_clients(clients)
+        let bad = MIN_READS
+        let split = bad + 1
+        let command = split + 1
+        let total = command + 1
+        for i in 0..total {
+            let (client, server) = std.sim.SimNet.pair()?
+            clients.push(std.os.into_raw(move client))
+            add_client(mut s, std.os.into_raw(move server))
+            if i != command { with_fd(clients[i]) { fd => try std.sys.Net.send(fd, b"EHLO test\r\nMAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\n") }? }
+        }
+        assert poll_once(mut s, 0)?
+        let large = std.text.repeat("123456789012345678901234567890123456789012345678\r\n", 1200)
+        for i in 0..total {
+            with_fd(clients[i]) { fd => try send_burst_data(fd, i, bad, split, command, large) }?
+        }
+        let events = Vec.new<std.sys.PollEvent>()
+        assert std.sys.Poll.wait(mut s.poller, mut events, .Some(0))? == total
+        let ev = events[0]
+        events.push(std.sys.PollEvent { token: token(INBOUND, 0, 0), ..ev })
+        events.push(std.sys.PollEvent { token: token(INBOUND, 0, s.inbound[0].link.serial), ..ev })
+        // A separate write notification must stay in order with the read
+        // even if the read alone would have been eligible.
+        events.push(std.sys.PollEvent { token: token(INBOUND, 1, s.inbound[1].link.serial), readable: false, writable: true, ..ev })
+        let cap = s.config.max_inbound_bytes
+        s.config.max_inbound_bytes = s.inbound_bytes
+        assert read_batch(mut s, events).is_empty()
+        s.config.max_inbound_bytes = cap
+        s.config.auth = [quota_login("test", 0, 0)]
+        assert read_batch(mut s, events).is_empty()
+        s.config.auth.clear()
+        let handled = read_batch(mut s, events)
+        assert handled.len() == events.len()
+        for i in 0..events.len() {
+            let at = events[i].token.raw >> 32 & 0xFF_FFFF
+            assert handled[i] == (at >= 2 && at != command)
+            if handled[i] || s.inbound[at].link.serial != (events[i].token.raw & 0xFFFF_FFFF).to_u32() { continue }
+            inbound_event(mut s, at, events[i])
+        }
+        assert s.arrived.len() == MIN_READS && !s.inbound[bad].waiting && !s.inbound[split].waiting
+        assert with_fd(clients[command]) { fd => try read_replies(fd) }? == "250 2.0.0 OK\r\n"
+        let refused = with_fd(clients[bad]) { fd => try read_replies(fd) }?
+        assert refused.starts_with("550 5.5.2 ") && refused.ends_with("\r\n250 2.0.0 OK\r\n")
+        assert std.bytes.eq(s.inbound[0].session.body(), b".hi\r\n")
+        for i in 1..MIN_READS { assert std.bytes.eq(s.inbound[i].session.body(), std.bytes.of_str("$i\r\n$large")) }
+        let charged: u64 = 0
+        for c in s.inbound { charged += c.session.buffer_bytes() }
+        assert s.inbound_bytes == charged && charged <= cap
+        with_fd(clients[split]) { fd => try std.sys.Net.send(fd, b"\n") }?
+        assert poll_once(mut s, 0)? && s.arrived.len() == MIN_READS + 1
+        assert std.bytes.eq(s.inbound[split].session.body(), b"body\r\n")
+        store_arrived(mut s, 1000)
+        settle(mut s, 1000)?
+        assert with_fd(clients[0]) { fd => try read_replies(fd) }? == "250 2.0.0 Queued\r\n250 2.0.0 OK\r\n"
+        for i in 0..total { close_inbound(mut s, i) }
+        assert s.inbound_bytes == 0 && s.held() == MIN_READS + 1
+    }
+}

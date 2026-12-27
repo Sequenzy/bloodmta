@@ -1,0 +1,246 @@
+/// A small mail world: senders, unreliable receivers, a failing disk and power cuts. Whatever
+/// happens, every message a sender got `250` for must reach its recipient, or a bounce must
+/// reach its sender.
+namespace mta
+
+priv struct Flight { priv site: u32, priv message: Outbound }
+
+priv struct World {
+    priv r: u64
+    priv now_ms: u64
+    priv next: u64
+    /// `number recipient` for each message whose sender heard `250`.
+    priv promised: Vec<str>
+    /// The same, for everything that arrived somewhere.
+    priv arrived: std.Set<str>
+    priv bounced: std.Set<str>
+    /// Refused at the door, so it must never arrive anywhere.
+    priv rejected: Vec<str>
+    /// Messages whose end was logged since the last start.
+    priv ended: std.Set<u64>
+    /// How many times something went wrong with the disk.
+    priv trouble: u64
+    /// Accepted, but the commit has not returned yet.
+    priv waiting: Vec<str>
+    priv open: Vec<u32>
+    priv flying: Vec<Flight>
+    /// Everything works, so that the world can come to rest.
+    priv calm: bool
+    priv crashes: u64
+}
+
+priv fn roll(mut w: World, n: u64) -> u64 { w.r = std.hash.mix64(w.r); w.r % n }
+priv fn seconds(w: World) -> u32 { (w.now_ms / 1000).to_u32() }
+
+/// The text between `from` and the next line end.
+priv fn after(text: str, from: str) -> str {
+    let at = text.find(from) ?? { return "" }
+    let rest = text[at + from.len()..text.len()]
+    rest[0..rest.find("\r\n") ?? rest.len()].clone()
+}
+
+/// What the receiving server does with a message it keeps.
+priv fn receive(mut w: World, m: Outbound) {
+    let text = text_of(m)
+    let number = after(text, "Subject: n=")
+    if m.message.sender.is_empty() {
+        let _ = w.bounced.insert("$number ${after(text, "Final-Recipient: rfc822; ")}")
+    } else {
+        assert text.ends_with("\r\n\r\nbody of $number\r\n")
+        let _ = w.arrived.insert("$number ${m.message.recipient}")
+    }
+}
+
+priv fn inject(mut e: Engine, mut w: World) needs { spool.Hardware } {
+    let n = w.next
+    w.next += 1
+    let to: Vec<str> = ["u@d${roll(mut w, 6)}.test"]
+    if roll(mut w, 3) == 0 { to.push("v@d${roll(mut w, 6)}.test") }
+    let body = std.bytes.of_str("Subject: n=$n\r\n\r\nbody of $n\r\n")
+    if roll(mut w, 8) == 0 {
+        let long = "x"
+        while long.len() < 1100 { long.push("x") }
+        let wrong = to.clone()
+        wrong.push(long)
+        assert (try e.accept(incoming("s@in.test", wrong), b"", body, seconds(w))) is .Err(_)
+        for t in to { w.rejected.push("$n $t") }
+        return
+    }
+    if (try e.accept(incoming("s${n % 5}@in.test", to), b"", body, seconds(w))) is .Ok(_) { for t in to { w.waiting.push("$n $t") } }
+}
+
+priv fn commit(mut e: Engine, mut w: World) needs { spool.Hardware, std.sys.Fs } {
+    let saved = if w.waiting.is_empty() || w.calm || roll(mut w, 2) == 0 {
+        (try e.commit(seconds(w))) is .Ok(_)
+    } else {
+        // Other sockets can finish deliveries, retry or generate bounces during a flush.
+        match try e.begin_sync(seconds(w)) {
+            .Err(_) => false
+            .Ok(batch) => {
+                take_one(mut e, mut w)
+                land(mut e, mut w)
+                batch.sync()
+                land(mut e, mut w)
+                (try e.complete_sync(move batch, seconds(w))) is .Ok(_)
+            }
+        }
+    }
+    if saved { for key in w.waiting { w.promised.push(key.clone()) } }
+    w.waiting.clear()
+    for event in e.take_events() {
+        let ended: Option<u64> = match event {
+            .Delivered { id, .. } | .Bounced { id, .. } | .Expired { id, .. } | .Dropped { id, .. } => .Some(id)
+            .Damaged { .. } => { assert false; .None }
+            .DiskTrouble { .. } => { w.trouble += 1; .None }
+            _ => .None
+        }
+        // Between two starts, a message ends once.
+        if ended is .Some(id) { assert w.ended.insert(id) }
+    }
+}
+
+priv fn route_all(mut e: Engine, mut w: World) needs { spool.Hardware, std.sys.Fs } {
+    while e.unresolved() is .Some((q, domain)) {
+        let now = seconds(w)
+        match if w.calm { 9 } else { roll(mut w, 10) } {
+            0 | 1 => e.unroutable(q, .Temporary { why: "dns" }, now)
+            // The senders' own domain always exists, or bounces would have nowhere to go.
+            2 => if domain == "in.test" { e.unroutable(q, .Temporary { why: "dns" }, now) } else { e.unroutable(q, .NoDomain, now) }
+            _ => e.routed(q, route_to("site${domain.byte(1) % 3}"), now)
+        }
+    }
+}
+
+priv fn connect_all(mut e: Engine, mut w: World) needs { spool.Hardware, std.sys.Fs } {
+    while e.connect(w.now_ms) is .Some((site, _)) {
+        if !w.calm && roll(mut w, 4) == 0 { e.connect_failed(site, "refused", w.now_ms) } else { e.connected(site); w.open.push(site) }
+    }
+}
+
+priv fn take_one(mut e: Engine, mut w: World) needs { spool.Hardware, std.sys.Fs } {
+    if w.open.is_empty() { return }
+    let at = roll(mut w, w.open.len())
+    let site = w.open[at]
+    match e.take(site, w.now_ms) {
+        .Send { message } => w.flying.push(Flight { site, message })
+        _ => {}
+    }
+}
+
+/// Lets one message land, one way or another.
+priv fn land(mut e: Engine, mut w: World) {
+    if w.flying.is_empty() { return }
+    let at = roll(mut w, w.flying.len())
+    let f = w.flying.swap_remove(at) catch { NotFound { .. } => return }
+    let now = seconds(w)
+    match if w.calm { 9 } else { roll(mut w, 12) } {
+        0 | 1 => e.refused(f.message, "mx", reply(451, "later"), now)
+        2 => {
+            // A bounce that nobody takes is the end of the road, and the log says so.
+            if f.message.message.sender.is_empty() { receive(mut w, f.message) }
+            e.refused(f.message, "mx", reply(550, "never"), now)
+        }
+        3 => e.interrupted(f.message, "mx", "lost", now)
+        // The server has it, but its answer got lost.
+        4 => { receive(mut w, f.message); e.interrupted(f.message, "mx", "lost", now) }
+        _ => { receive(mut w, f.message); e.delivered(f.message, reply(250, "ok")) }
+    }
+}
+
+priv fn hang_up(mut e: Engine, mut w: World) {
+    if w.open.is_empty() { return }
+    let at = roll(mut w, w.open.len())
+    let site = w.open.swap_remove(at) catch { NotFound { .. } => return }
+    // A closed connection takes its message down with it, so only idle ones close here.
+    if w.flying.any({ f => f.site == site }) { w.open.push(site); return }
+    e.closed(site)
+}
+
+priv fn random_turn(mut e: Engine, mut w: World) needs { spool.Hardware, std.sys.Fs } {
+    match roll(mut w, 12) {
+        0 | 1 => inject(mut e, mut w)
+        2 | 3 => commit(mut e, mut w)
+        4 => { w.now_ms += roll(mut w, 90_000); e.advance(seconds(w)) }
+        5 => route_all(mut e, mut w)
+        6 => connect_all(mut e, mut w)
+        7 | 8 => take_one(mut e, mut w)
+        9 | 10 => land(mut e, mut w)
+        _ => if roll(mut w, 2) == 0 { hang_up(mut e, mut w) } else { let _ = try e.tidy(seconds(w)) }
+    }
+}
+
+/// One life of the server: start, work, and die or stop.
+priv fn live(mut w: World, turns: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Random, std.sim.Disk } fails { spool.Error } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let (e, report) = Engine.open("/q", settings_patient(), roll(mut w, 1_000_000), seconds(w))?
+    assert !report.lost_data()
+    w.ended.clear()
+    let writes = if roll(mut w, 2) == 0 { 1 + roll(mut w, 80) } else { 0 }
+    let reads = if roll(mut w, 2) == 0 { 1 + roll(mut w, 80) } else { 0 }
+    let space = if roll(mut w, 3) == 0 { 2000 + roll(mut w, 120_000) } else { 0 }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: writes, space, read_eio_at: reads, drop_dirty_on_sync_eio: true })
+    for _ in 0..turns { random_turn(mut e, mut w) }
+    if roll(mut w, 4) == 0 { run_dry(mut e, mut w) }
+    w.open.clear()
+    w.flying.clear()
+    w.waiting.clear()
+    if roll(mut w, 4) == 0 { let _ = try e.close(seconds(w)); return }
+    e.abandon()
+    w.crashes += 1
+    std.sim.Disk.crash(roll(mut w, 1_000_000))
+}
+
+/// Nothing expires, so every message has to end in a delivery or a real refusal.
+/// Two of the three sites belong to one provider.
+priv fn settings_patient() -> Settings {
+    let big = Provider { name: "big", mx: ["site1", "site2"], limits: queue.Limits { max_connections: 2, backoff_ms: 5000, message_rate: queue.Rate { count: 20 } } }
+    Settings { providers: [big], retry: queue.RetryPolicy { first: 60, longest: 600, max_age: 100_000_000 }, pools: two_sources(), ..settings() }
+}
+
+/// With everything working, runs until no message is left. A message that the engine holds but
+/// has forgotten to schedule would keep it from ever getting there.
+priv fn run_dry(mut e: Engine, mut w: World) needs { spool.Hardware, std.sys.Fs, std.sim.Disk } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let was_calm = w.calm
+    w.calm = true
+    commit(mut e, mut w)
+    let rounds: u64 = 0
+    while e.held() > 0 && rounds < 5000 {
+        rounds += 1
+        e.advance(seconds(w))
+        route_all(mut e, mut w)
+        connect_all(mut e, mut w)
+        for _ in 0..w.open.len() * 4 { take_one(mut e, mut w); land(mut e, mut w) }
+        while !w.flying.is_empty() { land(mut e, mut w) }
+        while !w.open.is_empty() { hang_up(mut e, mut w) }
+        commit(mut e, mut w)
+        let _ = try e.tidy(seconds(w))
+        // Sleep exactly as long as the engine says.
+        if e.wake_ms() is .Some(at) { w.now_ms = std.num.max(w.now_ms + 1, at) }
+    }
+    assert e.held() == 0
+    w.calm = was_calm
+}
+
+priv fn settle(mut w: World) needs { spool.Hardware, std.sys.Fs, std.sys.Random, std.sim.Disk } fails { spool.Error } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let (e, report) = Engine.open("/q", settings_patient(), 3, seconds(w))?
+    assert !report.lost_data()
+    w.ended.clear()
+    run_dry(mut e, mut w)
+    e.close(seconds(w))?
+}
+
+test "every promised message is delivered or bounced, through crashes and disk errors" (seed: u64) {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let w = World {
+            r: std.hash.mix64(seed + 1234), now_ms: START.to_u64() * 1000, next: 1, promised: [], arrived: std.Set.new(),
+            bounced: std.Set.new(), rejected: [], ended: std.Set.new(), trouble: 0, waiting: [], open: [], flying: [], calm: false, crashes: 0,
+        }
+        for _ in 0..8 { let turns = 40 + roll(mut w, 200); live(mut w, turns)? }
+        settle(mut w)?
+        for key in w.promised { assert w.arrived.contains(key) || w.bounced.contains(key) }
+        for key in w.rejected { assert !w.arrived.contains(key) && !w.bounced.contains(key) }
+        assert w.promised.len() > 20 && w.arrived.len() > 10
+    }
+}

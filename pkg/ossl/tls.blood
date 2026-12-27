@@ -1,0 +1,131 @@
+/// TLS 1.2 and 1.3 through OpenSSL, as a [[secure.Tls]].
+namespace ossl
+
+/// The C side, `tls_shim.c`.
+pub shareable extern service NativeTls {
+    fn tls_why(mut out: [u8]) -> i64 = "blodmta_tls_why";
+    fn tls_client(mut out: u64) -> i64 = "blodmta_tls_client";
+    fn tls_server(chain: [u8], key: [u8], mut out: u64) -> i64 = "blodmta_tls_server";
+    fn tls_context_free(context: u64) = "blodmta_tls_context_free";
+    fn tls_new(context: u64, is_client: u32, host: [u8], verify: u32, mut out: u64) -> i64 = "blodmta_tls_new";
+    fn tls_free(id: u64) = "blodmta_tls_free";
+    fn tls_feed(id: u64, wire: [u8]) -> i64 = "blodmta_tls_feed";
+    fn tls_drain(id: u64, mut out: [u8]) -> i64 = "blodmta_tls_drain";
+    fn tls_handshake(id: u64) -> i64 = "blodmta_tls_handshake";
+    fn tls_read(id: u64, mut out: [u8]) -> i64 = "blodmta_tls_read";
+    fn tls_write(id: u64, content: [u8]) -> i64 = "blodmta_tls_write";
+    fn tls_finish(id: u64) = "blodmta_tls_finish";
+    fn tls_describe(id: u64, mut out: [u8]) -> i64 = "blodmta_tls_describe";
+}
+
+/// Our certificate and its private key, in PEM. The certificate comes first in `chain`, followed
+/// by the ones that lead to an authority.
+pub struct Identity {
+    pub chain: Vec<u8>
+    pub key: Vec<u8>
+}
+
+priv struct Contexts { priv client: u64, priv server: u64 }
+
+priv const CHUNK: u64 = 16_384
+
+priv fn tls_failure() -> secure.Failed needs { NativeTls } {
+    let text = [0u8; 256]
+    let n = NativeTls.tls_why(mut text)
+    secure.Failed { why: std.text.from_utf8_slice(text[0..std.num.clamp(n, 0, 256).to_u64()]) ?? "unknown" }
+}
+
+priv fn open_contexts(identity: Option<Identity>) -> Contexts needs { NativeTls } fails { secure.Failed } {
+    let client: u64 = 0
+    if NativeTls.tls_client(mut client) < 0 { fail tls_failure() }
+    let server: u64 = 0
+    if identity is .Some(own) {
+        if NativeTls.tls_server(own.chain, own.key, mut server) < 0 {
+            let problem = tls_failure()
+            NativeTls.tls_context_free(client)
+            fail problem
+        }
+    }
+    Contexts { client, server }
+}
+
+priv fn free_contexts(c: Contexts) needs { NativeTls } {
+    NativeTls.tls_context_free(c.client)
+    if c.server != 0 { NativeTls.tls_context_free(c.server) }
+}
+
+priv fn start(context: u64, is_client: bool, host: str, verify: bool) -> secure.Id needs { NativeTls } fails { secure.Failed } {
+    let raw: u64 = 0
+    let got = NativeTls.tls_new(context, if is_client { 1 } else { 0 }, std.bytes.of_str(host), if verify { 1 } else { 0 }, mut raw)
+    if got < 0 || raw == 0 { fail tls_failure() }
+    secure.Id { raw }
+}
+
+/// Moves everything that waits for the network to `out`.
+priv fn drain(id: secure.Id, mut out: std.bytes.Bytes) needs { NativeTls } {
+    loop {
+        let at = out.len()
+        out.resize(at + CHUNK, 0)
+        let n = NativeTls.tls_drain(id.raw, mut out.slice_mut(at, at + CHUNK))
+        out.truncate(at + std.num.max(n, 0).to_u64())
+        if n < CHUNK.to_i64() { return }
+    }
+}
+
+priv fn shake(id: secure.Id, wire: [u8], mut out: std.bytes.Bytes) -> secure.Progress needs { NativeTls } fails { secure.Failed } {
+    if NativeTls.tls_feed(id.raw, wire) < 0 { fail tls_failure() }
+    let got = NativeTls.tls_handshake(id.raw)
+    let problem: Option<secure.Failed> = if got < 0 { .Some(tls_failure()) } else { .None }
+    drain(id, mut out)
+    if problem is .Some(p) { fail p.clone() }
+    if got == 1 { .Done } else { .NeedInput }
+}
+
+priv fn open_wire(id: secure.Id, wire: [u8], mut into: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { NativeTls } fails { secure.Failed } {
+    if NativeTls.tls_feed(id.raw, wire) < 0 { fail tls_failure() }
+    loop {
+        let at = into.len()
+        into.resize(at + CHUNK, 0)
+        let n = NativeTls.tls_read(id.raw, mut into.slice_mut(at, at + CHUNK))
+        into.truncate(at + std.num.max(n, 0).to_u64())
+        if n > 0 { continue }
+        let problem: Option<secure.Failed> = if n == -1 { .Some(tls_failure()) } else { .None }
+        drain(id, mut out)
+        if problem is .Some(p) { fail p.clone() }
+        return n == 0
+    }
+}
+
+priv fn seal_content(id: secure.Id, content: [u8], mut out: std.bytes.Bytes) needs { NativeTls } fails { secure.Failed } {
+    let at: u64 = 0
+    while at < content.len {
+        let n = NativeTls.tls_write(id.raw, content[at..content.len])
+        if n <= 0 { fail tls_failure() }
+        at += n.to_u64()
+        // Piece by piece: OpenSSL never gives back the memory that a big backlog once took.
+        drain(id, mut out)
+    }
+}
+
+/// TLS with the system's OpenSSL. Loading the certificate can fail, which fails the layer.
+/// Every session must be closed before the layer ends.
+pub layer Tls(move identity: Option<Identity>): secure.Tls needs { NativeTls } fails { secure.Failed } {
+    let contexts: Contexts = open_contexts(identity)?
+    defer free_contexts(contexts)
+    fn can_accept() -> bool { contexts.server != 0 }
+    fn accept() -> secure.Id fails { secure.Failed } {
+        if contexts.server == 0 { fail secure.Failed { why: "no certificate" } }
+        start(contexts.server, false, "", false)?
+    }
+    fn connect(host: str, verify: bool) -> secure.Id fails { secure.Failed } { start(contexts.client, true, host, verify)? }
+    fn handshake(id: secure.Id, wire: [u8], mut out: std.bytes.Bytes) -> secure.Progress fails { secure.Failed } { shake(id, wire, mut out)? }
+    fn open(id: secure.Id, wire: [u8], mut into: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool fails { secure.Failed } { open_wire(id, wire, mut into, mut out)? }
+    fn seal(id: secure.Id, content: [u8], mut out: std.bytes.Bytes) fails { secure.Failed } { seal_content(id, content, mut out)? }
+    fn finish(id: secure.Id, mut out: std.bytes.Bytes) { NativeTls.tls_finish(id.raw); drain(id, mut out) }
+    fn describe(id: secure.Id) -> str {
+        let text = [0u8; 128]
+        let n = NativeTls.tls_describe(id.raw, mut text)
+        std.text.from_utf8_slice(text[0..std.num.clamp(n, 0, 128).to_u64()]) ?? ""
+    }
+    fn close(id: secure.Id) { NativeTls.tls_free(id.raw) }
+}

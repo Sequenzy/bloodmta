@@ -1,0 +1,264 @@
+namespace server
+
+/// A simulated socket whose SMTP session is waiting on the storage result.
+priv fn waiting_sender(mut s: Server, at: u64) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let (client, server) = std.sim.SimNet.pair()?
+    let serial = at.to_u32() + 1
+    let link = new_link(std.os.into_raw(move server), serial, 10_000)
+    let session = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test" }, false, mut link.out)
+    session.feed(b"EHLO test\r\nMAIL FROM:<>\r\nRCPT TO:<a@b.c>\r\nBDAT 0 LAST\r\n")
+    assert session.step(mut link.out) is .Mail
+    session.accept(mut link.out, "")
+    assert session.step(mut link.out) is .Rcpt { .. }
+    session.accept(mut link.out, "")
+    assert session.step(mut link.out) is .Message
+    link.out.clear()
+    s.inbound.push(Inbound { link, session, ip: "127.0.0.1", may_relay: true, waiting: true })
+    std.os.into_raw(move client)
+}
+
+test "a poll failure during sync is reported only after every waiting sender got its verdict" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls } {
+        let config = Config { hostname: "mx.test", listen: [], relay_from: [] }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let senders = Vec.new<i32>()
+        for safe in [false, true] {
+            let base = s.inbound.len()
+            for at in base..base + 5 {
+                senders.push(waiting_sender(mut s, at)?)
+                let w = Waiting { at, serial: s.inbound[at].link.serial }
+                if at < base + 4 { s.waiting.push(w) } else { s.arrived.push(w) }
+            }
+            let poll_error = std.sys.IoError { kind: .Invalid, path: "poll" }
+            let result = try settle_batch(mut s, 1000, safe, .Some(poll_error.clone()))
+            assert result is .Err(e) && e == poll_error
+            assert s.disk_error == !safe && s.waiting.is_empty()
+            for at in base..base + 4 {
+                assert !s.inbound[at].waiting
+                let fd = std.os.from_raw(senders[at])
+                let out = std.bytes.Bytes.new()
+                let got = try std.sys.Net.recv_upto(fd, mut out, 256)
+                std.sys.Net.close_quiet(move fd)
+                assert got is .Ok(n) && n > 0
+                let expected = if safe { "250 2.0.0 Queued\r\n" } else { "452 4.3.1 Cannot store the message now, try again later\r\n" }
+                assert out.to_str()? == expected
+            }
+            // The next arrival was seen by the overlapping poll, outside this batch.
+            assert s.arrived.len() == 1 && s.arrived[0].at == base + 4 && s.inbound[base + 4].waiting
+            s.arrived.clear()
+            std.sys.Net.close_quiet(std.os.from_raw(senders[base + 4]))
+        }
+    }
+}
+
+test "paused input preserves pending writes and a terminal event cannot keep firing" {
+    provide { SigningEnv } {
+        let (s, _) = Server.start(signing_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let client = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_replies(client)?
+        let serial = s.inbound[0].link.serial
+        std.sys.Net.send(client, b"NOOP\r\n")?
+        s.inbound[0].link.out.push_str("250 pending\r\n")
+        assert watch(mut s.inbound[0].link, mut s.poller, INBOUND, 0)
+        assert s.inbound[0].link.reading && s.inbound[0].link.writing
+        pause_sender(mut s.inbound[0].link, mut s.poller, 0, false)?
+        let events = Vec.new<std.sys.PollEvent>()
+        assert std.sys.Poll.wait(mut s.poller, mut events, .Some(0))? == 1
+        assert events[0].token.raw == token(INBOUND, 0, serial).raw && events[0].writable && !events[0].readable
+        pause_sender(mut s.inbound[0].link, mut s.poller, 0, true)?
+        pause_sender(mut s.inbound[0].link, mut s.poller, 0, true)?
+        events.clear()
+        assert std.sys.Poll.wait(mut s.poller, mut events, .Some(0))? == 0
+        assert flush_link(mut s.inbound[0].link, mut s.poller, INBOUND, 0)
+        assert read_replies(client)? == "250 pending\r\n"
+        assert poll_once(mut s, 0)?
+        assert read_replies(client)? == "250 2.0.0 OK\r\n"
+    }
+}
+
+test "inbound reset and hangup retire sockets with no usable read interest" {
+    for blocked in [false, true] {
+        provide { SigningEnv } {
+            let (s, _) = Server.start(signing_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let client = signing_client(mut s)?
+            defer std.sys.Net.close_quiet(move client)
+            if blocked {
+                s.inbound[0].link.out.push_str(std.text.repeat("x", READ_SIZE + 1))
+                assert watch(mut s.inbound[0].link, mut s.poller, INBOUND, 0)
+                assert !s.inbound[0].link.reading
+            }
+            let t = token(INBOUND, 0, s.inbound[0].link.serial)
+            inbound_event(mut s, 0, std.sys.PollEvent { token: t, readable: blocked, writable: false, error: blocked, hangup: !blocked })
+            assert !s.inbound[0].link.live && s.free_inbound.len() == 1 && s.inbound_bytes == 0
+        }
+    }
+}
+
+/// Leave one connection open per simulated delivery, with no pending writes.
+priv fn prime_relays(mut s: Server, now: u64, count: u64) -> (u32, mta.Incoming) needs { std.sys.Fs, spool.Hardware } fails { mta.Rejection, spool.Error } {
+    s.next_second_ms = now + 1000
+    let m = mta.Incoming { sender: "", recipients: ["x@y.test"], eight_bit: false, helo: "test", client_ip: "127.0.0.1", protocol: "ESMTP" }
+    for _ in 0..count { s.engine.accept(m, b"", b"Subject: hi\r\n\r\nbody\r\n", seconds(now))? }
+    s.engine.commit(seconds(now))?
+    let .Some((q, domain)) = s.engine.unresolved() else { assert false; return (0, m) }
+    s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+    let site = 0u32
+    for _ in 0..count {
+        let .Some((id, _)) = s.engine.connect(now) else { assert false; return (0, m) }
+        site = id
+        s.engine.connected(site)
+        let .Send { message } = s.engine.take(site, now) else { assert false; return (0, m) }
+        s.engine.delivered(message, smtp.Reply { code: 250, enhanced: "", lines: ["ok"] })
+    }
+    s.engine.commit(seconds(now))?
+    (site, m)
+}
+
+priv fn idle_relay(mut s: Server, site: u32, now: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, spool.Hardware, std.sys.Fs } fails { std.sys.IoError } {
+    let (fd, peer) = std.sim.SimNet.pair()?
+    errdefer std.sys.Net.close_quiet(move peer)
+    assert (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_)
+    let at = s.outbound.len()
+    let serial = at.to_u32() + 1
+    let raw = std.os.into_raw(move fd)
+    assert (try std.sys.Poll.register(mut s.poller, raw, token(OUTBOUND, at, serial), std.sys.Interest.of(.Readable))) is .Ok(_)
+    let link = new_link(raw, serial, now + REPLY_MS)
+    let client = smtp.Client.new("mx.test", .Off, false)
+    client.feed(b"220 hi\r\n")
+    assert client.step(mut link.out) is .NeedInput
+    link.out.clear()
+    client.feed(b"250 hi\r\n")
+    assert client.step(mut link.out) is .Ready
+    s.outbound.push(Outbound {
+        link, client, ehlo: "mx.test", site, targets: [], at: 0, dialing: false,
+        ready: true, plain: true, flight: .None, carried: 1, most: 10, resume_ms: 0, trouble: "",
+    })
+    assert !next_message(mut s, at, now, std.bytes.Bytes.new())
+    peer
+}
+
+test "idle relays wake only for committed work and expire even when all signers are busy" {
+    provide { SigningEnv } {
+        let config = Config { hostname: "mx.test", listen: [], relay_from: [], reuse_relay: true }
+        let limits = queue.Limits { max_connections: 2 }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test", limits })?
+        defer s.stop_now()
+        let now = now_ms()
+        let (site, m) = prime_relays(mut s, now, 2)?
+        s.paused.push(Waiting { at: 0, serial: 0 })
+        let first = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move second)
+        assert time_to_wait(s, now) == 50
+        s.engine.accept(m, b"", b"Subject: next\r\n\r\nbody\r\n", seconds(now))?
+        resume_paused(mut s, now + 5)
+        assert s.paused.len() == 2 && !can_resume(s, s.paused[0], now + 5)
+        s.engine.commit(seconds(now))?
+        // The site is at its connection limit, so no new dial will wake the loop.
+        assert s.engine.connect(now + 10) is .None
+        assert time_to_wait(s, now + 10) == 0
+        resume_paused(mut s, now + 10)
+        assert read_replies(first)? == "MAIL FROM:<>\r\n"
+        assert s.paused.len() == 1 && s.paused[0].at == 1
+        assert time_to_wait(s, now + 10) == 40
+        s.sealing = MAX_SEALS
+        resume_paused(mut s, now + 49)
+        assert s.paused.len() == 1 && time_to_wait(s, now + 49) == 1
+        resume_paused(mut s, now + 50)
+        assert read_replies(second)? == "QUIT\r\n"
+        assert s.paused.is_empty() && s.outbound[1].link.deadline_ms == now + 50 + QUIT_MS
+    }
+}
+
+test "a relay that found rate-limited work waits once and shutdown ends that wait" {
+    for stopping in [false, true] {
+        provide { SigningEnv } {
+            let config = Config { hostname: "mx.test", listen: [], relay_from: [], reuse_relay: true }
+            let limits = queue.Limits { max_connections: 1, message_rate: queue.Rate { count: 1, per_ms: 100 } }
+            let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test", limits })?
+            defer s.stop_now()
+            let now = now_ms()
+            let (site, m) = prime_relays(mut s, now, 1)?
+            let peer = idle_relay(mut s, site, now)?
+            defer std.sys.Net.close_quiet(move peer)
+            s.engine.accept(m, b"", b"Subject: next\r\n\r\nbody\r\n", seconds(now))?
+            s.engine.commit(seconds(now))?
+            resume_paused(mut s, now + 10)
+            assert s.paused.len() == 1 && s.outbound[0].idle_until_ms == 0
+            assert time_to_wait(s, now + 10) == 90
+            if stopping { s.stop() }
+            resume_paused(mut s, now + 99)
+            if stopping {
+                assert read_replies(peer)? == "QUIT\r\n"
+                assert s.engine.has_ready(site)
+            } else {
+                assert s.paused.len() == 1 && time_to_wait(s, now + 99) == 1
+                resume_paused(mut s, now + 100)
+                assert read_replies(peer)? == "MAIL FROM:<>\r\n"
+            }
+            assert s.paused.is_empty()
+        }
+    }
+}
+
+test "the loop borrows one queued delivery job only when intake can wait" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(delivery_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        for i in 0..3 { assert route_api(mut s, submit_request("$i"), now).status == 201 }
+        let .Some((q, domain)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+        s.engine.connected(site)
+        let a = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move b)
+        let c = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move c)
+        let crew = new_crew(1)
+        defer release_crew(move crew)
+        dispatch_seals(mut s, crew)?
+        assert s.sealing == 3 && crew.backlog.len() == 3
+        help_sign(mut s, crew, now)
+        let later = now + 4
+        s.api_ready.push(Waiting { at: 0, serial: 1 })
+        help_sign(mut s, crew, later)
+        s.api_ready.clear()
+        s.stopping = true
+        help_sign(mut s, crew, later)
+        s.stopping = false
+        let .Some(api) = std.mem.replace(mut s.config.api, .None) else { assert false; return }
+        api.delivery_cpus = [2, 3]
+        s.config.api = .Some(api.clone())
+        help_sign(mut s, crew, later)
+        api.delivery_cpus.clear()
+        api.async_submissions = true
+        s.config.api = .Some(api.clone())
+        help_sign(mut s, crew, later)
+        api.async_submissions = false
+        s.config.api = .Some(move api)
+        assert crew.backlog.len() == 3
+        help_sign(mut s, crew, later)
+        assert s.sealing == 2 && crew.backlog.len() == 2
+        assert s.outbound[0].flight is .Some(_) && read_replies(a)?.starts_with("MAIL FROM:")
+        // A stale completion goes back to the queue without writing to a new peer.
+        s.outbound[1].link.serial += 1
+        help_sign(mut s, crew, later)
+        assert s.sealing == 1 && crew.backlog.len() == 1 && s.outbound[1].flight is .None
+        help_sign(mut s, crew, later)
+        assert crew.backlog.len() == 1
+        close_crew(crew)
+        while crew.backlog.try_recv() is .Ok(job) {
+            let result = seal_work(move job, s.config.signing, s.config.signing_policy)
+            finish_seal(mut s, move result, now, true)
+        }
+        assert s.sealing == 0 && s.outbound[2].flight is .Some(_)
+    }
+}

@@ -1,0 +1,553 @@
+/// The receiving side of an SMTP connection.
+///
+/// The caller moves bytes and makes decisions; the session knows the protocol. Loop: call
+/// [[Session.step]] and act on the [[Event]]. On `.NeedInput`, send what is in the output
+/// buffer, then read from the socket and [[Session.feed]] it. Every other event except `.Close`
+/// waits for one answer: [[Session.accept]], [[Session.refuse]] or [[Session.tls_started]].
+namespace smtp
+
+pub struct ServerConfig {
+    /// Our host name, for the greeting.
+    pub hostname: str
+    /// Offer STARTTLS. The caller must be able to do the handshake.
+    pub starttls: bool = false
+    /// Offer PLAIN and LOGIN only after TLS. Use Session.step_with_auth to verify them.
+    pub auth: bool = false
+    pub max_message: u64 = 52_428_800
+    pub max_recipients: u64 = 1000
+    /// The connection is closed after this many accepted or refused messages.
+    pub max_messages: u64 = 10_000
+    /// The connection is closed after this many errors without an accepted message between them.
+    pub max_errors: u64 = 20
+}
+
+/// The longest command line, without its CRLF. RFC 5321 asks for 510, and more with parameters.
+pub const MAX_COMMAND: u64 = 2048
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Nothing to do until more bytes come.
+    NeedInput,
+    /// May this sender send? Its details are in [[Session.sender]].
+    Mail,
+    /// May this recipient get the message? It is not in [[Session.recipients]] yet.
+    Rcpt { to: str },
+    /// A whole message arrived: see [[Session.sender]], [[Session.recipients]] and
+    /// [[Session.body]]. Call [[Session.accept]] only once it is safely stored, because that
+    /// answers `250` and the client then forgets the message.
+    Message,
+    /// The client was told to go ahead. Send the output, do the TLS handshake, then call
+    /// [[Session.tls_started]]. If the handshake fails, close the connection.
+    StartTls,
+    /// Send the output and close the connection.
+    Close,
+}
+
+/// Why the caller says no.
+pub struct Refusal {
+    /// 4yz for "try later", 5yz for "never".
+    pub code: u16
+    /// Such as `5.7.1`.
+    pub enhanced: str
+    /// Shown to the client. Our own words only.
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Commands,
+    InputFull,
+    Content,
+    /// Inside the content that follows a BDAT line.
+    Chunk,
+    AwaitMail,
+    AwaitRcpt,
+    AwaitMessage,
+    AwaitTls,
+    Closed,
+}
+
+pub struct Session {
+    priv config: ServerConfig
+    priv phase: Phase
+    priv input: std.bytes.Bytes
+    priv buffer_limit: u64 = std.u64.MAX
+    /// Bytes of `input` already handled.
+    priv used: u64
+    /// How far `input` was searched for a line end.
+    priv searched: u64
+    priv helo: str
+    priv extended: bool
+    priv tls: bool
+    priv user: str
+    priv challenge: Challenge
+    priv denials: u64
+    /// Whether MAIL was accepted.
+    priv has_sender: bool
+    priv sender: Sender
+    priv recipients: Vec<str>
+    priv pending_rcpt: str
+    priv reader: DataReader
+    priv body: std.bytes.Bytes
+    /// The message comes in pieces, with BDAT, and has begun.
+    priv chunking: bool
+    /// How much of the current piece has not come yet.
+    priv chunk_left: u64
+    priv chunk_last: bool
+    /// Why the current piece is thrown away.
+    priv chunk_refusal: Option<Refusal>
+    priv messages: u64
+    priv errors: u64
+}
+
+/// Starts a session and writes the greeting to `out`. Set `tls` when the connection was
+/// encrypted from the start.
+pub fn Session.new(move config: ServerConfig, tls: bool, mut out: std.bytes.Bytes) -> Session {
+    push_reply(mut out, 220, "", "${config.hostname} ESMTP")
+    Session {
+        config: move config, phase: .Commands, input: std.bytes.Bytes.new(), used: 0, searched: 0,
+        helo: "", extended: false, tls, user: "", challenge: .None, denials: 0, has_sender: false, sender: Sender { address: "" }, recipients: [],
+        pending_rcpt: "", reader: DataReader.new(0), body: std.bytes.Bytes.new(),
+        chunking: false, chunk_left: 0, chunk_last: false, chunk_refusal: .None, messages: 0, errors: 0,
+    }
+}
+
+/// The name from EHLO or HELO. Not trusted.
+pub fn Session.helo_name(s: Session) -> str { s.helo.clone() }
+
+/// The protocol name for a `Received` field (RFC 3848, RFC 6531).
+pub fn Session.protocol(s: Session) -> str {
+    if s.authenticated() { return if s.sender.utf8 { "UTF8SMTPSA" } else { "ESMTPSA" } }
+    if s.sender.utf8 { return if s.tls { "UTF8SMTPS" } else { "UTF8SMTP" } }
+    if !s.extended { "SMTP" } else if s.tls { "ESMTPS" } else { "ESMTP" }
+}
+
+pub fn Session.sender(s: Session) -> Sender { s.sender.clone() }
+pub fn Session.recipients(s: Session) -> [str] from { s } { s.recipients.view_of() }
+pub fn Session.body(s: Session) -> [u8] from { s } { s.body.view_of() }
+
+/// Exchange a completed body with a background signer. A waiting session
+/// keeps its envelope and pipelined input until the caller accepts or refuses it.
+pub fn Session.exchange_body(mut s: Session, move body: std.bytes.Bytes) -> std.bytes.Bytes {
+    assert s.phase == .AwaitMessage
+    std.mem.replace(mut s.body, move body)
+}
+
+/// Whether the message has bytes above 127.
+pub fn Session.body_is_eight_bit(s: Session) -> bool { s.reader.eight_bit }
+
+/// Like [[Session.feed]], but may empty the caller's buffer by taking its
+/// allocation. Only a whole, dense message qualifies. Never take command bytes
+/// or park a large read buffer on a client waiting for the rest of a message.
+pub fn Session.feed_buffer(mut s: Session, mut bytes: std.bytes.Bytes) {
+    let n = bytes.len()
+    let cap = bytes.cap()
+    if n >= 16_384 && cap - n <= cap / 4 && s.used == s.input.len() && s.body.is_empty()
+        && cap <= body_budget(s) && s.buffer_bytes().saturating_add(cap).saturating_add(64) <= s.buffer_limit / 2 {
+        if s.phase == .Content && whole_body(mut s.reader, bytes.view_of()) {
+            bytes.truncate(n - 3)
+            s.body = std.mem.replace(mut bytes, std.bytes.Bytes.new())
+            return
+        }
+        // A separate read after BDAT LAST needs no dot processing. Leave the
+        // normal read_chunk path responsible for checking and finishing it.
+        if s.phase == .Chunk && s.chunk_last && s.chunk_refusal is .None && s.chunk_left == n
+            && (cap - n >= 2 || bytes.byte(n - 1) == '\n') {
+            s.body = std.mem.replace(mut bytes, std.bytes.Bytes.new())
+            s.chunk_left = 0
+            return
+        }
+    }
+    s.feed(bytes.view_of())
+}
+
+/// Adds bytes from the network. Call it only after `.NeedInput`, with one read's worth (some
+/// tens of kilobytes): that keeps the buffer small.
+pub fn Session.feed(mut s: Session, bytes: [u8]) {
+    if s.phase == .Closed || s.phase == .AwaitTls || s.phase == .InputFull { return }
+    if s.used == s.input.len() {
+        s.input.clear()
+    } else if s.used > 0 {
+        s.input.consume(s.used)
+    }
+    s.searched -= s.used
+    s.used = 0
+    // A read after 354 usually contains only message data. Read it directly
+    // from the socket (or decrypted TLS) buffer, keeping just the command tail.
+    // Leave room for both buffers to double (64-byte minimum) even if
+    // this read ends with a pipelined command. Near the limit, use the
+    // original allocation order so a rejection can still be drained.
+    let taken: u64 = 0
+    if s.phase == .Content && s.input.is_empty() && s.buffer_bytes().saturating_add(bytes.len).saturating_add(64) <= s.buffer_limit / 2 {
+        s.reader.capacity_limit = body_budget(s)
+        s.reader.read(bytes, mut taken, mut s.body)
+        if taken == bytes.len { return }
+    }
+    if !make_room(mut s.input, bytes.len - taken, s.buffer_limit.saturating_sub(s.body.cap())) {
+        // No room to preserve the incoming framing. Never interpret a partial
+        // chunk or DATA tail as a command on this connection.
+        s.body = std.bytes.Bytes.new()
+        s.wipe_input()
+        s.input = std.bytes.Bytes.new()
+        s.phase = .InputFull
+        return
+    }
+    s.input.push_bytes(bytes[taken..bytes.len])
+}
+
+/// Handles input until something needs the caller. Replies are appended to `out`.
+pub fn Session.step(mut s: Session, mut out: std.bytes.Bytes) -> Event {
+    s.step_with_auth(mut out, { _name, _secret => false })
+}
+
+/// Like [[Session.step]], verifying credentials through a caller-provided function.
+/// Without a verifier every login fails closed.
+pub fn Session.step_with_auth(mut s: Session, mut out: std.bytes.Bytes, verify: |str, [u8]| -> bool) -> Event {
+    loop {
+        match s.phase {
+            .Closed => { s.wipe_input(); return .Close }
+            .InputFull => hang_up(mut s, mut out, "Input buffers full, try again later")
+            .AwaitMail => return .Mail
+            .AwaitRcpt => return .Rcpt { to: s.pending_rcpt.clone() }
+            .AwaitMessage => return .Message
+            .AwaitTls => return .StartTls
+            .Content => if !read_content(mut s, mut out) { return .NeedInput }
+            .Chunk => if !read_chunk(mut s, mut out) { return .NeedInput }
+            .Commands => {
+                let .Some((from, to)) = next_line(mut s, mut out) else {
+                    if s.phase == .Closed { continue }
+                    return .NeedInput
+                }
+                if !(s.challenge is .None) {
+                    if s.used < s.input.len() {
+                        let raw = s.input.slice_mut(from, s.input.len()); std.mem.volatile_zero(mut raw)
+                        hang_up(mut s, mut out, "Wait for authentication to finish")
+                        continue
+                    }
+                    let result = auth_response(s.challenge, s.input.view_range(from, to), verify)
+                    let raw = s.input.slice_mut(from, to); std.mem.volatile_zero(mut raw)
+                    respond(mut s, result, mut out)
+                    continue
+                }
+                // Parse AUTH in place. A Command would copy the initial response into a string.
+                if starts_with_word(s.input.view_range(from, to), "auth ") {
+                    begin_auth(mut s, from, to, mut out, verify)
+                    let raw = s.input.slice_mut(from, to); std.mem.volatile_zero(mut raw)
+                    continue
+                }
+                let parsed = try parse_command(s.input.view_range(from, to))
+                match parsed {
+                    .Ok(c) => run_command(mut s, c, mut out)
+                    .Err(e) => syntax_error(mut s, e, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Finds the next command line, or `.None` when it is not complete yet.
+priv fn next_line(mut s: Session, mut out: std.bytes.Bytes) -> Option<(u64, u64)> {
+    while s.phase == .Commands {
+        let len = s.input.len()
+        let end = std.bytes.find_byte(s.input.view_of(), s.searched, len, '\n')
+        if end == len {
+            s.searched = len
+            // One more, because a last CR may be the first half of the line end.
+            if len - s.used > MAX_COMMAND + 1 { too_long(mut s, mut out) }
+            return .None
+        }
+        s.searched = end + 1
+        // A bare LF does not end a line. It stays in it, and the parser refuses it.
+        if ends_in_cr(s, end) == 0 { continue }
+        let from = s.used
+        s.used = end + 1
+        if end - 1 - from > MAX_COMMAND { too_long(mut s, mut out); return .None }
+        return .Some((from, end - 1))
+    }
+    .None
+}
+
+/// The line could have announced content with BDAT, so there is no telling what follows it.
+priv fn too_long(mut s: Session, mut out: std.bytes.Bytes) {
+    push_reply(mut out, 500, "5.5.2", "Line too long")
+    hang_up(mut s, mut out, "Lost track of the commands")
+}
+
+/// 1 when the byte before `end` is an unhandled CR.
+priv fn ends_in_cr(s: Session, end: u64) -> u64 {
+    if end > s.used && s.input.byte(end - 1) == '\r' { 1 } else { 0 }
+}
+
+/// Answers with an error, and hangs up on a client that makes too many.
+priv fn error(mut s: Session, mut out: std.bytes.Bytes, code: u16, enhanced: str, text: str) {
+    push_reply(mut out, code, enhanced, text)
+    s.errors += 1
+    if s.errors >= s.config.max_errors { hang_up(mut s, mut out, "Too many errors") }
+}
+
+priv fn hang_up(mut s: Session, mut out: std.bytes.Bytes, why: str) {
+    push_reply(mut out, 421, "4.7.0", why)
+    s.phase = .Closed
+}
+
+priv fn syntax_error(mut s: Session, e: SyntaxError, mut out: std.bytes.Bytes) {
+    match e {
+        .Unknown => error(mut s, mut out, 500, "5.5.1", "Command not recognized")
+        .Arguments => error(mut s, mut out, 501, "5.5.4", "Syntax error in arguments")
+        .Address => error(mut s, mut out, 501, "5.1.3", "Bad address")
+        .Parameter => error(mut s, mut out, 555, "5.5.4", "Parameter not supported")
+        .Unclear => { push_reply(mut out, 501, "5.5.4", "Bad BDAT, or a CR or LF that is not a CRLF"); hang_up(mut s, mut out, "Lost track of the commands") }
+    }
+}
+
+priv fn reset_message(mut s: Session) {
+    // Do not pin a large socket read for the rest of an idle connection.
+    if s.used == s.input.len() && s.input.cap() > 16_384 {
+        s.input = std.bytes.Bytes.new()
+        s.used = 0
+        s.searched = 0
+    }
+    s.has_sender = false
+    s.sender = Sender { address: "" }
+    s.recipients.clear()
+    s.pending_rcpt = ""
+    s.body = std.bytes.Bytes.new()
+    s.reader = DataReader.new(0)
+    s.chunking = false
+}
+
+priv fn run_command(mut s: Session, c: Command, mut out: std.bytes.Bytes) {
+    match c {
+        .Ehlo { name } => {
+            reset_message(mut s)
+            s.helo = name.clone()
+            s.extended = true
+            out.push_str("250-")
+            out.push_str(s.config.hostname)
+            out.push_str("\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250-CHUNKING\r\n250-SMTPUTF8\r\n")
+            if s.config.starttls && !s.tls { out.push_str("250-STARTTLS\r\n") }
+            if s.config.auth && s.tls && !s.authenticated() { out.push_str("250-AUTH PLAIN LOGIN\r\n") }
+            out.push_str("250 SIZE ")
+            out.push_u64(s.config.max_message)
+            out.push_str("\r\n")
+        }
+        .Helo { name } => {
+            reset_message(mut s)
+            s.helo = name.clone()
+            s.extended = false
+            push_reply(mut out, 250, "", s.config.hostname)
+        }
+        .Mail { from } => {
+            if s.helo.is_empty() { error(mut s, mut out, 503, "5.5.1", "Say EHLO first"); return }
+            if s.has_sender { error(mut s, mut out, 503, "5.5.1", "Sender already given"); return }
+            if !from.utf8 && !std.text.is_ascii(from.address) { error(mut s, mut out, 553, "5.6.7", "This address needs SMTPUTF8"); return }
+            if from.size > s.config.max_message { error(mut s, mut out, 552, "5.3.4", "Message too big"); return }
+            s.sender = from.clone()
+            s.phase = .AwaitMail
+        }
+        .Rcpt { to } => {
+            if !s.has_sender { error(mut s, mut out, 503, "5.5.1", "Say MAIL first"); return }
+            if s.chunking { error(mut s, mut out, 503, "5.5.1", "The message has begun"); return }
+            if !s.sender.utf8 && !std.text.is_ascii(to) { error(mut s, mut out, 553, "5.6.7", "This address needs SMTPUTF8"); return }
+            if s.recipients.len() >= s.config.max_recipients {
+                // Not counted as an error: a client splits the list and sends the rest later.
+                push_reply(mut out, 452, "4.5.3", "Too many recipients")
+                return
+            }
+            s.pending_rcpt = to.clone()
+            s.phase = .AwaitRcpt
+        }
+        .Data => {
+            if !s.has_sender { error(mut s, mut out, 503, "5.5.1", "Say MAIL first"); return }
+            if s.chunking { error(mut s, mut out, 503, "5.5.1", "The message has begun with BDAT"); return }
+            if s.recipients.is_empty() {
+                // Not counted: with pipelining, DATA is already on its way when RCPT is refused.
+                push_reply(mut out, 554, "5.5.1", "No valid recipients")
+                return
+            }
+            push_reply(mut out, 354, "", "End data with <CR><LF>.<CR><LF>")
+            s.reader = DataReader.new(s.config.max_message)
+            s.phase = .Content
+        }
+        .Bdat { size, last } => {
+            // The content comes whatever we think of it, so it must be read before we answer.
+            if size / 4 > s.config.max_message.saturating_add(1_048_576) { hang_up(mut s, mut out, "Message far too big"); return }
+            s.chunk_left = size
+            s.chunk_last = last
+            s.chunk_refusal = if !s.has_sender { .Some(Refusal { code: 503, enhanced: "5.5.1", text: "Say MAIL first" }) }
+                else if s.recipients.is_empty() { .Some(Refusal { code: 554, enhanced: "5.5.1", text: "No valid recipients" }) }
+                else if s.body.len().saturating_add(size) > s.config.max_message { .Some(Refusal { code: 552, enhanced: "5.3.4", text: "Message too big" }) }
+                else { .None }
+            s.phase = .Chunk
+        }
+        .Rset => { reset_message(mut s); push_reply(mut out, 250, "2.0.0", "OK") }
+        .Noop => push_reply(mut out, 250, "2.0.0", "OK")
+        .Help => push_reply(mut out, 214, "2.0.0", "See RFC 5321")
+        .Vrfy => push_reply(mut out, 252, "2.5.0", "Send some mail and see")
+        .Quit => { push_reply(mut out, 221, "2.0.0", "Bye"); s.phase = .Closed }
+        .StartTls => {
+            if !s.config.starttls { error(mut s, mut out, 502, "5.5.1", "STARTTLS not available"); return }
+            if s.tls { error(mut s, mut out, 503, "5.5.1", "TLS already active"); return }
+            push_reply(mut out, 220, "2.0.0", "Ready to start TLS")
+            // Anything sent along with STARTTLS was not encrypted, so it must not be obeyed later.
+            s.wipe_input()
+            s.input.clear()
+            s.used = 0
+            s.searched = 0
+            s.phase = .AwaitTls
+        }
+        .Auth { .. } => error(mut s, mut out, 502, "5.5.1", "AUTH not available")
+    }
+}
+
+/// Reads message content. Returns false when more input is needed.
+priv fn read_content(mut s: Session, mut out: std.bytes.Bytes) -> bool {
+    // Reads already consumed by feed need only the disposition below.
+    if !s.reader.done && s.used < s.input.len() {
+        let used = s.used
+        s.reader.capacity_limit = body_budget(s)
+        s.reader.read(s.input.view_of(), mut used, mut s.body)
+        s.used = used
+        s.searched = used
+    }
+    if !s.reader.done {
+        // Reading on lets a client finish and see why it was refused, but not forever.
+        if s.reader.size / 4 > s.config.max_message.saturating_add(1_048_576) {
+            hang_up(mut s, mut out, "Message far too big")
+            return true
+        }
+        if s.reader.too_big() && s.body.cap() > 0 { s.body = std.bytes.Bytes.new() }
+        return false
+    }
+    s.phase = .Commands
+    if s.reader.too_big() {
+        end_message(mut s)
+        error(mut s, mut out, 552, "5.3.4", "Message too big")
+        check_message_limit(mut s, mut out)
+    } else if s.reader.pressure {
+        refuse_body(mut s, mut out, under_pressure())
+    } else if s.reader.bare_newline {
+        end_message(mut s)
+        error(mut s, mut out, 550, "5.5.2", "Message has a CR or LF that is not a CRLF")
+        check_message_limit(mut s, mut out)
+    } else {
+        s.phase = .AwaitMessage
+    }
+    true
+}
+
+/// Reads the content after a BDAT line. Returns false when more input is needed.
+priv fn read_chunk(mut s: Session, mut out: std.bytes.Bytes) -> bool {
+    let n = std.num.min(s.chunk_left, s.input.len() - s.used)
+    if s.chunk_refusal is .None {
+        let budget = body_budget(s)
+        if s.chunk_left > budget.saturating_sub(s.body.len()) || !make_room(mut s.body, n, budget) {
+            s.body = std.bytes.Bytes.new()
+            s.chunk_refusal = .Some(under_pressure())
+        } else { s.body.push_bytes(s.input.view_range(s.used, s.used + n)) }
+    }
+    s.used += n
+    s.searched = s.used
+    s.chunk_left -= n
+    if s.chunk_left > 0 { return false }
+    s.phase = .Commands
+    if std.mem.replace(mut s.chunk_refusal, .None) is .Some(why) {
+        // The rest of the message can be on its way already. Without a sender it is refused too.
+        if s.has_sender { end_message(mut s) }
+        error(mut s, mut out, why.code, why.enhanced, why.text)
+        check_message_limit(mut s, mut out)
+        return true
+    }
+    s.chunking = true
+    if !s.chunk_last {
+        push_reply(mut out, 250, "2.0.0", "Go on")
+        return true
+    }
+    if has_bare_newline(s.body.view_of()) {
+        end_message(mut s)
+        error(mut s, mut out, 550, "5.5.2", "Message has a CR or LF that is not a CRLF")
+        check_message_limit(mut s, mut out)
+        return true
+    }
+    let len = s.body.len()
+    s.reader.eight_bit = std.bytes.find_non_ascii(s.body.view_of(), 0, len) < len
+    // DATA cannot carry a message without a last line end, and that is how it will leave.
+    if len > 0 && s.body.byte(len - 1) != '\n' {
+        let budget = body_budget(s)
+        if !make_room(mut s.body, 2, budget) { refuse_body(mut s, mut out, under_pressure()); return true }
+        s.body.push_str("\r\n")
+    }
+    s.phase = .AwaitMessage
+    true
+}
+
+priv fn end_message(mut s: Session) {
+    reset_message(mut s)
+    s.messages += 1
+}
+
+/// Says yes to the current event. For `.Message`, `text` is added to the reply, for example
+/// `queued as 1234`; otherwise it is ignored.
+pub fn Session.accept(mut s: Session, mut out: std.bytes.Bytes, text: str) {
+    match s.phase {
+        .AwaitMail => {
+            s.has_sender = true
+            s.phase = .Commands
+            push_reply(mut out, 250, "2.1.0", "Sender OK")
+        }
+        .AwaitRcpt => {
+            s.recipients.push(std.mem.replace(mut s.pending_rcpt, ""))
+            s.phase = .Commands
+            push_reply(mut out, 250, "2.1.5", "Recipient OK")
+        }
+        .AwaitMessage => {
+            end_message(mut s)
+            s.phase = .Commands
+            s.errors = 0
+            push_reply(mut out, 250, "2.0.0", text)
+            check_message_limit(mut s, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Says no to the current event.
+pub fn Session.refuse(mut s: Session, mut out: std.bytes.Bytes, why: Refusal) {
+    match s.phase {
+        .AwaitMail | .AwaitRcpt => {
+            if s.phase == .AwaitMail { s.sender = Sender { address: "" } }
+            s.pending_rcpt = ""
+            s.phase = .Commands
+            error(mut s, mut out, why.code, why.enhanced, why.text)
+        }
+        .AwaitMessage => {
+            end_message(mut s)
+            s.phase = .Commands
+            push_reply(mut out, why.code, why.enhanced, why.text)
+            check_message_limit(mut s, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn check_message_limit(mut s: Session, mut out: std.bytes.Bytes) {
+    if s.messages >= s.config.max_messages && s.phase == .Commands { hang_up(mut s, mut out, "Too many messages, connect again") }
+}
+
+/// The TLS handshake is done. The client starts over with EHLO, and nothing it said before counts.
+pub fn Session.tls_started(mut s: Session) {
+    if s.phase != .AwaitTls { return }
+    reset_message(mut s)
+    s.helo = ""
+    s.extended = false
+    s.user = ""
+    s.challenge = .None
+    s.tls = true
+    s.phase = .Commands
+}
+
+/// Ends the session from our side, for a timeout or a shutdown. Send the output and close.
+pub fn Session.shut_down(mut s: Session, mut out: std.bytes.Bytes, why: str) {
+    if s.phase != .Closed && s.phase != .AwaitTls { hang_up(mut s, mut out, why) }
+    s.phase = .Closed
+}

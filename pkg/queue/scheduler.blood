@@ -1,0 +1,522 @@
+/// Queues, sites and turns.
+namespace queue
+
+/// What a receiver's mail servers will take from us.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_connections: u32 = 10
+    /// New connections.
+    pub connect_rate: Rate = Rate {}
+    pub message_rate: Rate = Rate {}
+    /// Pause after a failed connection. Doubles with each failure in a row.
+    pub backoff_ms: u32 = 60_000
+    pub longest_backoff_ms: u32 = 1_800_000
+}
+
+@derive(Copy, Eq)
+priv enum Place {
+    /// No ready mail.
+    Idle,
+    /// In its site's turn list.
+    Listed,
+    /// Handed out by [[Scheduler.unresolved]], waiting for the caller's answer.
+    Resolving,
+}
+
+/// One sender's mail for one destination.
+@derive(Copy)
+priv struct Queue {
+    priv site: u32
+    /// Seconds. The binding is looked up again after this.
+    priv bound_until: u32
+    priv head: u32
+    priv tail: u32
+    /// Neighbours in the same site's turn list.
+    priv next: u32
+    priv prev: u32
+    /// Messages in the ready list.
+    priv ready: u32
+    priv place: Place
+}
+
+/// Connections and rates, and how much of them is used.
+@derive(Copy)
+priv struct Meter {
+    priv limits: Limits
+    priv open: u32
+    priv connects: Bucket
+    priv messages: Bucket
+    /// Runs at the message rate, but counts connections. When messages may go only now and then,
+    /// more connections than messages would come and go for nothing.
+    priv visits: Bucket
+}
+
+priv fn new_meter(limits: Limits) -> Meter {
+    Meter { limits, open: 0, connects: Bucket { full_at: 0 }, messages: Bucket { full_at: 0 }, visits: Bucket { full_at: 0 } }
+}
+
+/// By when a new connection is allowed and would have something to do. The past when it is now.
+priv fn connect_time(m: Meter, now_ms: u64) -> u64 {
+    let a = bucket_wait(m.connects, m.limits.connect_rate, now_ms) ?? 0
+    let b = bucket_wait(m.messages, m.limits.message_rate, now_ms) ?? 0
+    let c = bucket_wait(m.visits, m.limits.message_rate, now_ms) ?? 0
+    std.num.max(a, std.num.max(b, c))
+}
+
+priv fn count_connection(mut m: Meter, now_ms: u64) {
+    m.open += 1
+    bucket_spend(mut m.connects, m.limits.connect_rate, now_ms)
+    // A connection can carry many messages. Those that went are no longer there for new ones.
+    m.visits.full_at = std.num.max(m.visits.full_at, m.messages.full_at)
+    bucket_spend(mut m.visits, m.limits.message_rate, now_ms)
+}
+
+/// Takes back a visit that never happened, so that another connection can have its message.
+priv fn return_visit(mut m: Meter) {
+    if m.limits.message_rate.count == 0 { return }
+    m.visits.full_at = std.num.max(m.visits.full_at.saturating_sub(spacing(m.limits.message_rate)), m.messages.full_at)
+}
+
+/// Sites that belong together, such as all the servers of one large provider.
+priv struct Group {
+    priv meter: Meter
+    /// Sites that want a connection when one of the group's is free.
+    priv blocked: std.VecDeque<u32>
+}
+
+/// Servers that share limits. Site 0 is not real: its turn list holds unresolved queues.
+priv struct Site {
+    priv meter: Meter
+    /// Place in `groups`, or `NIL`.
+    priv group: u32
+    /// Queues with ready mail, in turn order.
+    priv first: u32
+    priv last: u32
+    priv ready: u32
+    /// Open connections that have not asked for a message yet.
+    priv starting: u32
+    priv failures: u32
+    priv paused_until: u64
+    /// Whether the site is in `hungry`, `parked` or its group's `blocked`.
+    priv seeking: bool
+}
+
+@derive(Copy)
+priv struct Parked {
+    priv until: u64
+    /// Counts up, so that of sites with the same time the one that waits longest comes first.
+    priv order: u64
+    priv site: u32
+}
+
+priv fn is_before(a: Parked, b: Parked) -> bool { a.until < b.until || (a.until == b.until && a.order < b.order) }
+
+/// The next message for a connection.
+@derive(Copy, Eq, Show)
+pub enum Take {
+    Message { token: u32, queue: u32 },
+    /// The site's message rate is used up until this time, in milliseconds.
+    Wait { until_ms: u64 },
+    /// Nothing is ready. Keep the connection a moment, or close it.
+    Empty,
+}
+
+/// A message handed back because its site is down.
+@derive(Copy, Eq, Show)
+pub struct Dropped { pub token: u32, pub queue: u32 }
+
+pub struct Scheduler {
+    priv wheel: Wheel
+    priv queues: Vec<Queue>
+    priv names: std.SecureMap<str, u32>
+    priv sites: Vec<Site>
+    priv site_names: std.SecureMap<str, u32>
+    priv groups: Vec<Group>
+    priv group_names: std.SecureMap<str, u32>
+    /// Sites that may want a connection.
+    priv hungry: std.VecDeque<u32>
+    /// Sites that want one but must wait, soonest first.
+    priv parked: Vec<Parked>
+    priv parkings: u64
+    priv due: Vec<u32>
+    priv ready: u64
+}
+
+priv fn new_site(limits: Limits) -> Site {
+    Site {
+        meter: new_meter(limits), group: NIL, first: NIL, last: NIL, ready: 0, starting: 0, failures: 0, paused_until: 0, seeking: false,
+    }
+}
+
+/// `now` is in Unix seconds, here and in every argument not named `_ms`.
+pub fn Scheduler.new(now: u32) -> Scheduler needs { std.sys.Random } fails { std.sys.IoError } {
+    Scheduler {
+        wheel: wheel_new(now), queues: [], names: std.SecureMap.new()?, sites: [new_site(Limits {})],
+        site_names: std.SecureMap.new()?, groups: [], group_names: std.SecureMap.new()?, hungry: std.VecDeque.new(), parked: [], parkings: 0, due: [], ready: 0,
+    }
+}
+
+/// Messages waiting for their time, and messages ready to go.
+pub fn Scheduler.counts(s: Scheduler) -> (u64, u64) { (s.wheel.waiting, s.ready) }
+
+/// The queue with this name, created on first use. Queues are kept for the scheduler's life.
+pub fn Scheduler.queue(mut s: Scheduler, name: str) -> u32 {
+    if s.names.get_cloned(name) is .Some(id) { return id }
+    let id = s.queues.len().to_u32()
+    s.queues.push(Queue { site: 0, bound_until: 0, head: NIL, tail: NIL, next: NIL, prev: NIL, ready: 0, place: .Idle })
+    s.names.insert(name.clone(), id)
+    id
+}
+
+/// Adds a message to try at `due`. `token` is the caller's name for it and comes back from
+/// [[Scheduler.take]]. A message leaves the scheduler when taken: to retry it, add it again.
+pub fn Scheduler.add(mut s: Scheduler, queue: u32, token: u32, due: u32) {
+    let at = wheel_alloc(mut s.wheel, token, queue, due)
+    if due <= s.wheel.now { make_ready(mut s, at) } else { wheel_insert(mut s.wheel, at) }
+}
+
+/// Moves time forward. Messages that became due are ready.
+pub fn Scheduler.advance(mut s: Scheduler, now: u32) {
+    let due = std.mem.replace(mut s.due, Vec.new<u32>())
+    wheel_advance(mut s.wheel, now, mut due)
+    for i in 0..due.len() { make_ready(mut s, due[i]) }
+    due.clear()
+    s.due = due
+}
+
+priv fn make_ready(mut s: Scheduler, at: u32) {
+    s.wheel.items[at.to_u64()].next = NIL
+    let id = s.wheel.items[at.to_u64()].queue
+    let q = s.queues[id.to_u64()]
+    if q.head == NIL { q.head = at } else { s.wheel.items[q.tail.to_u64()].next = at }
+    q.tail = at
+    q.ready += 1
+    if q.place == .Idle && s.wheel.now >= q.bound_until { q.site = 0 }
+    s.queues[id.to_u64()] = q
+    s.ready += 1
+    s.sites[q.site.to_u64()].ready += 1
+    if q.place == .Idle { list_queue(mut s, id) } else { seek(mut s, q.site) }
+}
+
+/// Puts a queue at the end of its site's turn list.
+priv fn list_queue(mut s: Scheduler, id: u32) {
+    let site = s.queues[id.to_u64()].site
+    let last = s.sites[site.to_u64()].last
+    s.queues[id.to_u64()].next = NIL
+    s.queues[id.to_u64()].prev = last
+    s.queues[id.to_u64()].place = .Listed
+    if last == NIL { s.sites[site.to_u64()].first = id } else { s.queues[last.to_u64()].next = id }
+    s.sites[site.to_u64()].last = id
+    seek(mut s, site)
+}
+
+/// Takes a queue out of its site's turn list, if it is in it.
+priv fn unlist(mut s: Scheduler, id: u32) {
+    let q = s.queues[id.to_u64()]
+    if q.place == .Listed {
+        if q.prev == NIL { s.sites[q.site.to_u64()].first = q.next } else { s.queues[q.prev.to_u64()].next = q.next }
+        if q.next == NIL { s.sites[q.site.to_u64()].last = q.prev } else { s.queues[q.next.to_u64()].prev = q.prev }
+    }
+    s.queues[id.to_u64()].place = .Idle
+}
+
+/// Moves a queue that is in no turn list, with its ready mail, to another site.
+priv fn move_queue(mut s: Scheduler, id: u32, site: u32) {
+    let q = s.queues[id.to_u64()]
+    s.sites[q.site.to_u64()].ready -= q.ready
+    s.sites[site.to_u64()].ready += q.ready
+    s.queues[id.to_u64()].site = site
+    if q.ready > 0 { list_queue(mut s, id) }
+}
+
+/// A queue with ready mail whose domain needs an MX lookup, or `.None`. Each is returned once:
+/// answer with [[Scheduler.bind]], or [[Scheduler.drain]] it if the lookup failed.
+pub fn Scheduler.unresolved(mut s: Scheduler) -> Option<u32> {
+    let id = s.sites[0].first
+    if id == NIL { return .None }
+    unlist(mut s, id)
+    // Mail that becomes ready meanwhile must not ask again.
+    s.queues[id.to_u64()].place = .Resolving
+    .Some(id)
+}
+
+/// Sends a queue's mail to the servers called `site` until `until`. Domains with the same mail
+/// servers must use the same name. `limits` replace the site's old ones. Can be called at any
+/// time, also before [[Scheduler.unresolved]] asks. A binding that still holds is not changed.
+/// Returns the site the queue is bound to.
+pub fn Scheduler.bind(mut s: Scheduler, queue: u32, site: str, limits: Limits, until: u32) -> u32 {
+    let bound = s.queues[queue.to_u64()]
+    if bound.site != 0 && s.wheel.now < bound.bound_until { return bound.site }
+    let id: u32 = if s.site_names.get_cloned(site) is .Some(known) { known } else {
+        let fresh = s.sites.len().to_u32()
+        s.sites.push(new_site(limits))
+        s.site_names.insert(site.clone(), fresh)
+        fresh
+    }
+    set_limits(mut s, id, limits)
+    s.queues[queue.to_u64()].bound_until = until
+    unlist(mut s, queue)
+    move_queue(mut s, queue, id)
+    // New limits may allow a connection that the old ones did not.
+    seek(mut s, id)
+    id
+}
+
+/// Puts a site in a group, on top of its own limits. All sites of a group together stay within the
+/// group's limits: those of its first call count, and its backoff is not used. Call it right after
+/// [[Scheduler.bind]]. A site stays in its first group.
+pub fn Scheduler.share(mut s: Scheduler, site: u32, group: str, limits: Limits) {
+    if s.sites[site.to_u64()].group != NIL { return }
+    let id: u32 = if s.group_names.get_cloned(group) is .Some(known) { known } else {
+        let fresh = s.groups.len().to_u32()
+        s.groups.push(Group { meter: new_meter(limits), blocked: std.VecDeque.new() })
+        s.group_names.insert(group.clone(), fresh)
+        fresh
+    }
+    s.sites[site.to_u64()].group = id
+    s.groups[id.to_u64()].meter.open += s.sites[site.to_u64()].meter.open
+}
+
+/// Replaces a site's limits. When a rate changes, a wait from the old one ends.
+priv fn set_limits(mut s: Scheduler, id: u32, limits: Limits) {
+    let old = s.sites[id.to_u64()].meter
+    if limits.message_rate == old.limits.message_rate && limits.connect_rate == old.limits.connect_rate {
+        s.sites[id.to_u64()].meter.limits = limits
+        return
+    }
+    let fresh = Meter { open: old.open, ..new_meter(limits) }
+    if limits.message_rate == old.limits.message_rate { fresh.messages = old.messages; fresh.visits = old.visits }
+    if limits.connect_rate == old.limits.connect_rate { fresh.connects = old.connects }
+    s.sites[id.to_u64()].meter = fresh
+    unpark(mut s, id)
+}
+
+/// Lets a parked site ask again as soon as its pause, if any, is over.
+priv fn unpark(mut s: Scheduler, site: u32) {
+    let until = s.sites[site.to_u64()].paused_until
+    for i in 0..s.parked.len() {
+        if s.parked[i].site == site {
+            if until < s.parked[i].until { s.parked[i].until = until; heap_raise(mut s.parked, i) }
+            return
+        }
+    }
+}
+
+/// Lets a group's parked sites ask again as soon as their own pauses are over.
+priv fn unpark_group(mut s: Scheduler, group: u32) {
+    for i in 0..s.parked.len() {
+        let x = s.sites[s.parked[i].site.to_u64()]
+        // Raising an entry moves only entries before it, and those have had their turn.
+        if x.group == group && x.paused_until < s.parked[i].until { s.parked[i].until = x.paused_until; heap_raise(mut s.parked, i) }
+    }
+}
+
+/// Takes every ready message out of a queue whose domain cannot be resolved. The caller retries
+/// or bounces each one. Returns nothing for a queue that is bound to a site.
+pub fn Scheduler.drain(mut s: Scheduler, queue: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if s.queues[queue.to_u64()].site != 0 { return out }
+    while pop_message(mut s, queue) is .Some(token) { out.push(token) }
+    unlist(mut s, queue)
+    out
+}
+
+priv fn pop_message(mut s: Scheduler, queue: u32) -> Option<u32> {
+    let at = s.queues[queue.to_u64()].head
+    if at == NIL { return .None }
+    let item = s.wheel.items[at.to_u64()]
+    s.queues[queue.to_u64()].head = item.next
+    if item.next == NIL { s.queues[queue.to_u64()].tail = NIL }
+    wheel_free(mut s.wheel, at)
+    s.queues[queue.to_u64()].ready -= 1
+    s.ready -= 1
+    s.sites[s.queues[queue.to_u64()].site.to_u64()].ready -= 1
+    .Some(item.token)
+}
+
+priv fn wants_connection(x: Site) -> bool {
+    x.ready > x.starting && x.meter.open < x.meter.limits.max_connections
+}
+
+/// Queues a site for [[Scheduler.connect]] if it could use a connection.
+priv fn seek(mut s: Scheduler, site: u32) {
+    if site == 0 || s.sites[site.to_u64()].seeking || !wants_connection(s.sites[site.to_u64()]) { return }
+    s.sites[site.to_u64()].seeking = true
+    s.hungry.push_back(site)
+}
+
+/// Offers the group's free connection, if there is one, to the site that waits longest. Called
+/// for each connection that ends, and by a site that was offered one and cannot use it. So no site
+/// waits while there is room.
+priv fn call_next(mut s: Scheduler, group: u32) {
+    if group == NIL { return }
+    let m = s.groups[group.to_u64()].meter
+    if m.open >= m.limits.max_connections { return }
+    if s.groups[group.to_u64()].blocked.pop_front() is .Some(site) { s.hungry.push_back(site) }
+}
+
+/// A site to open one connection to, or `.None` for now. The caller must report how it went:
+/// [[Scheduler.connected]] or [[Scheduler.connect_failed]], and later [[Scheduler.closed]].
+pub fn Scheduler.connect(mut s: Scheduler, now_ms: u64) -> Option<u32> {
+    while s.parked.len() > 0 && s.parked[0].until <= now_ms {
+        let site = heap_pop(mut s.parked).site
+        s.hungry.push_back(site)
+    }
+    while s.hungry.pop_front() is .Some(site) {
+        let group = s.sites[site.to_u64()].group
+        s.sites[site.to_u64()].seeking = false
+        if !wants_connection(s.sites[site.to_u64()]) { call_next(mut s, group); continue }
+        let until = std.num.max(s.sites[site.to_u64()].paused_until, connect_time(s.sites[site.to_u64()].meter, now_ms))
+        if group != NIL && until <= now_ms {
+            let m = s.groups[group.to_u64()].meter
+            if m.open >= m.limits.max_connections {
+                s.sites[site.to_u64()].seeking = true
+                s.groups[group.to_u64()].blocked.push_back(site)
+                continue
+            }
+            until = connect_time(m, now_ms)
+        }
+        if until <= now_ms {
+            count_connection(mut s.sites[site.to_u64()].meter, now_ms)
+            if group != NIL { count_connection(mut s.groups[group.to_u64()].meter, now_ms) }
+            s.sites[site.to_u64()].starting += 1
+            seek(mut s, site)
+            return .Some(site)
+        }
+        s.sites[site.to_u64()].seeking = true
+        s.parkings += 1
+        heap_push(mut s.parked, Parked { until, order: s.parkings, site })
+        call_next(mut s, group)
+    }
+    .None
+}
+
+/// One connection less.
+priv fn count_closed(mut s: Scheduler, site: u32) {
+    s.sites[site.to_u64()].meter.open -= 1
+    let group = s.sites[site.to_u64()].group
+    if group != NIL { s.groups[group.to_u64()].meter.open -= 1 }
+    // The others in the group were here first.
+    call_next(mut s, group)
+    seek(mut s, site)
+}
+
+/// The connection is up and will now [[Scheduler.take]] messages.
+pub fn Scheduler.connected(mut s: Scheduler, site: u32) {
+    s.sites[site.to_u64()].starting -= 1
+    s.sites[site.to_u64()].failures = 0
+    // The servers are up after all: end a pause that a parallel failure began.
+    if s.sites[site.to_u64()].paused_until == 0 { return }
+    s.sites[site.to_u64()].paused_until = 0
+    unpark(mut s, site)
+}
+
+/// The connection could not be made, or was refused before any message. The site rests.
+pub fn Scheduler.connect_failed(mut s: Scheduler, site: u32, now_ms: u64) {
+    let x = s.sites[site.to_u64()].meter.limits
+    let doublings = std.num.min(s.sites[site.to_u64()].failures, 20).to_u64()
+    let pause = std.num.min(x.backoff_ms.to_u64() << doublings, x.longest_backoff_ms.to_u64())
+    s.sites[site.to_u64()].failures = doublings.to_u32() + 1
+    s.sites[site.to_u64()].paused_until = now_ms.saturating_add(pause)
+    s.sites[site.to_u64()].starting -= 1
+    return_visit(mut s.sites[site.to_u64()].meter)
+    let group = s.sites[site.to_u64()].group
+    if group != NIL && s.groups[group.to_u64()].meter.limits.message_rate.count > 0 {
+        return_visit(mut s.groups[group.to_u64()].meter)
+        // The others may be waiting for just that.
+        unpark_group(mut s, group)
+    }
+    count_closed(mut s, site)
+}
+
+/// Takes every ready message of a site that cannot be reached, so that each one is retried or
+/// expires by its own age. Call it after [[Scheduler.connect_failed]].
+pub fn Scheduler.drain_site(mut s: Scheduler, site: u32) -> Vec<Dropped> {
+    let out = Vec.new<Dropped>()
+    loop {
+        let queue = s.sites[site.to_u64()].first
+        if queue == NIL { break }
+        unlist(mut s, queue)
+        while pop_message(mut s, queue) is .Some(token) { out.push(Dropped { token, queue }) }
+    }
+    out
+}
+
+/// A connection that was up is closed.
+pub fn Scheduler.closed(mut s: Scheduler, site: u32) { count_closed(mut s, site) }
+
+/// The next message for a connection to `site`. Queues take turns, so one sender's backlog
+/// does not hold up another's mail.
+pub fn Scheduler.take(mut s: Scheduler, site: u32, now_ms: u64) -> Take {
+    let queue = s.sites[site.to_u64()].first
+    if queue == NIL { return .Empty }
+    let own = s.sites[site.to_u64()].meter
+    let group = s.sites[site.to_u64()].group
+    let until_ms = bucket_wait(own.messages, own.limits.message_rate, now_ms) ?? 0
+    if group != NIL {
+        let shared = s.groups[group.to_u64()].meter
+        until_ms = std.num.max(until_ms, bucket_wait(shared.messages, shared.limits.message_rate, now_ms) ?? 0)
+        if until_ms <= now_ms { bucket_spend(mut s.groups[group.to_u64()].meter.messages, shared.limits.message_rate, now_ms) }
+    }
+    if until_ms > now_ms { return .Wait { until_ms } }
+    bucket_spend(mut s.sites[site.to_u64()].meter.messages, own.limits.message_rate, now_ms)
+    unlist(mut s, queue)
+    let .Some(token) = pop_message(mut s, queue) else { return .Empty }
+    let expired = s.wheel.now >= s.queues[queue.to_u64()].bound_until
+    move_queue(mut s, queue, if expired { 0 } else { site })
+    .Message { token, queue }
+}
+
+/// The millisecond by which to run the caller's loop again if nothing else happens first. May be
+/// early, never late. It is `0` while [[Scheduler.unresolved]] or [[Scheduler.connect]] may still
+/// have something to return, so call both until they return `.None` before sleeping.
+pub fn Scheduler.wake_ms(s: Scheduler) -> Option<u64> {
+    if s.sites[0].first != NIL || !s.hungry.is_empty() { return .Some(0) }
+    let timer = wheel_next(s.wheel)
+    let wake: u64 = std.u64.MAX
+    if timer is .Some(t) { wake = t.to_u64() * 1000 }
+    if s.parked.len() > 0 { wake = std.num.min(wake, s.parked[0].until) }
+    if wake == std.u64.MAX { .None } else { .Some(wake) }
+}
+
+priv fn heap_push(mut h: Vec<Parked>, p: Parked) {
+    h.push(p)
+    heap_raise(mut h, h.len() - 1)
+}
+
+/// Restores order after entry `i` got an earlier time.
+priv fn heap_raise(mut h: Vec<Parked>, move i: u64) {
+    while i > 0 && is_before(h[i], h[(i - 1) / 2]) {
+        h.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+
+/// Removes the soonest entry. `h` must not be empty.
+priv fn heap_pop(mut h: Vec<Parked>) -> Parked {
+    let top = h[0]
+    let last = h.len() - 1
+    h.swap(0, last)
+    h.truncate(last)
+    let i: u64 = 0
+    loop {
+        let child = 2 * i + 1
+        if child >= last { break }
+        if child + 1 < last && is_before(h[child + 1], h[child]) { child += 1 }
+        if !is_before(h[child], h[i]) { break }
+        h.swap(i, child)
+        i = child
+    }
+    top
+}
+
+/// Whether work would remain after filling available connection slots.
+pub fn Scheduler.backlogged(s: Scheduler, site: u32, idle: u64) -> bool {
+    let x = s.sites[site.to_u64()]
+    let available = x.meter.limits.max_connections.saturating_sub(x.meter.open)
+    x.ready.to_u64() > idle + x.starting.to_u64() + available.to_u64()
+}
+
+/// Whether a connected site has a listed queue. The next take still
+/// checks the site's message rate and any shared provider limit.
+pub fn Scheduler.has_ready(s: Scheduler, site: u32) -> bool { s.sites[site.to_u64()].first != NIL }

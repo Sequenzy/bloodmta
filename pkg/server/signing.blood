@@ -1,0 +1,211 @@
+/// One bounded signing queue per running server. Workers see an owned body
+/// and sender. Only the socket loop can touch the session, quota or spool.
+namespace server
+
+priv struct Work {
+    priv client: Waiting
+    priv worker: u64
+    priv round: u64
+    priv now: u32
+    priv sender: str
+    priv body: std.bytes.Bytes
+}
+
+priv struct Prepared {
+    priv client: Waiting
+    priv top: Result<std.bytes.Bytes, mta.Rejection>
+    priv body: std.bytes.Bytes
+}
+
+priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer } {
+    while !stopping.load(.Acquire) {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let Work { client, worker, round, now, sender, body } = move job
+        let at = client.at
+        let top = try mta.prepare(signing, host, message_tag(worker, round, at), sender, body.view_of(), now)
+        // The channel is unbounded, with at most max_inbound jobs charged
+        // across both channels. The receiver stays open until workers join.
+        if done.send(Prepared { client, top, body }) is .Err(_) { return }
+        if done.len() >= threshold.load(.Acquire) && wake is .Some(signal) { signal.wake() }
+    }
+}
+
+/// Run turns until the caller requests a stop. Reserve a hardware
+/// thread for the socket loop and disk writes. No signing pool is needed without a key.
+@inline pub fn Server.run(mut s: Server, longest_ms: u64, reserved: u64, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+    provide { Unpinned } {
+        s.run_ready(longest_ms, reserved, { => }, { mut state => finished(mut state) })?
+    }
+}
+
+/// Announce readiness after the delivery workers and socket loop have
+/// successfully started, even when individual CPUs were requested.
+@inline pub fn Server.run_ready(mut s: Server, longest_ms: u64, reserved: u64, started: () -> (), finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } fails { std.sys.IoError } {
+    if placement_problem(s.config.api, reserved) is .Some(problem) { fail std.sys.io(.Invalid, problem) }
+    let budget = signing_budget(reserved)
+    let (cpus, spare) = delivery_layout(s.config, reserved)
+    if !cpus.is_empty() { budget = cpus.len() - 1 }
+    let late = s.config.api is .Some(a) && a.sign_on_delivery
+    let sealers: u64 = if late { std.num.min(budget, MAX_SEALS) } else { 0 }
+    let http: u64 = if !late && s.config.api is .Some(api) && api.journal_receipts && api.login.message_rate.count == 0 &&
+        s.quotas.is_empty() && s.config.relay_from.is_empty() && s.config.auth.is_empty() { std.num.min(budget, API_CONNECTIONS) } else { 0 }
+    let armed = std.sync.Atomic.new(false)
+    let to_sign = new_crew(sealers)
+    defer release_crew(move to_sign)
+    let warmer = new_warmer(spare)
+    defer release_warmer(move warmer)
+    let extra: u64 = if spare is .Some(_) { 1 } else { 0 }
+    with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, { mut outer, sealed, disk_wake =>
+        try with_http(mut outer, http, { mut current, submits, results, wake =>
+            try with_signers(mut current, budget - http - sealers, reserved + http + sealers + extra, { mut server, jobs, done, threshold =>
+                let burst = Burst {}
+                started()
+                loop {
+                    let wait = signing_wait(server, done, threshold, longest_ms)
+                    if server.async_seals && server.sealing > 0 { wait = seal_wait(sealed, armed, wait) }
+                    if server.api_active { wait = if results.len() > 0 { 0 } else { std.num.min(wait, 8) } }
+                    let before = server.receipt_count
+                    let result = try turn_body(mut server, wait, { mut state, now =>
+                        try {
+                            if state.async_seals {
+                                armed.store(false, .Release)
+                                while sealed.try_recv() is .Ok(answer) { finish_seal(mut state, move answer, now, true) }
+                                // A delivery or greeting can claim already committed mail
+                                // during poll. Start signing before the next API write or sync.
+                                dispatch_seals(mut state, to_sign)?
+                                help_sign(mut state, to_sign, now)
+                            }
+                            prepare_arrivals(mut state, jobs, done, now)
+                            settle(mut state, now)?
+                            if http > 0 && !state.stopping { drive_http(mut state, submits, results, wake, now)? }
+                        }
+                    })
+                    if result is .Ok(_) && server.async_seals { result = try dispatch_seals(mut server, to_sign) }
+                    if result is .Ok(_) && !server.pending_api.is_empty() && disk_wake is .Some(signal) {
+                        result = try pipeline(mut server, to_sign, sealed, armed, signal)
+                    }
+                    if extra != 0 && server.receipt_count > before {
+                        let now = std.sys.Clock.now()
+                        if burst_active(mut burst, now) { extend_warmth(warmer, now.saturating_add(WARM_GAP_NS)) }
+                    }
+                    if result is .Err(_) || finished(mut server) { break result }
+                }
+            })
+        })
+    })?
+}
+
+/// The inline and asynchronous paths generate the same identifier. Each
+/// worker has its own slot table and counter, so include its number too.
+priv fn message_tag(worker: u64, round: u64, at: u64) -> str {
+    if worker == 0 { "$round.$at" } else { "$round.$at.$worker" }
+}
+
+priv fn signing_wait(s: Server, done: std.sync.Channel<Prepared>, threshold: std.sync.Atomic<u64>, longest: u64) -> u64 needs { std.sys.Clock } {
+    if s.preparing == 0 { return longest }
+    let left = s.sign_by.saturating_sub(std.sys.Clock.now() / 1_000_000)
+    let want = if left == 0 { 1u64 } else { std.num.min(64, s.preparing) }
+    threshold.store(want, .Release)
+    // Recheck after arming so a completion just before the store
+    // cannot cost a whole polling interval.
+    if done.len() >= want { 0 } else { std.num.min(longest, if left == 0 { 8 } else { left }) }
+}
+
+priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
+    if s.signers == 0 { store_arrived(mut s, now) } else { sign_arrivals(mut s, jobs, done, now) }
+}
+
+/// The owner allocates the process-wide carrier budget across loops. All
+/// signing jobs stay charged to the submitting loop, including during sync.
+@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>, std.sync.Atomic<u64>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks } fails { std.sys.IoError } {
+    let width: u64 = if s.config.signing.is_empty() { 0 } else { std.num.min(budget, s.config.max_inbound) }
+    let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
+    s.reserved = reserved + width
+    s.signers = width
+    let threshold = std.sync.Atomic.new(1u64)
+    let signing = s.config.signing.clone()
+    let host = s.config.hostname.clone()
+    let jobs = std.sync.Channel.new<Work>(0)
+    let done = std.sync.Channel.new<Prepared>(0)
+    let stopping = std.sync.Atomic.new(false)
+    let result: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..width { workers.push_linear(fork { sign_forever(jobs, done, signing, host, stopping, threshold, wake) }) }
+        result = run(mut s, jobs, done, threshold)
+        // On a forced stop, queued jobs have not been staged or acknowledged.
+        stopping.store(true, .Release)
+        std.sync.Channel.close(jobs)
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    s.reserved = 0
+    s.signers = 0
+    match move wake { .Some(w) => w.release(), .None => {} }
+    // If the caller resumes after a poll error or an early return, none
+    // of the uncommitted work may strand a session or leak its budget.
+    for job in move std.sync.Channel.into_vec(move jobs) {
+        let Work { client, body, .. } = move job
+        if restore_body(mut s, client, move body) { s.arrived.push(client) }
+    }
+    for answer in move std.sync.Channel.into_vec(move done) {
+        let Prepared { client, body, .. } = move answer
+        if restore_body(mut s, client, move body) { s.arrived.push(client) }
+    }
+    result?
+}
+
+priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dkim.Signer } {
+    let ticks = std.sys.Clock.now() / 1_000_000
+    if s.preparing == 0 { s.sign_by = ticks + 8 }
+    if !s.arrived.is_empty() {
+        let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
+        s.rounds = s.rounds.wrapping_add(1)
+        for w in arrived {
+            if !is_there(s, w) { continue }
+            let sender = s.inbound[w.at].session.sender().address
+            let domain = smtp.domain_of(sender)
+            if !s.config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, domain) }) {
+                let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at), sender, s.inbound[w.at].session.body(), seconds(now))
+                store_prepared(mut s, w, top, now)
+                continue
+            }
+            // Closed sockets can leave jobs behind. Cap those along with live
+            // sessions, independent of how fast the socket slots are reused.
+            if s.preparing >= s.config.max_inbound { store_prepared(mut s, w, .Err(.Busy), now); continue }
+            let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
+            // Move the charge to the job. A disconnect releases only the rest.
+            let bytes = body.cap()
+            s.inbound[w.at].held_bytes -= bytes
+            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, body }
+            if jobs.try_send(move work) is .Ok(_) {
+                s.preparing += 1
+            } else {
+                s.inbound_bytes -= bytes
+                store_prepared(mut s, w, .Err(.Busy), now)
+            }
+        }
+    }
+    if s.preparing == 0 { return }
+    // Avoid a sync for each signature. Never wait for more than 8 ms to
+    // collect a batch and flush the last few results immediately.
+    let ready = std.num.min(256, done.len())
+    if ready == 0 || (ready < std.num.min(64, s.preparing) && ticks < s.sign_by) { return }
+    s.sign_by = ticks + 8
+    for _ in 0..ready {
+        if !s.waiting.is_empty() && s.engine.batch_full() { break }
+        let .Ok(answer) = done.try_recv() else { break }
+        let Prepared { client: w, top, body } = move answer
+        if restore_body(mut s, w, move body) { store_prepared(mut s, w, top, now) }
+    }
+}
+
+priv fn restore_body(mut s: Server, w: Waiting, move body: std.bytes.Bytes) -> bool {
+    s.preparing -= 1
+    if !is_there(s, w) {
+        s.inbound_bytes -= body.cap()
+        return false
+    }
+    s.inbound[w.at].held_bytes += body.cap()
+    let _ = s.inbound[w.at].session.exchange_body(move body)
+    true
+}

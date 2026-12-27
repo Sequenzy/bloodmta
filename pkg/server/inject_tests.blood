@@ -1,0 +1,161 @@
+namespace server
+
+priv fn request(sender: str, recipients: str, content: str) -> str {
+    "{\"recipients\":$recipients,\"content\":$content,\"envelope_sender\":${std.json.encode(sender)}}"
+}
+
+priv fn single(content: str) -> str {
+    request("News@EXAMPLE.org", "[{\"email\":\"bob@Example.NET\"}]", content)
+}
+
+priv fn raw_message(mail: str) -> str { single(std.json.encode(mail)) }
+
+priv fn rejected(json: str, code: str) -> bool {
+    (try parse_submission(json, ["example.org"], 1_000_000)) is .Err(e) && e.code == code
+}
+
+test "submission accepts raw and structured mail, normalizes CRLF and protects recipient privacy" {
+    let source = "fRoM: A <a@example.org>\nSubject: hello\r\n\tworld\n\nbody\n.\nlast"
+    let raw = parse_submission(raw_message(source), ["Example.Org"], 1024)?
+    assert raw.sender == "News@example.org" && raw.recipients == ["bob@example.net"]
+    assert raw.body.to_str()? == "fRoM: A <a@example.org>\r\nSubject: hello\r\n\tworld\r\n\r\nbody\r\n.\r\nlast\r\n"
+    let json = request("a@example.org", "[{\"email\":\"雪@Example.net\"},{\"email\":\"B@Example.NET\"}]", "{\"text\":\"hi\\n世界\",\"subject\":\"héllo\"}")
+    let m = parse_submission(json, ["example.org"], 1024)?
+    assert m.recipients == ["雪@example.net", "B@example.net"]
+    assert m.body.to_str()? == "From: a@example.org\r\nTo: undisclosed-recipients:;\r\nSubject: héllo\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\nhi\r\n世界\r\n"
+    let empty = parse_submission(single("{\"subject\":\"\", \"text\":\"\"}"), ["example.org"], 1024)?
+    assert empty.body.to_str()?.ends_with("7bit\r\n\r\n")
+}
+
+test "submission rejects duplicate or unknown keys at every level, including escaped aliases" {
+    let content = "{\"subject\":\"x\",\"text\":\"hi\"}"
+    let good = single(content)
+    for extra in ["\"content\":\"raw\"", "\"con\\u0074ent\":{}", "\"recipients\":[]", "\"envelope_sender\":\"a@example.org\"", "\"tenant\":\"chosen\""] {
+        assert rejected("${good[0..good.len() - 1]},$extra}", "invalid_schema")
+    }
+    for bad in ["null", "[]", "true", "{}", "{\"subject\":\"bad\"}", "{\"subject\":null,\"text\":3}", "{\"subject\":\"x\",\"text\":\"a\",\"te\\u0078t\":\"b\"}", "{\"subject\":\"x\",\"text\":\"hi\",\"template\":1}"] {
+        assert rejected(single(bad), "invalid_schema")
+    }
+    for bad in ["null", "{}", "[{\"email\":\"b@x\",\"email\":\"c@x\"}]", "[{\"email\":\"b@x\",\"name\":\"x\"}]", "[{}]", "[\"a@b.c\"]"] {
+        assert rejected(request("a@example.org", bad, content), "invalid_schema")
+    }
+    assert rejected("$good {}", "invalid_json") && rejected("{", "invalid_json")
+    assert rejected(single("\"\\ud800\""), "invalid_json")
+    assert rejected(single("{\"subject\":\"x\", \"text\":1}"), "invalid_schema")
+}
+
+test "submission authorizes the exact envelope domain and rejects malformed addresses" {
+    let to = "[{\"email\":\"b@t.test\"}]"
+    let text = "{\"subject\":\"x\",\"text\":\"hi\"}"
+    for addr in ["a@sub.example.org", "\"ok@example.org\"@forbidden.org", "a@badexample.org"] {
+        assert rejected(request(addr, to, text), "sender_not_permitted")
+    }
+    assert (try parse_submission(single(text), [], 1024)) is .Err(e) && e.code == "sender_not_permitted"
+    for addr in ["", "a", "<a@b>", "a@example.org\r\nCc: x@example.net", "a@x\n", "a\u{0}b@example.org"] {
+        assert rejected(request(addr, to, text), "invalid_address")
+        assert rejected(request("a@example.org", "[{\"email\":${std.json.encode(addr)}}]", text), "invalid_address")
+    }
+    let quoted = parse_submission(request("\"quoted@local\"@EXAMPLE.ORG", to, text), ["example.org"], 1024)?
+    assert quoted.sender == "\"quoted@local\"@example.org"
+}
+
+test "submission rejects header injection, malformed folding, bad line ends and missing or duplicate From" {
+    for value in ["hi\r\nBcc: other@example.org", "x\n", "\u{0}", "\t", "\u{7f}", std.text.repeat("x", 990)] {
+        assert rejected(single("{\"subject\":${std.json.encode(value)},\"text\":\"ok\"}"), "invalid_subject")
+    }
+    for value in ["x\ry", "x\r\r\ny", "x\u{0}y", std.text.repeat("x", 999)] {
+        assert rejected(raw_message("From: a@b\n\n$value"), "invalid_content")
+        assert rejected(single("{\"subject\":\"ok\",\"text\":${std.json.encode(value)}}"), "invalid_content")
+    }
+    for msg in ["Subject: x\n\nFrom: a@x\n", "From: a@x\nFROM: b@x\n\n", "From: \t\n \t\n\n", "\nBody"] {
+        assert rejected(raw_message(msg), "invalid_from")
+    }
+    for msg in ["", "From: a@x\n", " folded\nFrom: a@x\n\n", "From: a@x\nFrom : b@x\n\n", "From: a@x\nno colon\n\n", "From: a@x\nX: a\u{1}b\n\n"] {
+        assert rejected(raw_message(msg), "invalid_content")
+    }
+    let m = parse_submission(raw_message("From:\n a@example.org\n\n"), ["example.org"], 1024)?
+    assert m.body.to_str()? == "From:\r\n a@example.org\r\n\r\n"
+}
+
+priv fn recipients_json(count: u64) -> str {
+    let text = "["
+    for n in 0..count {
+        if n > 0 { text.push(",") }
+        text.push("{\"email\":\"user$n@test.example\"}")
+    }
+    text.push("]")
+    text
+}
+
+test "submission checks normalized bytes, recipient count and fanout before acceptance" {
+    let json = raw_message("From: a@b\n\nhi")
+    let length = "From: a@b\r\n\r\nhi\r\n".len()
+    assert parse_submission(json, ["example.org"], length)?.body.len() == length
+    assert (try parse_submission(json, ["example.org"], length - 1)) is .Err(e) && e.code == "message_too_large"
+    let text = "{\"subject\":\"ok\",\"text\":\"hi\"}"
+    assert (try parse_submission(single(text), ["example.org"], 2)) is .Err(e) && e.code == "message_too_large"
+    for n in [0u64, 101u64] {
+        assert rejected(request("a@example.org", recipients_json(n), text), "invalid_recipient_count")
+    }
+    let duplicate = "[{\"email\":\"bob@test.example\"},{\"email\":\"bob@TEST.example\"}]"
+    assert rejected(request("a@example.org", duplicate, text), "duplicate_recipient")
+    let to = recipients_json(100)
+    assert parse_submission(request("a@example.org", to, text), ["example.org"], 1024)?.recipients.len() == 100
+    let row = std.text.repeat("x", 998)
+    let large = std.text.repeat("$row\n", 336)
+    assert rejected(request("a@example.org", to, std.json.encode("From: a@b\n\n$large")), "fanout_too_large")
+}
+
+test "long CRLF runs around normalized lines are copied intact and charged exactly once" {
+    let line = "x".repeat(76)
+    let run = "$line\r\n".repeat(660)
+    let body = "From: me@example.org\r\n\r\n$run\nline\n$run."
+    let want = "From: me@example.org\r\n\r\n$run\r\nline\r\n$run.\r\n"
+    let json = raw_message(body)
+    assert parse_submission(json, ["example.org"], want.len())?.body.to_str()? == want
+    assert (try parse_submission(json, ["example.org"], want.len() - 1)) is .Err(e) && e.code == "message_too_large"
+    assert rejected(raw_message("$body\r"), "invalid_content")
+    let wire = raw_message("From: me@example.org\r\n\r\n$run")
+    assert parse_submission(wire, ["example.org"], want.len())?.body.to_str()? == "From: me@example.org\r\n\r\n$run"
+}
+
+test "submission string decoding matches strict JSON across escapes and plain UTF-8" {
+    for value in ["", "café 雪", "abc", "\\t\\b\\f\\/\\\\\\\"", "a\\u0000b", "é\\r\\n雪",
+            "\\uD83C\\uDF0E", "\\uD800", "\\uD800\\u1234", "\\uDC00", "\\xyz", "\\u12", "\t", "a\"b"] {
+        for n in [0u64, 15, 16, 31, 32, 127, 128] {
+            let prefix = "x".repeat(n)
+            let json = "[ \"$prefix$value\"   ,123]"
+            let plain = std.json.Pull.with_surrogates(json, .Reject)
+            let direct = std.json.Pull.with_surrogates(json, .Reject)
+            plain.enter_array()?
+            direct.enter_array()?
+            assert plain.next_elem_kind()? is .Some(.Str)
+            assert direct.next_elem_kind()? is .Some(.Str)
+            let want = try plain.read_str()
+            match try content_bytes(mut direct, json) {
+                .Ok(bytes) => {
+                    assert want is .Ok(text) && bytes.to_str()? == text
+                    assert plain.offset() == direct.offset()
+                }
+                .Err(_) => assert want is .Err(_)
+            }
+        }
+    }
+}
+
+test "raw MIME validates NUL, line lengths and normalized size after JSON buffer growth" {
+    let line = "x".repeat(998)
+    let rows = "$line\r\n".repeat(68)
+    let prefix = "From: me@example.org\r\nSubject: café\r\n\r\n$rows"
+    let expected = "$prefix$line\r\n"
+    for tail in ["$line\r\n", "$line\n", line.clone()] {
+        let wire = raw_message("$prefix$tail")
+        assert parse_submission(wire, ["example.org"], expected.len())?.body.to_str()? == expected
+        assert (try parse_submission(wire, ["example.org"], expected.len() - 1)) is .Err(e) && e.code == "message_too_large"
+    }
+    for tail in ["${line}x\r\n", "$line\r", "\u{0}\r\n", "$line\r\n\u{0}"] {
+        assert rejected(raw_message("$prefix$tail"), "invalid_content")
+    }
+    let plain = parse_submission(single("{\"text\": \"café 雪\"  , \"subject\":\"s\"}"), ["example.org"], 1024)?
+    assert plain.body.to_str()?.ends_with("8bit\r\n\r\ncafé 雪\r\n")
+}

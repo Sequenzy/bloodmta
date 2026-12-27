@@ -1,0 +1,223 @@
+namespace server
+
+priv layer LoopbackPeer: peer.Peers {
+    fn address(fd: i32) -> str { "127.0.0.1" }
+    fn dial(source: std.sys.IpAddr, target: std.sys.SocketAddr) -> i32 fails { peer.CannotDial } {
+        fail peer.CannotDial { why: "unexpected dial" }
+    }
+}
+
+priv layer SigningEnv = {
+    std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+    std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+    std.tasks.Tasks.Deterministic,
+}
+
+priv fn signing_config(limit: u64) -> Config {
+    let key = dkim.Setup { key: "k", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }
+    Config { hostname: "mx.test", listen: [], relay_from: ["127.0.0.1"], max_inbound: limit, signing: [key] }
+}
+
+priv fn signing_client(mut s: Server) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, peer.Peers } fails { std.sys.IoError } {
+    let (client, server) = std.sim.SimNet.pair()?
+    errdefer std.sys.Net.close_quiet(move client)
+    add_client(mut s, std.os.into_raw(move server))
+    std.sys.Net.set_nonblocking(client, true)?
+    assert s.inbound.len() == 1 && s.inbound[0].link.live
+    client
+}
+
+priv fn read_replies(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut out, 4096)?
+    out.to_str() ?? ""
+}
+
+priv fn submit_for_signing(mut s: Server, fd: std.os.Fd, valid: bool) needs { std.tasks.Tasks, spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, peer.Peers } fails { std.sys.IoError } {
+    let field = if valid { "From: a@x.test" } else { "Subject: no From" }
+    std.sys.Net.send(fd, std.bytes.of_str("EHLO test\r\nMAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\n$field\r\n\r\nbody\r\n.\r\n"))?
+    assert poll_once(mut s, 0)?
+    assert s.arrived.len() == 1 && s.inbound[0].waiting
+    assert read_replies(fd)?.ends_with("354 End data with <CR><LF>.<CR><LF>\r\n")
+}
+
+/// Run the worker synchronously after a known socket event. Closing the input
+/// first lets the worker exit as soon as it has signed the queued message.
+priv fn finish_signing(s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>) needs { dkim.Signer } {
+    assert jobs.len() == 1
+    std.sync.Channel.close(jobs)
+    let wake: Option<std.sys.Waker> = .None
+    sign_forever(jobs, done, s.config.signing, s.config.hostname, std.sync.Atomic.new(false), std.sync.Atomic.new(1u64), wake)
+    match move wake { .Some(w) => w.release(), .None => {} }
+    assert done.len() == 1
+}
+
+test "a signing job keeps its own byte charge after close and cannot answer a reused slot" {
+    for reuse in [false, true] {
+        provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+            let (s, _) = Server.start(signing_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let jobs = std.sync.Channel.new<Work>(0)
+            defer std.sync.Channel.release(move jobs)
+            let done = std.sync.Channel.new<Prepared>(0)
+            defer std.sync.Channel.release(move done)
+            let client = signing_client(mut s)?
+            defer std.sys.Net.close_quiet(move client)
+            submit_for_signing(mut s, client, true)?
+            let charged = s.inbound_bytes
+            let serial = s.inbound[0].link.serial
+            sign_arrivals(mut s, jobs, done, 1000)
+            let body = charged - s.inbound[0].held_bytes
+            assert body > 0 && s.inbound_bytes == charged && s.preparing == 1
+            std.sys.Net.shutdown_write(client)?
+            assert !poll_once(mut s, 0)? && !s.inbound[0].link.reading
+            close_inbound(mut s, 0)
+            assert s.inbound_bytes == body && !s.is_idle()
+            if reuse {
+                let next = signing_client(mut s)?
+                defer std.sys.Net.close_quiet(move next)
+                assert s.inbound[0].link.serial != serial
+                submit_for_signing(mut s, next, true)?
+                // Reusing a socket slot must not bypass the signing queue bound.
+                sign_arrivals(mut s, jobs, done, 1000)
+                assert read_replies(next)?.starts_with("451 4.3.0 ")
+                assert !s.inbound[0].waiting && s.inbound_bytes == body + s.inbound[0].held_bytes
+                finish_signing(s, jobs, done)
+                sign_arrivals(mut s, jobs, done, 1000)
+                assert s.inbound_bytes == s.inbound[0].held_bytes && s.inbound[0].link.live
+                std.sys.Net.send(next, b"NOOP\r\n")?
+                assert poll_once(mut s, 0)?
+                assert read_replies(next)? == "250 2.0.0 OK\r\n"
+                close_inbound(mut s, 0)
+            } else {
+                finish_signing(s, jobs, done)
+                sign_arrivals(mut s, jobs, done, 1000)
+            }
+            assert s.preparing == 0 && s.inbound_bytes == 0 && done.len() == 0
+            assert s.is_idle() && s.waiting.is_empty() && s.held() == 0
+        }
+    }
+}
+
+test "pipelined input and EOF sleep during signing until refusal or commit re-arms the socket" {
+    for valid in [false, true] {
+        for eof in [false, true] {
+            provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+                let (s, _) = Server.start(signing_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+                defer s.stop_now()
+                let jobs = std.sync.Channel.new<Work>(0)
+                defer std.sync.Channel.release(move jobs)
+                let done = std.sync.Channel.new<Prepared>(0)
+                defer std.sync.Channel.release(move done)
+                let client = signing_client(mut s)?
+                defer std.sys.Net.close_quiet(move client)
+                submit_for_signing(mut s, client, valid)?
+                let charged = s.inbound_bytes
+                sign_arrivals(mut s, jobs, done, 1000)
+                assert s.inbound[0].link.reading
+                if eof { std.sys.Net.shutdown_write(client)? } else { std.sys.Net.send(client, b"NOOP\r\n")? }
+                assert !poll_once(mut s, 0)?
+                assert !s.inbound[0].link.reading && !s.inbound[0].link.writing
+                let events = Vec.new<std.sys.PollEvent>()
+                assert std.sys.Poll.wait(mut s.poller, mut events, .Some(0))? == 0
+                finish_signing(s, jobs, done)
+                sign_arrivals(mut s, jobs, done, 1000)
+                assert s.preparing == 0
+                if valid {
+                    assert s.waiting.len() == 1 && !s.inbound[0].link.reading
+                    assert charged == s.inbound_bytes && charged == s.inbound[0].held_bytes
+                    assert std.sys.Poll.wait(mut s.poller, mut events, .Some(0))? == 0
+                    assert (try read_replies(client)) is .Err(why) && why.kind is .WouldBlock
+                    settle(mut s, 1000)?
+                    assert read_replies(client)? == "250 2.0.0 Queued\r\n" && s.held() == 1
+                } else {
+                    assert read_replies(client)?.starts_with("550 5.6.0 ") && s.held() == 0
+                }
+                assert s.waiting.is_empty() && !s.inbound[0].waiting && s.inbound[0].link.reading
+                assert poll_once(mut s, 0)?
+                if !eof {
+                    assert read_replies(client)? == "250 2.0.0 OK\r\n"
+                    assert !poll_once(mut s, 0)?
+                    close_inbound(mut s, 0)
+                }
+                assert !s.inbound[0].link.live && s.inbound_bytes == 0
+            }
+        }
+    }
+}
+
+test "a late rejection releases only the old job while the replacement is still signing" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(signing_config(2), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        // Separate worker inputs let us choose exactly when each result arrives.
+        let old = std.sync.Channel.new<Work>(0)
+        defer std.sync.Channel.release(move old)
+        let fresh = std.sync.Channel.new<Work>(0)
+        defer std.sync.Channel.release(move fresh)
+        let done = std.sync.Channel.new<Prepared>(0)
+        defer std.sync.Channel.release(move done)
+        let first = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move first)
+        submit_for_signing(mut s, first, false)?
+        sign_arrivals(mut s, old, done, 1000)
+        close_inbound(mut s, 0)
+        let prior = s.inbound_bytes
+        let next = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move next)
+        submit_for_signing(mut s, next, true)?
+        let current = s.inbound[0].held_bytes
+        sign_arrivals(mut s, fresh, done, 1000)
+        assert s.preparing == 2 && s.inbound_bytes == prior + current
+        finish_signing(s, old, done)
+        std.sim.ClockCtrl.advance(7_999_999)
+        sign_arrivals(mut s, fresh, done, 100_000)
+        assert done.len() == 1 && s.preparing == 2 && s.inbound_bytes == prior + current
+        std.sim.ClockCtrl.advance(1)
+        sign_arrivals(mut s, fresh, done, 1000)
+        assert done.len() == 0 && s.preparing == 1 && s.inbound_bytes == current
+        assert s.inbound[0].waiting && s.inbound[0].session.body().len == 0 && s.waiting.is_empty()
+        assert (try read_replies(next)) is .Err(why) && why.kind is .WouldBlock
+        finish_signing(s, fresh, done)
+        sign_arrivals(mut s, fresh, done, 1000)
+        assert s.preparing == 0 && s.waiting.len() == 1 && s.inbound[0].held_bytes == current
+        settle(mut s, 1000)?
+        assert read_replies(next)? == "250 2.0.0 Queued\r\n" && s.held() == 1
+        close_inbound(mut s, 0)
+        assert s.inbound_bytes == 0
+    }
+}
+
+test "a closed signing queue refuses the message and releases its body exactly once" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(signing_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let jobs = std.sync.Channel.new<Work>(0)
+        defer std.sync.Channel.release(move jobs)
+        std.sync.Channel.close(jobs)
+        let done = std.sync.Channel.new<Prepared>(0)
+        defer std.sync.Channel.release(move done)
+        let client = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move client)
+        submit_for_signing(mut s, client, true)?
+        // The pending batch is full, so a successful preparation would be
+        // requeued. A failed transfer must never requeue its emptied body.
+        let other = waiting_sender(mut s, 1)?
+        defer std.sys.Net.close_quiet(std.os.from_raw(other))
+        let recipients = Vec.new<str>()
+        for i in 0..4096u64 { recipients.push("u$i@one.test") }
+        let m = mta.Incoming { sender: "", recipients, eight_bit: false, helo: "test", client_ip: "127.0.0.1", protocol: "ESMTP" }
+        s.engine.accept(m, b"", b"Subject: other\r\n\r\nx\r\n", 1)?
+        s.waiting.push(Waiting { at: 1, serial: s.inbound[1].link.serial })
+        assert s.engine.batch_full()
+        sign_arrivals(mut s, jobs, done, 1000)
+        assert read_replies(client)?.starts_with("451 ")
+        assert s.arrived.is_empty() && s.waiting.len() == 1 && s.waiting[0].at == 1 && s.preparing == 0
+        assert s.inbound_bytes == s.inbound[0].held_bytes
+        std.sys.Net.send(client, b"NOOP\r\n")?
+        assert poll_once(mut s, 0)?
+        assert read_replies(client)? == "250 2.0.0 OK\r\n"
+        close_inbound(mut s, 0)
+        assert s.inbound_bytes == 0
+    }
+}

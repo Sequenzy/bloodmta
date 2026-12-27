@@ -1,0 +1,331 @@
+namespace smtp
+
+priv fn config() -> ServerConfig { ServerConfig { hostname: "mx.test", max_message: 100, max_recipients: 3, max_errors: 5 } }
+
+/// A caller that accepts everything except addresses at `no.example`, and records what it stored.
+priv struct Run {
+    priv session: Session
+    priv out: std.bytes.Bytes
+    /// `sender|rcpt,rcpt|body` for each stored message.
+    priv stored: Vec<str>
+    priv closed: bool
+    priv tls: u64
+}
+
+priv fn start(move c: ServerConfig) -> Run {
+    let out = std.bytes.Bytes.new()
+    let session = Session.new(move c, false, mut out)
+    Run { session, out, stored: [], closed: false, tls: 0 }
+}
+
+priv fn feed(mut r: Run, bytes: [u8]) {
+    r.session.feed(bytes)
+    loop {
+        match r.session.step(mut r.out) {
+            .NeedInput => return
+            .Close => { r.closed = true; return }
+            .StartTls => { r.tls += 1; r.session.tls_started() }
+            .Mail => answer(mut r, r.session.sender().address)
+            .Rcpt { to } => answer(mut r, to)
+            .Message => {
+                let line = "${r.session.sender().address}|"
+                for to in r.session.recipients() { line.push(to); line.push(",") }
+                line.push("|")
+                line.push(std.text.from_utf8_slice(r.session.body()) ?? "binary")
+                r.stored.push(line)
+                r.session.accept(mut r.out, "queued")
+            }
+        }
+    }
+}
+
+priv fn answer(mut r: Run, address: str) {
+    if domain_of(address) == "no.example" {
+        r.session.refuse(mut r.out, Refusal { code: 550, enhanced: "5.7.1", text: "No" })
+    } else { r.session.accept(mut r.out, "") }
+}
+
+/// The code of each reply line that ends a reply.
+priv fn codes(r: Run) -> str {
+    let out = ""
+    for line in (r.out.to_str() ?? "?").split("\r\n") {
+        if line.len() > 3 && line.byte(3) == ' ' { out.push(line[0..3]); out.push(" ") }
+    }
+    out
+}
+
+/// Feeds a whole conversation and returns the reply codes after the greeting.
+priv fn talk(input: str) -> str {
+    let r = start(config())
+    r.out.clear()
+    feed(mut r, std.bytes.of_str(input))
+    codes(r)
+}
+
+test "one message, start to end" {
+    let r = start(config())
+    feed(mut r, b"EHLO c.test\r\n")
+    assert r.out.to_str()? == "220 mx.test ESMTP\r\n250-mx.test\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250-CHUNKING\r\n250-SMTPUTF8\r\n250 SIZE 100\r\n"
+    r.out.clear()
+    feed(mut r, b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nRCPT TO:<x@no.example>\r\nRCPT TO:<g@h.i>\r\nDATA\r\n")
+    assert codes(r) == "250 250 550 250 354 "
+    assert r.stored.is_empty()
+    feed(mut r, b"Subject: x\r\n\r\n..hi\r\n.\r\nQUIT\r\n")
+    assert r.stored == ["a@b.c|d@e.f,g@h.i,|Subject: x\r\n\r\n.hi\r\n"]
+    assert codes(r) == "250 250 550 250 354 250 221 " && r.closed
+}
+
+/// What the server stored and answered after a sender and a recipient were taken.
+priv fn chunks(input: str) -> (Vec<str>, str) {
+    let r = start(config())
+    feed(mut r, b"EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\n")
+    r.out.clear()
+    feed(mut r, std.bytes.of_str(input))
+    (r.stored.clone(), codes(r))
+}
+
+test "messages in pieces" {
+    // Dots and commands inside a piece are content.
+    assert chunks("BDAT 6\r\nA: b\r\nBDAT 11 LAST\r\n\r\n.\r\nQUIT\r\nNOOP\r\n") == (["a@b.c|d@e.f,|A: b\r\n\r\n.\r\nQUIT\r\n"], "250 250 250 ")
+    // A line end can be cut in two, the last one can be missing, and the last piece can be empty.
+    assert chunks("BDAT 3\r\nhi\rBDAT 1\r\n\nBDAT 0 LAST\r\n") == (["a@b.c|d@e.f,|hi\r\n"], "250 250 250 ")
+    assert chunks("BDAT 2 LAST\r\nhi") == (["a@b.c|d@e.f,|hi\r\n"], "250 ")
+}
+
+test "pieces that are refused are still read to their end" {
+    // Without a recipient or a sender.
+    assert talk("BDAT 6 LAST\r\nQUIT\r\nNOOP\r\n") == "503 250 "
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c>\r\nBDAT 6 LAST\r\nQUIT\r\nNOOP\r\n") == "250 250 554 250 "
+    // One byte too many over two pieces, and what follows belongs to no message.
+    let big = "x"
+    while big.len() < 60 { big.push("x") }
+    assert chunks("BDAT 60\r\n${big}BDAT 41\r\n${big[0..41]}BDAT 1 LAST\r\nxNOOP\r\n") == ([], "250 552 503 250 ")
+    assert chunks("BDAT 60\r\n${big}BDAT 40 LAST\r\n${big[0..40]}").1 == "250 250 "
+    // A bare line feed.
+    assert chunks("BDAT 3 LAST\r\na\nbNOOP\r\n") == ([], "550 250 ")
+}
+
+test "a message in pieces holds off other commands, and RSET drops it" {
+    assert chunks("BDAT 1\r\nxRCPT TO:<g@h.i>\r\nDATA\r\nMAIL FROM:<>\r\nBDAT 0 LAST\r\n") == (["a@b.c|d@e.f,|x\r\n"], "250 503 503 503 250 ")
+    assert chunks("BDAT 1\r\nxRSET\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nBDAT 1 LAST\r\ny") == (["a@b.c|d@e.f,|y\r\n"], "250 250 250 250 250 ")
+}
+
+test "when the size of a piece is unclear or absurd, the conversation ends" {
+    assert chunks("BDAT five LAST\r\nMAIL FROM:<a@b.c>\r\n") == ([], "501 421 ")
+    assert chunks("BDAT 99999999999999999999999 LAST\r\nNOOP\r\n") == ([], "501 421 ")
+    assert chunks("BDAT 99999999999 LAST\r\nNOOP\r\n") == ([], "421 ")
+}
+
+test "content after a line that hides its BDAT never runs as commands" {
+    let pad = " "
+    while pad.len() < 2100 { pad.push(" ") }
+    let content = "MAIL FROM:<evil@x.test>\r\nRCPT TO:<v@y.test>\r\nDATA\r\nhi\r\n.\r\n"
+    for line in ["BDAT\t60 LAST\r\n", "BDAT 60$pad\r\n", "BDAT 5000\n$pad\r\n", "NOOP\nBDAT 60 LAST\r\n", " BDAT 60 LAST\r\n", "BDAT  60 L\r\n", "${pad}BDAT 60\r\n"] {
+        let r = start(config())
+        feed(mut r, std.bytes.of_str("EHLO c\r\n$line$content"))
+        assert r.closed && r.stored.is_empty()
+    }
+}
+
+test "the largest sizes do not overflow" {
+    let r = start(ServerConfig { max_message: std.u64.MAX, ..config() })
+    feed(mut r, b"EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nBDAT 1\r\nxBDAT 18446744073709551615\r\n")
+    assert codes(r) == "220 250 250 250 250 " && !r.closed
+}
+
+test "addresses beyond ASCII need SMTPUTF8" {
+    assert talk("EHLO c\r\nMAIL FROM:<é@b.c>\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<é@b.c>\r\nRCPT TO:<a@é.c>\r\n") == "250 553 250 553 250 "
+    assert talk("EHLO c\r\nMAIL FROM:<é@b.c> SMTPUTF8\r\nRCPT TO:<é@b.c>\r\n") == "250 250 250 "
+}
+
+test "250 for a message waits for the caller" {
+    let out = std.bytes.Bytes.new()
+    let s = Session.new(config(), false, mut out)
+    s.feed(b"HELO c\r\nMAIL FROM:<>\r\n")
+    assert s.step(mut out) is .Mail
+    assert s.step(mut out) is .Mail
+    s.accept(mut out, "")
+    assert s.step(mut out) is .NeedInput
+    s.feed(b"RCPT TO:<a@b.c>\r\nDATA\r\nhi\r\n.\r\nNOOP\r\n")
+    assert s.step(mut out) is .Rcpt { .. }
+    s.accept(mut out, "")
+    out.clear()
+    assert s.step(mut out) is .Message
+    assert out.to_str()? == "354 End data with <CR><LF>.<CR><LF>\r\n"
+    assert s.step(mut out) is .Message
+    s.refuse(mut out, Refusal { code: 452, enhanced: "4.3.1", text: "Disk full" })
+    assert s.step(mut out) is .NeedInput
+    assert out.to_str()?.ends_with("452 4.3.1 Disk full\r\n250 2.0.0 OK\r\n")
+    assert s.recipients().len == 0 && s.protocol() == "SMTP"
+}
+
+test "commands out of order are refused" {
+    assert talk("MAIL FROM:<a@b.c>\r\n") == "503 "
+    assert talk("EHLO c\r\nRCPT TO:<a@b.c>\r\nDATA\r\n") == "250 503 503 "
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c>\r\nMAIL FROM:<a@b.c>\r\nDATA\r\n") == "250 250 503 554 "
+    assert talk("EHLO c\r\nMAIL FROM:<x@no.example>\r\nRCPT TO:<a@b.c>\r\n") == "250 550 503 "
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c>\r\nRSET\r\nRCPT TO:<a@b.c>\r\n") == "250 250 250 503 "
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c>\r\nEHLO c\r\nRCPT TO:<a@b.c>\r\n") == "250 250 250 503 "
+    assert talk("NOOP\r\nHELP\r\nVRFY x\r\nSTARTTLS\r\nAUTH PLAIN\r\nWHAT\r\n") == "250 214 252 502 502 500 "
+}
+
+test "limits hold at their edge" {
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c> SIZE=100\r\n") == "250 250 "
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c> SIZE=101\r\n") == "250 552 "
+    let to = "RCPT TO:<a@b.c>\r\n"
+    assert talk("EHLO c\r\nMAIL FROM:<a@b.c>\r\n$to$to$to$to") == "250 250 250 250 250 452 "
+    assert talk("X\r\nX\r\nX\r\nX\r\nNOOP\r\n") == "500 500 500 500 250 "
+    assert talk("X\r\nX\r\nX\r\nX\r\nX\r\nNOOP\r\n") == "500 500 500 500 500 421 "
+}
+
+test "a sender with some bad recipients is not cut off" {
+    let bad = "MAIL FROM:<a@b.c>\r\nRCPT TO:<x@no.example>\r\nDATA\r\nRSET\r\n"
+    let good = "MAIL FROM:<a@b.c>\r\nRCPT TO:<a@b.c>\r\nDATA\r\nhi\r\n.\r\n"
+    let r = start(config())
+    feed(mut r, std.bytes.of_str("EHLO c\r\n$bad$bad$bad$bad$good$bad$bad$bad$bad$good"))
+    assert !r.closed && r.stored.len() == 2
+    feed(mut r, std.bytes.of_str("$bad$bad$bad$bad$bad"))
+    assert r.closed
+}
+
+test "message size is checked while it arrives" {
+    let body = "x"
+    while body.len() < 98 { body.push("x") }
+    let head = "EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<a@b.c>\r\nDATA\r\n"
+    assert talk("$head$body\r\n.\r\nNOOP\r\n") == "250 250 250 354 250 250 "
+    assert talk("${head}y$body\r\n.\r\nNOOP\r\n") == "250 250 250 354 552 250 "
+}
+
+test "a message that never ends is cut off" {
+    let r = start(config())
+    feed(mut r, b"EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<a@b.c>\r\nDATA\r\n")
+    let chunk = std.bytes.Bytes.zeroed(65_536)
+    let fed: u64 = 0
+    while !r.closed && fed < 200 { feed(mut r, chunk.view_of()); fed += 1 }
+    assert r.closed && fed < 80 && r.session.body.cap() < 200_000
+    assert codes(r).ends_with("421 ")
+}
+
+test "messages per connection are limited" {
+    let r = start(ServerConfig { max_messages: 2, ..config() })
+    let one = "MAIL FROM:<a@b.c>\r\nRCPT TO:<a@b.c>\r\nDATA\r\nhi\r\n.\r\n"
+    feed(mut r, std.bytes.of_str("EHLO c\r\n$one$one$one"))
+    assert r.stored.len() == 2 && r.closed && codes(r).ends_with("250 421 ")
+}
+
+test "long lines: the edge, one past it, and an endless one" {
+    let pad = "x"
+    while pad.len() < MAX_COMMAND - 5 { pad.push("x") }
+    assert talk("NOOP $pad\r\nNOOP\r\n") == "250 250 "
+    assert talk("NOOP x$pad\r\nNOOP\r\n") == "500 421 "
+    let r = start(config())
+    for _ in 0..500 { feed(mut r, std.bytes.of_str(pad)) }
+    assert r.session.input.len() < 3 * MAX_COMMAND && codes(r) == "220 500 421 " && r.closed
+    // The edge again, cut before the last byte.
+    let cut = start(config())
+    feed(mut cut, std.bytes.of_str("NOOP $pad\r"))
+    feed(mut cut, b"\nNOOP\r\n")
+    assert codes(cut) == "220 250 250 "
+}
+
+test "smuggled commands stay inside the message" {
+    let head = "EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<a@b.c>\r\nDATA\r\n"
+    for fake in ["\n.\n", "\r\n.\n", "\n.\r\n", "\r.\r", "\r\n.\r", "\r.\r\n"] {
+        let r = start(config())
+        r.out.clear()
+        feed(mut r, std.bytes.of_str("${head}hi${fake}MAIL FROM:<evil@b.c>\r\n.\r\nNOOP\r\n"))
+        assert codes(r) == "250 250 250 354 550 250 " && r.stored.is_empty()
+    }
+    // A bare LF does not split a command line either. What it hides is unclear, so we hang up.
+    assert talk("NOOP\nNOOP\r\n") == "501 421 "
+}
+
+test "nothing sent along with STARTTLS is obeyed" {
+    let r = start(ServerConfig { starttls: true, ..config() })
+    feed(mut r, b"EHLO c\r\nSTARTTLS\r\nMAIL FROM:<evil@b.c>\r\n")
+    assert r.tls == 1 && codes(r) == "220 250 220 "
+    assert r.out.to_str()?.contains("250-STARTTLS\r\n")
+    r.out.clear()
+    feed(mut r, b"MAIL FROM:<a@b.c>\r\nEHLO c\r\nSTARTTLS\r\n")
+    assert codes(r) == "503 250 503 " && !r.out.to_str()?.contains("250-STARTTLS")
+    assert r.session.protocol() == "ESMTPS"
+}
+
+test "any split gives the same replies and messages" {
+    let input = std.bytes.of_str("EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n..a\r\n.b\r\n.\r\nBAD X\r\nMAIL FROM:<>\r\nRCPT TO:<x@no.example>\r\nDATA\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nBDAT 6\r\n.\r\n\r\n\rBDAT 1\r\n\nBDAT 6 LAST\r\nQUIT\r\nQUIT\r\n")
+    let whole = start(config())
+    feed(mut whole, input)
+    assert whole.stored.len() == 2 && whole.closed
+    for size in 1..input.len() {
+        let r = start(config())
+        let at: u64 = 0
+        while at < input.len() {
+            let to = std.num.min(at + size, input.len())
+            feed(mut r, input.view_of()[at..to])
+            at = to
+        }
+        assert std.bytes.eq(r.out.view_of(), whole.out.view_of()) && r.stored == whole.stored && r.closed
+    }
+}
+
+test "random conversations never trap or grow the buffers" (seed: u64) {
+    let parts: [str; 32] = ["EHLO c\r\n", "MAIL FROM:<a@b.c>\r\n", "RCPT TO:<d@e.f>\r\n", "DATA\r\n", ".\r\n", "\r\n", "RSET\r\n", "STARTTLS\r\n", "\n", "\r", ".", "x", "RCPT TO:<x@no.example>\r\n", "NOOP\r\n", "MAIL FROM:<>", " SIZE=9",
+        "BDAT 3\r\n", "BDAT 9 LAST\r\n", "BDAT 0 LAST\r\n", "BDAT 60\r\n", "BDAT 101\r\n", "BDAT x\r\n", "abc", "ab\r\n", "RCPT TO:<é@é.f>\r\n", " SMTPUTF8", "DATA\r\n", "RCPT TO:<d@e.f>\r\n", "MAIL FROM:<a@b.c>\r\n", "\r\n", "x", ".\r\n"]
+    let r = std.hash.mix64(seed + 51)
+    let stored: u64 = 0
+    for _ in 0..300 {
+        let run = start(ServerConfig { starttls: true, max_errors: 50, ..config() })
+        r = std.hash.mix64(r)
+        if r & 1 == 0 { feed(mut run, b"EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n") }
+        for _ in 0..60 {
+            if run.closed { break }
+            r = std.hash.mix64(r)
+            feed(mut run, std.bytes.of_str(parts[r & 31]))
+            assert run.session.body.len() <= 102 && run.session.input.len() < 3 * MAX_COMMAND
+        }
+        stored += run.stored.len()
+    }
+    assert stored > 0
+}
+
+test "a large DATA read keeps just its pipelined command tail until commit" {
+    let r = start(ServerConfig { starttls: true, max_message: 100_000, ..config() })
+    feed(mut r, b"EHLO c\r\nSTARTTLS\r\n")
+    feed(mut r, b"EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n")
+    let before = r.session.input.cap()
+    let body = std.text.repeat("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\r\n", 625)
+    let tail = "MAIL FROM:<雪@b.c>"
+    r.session.feed("$body.\r\n$tail")
+    assert r.session.step(mut r.out) == .Message
+    assert r.session.input.cap() == before && r.session.input.to_str()? == tail
+    assert r.session.buffer_bytes() == before + body.len() && std.bytes.eq(r.session.body(), body)
+    assert !r.session.body_is_eight_bit() && r.session.protocol() == "ESMTPS"
+    assert r.session.step(mut r.out) == .Message
+    r.session.accept(mut r.out, "")
+    assert r.session.step(mut r.out) == .NeedInput && r.session.buffer_bytes() == before
+    feed(mut r, b" SMTPUTF8\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n")
+    assert r.stored == ["雪@b.c|d@e.f,|x\r\n"]
+}
+
+test "direct and buffered DATA agree across splits, rejection and pipelined messages" {
+    let commands = "EHLO c\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n"
+    let extra = "MAIL FROM:<z@a.b>\r\nRCPT TO:<d@e.f>\r\nBDAT 3 LAST\r\nx\r\nNOOP\r\n"
+    let prefix = std.text.repeat("x", 65)
+    for part in ["\r\n..body", "\n.\nMAIL FROM:<evil@b.c>", "\r\n.\rx", "\r\n.\r\nNOOP", "\r\n..", "\r\n"] {
+        let data = "$prefix$part\r\n.\r\n$extra"
+        let bytes: [u8] = data
+        for limit in [64u64, 500u64] {
+            let config = ServerConfig { max_message: limit, ..config() }
+            let buffered = start(config.clone())
+            feed(mut buffered, "$commands$data")
+            for cut in 0..=bytes.len {
+                let direct = start(config.clone())
+                feed(mut direct, commands)
+                feed(mut direct, bytes[0..cut])
+                feed(mut direct, bytes[cut..bytes.len])
+                assert direct.stored == buffered.stored && direct.closed == buffered.closed
+                assert std.bytes.eq(direct.out.view_of(), buffered.out.view_of())
+            }
+        }
+    }
+}

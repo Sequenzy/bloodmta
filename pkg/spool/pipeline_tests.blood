@@ -1,0 +1,308 @@
+/// A flush can complete before or after a second group reaches the same
+/// descriptor. Neither ordering lets the second group borrow its barrier.
+namespace spool
+
+priv fn pipeline_options() -> Options {
+    Options { sign_on_delivery: true, segment_bytes: 262_144, ..journal_options() }
+}
+
+priv fn check_private(s: Store, key: str, pair: Vec<Ref>) {
+    assert s.proof(test_key(key).name) is .None
+    for r in pair {
+        assert s.by_token(r.token()) is .None
+        assert (try s.info(r)) is .Err(.BadRef)
+    }
+}
+
+priv fn check_published(s: Store, key: str, first: u64) needs { Hardware, std.sys.Fs } fails { Error } {
+    let .Some(p) = s.proof(test_key(key).name) else { fail .BadRef }
+    assert p.first == first && p.count == 2 && p.slots.len() == 2
+    let want = envelope("trace")
+    want.push_bytes(bulk_body(1).view_of())
+    for i in 0..2u64 {
+        let .Some(r) = s.by_token(p.slots[i]) else { fail .BadRef }
+        assert r.id == first + i
+        let out = std.bytes.Bytes.new()
+        let got = s.load(r, mut out)?
+        let env = if i == 0 { "first" } else { "second" }
+        assert std.bytes.eq(out.view_range(got.env_from, got.body_from), std.bytes.of_str(env))
+        assert std.bytes.eq(out.view_range(got.body_from, got.body_to), want.view_of())
+    }
+}
+
+test "a journal pipeline cannot append through the descriptor of another matching spool" {
+    provide { Hardware, std.sys.MemFs } {
+        let (a, _) = open("/one", pipeline_options())?
+        defer a.abandon()
+        let (b, _) = open("/two", pipeline_options())?
+        defer b.abandon()
+        let _ = append_pair(mut a, "a")?
+        let _ = append_pair(mut b, "a")?
+        let first = a.begin_pipeline()?
+        let attempted = try {
+            let second = b.begin_pipeline()?
+            let next_a = try append_pair(mut a, "b")
+            let next_b = try append_pair(mut b, "c")
+            assert (try a.write_tail(second)) is .Err(.BadRef)
+            assert (try b.write_tail(first)) is .Err(.BadRef)
+            assert !a.pipeline_failed() && !b.pipeline_failed()
+            let saved = try b.write_tail(second)
+            b.complete_sync(move second)?
+            saved?
+            check_private(a, "b", next_a?)
+            check_private(b, "c", next_b?)
+            a.write_tail(first)?
+        }
+        a.complete_sync(move first)?
+        attempted?
+        a.commit()?
+        b.commit()?
+        check_published(a, "b", 3)?
+        check_published(b, "c", 3)?
+        assert a.proof(test_key("c").name) is .None && b.proof(test_key("b").name) is .None
+    }
+}
+
+test "a journal pipeline stops at rollover and leaves the prewritten group for an ordinary commit" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { segment_bytes: 22_000, ..pipeline_options() }
+        with_store("/q", options) { mut s, _ => try {
+            assert !s.can_pipeline()
+            let _ = append_pair(mut s, "a")?
+            s.write_pending()?
+            assert s.can_pipeline()
+            let pending = s.begin_pipeline()?
+            assert (try s.write_tail(pending)) is .Err(.BadOption)
+            let later = try append_pair(mut s, "b")
+            assert (try s.write_pending()) is .Err(.BadOption)
+            let written = try s.write_tail(pending)
+            s.complete_sync(move pending)?
+            written?
+            assert !s.can_pipeline()
+            match try s.begin_pipeline() {
+                .Ok(p) => { let _ = try s.complete_sync(move p); assert false }
+                .Err(why) => assert why is .BatchFull
+            }
+            check_private(s, "b", later?)
+            s.commit()?
+            assert s.segment_count() == 1
+            let _ = append_pair(mut s, "c")?
+            s.write_pending()?
+            assert s.segment_count() == 2 && s.can_pipeline()
+            s.commit()?
+        } }?
+        with_store("/q", options) { mut s, report => try {
+            assert report.damage.is_empty() && s.segment_count() == 2
+            check_published(s, "a", 1)?
+            check_published(s, "b", 3)?
+            check_published(s, "c", 5)?
+        } }?
+        with_store("/v5", journal_options()) { mut s, _ => try {
+            let _ = append_pair(mut s, "a")?
+            assert !s.can_pipeline()
+            let pending = s.begin_sync()?
+            assert (try append_pair(mut s, "b")) is .Err(.BatchFull)
+            assert (try s.write_tail(pending)) is .Err(.BadOption)
+            s.complete_sync(move pending)?
+            check_published(s, "a", 1)?
+        } }?
+    }
+}
+
+test "v6 pipeline publishes only the flushed group and keeps shared offsets across successive groups" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", pipeline_options()) { mut s, _ => try {
+            let a = append_pair(mut s, "a")?
+            s.write_pending()?
+            let b = append_pair(mut s, "b")?
+            s.write_pending()?
+            let first = s.begin_pipeline()?
+            assert (try s.commit()) is .Err(.BatchFull)
+            assert (try s.reclaim()) is .Err(.BatchFull)
+            assert (try append_pair(mut s, "b")) is .Err(.BatchFull)
+            let c = try append_pair(mut s, "c")
+            let early = try s.write_tail(first)
+            let repeated = try s.write_tail(first)
+            first.sync()
+            let d = try append_pair(mut s, "d")
+            let late = try s.write_tail(first)
+            assert (try append_pair(mut s, "a")) is .Err(.BatchFull)
+            assert (try append_pair(mut s, "c")) is .Err(.BatchFull)
+            check_private(s, "a", a)
+            check_private(s, "b", b)
+            assert s.proof_count() == 0 && s.refs().is_empty()
+            s.complete_sync(move first)?
+            early?
+            repeated?
+            late?
+            let tail = c?
+            check_private(s, "c", tail)
+            check_private(s, "d", d?)
+            assert !s.syncing() && s.proof_count() == 2 && s.refs().len() == 4
+            check_published(s, "a", 1)?
+            check_published(s, "b", 3)?
+            assert !s.entries[tail[0].slot.to_u64()].shared && s.entries[tail[1].slot.to_u64()].shared
+            assert (try append_pair(mut s, "d")) is .Err(.BatchFull)
+            let e = append_pair(mut s, "e")?
+            assert s.entries[e[0].slot.to_u64()].shared
+            s.write_pending()?
+            let second = s.begin_pipeline()?
+            let f = try append_pair(mut s, "f")
+            let written = try s.write_tail(second)
+            s.complete_sync(move second)?
+            written?
+            check_private(s, "f", f?)
+            assert s.proof_count() == 5 && s.refs().len() == 10
+            check_published(s, "c", 5)?
+            check_published(s, "d", 7)?
+            check_published(s, "e", 9)?
+            s.commit()?
+            check_published(s, "f", 11)?
+        } }?
+        std.sim.Disk.crash(13)
+        with_store("/q", pipeline_options()) { mut s, report => try {
+            assert report.damage.is_empty() && !report.receipts_uncertain
+            assert s.proof_count() == 6 && s.refs().len() == 12 && s.segment_count() == 1
+            let id = 1u64
+            for key in ["a", "b", "c", "d", "e", "f"] {
+                check_published(s, key, id)?
+                assert (try append_pair(mut s, key)) is .Err(.BatchFull)
+                id += 2
+            }
+        } }?
+    }
+}
+
+test "v6 pipeline withdraws both groups on flush or tail write failure and preserves earlier delivery work" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for fault in ["keep dirty", "drop dirty", "write", "full"] {
+            let failures = 0u64
+            // SimDisk counts operations from setup. Pin the injection window
+            // to just one write or sync and require the sweep to hit it.
+            let rounds = if fault == "full" { 1u64 } else { 32u64 }
+            for at in 0..rounds {
+                let _ = std.sim.Disk.run(.Reset)?
+                let failed = false
+                let closed = try with_store("/q", pipeline_options()) { mut s, _ => try {
+                    let old = append_pair(mut s, "a")?
+                    s.commit()?
+                    let group = append_pair(mut s, "b")?
+                    s.retry(old[1], 111, 1)?
+                    s.write_pending()?
+                    let limit = s.disk_bytes() + s.staged_bytes() + 512
+                    let first = s.begin_pipeline()?
+                    let tail = try append_pair(mut s, "c")
+                    let finished = try s.finish(old[0])
+                    let retried = try s.retry(old[1], 555, 3)
+                    let writing = fault == "write" || fault == "full"
+                    // A failed write must be latched even if the outstanding
+                    // sync already succeeded and the disk becomes writable.
+                    if writing {
+                        first.sync()
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: if fault == "full" { limit } else { 0 } })
+                    }
+                    let written = try s.write_tail(first)
+                    if !writing {
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: fault == "drop dirty" })
+                        first.sync()
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    first.sync()
+                    let result = try s.complete_sync(move first)
+                    let later = tail?
+                    finished?
+                    retried?
+                    assert !s.syncing()
+                    check_private(s, "c", later)
+                    if result is .Err(_) {
+                        assert result is .Err(.Io { .. })
+                        assert (written is .Err(.Io { .. })) == writing
+                        failed = true
+                        failures += 1
+                        check_private(s, "b", group)
+                        assert s.len() == 2 && s.proof_count() == 1
+                        assert s.proof(test_key("a").name) is .Some(p) && p.first == 1 && p.count == 2
+                        assert s.staged_bytes() == 3 * RECORD_HEADER
+                        assert (try s.info(old[0])) is .Err(.BadRef)
+                        assert s.info(old[1])?.due == 555 && s.info(old[1])?.attempts == 3
+                        assert (try append_pair(mut s, "d")) is .Err(.Corrupt)
+                        assert (try s.commit()) is .Err(.Corrupt)
+                    } else {
+                        written?
+                        check_published(s, "b", 3)?
+                        s.commit()?
+                        check_published(s, "c", 5)?
+                    }
+                } }
+                if failed { assert closed is .Err(.Corrupt) } else { closed? }
+                std.sim.Disk.crash(at)
+                with_store("/q", pipeline_options()) { mut s, report => try {
+                    assert !report.lost_data()
+                    assert s.proof(test_key("a").name) is .Some(p) && p.first == 1 && p.count == 2
+                    assert s.refs().any { r => r.id == 2 }
+                    if !failed {
+                        assert s.len() == 5 && s.proof_count() == 3
+                        check_published(s, "b", 3)?
+                        check_published(s, "c", 5)?
+                        for r in s.refs() {
+                            if r.id == 2 { assert s.info(r)?.due == 555 && s.info(r)?.attempts == 3 }
+                        }
+                    }
+                } }?
+            }
+            assert failures == 1
+        }
+    }
+}
+
+test "v6 pipeline failure at the second barrier never withdraws the published first group" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for dropped in [false, true] {
+            let failures = 0u64
+            for at in 0..32u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let failed = false
+                let closed = try with_store("/q", pipeline_options()) { mut s, _ => try {
+                    let _ = append_pair(mut s, "a")?
+                    s.write_pending()?
+                    let first = s.begin_pipeline()?
+                    let tail = try append_pair(mut s, "b")
+                    let written = try s.write_tail(first)
+                    s.complete_sync(move first)?
+                    written?
+                    let later = tail?
+                    check_private(s, "b", later)
+                    let second = s.begin_sync()?
+                    assert (try append_pair(mut s, "c")) is .Err(.BatchFull)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: dropped })
+                    second.sync()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    second.sync()
+                    let result = try s.complete_sync(move second)
+                    assert !s.syncing()
+                    check_published(s, "a", 1)?
+                    if result is .Err(_) {
+                        assert result is .Err(.Io { .. })
+                        failed = true
+                        failures += 1
+                        check_private(s, "b", later)
+                        assert s.len() == 2 && s.proof_count() == 1
+                        assert (try append_pair(mut s, "c")) is .Err(.Corrupt)
+                        assert (try s.commit()) is .Err(.Corrupt)
+                    } else { check_published(s, "b", 3)? }
+                } }
+                if failed { assert closed is .Err(.Corrupt) } else { closed? }
+                std.sim.Disk.crash(at)
+                with_store("/q", pipeline_options()) { mut s, report => try {
+                    assert !report.lost_data()
+                    check_published(s, "a", 1)?
+                    // The first sync may already have persisted both groups.
+                    // A recovered second receipt must cover both messages.
+                    if !failed || s.refs().any({ r => r.id > 2 }) { check_published(s, "b", 3)? }
+                } }?
+            }
+            assert failures == 1
+        }
+    }
+}

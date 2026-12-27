@@ -1,0 +1,227 @@
+/// Splitting a message into header fields and body, and the two canonical forms.
+///
+/// Lines end in CRLF. A bare CR or LF is ordinary content here; the SMTP server refuses such
+/// messages before they get this far.
+namespace dkim
+
+@derive(Copy, Eq, Show)
+pub enum Form { Simple, Relaxed }
+
+/// One header field, as offsets into the message.
+@derive(Copy)
+priv struct Field {
+    priv from: u64
+    /// Just past the name, without spaces before the colon.
+    priv name_end: u64
+    /// Just past the colon.
+    priv value: u64
+    /// Just past the last line's CRLF.
+    priv end: u64
+}
+
+@derive(Eq, Show, Copy)
+pub enum BadMessage {
+    /// A header line that is not a field.
+    Header,
+    /// More header fields than any real message has.
+    TooManyFields,
+}
+
+priv const MAX_FIELDS: u64 = 1000
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The start of the line after the one at `from`.
+priv fn next_line(m: [u8], from: u64) -> u64 {
+    let at = from
+    while at < m.len {
+        at = std.bytes.find_byte(m, at, m.len, '\n')
+        if at < m.len && at > from && m[at - 1] == '\r' { return at + 1 }
+        at += 1
+    }
+    m.len
+}
+
+/// Finds the header fields and where the body starts.
+priv fn split_message(m: [u8]) -> (Vec<Field>, u64) fails { BadMessage } {
+    scan_fields(m, true)?
+}
+
+/// Admission only needs the body offset. Count and check every header
+/// with the same parser even when there is no consumer for the fields.
+@inline priv fn scan_fields(m: [u8], collect: bool) -> (Vec<Field>, u64) fails { BadMessage } {
+    let fields = Vec.with_capacity<Field>(if collect { 12 } else { 0 })
+    let count = 0u64
+    let at: u64 = 0
+    while at < m.len {
+        if m[at] == '\r' && at + 1 < m.len && m[at + 1] == '\n' { return (move fields, at + 2) }
+        if count == MAX_FIELDS { fail .TooManyFields }
+        count += 1
+        let end = next_line(m, at)
+        while end < m.len && is_blank(m[end]) { end = next_line(m, end) }
+        let colon = std.bytes.find_byte(m, at, end, ':')
+        let name_end = colon
+        while name_end > at && is_blank(m[name_end - 1]) { name_end -= 1 }
+        if colon == end || name_end == at { fail .Header }
+        for c in m[at..name_end] { if c <= 32 || c >= 127 { fail .Header } }
+        if collect { fields.push(Field { from: at, name_end, value: colon + 1, end }) }
+        at = end
+    }
+    (move fields, m.len)
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Compares a field's name with `name`, ignoring case.
+priv fn has_name(m: [u8], f: Field, name: str) -> bool {
+    if f.name_end - f.from != name.len() { return false }
+    std.bytes.eq_ignore_ascii_case(m, f.from, f.name_end, name)
+}
+
+/// Appends a field in canonical form, with its final CRLF.
+priv fn push_field(mut out: std.bytes.Bytes, m: [u8], f: Field, form: Form) {
+    if form == .Simple {
+        out.push_bytes(m[f.from..f.end])
+        if f.end < f.from + 2 || m[f.end - 1] != '\n' || m[f.end - 2] != '\r' { out.push_str("\r\n") }
+        return
+    }
+    for c in m[f.from..f.name_end] { out.push_byte(lower(c)) }
+    out.push_byte(':')
+    let started = false
+    let blank = false
+    let at = f.value
+    while at < f.end {
+        let c = m[at]
+        if c == '\r' && at + 1 < f.end && m[at + 1] == '\n' { at += 2; continue }
+        at += 1
+        if is_blank(c) { blank = true; continue }
+        if blank && started { out.push_byte(' ') }
+        out.push_byte(c)
+        blank = false
+        started = true
+    }
+    out.push_str("\r\n")
+}
+
+/// Hashes a body in canonical form. Feed it in any pieces, then use the result for every
+/// signature with the same body form.
+pub struct BodyHasher {
+    priv form: Form
+    priv sha: std.crypto.Sha256
+    priv buf: std.bytes.Bytes
+    /// Line ends seen but not hashed: the ones at the end of the body do not count.
+    priv line_ends: u64
+    priv blank: bool
+    priv cr: bool
+    priv any: bool
+}
+
+priv const FLUSH_AT: u64 = 8192
+
+pub fn BodyHasher.new(form: Form) -> BodyHasher {
+    BodyHasher { form, sha: std.crypto.Sha256.new(), buf: std.bytes.Bytes.new(), line_ends: 0, blank: false, cr: false, any: false }
+}
+
+priv fn flush(mut h: BodyHasher) {
+    h.sha.update(h.buf.view_of())
+    h.buf.clear()
+}
+
+/// Writes what was held back, because content follows it.
+priv fn release(mut h: BodyHasher) {
+    while h.line_ends > 0 {
+        h.buf.push_str("\r\n")
+        h.line_ends -= 1
+        if h.buf.len() >= FLUSH_AT { flush(mut h) }
+    }
+    if h.blank { h.buf.push_byte(' '); h.blank = false }
+    h.any = true
+}
+
+/// Return the prefix with no relaxed whitespace changes. Check one byte
+/// across each vector boundary so a space followed by a tab, space or CR
+/// stays with the run that still needs to be canonicalized.
+priv fn clean_prefix(body: [u8]) -> u64 {
+    let at = 0u64
+    while body.len - at > 32 {
+        let v = std.simd.u8x32.load(body, at)
+        let next = std.simd.u8x32.load(body, at + 1)
+        if ((v == '\t') | ((v == ' ') & ((next == ' ') | (next == '\t') | (next == '\r')))).any() { break }
+        at += 32
+    }
+    while at < body.len {
+        let c = body[at]
+        if c == '\t' || (c == ' ' && (at + 1 == body.len || is_blank(body[at + 1]) || body[at + 1] == '\r')) { break }
+        at += 1
+    }
+    at
+}
+
+/// Hash long canonical spans directly. Retain all trailing CRLFs until
+/// more content arrives. A final unpaired CR can still join the next piece.
+priv fn hash_direct(mut h: BodyHasher, body: [u8]) -> u64 {
+    if h.cr || h.blank { return 0 }
+    let count = if h.form == .Relaxed { clean_prefix(body) } else { body.len }
+    if count < 128 { return 0 }
+    if count == body.len && body[count - 1] == '\r' { count -= 1 }
+    let end = count
+    while end >= 2 && body[end - 2] == '\r' && body[end - 1] == '\n' { end -= 2 }
+    if end > 0 {
+        release(mut h)
+        if !h.buf.is_empty() { flush(mut h) }
+        h.sha.update(body[0..end])
+    }
+    h.line_ends += (count - end) / 2
+    count
+}
+
+pub fn BodyHasher.update(mut h: BodyHasher, body: [u8]) {
+    let at = 0u64
+    while at < body.len {
+        if body.len - at >= 128 { at += hash_direct(mut h, body[at..body.len]) }
+        if at == body.len { break }
+        // A folded MIME header need not put an entire attachment through
+        // the staging buffer. Retry the direct path after a bounded run.
+        let end = std.num.min(body.len, at + 256)
+        hash_buffered(mut h, body[at..end])
+        at = end
+    }
+}
+
+priv fn hash_buffered(mut h: BodyHasher, body: [u8]) {
+    if h.buf.cap() == 0 && body.len > 0 { h.buf.reserve(FLUSH_AT + 512) }
+    let at: u64 = 0
+    while at < body.len {
+        let c = body[at]
+        if h.cr {
+            h.cr = false
+            if c == '\n' {
+                // Blanks before a line end do not count either.
+                h.blank = false
+                h.line_ends += 1
+                at += 1
+                continue
+            }
+            release(mut h)
+            h.buf.push_byte('\r')
+            if h.buf.len() >= FLUSH_AT { flush(mut h) }
+        }
+        if c == '\r' { h.cr = true; at += 1; continue }
+        if h.form == .Relaxed && is_blank(c) { h.blank = true; at += 1; continue }
+        let stop = std.num.min(body.len, at + FLUSH_AT)
+        let end = if h.form == .Relaxed { std.bytes.find_byte3(body, at, stop, '\r', ' ', '\t') } else { std.bytes.find_byte(body, at, stop, '\r') }
+        release(mut h)
+        h.buf.push_bytes(body[at..end])
+        at = end
+        if h.buf.len() >= FLUSH_AT { flush(mut h) }
+    }
+}
+
+pub fn BodyHasher.finish(move h: BodyHasher) -> [u8; 32] {
+    if h.cr { h.cr = false; release(mut h); h.buf.push_byte('\r') }
+    // One line end closes the last line, even if it was missing. An empty body has none in the
+    // relaxed form.
+    if !h.buf.is_empty() { flush(mut h) }
+    if h.any || h.form == .Simple { h.sha.update(b"\r\n") }
+    h.sha.finish()
+}

@@ -1,0 +1,266 @@
+namespace server
+
+priv fn group_config(limit: u64) -> Config {
+    Config {
+        hostname: "mx.test", listen: [], relay_from: [],
+        api: .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 1000), max_receipts: limit }),
+    }
+}
+
+priv fn ready_post(mut s: Server, move request: HttpRequest) {
+    let at = s.api_clients.len()
+    let serial = (at + 1).to_u32()
+    s.api_clients.push(ApiClient {
+        link: new_link(-1, serial, 9000), input: std.bytes.Bytes.new(), request: .Some(move request),
+    })
+    s.api_ready.push(Waiting { at, serial })
+}
+
+test "HTTP groups stop at duplicate keys, observations, stale slots, quotas, receipt and byte limits" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(group_config(4), "/q", mta.Settings { hostname: "mx.test" })?
+        defer { s.api_clients.clear(); s.stop_now() }
+        ready_post(mut s, submit_request("a"))
+        ready_post(mut s, submit_request("b"))
+        ready_post(mut s, submit_request("a"))
+        assert submission_count(s, 1000) == 2
+        s.api_clients[2].request = .Some(HttpRequest { method: "GET", path: "/v1/metrics", authorized: true })
+        assert submission_count(s, 1000) == 2
+        s.api_clients[2].request = .Some(HttpRequest { authorized: false, ..submit_request("c") })
+        assert submission_count(s, 1000) == 2
+        s.api_clients[2].request = .Some(HttpRequest { body: "x".repeat(HTTP_BODY_LIMIT), ..submit_request("c") })
+        assert submission_count(s, 1000) == 2
+        s.api_clients[2].request = .Some(submit_request("c"))
+        assert submission_count(s, 1000) == 3 && submission_count(s, 9000) == 0
+        s.receipt_count = 3
+        assert submission_count(s, 1000) == 1
+        s.receipt_count = 0
+        s.api_clients[1].link.serial += 1
+        assert submission_count(s, 1000) == 1
+        add_quota(mut s.quotas, quota_login("agent", 1, 1000))
+        assert submission_count(s, 1000) == 0
+    }
+}
+
+test "grouped HTTP intent, log and completion failures preserve every acknowledged ID after crash" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), std.tasks.Tasks.Deterministic } {
+        let partial = false
+        let log_failed = false
+        let completed = false
+        let uncertain = false
+        let rejected = false
+        for trial in 0..192u64 {
+            let at = trial % 96
+            let grouped = trial >= 96
+            let config = group_config(8)
+            config.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 1000), max_receipts: 8, group_receipts: grouped })
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+            let old = route_api(mut s, submit_request("old"), 1000)
+            assert old.status == 201
+            ready_post(mut s, submit_request("a"))
+            ready_post(mut s, submit_request("old"))
+            ready_post(mut s, HttpRequest { body: "{}", ..submit_request("invalid") })
+            ready_post(mut s, submit_request("b"))
+            let n = submission_count(s, 2000)
+            assert n == 4
+            let fault = if at < 48 { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true } }
+                else { std.sim.SimFsFaults { eio_at: 0, meta_eio_at: at - 48, space: 0 } }
+            std.sim.Disk.faults(fault)
+            let answers = submit_group(mut s, n, 2000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert answers.len() == 4
+            assert answers[2].status == 422 || (at >= 48 && answers[2].status == 409)
+            // A failed read of 'old' must also fail closed.
+            assert (answers[1].status == 200 && answers[1].body == old.body) || answers[1].status == 409
+            if s.disk_error {
+                log_failed = true
+                assert answers[0].status == 409 && answers[3].status == 409 && s.held() == 1
+            }
+            if answers[0].status != answers[3].status { partial = true }
+            if at == 0 {
+                assert answers[0].status == 201 && answers[3].status == 201
+                assert answers[0].body != answers[3].body && s.held() == 3 && s.receipt_count == 3
+                let path = std.path.join(s.receipts, receipt_name("agent", "a"))
+                let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? std.bytes.Bytes.new()
+                assert (data.to_str() ?? "").starts_with(if grouped { "v3\n" } else { "v2\n" })
+            }
+            let existed = Vec.new<bool>()
+            for key in ["a", "b"] {
+                let name = receipt_name("agent", key)
+                existed.push(std.sys.Fs.exists(std.path.join(s.receipts, name)) ?? true)
+            }
+            s.api_clients.clear()
+            s.stop_now()
+            std.sim.Disk.crash(800 + at)
+            let (fresh, _) = Server.start(group_config(8), "/q", mta.Settings { hostname: "mx.test" })?
+            defer fresh.stop_now()
+            assert route_api(mut fresh, submit_request("old"), 3000).body == old.body
+            for i in [0u64, 3u64] {
+                let key = if i == 0 { "a" } else { "b" }
+                let before = fresh.held()
+                let result = route_api(mut fresh, submit_request(key), 3000)
+                if answers[i].status == 201 {
+                    completed = true
+                    assert result.status == 200 && result.body == answers[i].body && fresh.held() == before
+                } else if answers[i].status == 409 {
+                    uncertain = true
+                    if existed[i / 3] {
+                        assert (result.status == 409 || result.status == 200) && fresh.held() == before
+                    } else {
+                        // Metadata I/O can fail while proving the key absent.
+                        // No intent was installed and the queue was untouched.
+                        assert at >= 48 && result.status == 201 && fresh.held() == before + 1
+                    }
+                } else {
+                    rejected = true
+                    assert answers[i].status == 503 && (result.status == 201 || result.status == 409)
+                }
+            }
+            assert fresh.held() <= 3
+        }
+        assert partial && log_failed && completed && uncertain && rejected
+    }
+}
+
+test "group receipts are bounded and reject truncation, duplicate keys, unrelated paths and damaged siblings" {
+    let a = receipt_name("agent", "first")
+    let b = receipt_name("agent", "second")
+    let hash = fingerprint("data")
+    let first = ReceiptWrite { name: a.clone(), path: "", data: encode_positions(a, hash, [7, 8], [2, 1]) }
+    let second = ReceiptWrite { name: b.clone(), path: "", data: encode_receipt(b, hash, []) }
+    let encoded = encode_group([.Some(first.clone()), .None, .Some(second)]) ?? ""
+    assert decode_group(a, encoded) is .Some(r) && r.ids == [7, 8] && r.slots == [2, 1] && r.hash == hash
+    assert decode_group(b, encoded) is .Some(r) && r.ids.is_empty()
+    assert decode_group(receipt_name("other", "first"), encoded) is .None
+    assert decode_receipt(a, encoded) is .None
+    for i in 0..encoded.len() { assert decode_group(a, encoded[0..i].clone()) is .None }
+    let broken = encoded.replace("pending", "pendinX")
+    assert decode_group(a, broken) is .None
+    let repeated = encode_group([.Some(first.clone()), .Some(first.clone())]) ?? ""
+    assert decode_group(a, repeated) is .None
+    let large = ReceiptWrite { name: b, path: "", data: "x".repeat(4096) }
+    assert encode_group([.Some(first), .Some(large)]) is .None
+}
+
+priv fn pair_files(completed: bool) -> Vec<Option<ReceiptWrite>> {
+    let files = Vec.new<Option<ReceiptWrite>>()
+    for i in 0..2u64 {
+        let name = receipt_name("shop", "key$i")
+        let hash = fingerprint("request$i")
+        let data = if completed { encode_positions(name, hash, [i + 1], [i.to_u32()]) } else { encode_receipt(name, hash, []) }
+        files.push(.Some(ReceiptWrite { path: std.path.join("/receipts", name), name, data }))
+    }
+    files
+}
+
+/// Isolate the two receipt barriers from the queue's own crash sweep. A
+/// stable marker stands for the log commit. A caller remembers success
+/// outside the simulated disk so no later sync can mask a missing barrier.
+priv layer ReceiptSweep(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
+    let acked: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn setup() fails { std.sys.IoError } {
+        acked.store(false, .Release)
+        let _ = open_receipts("/", "/receipts")?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let published = write_set("/receipts", pair_files(false), 2, true)
+        if published.any({ p => p != .Durable }) { fail std.sys.io(.Invalid, "/receipts") }
+        if write_receipt("/log", "committed") != .Durable { fail std.sys.io(.Invalid, "/log") }
+        let completed = write_set("/receipts", pair_files(true), 2, true)
+        if completed.any({ p => p != .Durable }) { fail std.sys.io(.Invalid, "/receipts") }
+        acked.store(true, .Release)
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let committed = std.sys.Fs.exists("/log")?
+        let count = open_receipts("/", "/receipts")?
+        if committed && count != 2 { return false }
+        let promised = acked.load(.Acquire)
+        if promised && !committed { return false }
+        for i in 0..2u64 {
+            let name = receipt_name("shop", "key$i")
+            let path = std.path.join("/receipts", name)
+            let result = read_receipt(path, name) catch { BadReceipt {} => return false }
+            if result is .Some(receipt) {
+                if receipt.hash != fingerprint("request$i") { return false }
+                if receipt.ids.is_empty() { if promised { return false } }
+                else if !committed || receipt.ids != [i + 1] || receipt.slots != [i.to_u32()] { return false }
+            } else if committed { return false }
+        }
+        true
+    }
+}
+
+test "power loss at every linked receipt operation cannot orphan queued mail or lose an acknowledged key" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, ReceiptSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 10
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+priv fn journal_config(max: u64, quota: u32) -> Config {
+    let c = group_config(max)
+    c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", quota, 60_000), max_receipts: max, journal_receipts: true })
+    c
+}
+
+test "journal failures cannot publish success or bypass a key after restart" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), std.tasks.Tasks.Deterministic } {
+        for config in [journal_config(4, 0), delivery_config()] {
+            let failed = false
+            for at in 0..32u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let (s, _) = Server.start(config.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+                let old = route_api(mut s, submit_request("old"), 1000)
+                assert old.status == 201
+                ready_post(mut s, submit_request("new"))
+                ready_post(mut s, submit_request("old"))
+                ready_post(mut s, submit_request("last"))
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+                let answers = submit_group(mut s, 3, 2000)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert answers[1].status == 200 && answers[1].body == old.body
+                assert answers[0].status == answers[2].status
+                if s.disk_error {
+                    failed = true
+                    assert s.receipt_error && s.held() == 1 && answers[0].status == 409
+                    assert route_api(mut s, submit_request("new"), 3000).body == unknown().body
+                    assert route_api(mut s, submit_request("old"), 3000).body == old.body
+                    assert route_api(mut s, submit_request("unused"), 3000).body == unknown().body
+                } else { assert answers[0].status == 201 && s.held() == 3 }
+                s.api_clients.clear()
+                s.stop_now()
+                std.sim.Disk.crash(90 + at)
+                let (again, _) = Server.start(config.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+                defer again.stop_now()
+                assert route_api(mut again, submit_request("old"), 4000).body == old.body
+                for i in [0u64, 2u64] {
+                    let key = if i == 0 { "new" } else { "last" }
+                    let replayed = route_api(mut again, submit_request(key), 4000)
+                    if answers[i].status == 201 { assert replayed.status == 200 && replayed.body == answers[i].body }
+                    else { assert replayed.status == 201 || replayed.status == 200 || replayed.status == 409 }
+                }
+                assert again.held() <= 3
+            }
+            assert failed
+        }
+    }
+}
+
+test "journal quota is charged only on admission and never on replay" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(journal_config(3, 1), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let created = route_api(mut s, submit_request("key"), 1000)
+        assert created.status == 201 && s.receipt_count == 1
+        assert route_api(mut s, submit_request("new"), 1000).status == 429
+        assert route_api(mut s, submit_request("key"), 1000).body == created.body
+        assert route_api(mut s, HttpRequest { body: "{}", ..submit_request("key") }, 1000).status == 409
+        assert s.held() == 1 && s.quotas[0].credit == 0
+    }
+}

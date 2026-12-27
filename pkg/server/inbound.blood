@@ -1,0 +1,251 @@
+/// Clients that send us mail.
+namespace server
+
+priv const INBOUND_IDLE_MS: u64 = 300_000
+/// At most this many new clients in one turn, so that a flood cannot stop everything else.
+priv const ACCEPT_BATCH: u64 = 256
+
+priv fn take_clients(mut s: Server, listener: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
+    if listener >= s.listeners.len() { return }
+    for _ in 0..ACCEPT_BATCH {
+        let raw: i32 = -1
+        let _ = with_fd(s.listeners[listener]) { f =>
+            let got = try std.sys.Net.accept_nonblocking(f)
+            match move got { .Ok(fd) => raw = std.os.into_raw(move fd), .Err(_) => {} }
+            true
+        }
+        if raw < 0 { return }
+        add_client(mut s, raw)
+    }
+}
+
+priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
+    let count = s.connections().0
+    let place = s.free_inbound.pop() ?? s.inbound.len()
+    s.serial = s.serial.wrapping_add(1)
+    let link = new_link(raw, s.serial, now_ms() + INBOUND_IDLE_MS)
+    let ip = peer.Peers.address(raw)
+    let session = smtp.Session.new(smtp.ServerConfig { hostname: s.config.hostname.clone(), max_message: s.config.max_message, starttls: secure.Tls.can_accept(), auth: !s.config.auth.is_empty() }, false, mut link.out)
+    if count >= s.config.max_inbound || place > 0xFF_FFFF {
+        link.out.clear()
+        session.shut_down(mut link.out, "Too many connections")
+    }
+    let may_relay = is_allowed(s.config.relay_from, ip)
+    let fresh = Inbound { link, session, ip, may_relay, waiting: false }
+    if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
+    if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
+        close_inbound(mut s, place)
+        return
+    }
+    if !flush_link(mut s.inbound[place].link, mut s.poller, INBOUND, place) || count >= s.config.max_inbound { close_inbound(mut s, place) }
+}
+
+/// Closes a client's connection and lets go of all it held: a half-sent message can be large.
+priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if !s.inbound[i].link.live { return }
+    close_link(mut s.inbound[i].link, mut s.poller)
+    s.inbound_bytes -= s.inbound[i].held_bytes
+    s.inbound[i].held_bytes = 0
+    s.inbound[i].session.wipe_input()
+    s.inbound[i].session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
+    s.inbound[i].ip = ""
+    s.inbound[i].waiting = false
+    s.free_inbound.push(i)
+}
+
+priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    // A terminal event also fires when the poller has suspended reads for
+    // backpressure. Drain queued input while possible, otherwise retire it.
+    if (ev.error || ev.hangup) && (!ev.readable || !s.inbound[i].link.reading || s.inbound[i].link.closing) {
+        close_inbound(mut s, i)
+        return
+    }
+    let now = now_ms()
+    if ev.writable && !flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i) {
+        close_inbound(mut s, i)
+        return
+    }
+    if s.inbound[i].link.closing && is_flushed(s.inbound[i].link) { close_inbound(mut s, i); return }
+    // While a message waits for its commit, or our answers pile up, the client's next words can
+    // wait in the kernel.
+    if !ev.readable || s.inbound[i].waiting || !s.inbound[i].link.reading { return }
+    match read_link(mut s.inbound[i].link, mut s.buf, mut s.raw) {
+        .Nothing => {
+            // A step of a handshake can have an answer.
+            if !flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i) { close_inbound(mut s, i) }
+            return
+        }
+        .Broken => {
+            // Tell the client why, if it still listens.
+            let _ = flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i)
+            close_inbound(mut s, i)
+            return
+        }
+        .Secured => s.inbound[i].session.tls_started()
+        .Closed => { close_inbound(mut s, i); return }
+        .Bytes => {}
+    }
+    s.inbound[i].link.deadline_ms = now + INBOUND_IDLE_MS
+    grant_capacity(mut s, i)
+    // Keep the worker's hot receive buffer mapped. Moving it to every
+    // large DATA session forces the next recv to fault new pages in.
+    if s.config.worker != 0 { s.inbound[i].session.feed(s.buf.view_of()) }
+    else { s.inbound[i].session.feed_buffer(mut s.buf) }
+    if !s.config.auth.is_empty() && !s.inbound[i].session.authenticated() {
+        let raw = s.buf.slice_mut(0, s.buf.len())
+        std.mem.volatile_zero(mut raw)
+    }
+    pump_inbound(mut s, i, now)
+}
+
+/// Only one session runs at a time. Its available share includes its existing
+/// allocation. The last charge persists while it waits for storage or commit.
+priv fn grant_capacity(mut s: Server, i: u64) {
+    let others = s.inbound_bytes - s.inbound[i].held_bytes
+    s.inbound[i].session.set_buffer_limit(s.config.max_inbound_bytes.saturating_sub(others))
+}
+
+/// Lets the session work until it needs more bytes or a commit. Once we are stopping, it
+/// has nothing more to say.
+priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    // Also called after a commit with the remainder of an earlier read.
+    grant_capacity(mut s, i)
+    if s.stopping { s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Shutting down") }
+    loop {
+        let accounts = s.config.auth.view_of()
+        match s.inbound[i].session.step_with_auth(mut s.inbound[i].link.out, { name, secret => verify_login(accounts, name, secret) }) {
+            .NeedInput => break
+            .Close => { s.inbound[i].link.closing = true; break }
+            .StartTls => {
+                if !secure_link(mut s.inbound[i].link, false, "", false) { close_inbound(mut s, i); return }
+                break
+            }
+            .Mail => judge_sender(mut s, i)
+            .Rcpt { to } => judge_recipient(mut s, i, to)
+            .Message => {
+                // Signed and stored together with the others of this turn: see `settle`.
+                s.arrived.push(Waiting { at: i, serial: s.inbound[i].link.serial })
+                s.inbound[i].waiting = true
+                break
+            }
+        }
+    }
+    let held = s.inbound[i].session.buffer_bytes()
+    s.inbound_bytes = s.inbound_bytes - s.inbound[i].held_bytes + held
+    s.inbound[i].held_bytes = held
+    let healthy = flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i)
+    if !healthy || (s.inbound[i].link.closing && is_flushed(s.inbound[i].link)) { close_inbound(mut s, i) }
+}
+
+priv fn judge_recipient(mut s: Server, i: u64, to: str) {
+    if !s.inbound[i].may_relay && !s.inbound[i].session.authenticated() {
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Relaying denied" })
+    } else if smtp.domain_of(to).is_empty() {
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.1.1", text: "No local mailboxes here" })
+    } else {
+        s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+    }
+}
+
+/// Whether the client is still the one that `w` was made for.
+priv fn is_there(s: Server, w: Waiting) -> bool { s.inbound[w.at].link.live && s.inbound[w.at].link.serial == w.serial }
+
+/// Inline preparation for the unsigned server or a single turn without workers.
+priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
+    let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
+    if arrived.is_empty() { return }
+    s.rounds = s.rounds.wrapping_add(1)
+    let round = s.rounds
+    if !s.config.signing.is_empty() && arrived.len() > 1 && parallel_width(s) > 1 && parallel_width(s) == std.tasks.Tasks.width() {
+        let config = s.config
+        let clients = s.inbound.view_of()
+        let tops: Vec<Result<std.bytes.Bytes, mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
+            let client = clients[w.at]
+            if !client.link.live || client.link.serial != w.serial { Result.Err(mta.Rejection.Busy) }
+            else { try mta.prepare(config.signing, config.hostname, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.body(), seconds(now)) }
+        }
+        for i in 0..arrived.len() {
+            if is_there(s, arrived[i]) { store_prepared(mut s, arrived[i], tops[i], now) }
+        }
+        return
+    }
+    for w in arrived {
+        if !is_there(s, w) { continue }
+        let session = s.inbound[w.at].session
+        let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at), session.sender().address, session.body(), seconds(now))
+        store_prepared(mut s, w, top, now)
+    }
+}
+
+priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    // A failed job may no longer own a body. Refuse it immediately, even
+    // when the next successfully prepared message must wait for a new batch.
+    if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
+    let result: Result<(), smtp.Refusal> = match top {
+        .Ok(bytes) => store_for_login(mut s, w.at, bytes.view_of(), now)
+        .Err(why) => .Err(refusal_for(why))
+    }
+    match result {
+        .Ok(_) => s.waiting.push(w)
+        .Err(why) => {
+            s.inbound[w.at].waiting = false
+            s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, why)
+            pump_inbound(mut s, w.at, now)
+        }
+    }
+}
+
+priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
+    stage_client(mut s.engine, s.inbound[i], top, now)
+}
+
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
+    let c = client.session
+    let m = mta.Incoming {
+        sender: c.sender().address, recipients: c.recipients().to_vec(), eight_bit: c.body_is_eight_bit(), utf8: c.sender().utf8,
+        tenant: c.identity(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
+    }
+    try engine.accept(m, top, c.body(), seconds(now))
+}
+
+priv fn refusal_for(why: mta.Rejection) -> smtp.Refusal {
+    match why {
+        .Loop => smtp.Refusal { code: 554, enhanced: "5.4.6", text: "Too many hops, this message is going in circles" }
+        .TooLarge => smtp.Refusal { code: 552, enhanced: "5.3.4", text: "Message too big" }
+        .BadHeaders => smtp.Refusal { code: 550, enhanced: "5.6.0", text: "The header needs exactly one From field, and valid lines" }
+        .BadEnvelope => smtp.Refusal { code: 550, enhanced: "5.5.4", text: "Address too long" }
+        .Busy => smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Cannot take the message now, try again later" }
+    }
+}
+
+/// The two parts of an IPv4 range such as `10.0.0.0/8`: its fixed bits and their mask.
+priv fn parse_range(text: str) -> Option<(u32, u32)> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    let net = std.sys.Ipv4Addr.parse(parts[0]) catch { std.Malformed { .. } => return .None }
+    let bits = std.num.parse_u64(parts[1]) ?? 99
+    if bits > 32 { return .None }
+    let mask: u32 = if bits == 0 { 0 } else { std.u32.MAX << (32 - bits).to_u32() }
+    .Some((net.addr & mask, mask))
+}
+
+/// Whether an entry of [[Config]]'s `relay_from` means something.
+pub fn is_relay_entry(text: str) -> bool {
+    parse_range(text) is .Some(_) || (try std.sys.Ipv4Addr.parse(text)) is .Ok(_) || (try std.sys.Ipv6Addr.parse(text)) is .Ok(_)
+}
+
+/// Whether `ip` is in the list, as itself or in an IPv4 range.
+priv fn is_allowed(list: Vec<str>, ip: str) -> bool {
+    if ip.is_empty() { return false }
+    for entry in list {
+        if parse_range(entry) is .Some((net, mask)) {
+            if (try std.sys.Ipv4Addr.parse(ip)) is .Ok(own) && own.addr & mask == net { return true }
+        } else if entry == ip {
+            return true
+        } else if (try std.sys.Ipv6Addr.parse(entry)) is .Ok(a) {
+            // One address can be written in several ways.
+            if (try std.sys.Ipv6Addr.parse(ip)) is .Ok(b) && a == b { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,117 @@
+namespace spool
+
+test "shared storage isolates tenants and keeps each prefix and each byte after recovery" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { salt: 8, share_bodies: true }
+        let tail = std.text.repeat("abcdefgh", 9000)
+        let a = "Subject: 1\r\n\r\n$tail"
+        let b = "Subject: 22\r\n\r\n$tail"
+        let almost = "Subject: 1\r\n\r\nx"
+        almost.push(tail[1..tail.len()])
+        with_store("/q", options) { mut s, _ => try {
+            assert s.shared
+            let _ = s.append_bulk([envelope("a")], b"one", a, 12, "one", 0)?
+            let refs = s.append_bulk([envelope("b"), envelope("cc")], b"two", b, 13, "one", 1)?
+            let _ = s.append_bulk([envelope("d")], b"three", b, 13, "two", 2)?
+            let _ = s.append_bulk([envelope("e")], b"four", almost, 12, "one", 3)?
+            assert s.staged[0].kind == .Message && s.staged[1].kind == .Shared && s.staged[2].kind == .Shared
+            assert s.staged[3].kind == .Message && s.staged[4].kind == .Message
+            assert s.staged_bytes() < tail.len() * 4
+            s.commit()?
+            assert body_of(s, refs[0])? == "two$b"
+            let _ = s.append_bulk([envelope("f")], b"", b, 13, "one", 1)?
+            assert s.staged[0].kind == .Message
+        } }?
+        with_store("/q", Options { salt: 91 }) { mut s, report => try {
+            assert report.damage.is_empty() && report.messages == 6 && !s.shared
+            let expected = ["one$a", "two$b", "two$b", "three$b", "four$almost", b.clone()]
+            let labels = ["a", "b", "cc", "d", "e", "f"]
+            for r in s.refs() {
+                let info = s.info(r)?
+                let env = envelope("!")
+                s.load_envelope(r, mut env)?
+                let name = labels[r.id - 1]
+                assert (env.to_str() ?? "") == "!$name" && info.env_len.to_u64() == name.len()
+                assert info.body_len.to_u64() == expected[r.id - 1].len()
+                assert body_of(s, r)? == expected[r.id - 1]
+            }
+        } }?
+    }
+}
+
+test "shared survivors compact as independent records and preserve retries" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { share_bodies: true, ..small() }
+        let tail = std.text.repeat("x", MIN_SUFFIX)
+        with_store("/q", options) { mut s, _ => try {
+            let refs = s.append_bulk([envelope("source"), envelope("copy")], b"top", tail, 0, "bulk", 3)?
+            s.commit()?
+            s.finish(refs[0])?
+            s.retry(refs[1], 40, 2)?
+            s.commit()?
+            assert s.segment_count() == 2 && s.entries[refs[1].slot.to_u64()].shared
+            assert !s.compact(25)?
+            assert s.compact(100)?
+            assert !s.entries[refs[1].slot.to_u64()].shared && body_of(s, refs[1])? == "top$tail"
+        } }?
+        with_store("/q", options) { mut s, report => try {
+            assert !report.lost_data() && report.messages == 1
+            let r = s.refs()[0]
+            assert r.id == 2 && s.info(r)?.attempts == 2 && s.info(r)?.due == 40
+            assert body_of(s, r)? == "top$tail"
+        } }?
+    }
+}
+
+test "the first writer chooses the lock layout and a rolling upgrade leaves older spools readable" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/legacy", small()) { mut s, _ => try { let _ = s.append(b"a", b"v1", 1)? } }?
+        let options = Options { share_bodies: true, ..small() }
+        with_store("/legacy", options) { mut s, report => try {
+            assert report.messages == 1 && !s.shared && body_of(s, s.refs()[0])? == "v1"
+            let _ = s.append_bulk([envelope("a"), envelope("b")], b"", std.text.repeat("k", MIN_SUFFIX), 0, "", 3)?
+            assert s.staged[1].kind == .Message
+        } }?
+        with_store("/fresh", options) { mut s, _ =>
+            assert s.shared && (try with_store("/fresh", small()) { mut other, _ => assert other.len() == 0; .Ok(()) }) is .Err(.Locked)
+            .Ok(())
+        }?
+        assert std.sys.Fs.lstat("/fresh/LOCK")?.kind == .Dir && std.sys.Fs.lstat("/legacy/LOCK")?.kind == .File
+    }
+}
+
+test "no cross-call sharing without a scope, even under high recipient fan-out" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { salt: 7, share_bodies: true, segment_bytes: 4096 }
+        with_store("/private", options) { mut s, _ => try {
+            let tail = std.text.repeat("A", 1_100_000)
+            let recipients = Vec.new<std.bytes.Bytes>()
+            for i in 0..1000u64 { recipients.push(envelope("to$i")) }
+            // The uncompressed total exceeds MAX_BATCH. Only the exact stored
+            // representation counts towards the physical record offset bound.
+            let refs = s.append_bulk(recipients.view_of(), b"H", tail, 0, "", 1)?
+            assert refs.len() == 1000 && s.staged_bytes() < 1_200_000
+            let more = s.append_bulk([envelope("x"), envelope("y")], b"H", tail, 0, "", 2)?
+            assert s.staged[0].kind == .Message && s.staged[999].kind == .Shared
+            assert s.staged[1000].kind == .Message && s.staged[1001].kind == .Shared
+            s.commit()?
+            s.finish(refs[0])?
+            s.finish(more[0])?
+            s.commit()?
+            let before = s.disk_bytes()
+            assert !s.compact(25)? && s.disk_bytes() == before
+            assert body_of(s, refs[999])? == "H$tail" && body_of(s, more[1])? == "H$tail"
+        } }?
+    }
+}
+
+test "unknown lock layouts and missing version markers on a populated spool fail closed" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { salt: 5, share_bodies: true }
+        with_store("/v", options) { mut s, _ => try { let _ = s.append(b"x", b"v2", 1)? } }?
+        std.sys.Fs.write("/v/LOCK/v3", [])?
+        assert (try with_store("/v", options) { mut s, _ => assert s.len() == 0; .Ok(()) }) is .Err(.Io { .. })
+        std.sys.Fs.remove_tree("/v/LOCK")?
+        assert (try with_store("/v", options) { mut s, _ => assert s.len() == 0; .Ok(()) }) is .Err(.Io { .. })
+    }
+}

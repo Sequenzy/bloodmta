@@ -1,0 +1,420 @@
+namespace mta
+
+priv const START: u32 = 1_800_000_000
+
+priv fn settings() -> Settings {
+    Settings { hostname: "mx.test", retry: queue.RetryPolicy { first: 60, longest: 600, max_age: 3600 }, limits: queue.Limits { max_connections: 3, backoff_ms: 5000, longest_backoff_ms: 60_000 } }
+}
+
+priv fn two_sources() -> Vec<Pool> { [Pool { members: [Member { source: "a", weight: 1 }, Member { source: "b", weight: 1 }] }] }
+
+priv fn incoming(sender: str, recipients: Vec<str>) -> Incoming {
+    Incoming { sender: sender.clone(), recipients: recipients.clone(), eight_bit: false, helo: "c.test", client_ip: "192.0.2.9", protocol: "ESMTP" }
+}
+
+priv fn route_to(site: str) -> dns.Route {
+    dns.Route { hosts: [dns.Host { name: site.clone(), addresses: [.V4 { bits: 1 }] }], site: site.clone() }
+}
+
+priv fn reply(code: u16, text: str) -> smtp.Reply { smtp.Reply { code, enhanced: "", lines: [text.clone()] } }
+
+/// Runs `body` on an engine, then closes it.
+priv fn with_engine(now: u32, body: |mut Engine| -> ()) needs { spool.Hardware, std.sys.Fs, std.sys.Random } fails { spool.Error } {
+    let (e, _) = Engine.open("/q", settings(), 7, now)?
+    body(mut e)
+    e.close(now)?
+}
+
+/// Commits, resolves every domain to a site of its own name, and returns the next message.
+priv fn next_out(mut e: Engine, now: u32) -> Option<(u32, Outbound)> needs { spool.Hardware, std.sys.Fs } {
+    e.advance(now)
+    while e.unresolved() is .Some((q, domain)) { e.routed(q, route_to(domain), now) }
+    let now_ms = now.to_u64() * 1000
+    let (site, _) = e.connect(now_ms)?
+    e.connected(site)
+    match e.take(site, now_ms) { .Send { message } => .Some((site, move message)), _ => .None }
+}
+
+priv fn text_of(m: Outbound) -> str { std.text.from_utf8_slice(m.bytes.view_range(m.body_from, m.bytes.len())) ?? "?" }
+
+test "a message goes in, waits for its commit, and comes out with a trace header" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            assert (try e.accept(incoming("a@x.test", ["b@Y.test", "c@z.test"]), b"", b"Subject: hi\r\n\r\nbody\r\n", START)) is .Ok(_)
+            e.advance(START)
+            assert e.unresolved() is .None
+            assert (try e.commit(START)) is .Ok(_)
+            for want in ["b@Y.test", "c@z.test"] {
+                let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+                assert m.message.recipient == want && m.message.sender == "a@x.test"
+                assert text_of(m).starts_with("Received: from c.test ([192.0.2.9])\r\n\tby mx.test with ESMTP id ")
+                assert text_of(m).ends_with("\r\nSubject: hi\r\n\r\nbody\r\n")
+                e.delivered(m, reply(250, "ok"))
+                e.closed(site)
+            }
+            assert (try e.commit(START)) is .Ok(_)
+            assert e.held() == 0
+            let kinds = Vec.new<str>()
+            for event in e.take_events() { kinds.push(match event { .Accepted { .. } => "in", .Delivered { .. } => "out", _ => "other" }) }
+            assert kinds == ["in", "in", "out", "out"]
+        }?
+    }
+}
+
+test "a refusal for good bounces to the sender, and a refused bounce is dropped" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\nbody\r\n", START)
+            let _ = try e.commit(START)
+            let .Some((_, m)) = next_out(mut e, START) else { assert false; return }
+            e.refused(m, "mx.y.test", smtp.Reply { code: 550, enhanced: "5.1.1", lines: ["no such user"] }, START)
+            // The bounce is not safe yet, so the original must still be there.
+            assert e.held() == 2
+            let _ = try e.commit(START)
+            let _ = try e.commit(START)
+            assert e.held() == 1
+            let .Some((_, b)) = next_out(mut e, START) else { assert false; return }
+            assert b.message.sender == "" && b.message.recipient == "a@x.test"
+            assert text_of(b).contains("Status: 5.1.1") && text_of(b).contains("Subject: hi")
+            e.refused(b, "mx.x.test", reply(550, "no"), START)
+            let _ = try e.commit(START)
+            assert e.held() == 0
+            assert e.take_events().any { v => v is .Dropped { .. } }
+        }?
+    }
+}
+
+test "temporary trouble waits longer each time, survives a restart, and expires in the end" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\n", START)
+            let _ = try e.commit(START)
+        }?
+        let now = START
+        let tries: u64 = 0
+        let expired = false
+        while !expired && tries < 50 {
+            with_engine(now) { mut e =>
+                if next_out(mut e, now) is .Some((site, m)) {
+                    tries += 1
+                    match tries % 3 {
+                        0 => e.refused(m, "s", reply(451, "later"), now)
+                        1 => e.interrupted(m, "s", "connection lost", now)
+                        _ => { e.closed(site); e.refused(m, "s", reply(421, "busy"), now) }
+                    }
+                }
+                let _ = try e.commit(now)
+                for v in e.take_events() { if v is .Expired { why, .. } { expired = true; assert why.contains("Too old") } }
+            }?
+            now += 30
+        }
+        assert expired && tries >= 6 && tries < 20 && now - START >= 3600
+    }
+}
+
+test "routing failures: only permanent ones bounce" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        for case in 0..4u8 {
+            let _ = try std.sys.Fs.remove_tree("/q")
+            with_engine(START) { mut e =>
+                let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\n", START)
+                let _ = try e.commit(START)
+                e.advance(START)
+                let .Some((q, domain)) = e.unresolved() else { assert false; return }
+                assert domain == "y.test"
+                e.unroutable(q, match case { 0 => .Temporary { why: "x" }, 1 => .NoDomain, 2 => .NullMx, _ => .NoAddress }, START)
+                let _ = try e.commit(START)
+                assert e.take_events().any { v => if case == 0 { v is .Deferred { .. } } else { v is .Bounced { .. } } }
+            }?
+        }
+    }
+}
+
+test "cleaning up never swallows a message that waits for its commit" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for at in 1..6u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            with_engine(START) { mut e =>
+                assert (try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\n", START)) is .Ok(_)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let _ = try e.tidy(START)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert (try e.commit(START)) is .Ok(_)
+                assert next_out(mut e, START) is .Some(_)
+            }?
+        }
+    }
+}
+
+test "a read error while starting does not hide a message" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let started: u64 = 0
+        let trouble: u64 = 0
+        for at in 1..20u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            with_engine(START) { mut e =>
+                for _ in 0..3 { let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\n", START) }
+            }?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+            let ran = try with_engine(START) { mut e =>
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if !e.unread.is_empty() { trouble += 1 }
+                let _ = try e.tidy(START)
+                e.advance(START)
+                assert e.held() == 3 && e.scheduler.counts() == (0, 3)
+            }
+            if ran is .Ok(_) { started += 1 }
+        }
+        assert started > 3 && trouble == 3
+    }
+}
+
+test "a message stays when there is no room for its bounce" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        // The message fits in 400 bytes, its bounce does not.
+        let (store, _) = spool.open("/q", spool.Options { salt: 1, max_message: 400 })?
+        let scheduler = queue.Scheduler.new(START) catch { _ => { store.abandon(); assert false; return } }
+        let e = Engine {
+            store: move store, scheduler, settings: settings(), lanes: [], routes: Map.new(), arriving: [], closing: [], unread: [], events: [], trace: 0,
+        }
+        let ok = (try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\n", START)) is .Ok(_) && (try e.commit(START)) is .Ok(_)
+        if next_out(mut e, START) is .Some((site, m)) { e.refused(m, "s", reply(550, "no"), START); e.closed(site) }
+        ok = ok && (try e.commit(START)) is .Ok(_) && e.held() == 1
+        let again = next_out(mut e, START + 60) is .Some(_)
+        e.abandon()
+        assert ok && again
+    }
+}
+
+test "a rejected message is never delivered, not even after a crash" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", settings(), 7, START)?
+        let long = "x"
+        while long.len() < 1100 { long.push("x") }
+        let got = try e.accept(incoming("a@x.test", ["b@y.test", long]), b"", b"Subject: hi\r\n\r\n", START)
+        let first = try e.commit(START)
+        e.abandon()
+        assert got is .Err(.BadEnvelope) && first is .Ok(_)
+        std.sim.Disk.crash(1)
+        with_engine(START) { mut e => assert e.held() == 0 }?
+    }
+}
+
+test "a late result never touches the message that took the place" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        for case in 0..3u8 {
+            let _ = try std.sys.Fs.remove_tree("/q")
+            with_engine(START) { mut e =>
+                let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: one\r\n\r\n", START)
+                let _ = try e.commit(START)
+                let .Some((_, m)) = next_out(mut e, START) else { assert false; return }
+                let late = m.clone()
+                e.delivered(m, reply(250, "ok"))
+                let _ = try e.commit(START)
+                let _ = try e.accept(incoming("a@x.test", ["c@z.test"]), b"", b"Subject: two\r\n\r\n", START)
+                let _ = try e.commit(START)
+                assert late.token == e.store.refs()[0].token()
+                match case { 0 => e.delivered(late, reply(250, "ok")), 1 => e.refused(late, "s", reply(550, "no"), START), _ => e.interrupted(late, "s", "x", START) }
+                let _ = try e.commit(START)
+                let .Some((_, second)) = next_out(mut e, START) else { assert false; return }
+                assert second.message.recipient == "c@z.test" && e.held() == 1
+                assert next_out(mut e, START) is .None
+            }?
+        }
+    }
+}
+
+test "a finished message is not tried again when a commit fails" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: one\r\n\r\n", START)
+            let _ = try e.commit(START)
+            let .Some((_, m)) = next_out(mut e, START) else { assert false; return }
+            // As if there had been no room to note the end of it.
+            let .Some(ref) = held_ref(e, m) else { assert false; return }
+            e.closing.push(Closing { ref, queue: 0, event: .None })
+            let _ = try e.accept(incoming("a@x.test", ["c@z.test"]), b"", b"Subject: two\r\n\r\n", START)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try e.commit(START)) is .Err(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let _ = try e.commit(START)
+            let _ = try e.commit(START)
+            assert next_out(mut e, START + 100) is .None && e.held() == 0
+        }?
+    }
+}
+
+test "a message with decayed content is set aside, reported, and never sent" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e => let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\nbody\r\n", START) }?
+        let path = "/q/seg-0000000000000001.log"
+        let bytes = std.sys.Fs.read(path)?
+        let at = bytes.len() - 5
+        bytes[at] = bytes[at] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        // The damage is in the newest commit, so make it an old one first.
+        with_engine(START) { mut e =>
+            assert next_out(mut e, START) is .None
+            let _ = try e.commit(START)
+            assert e.held() == 0
+        }?
+    }
+}
+
+test "messages from a domain with a key are signed" {
+    provide { dkim.Ed25519Signer([7u8; 32]) } {
+        let signing: Vec<dkim.Setup> = [dkim.Setup { key: "k", domain: "X.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }]
+        for (sender, signed) in [("a@x.TEST", true), ("a@sub.x.test", false), ("", false)] {
+            let field = prepare(signing, "mx.test", "1", sender, b"Message-ID: <a@x.test>\r\nFrom: a@x.test\r\n\r\nhi\r\n", START)?.to_str()?
+            assert field.starts_with("DKIM-Signature: ") == signed && field.is_empty() == !signed
+        }
+        assert (try prepare(signing, "mx.test", "1", "a@x.test", b"To: x\r\n\r\n", START)) is .Err(.BadHeaders)
+    }
+}
+
+test "a message without a Message-ID gets one, and it is signed" {
+    provide { dkim.Ed25519Signer([7u8; 32]) } {
+        let signing: Vec<dkim.Setup> = [dkim.Setup { key: "k", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }]
+        let bare = b"From: a@x.test\r\n\r\nhi\r\n"
+        assert prepare([], "mx.test", "7.1", "a@x.test", bare, START)?.to_str()? == "Message-ID: <$START.7.1@mx.test>\r\n"
+        assert prepare([], "mx.test", "7.1", "a@x.test", b"From: a@x.test\r\nmessage-id: <1@x>\r\n\r\n", START)?.is_empty()
+        let top = prepare(signing, "mx.test", "7.1", "a@x.test", bare, START)?.to_str()?
+        assert top.starts_with("DKIM-Signature: ") && top.ends_with("\r\nMessage-ID: <$START.7.1@mx.test>\r\n")
+        let whole = std.bytes.of_str("Message-ID: <$START.7.1@mx.test>\r\nFrom: a@x.test\r\n\r\nhi\r\n")
+        for id in ["", "Message-ID: <1@x>\r\n"] { assert (try prepare([], "mx.test", "7.1", "a@x.test", std.bytes.of_str(" x\r\n${id}From: a@x.test\r\n\r\n"), START)) is .Err(.BadHeaders) }
+        assert top.starts_with(prepare(signing, "mx.test", "unused", "a@x.test", whole, START)?.to_str()?)
+    }
+}
+
+test "SMTPUTF8 is asked of the next server only when the message needs it" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            let cases: [(bool, str, str, str, bool); 5] = [
+                (true, "a@x.test", "b@y0.test", "hi", false), (true, "é@x.test", "b@y1.test", "hi", true),
+                (true, "a@x.test", "é@y2.test", "hi", true), (true, "a@x.test", "b@y3.test", "é", true),
+                (false, "a@x.test", "b@y4.test", "é", false),
+            ]
+            for (asked, sender, to, subject, want) in cases {
+                let _ = try e.accept(Incoming { utf8: asked, ..incoming(sender, [to.clone()]) }, b"", std.bytes.of_str("Subject: $subject\r\n\r\né\r\n"), START)
+                let _ = try e.commit(START)
+                let .Some((_, m)) = next_out(mut e, START) else { assert false; return }
+                assert m.message.utf8 == want
+            }
+        }?
+    }
+}
+
+test "each source has its own connections, and a message keeps its source" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let before = Map.new<u64, str>()
+        for round in 0u64..2 {
+            let (e, _) = Engine.open("/q", Settings { pools: two_sources(), ..settings() }, 7, START)?
+            if round == 0 { for i in 0..20 { let _ = try e.accept(incoming("a@x.test", ["u$i@y.test"]), b"", b"Subject: hi\r\n\r\n", START) } }
+            let _ = try e.commit(START)
+            while e.unresolved() is .Some((q, domain)) { assert domain == "y.test"; e.routed(q, route_to(domain), START) }
+            let open = Vec.new<str>()
+            while e.connect(START.to_u64() * 1000) is .Some((site, way)) {
+                e.connected(site)
+                open.push(way.source.clone())
+                while e.take(site, START.to_u64() * 1000) is .Send { message } {
+                    if round == 0 { before.insert(message.id, way.source.clone()) } else { assert before.lookup(message.id) is .Some(was) && was == way.source }
+                    if round == 1 { e.delivered(message, reply(250, "ok")) }
+                }
+            }
+            assert open.any({ s => s == "a" }) && open.any({ s => s == "b" }) && before.len() == 20
+            let delivered: u64 = 0
+            for event in e.take_events() { if event is .Delivered { id, source, .. } { delivered += 1; assert before.lookup(id) is .Some(was) && was == source } }
+            // What is finished leaves the spool with the next commit.
+            let _ = try e.commit(START)
+            assert delivered == round * 20 && e.held() == 20 - delivered
+            e.close(START)?
+        }
+    }
+}
+
+test "signatures go on top of the message, under our trace field" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            let _ = try e.accept(incoming("a@x.test", ["b@y.test"]), b"DKIM-Signature: x\r\n", b"Subject: hi\r\n\r\n", START)
+            let _ = try e.commit(START)
+            let .Some((_, m)) = next_out(mut e, START) else { assert false; return }
+            assert text_of(m).starts_with("Received: ") && text_of(m).ends_with("\r\nDKIM-Signature: x\r\nSubject: hi\r\n\r\n")
+        }?
+    }
+}
+
+test "what cannot be taken leaves nothing behind" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        with_engine(START) { mut e =>
+            let circling = ""
+            for _ in 0..120 { circling.push("Received: x\r\n") }
+            assert (try e.accept(incoming("a@x.test", ["b@y.test"]), b"", std.bytes.of_str(circling), START)) is .Err(.Loop)
+            let long = "x"
+            while long.len() < 1100 { long.push("x") }
+            assert (try e.accept(incoming("a@x.test", ["b@y.test", long]), b"", b"Subject: hi\r\n\r\n", START)) is .Err(.BadEnvelope)
+            let _ = try e.commit(START)
+            let _ = try e.commit(START)
+            assert e.held() == 0 && next_out(mut e, START) is .None
+        }?
+    }
+}
+
+test "an empty or foreign sync cannot publish events, and tidying waits for the writer" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (a, _) = Engine.open("/one", settings(), 42, START)?
+        let (b, _) = Engine.open("/two", settings(), 17, START) catch { why => { a.abandon(); fail why } }
+        match try a.begin_sync(START) {
+            .Ok(p) => { let _ = try a.complete_sync(move p, START); assert false }
+            .Err(why) => assert why is .BatchFull
+        }
+        let _ = try b.accept(incoming("a@b.test", ["b@c.test"]), b"", b"From: a@b.test\r\n\r\nHi\r\n", START)
+        match try b.begin_sync(START) {
+            .Ok(p) => {
+                assert (try b.tidy(START)) is .Ok(_)
+                assert (try a.complete_sync(move p, START)) is .Err(.BadRef)
+            }
+            .Err(_) => assert false
+        }
+        assert a.take_events().is_empty() && !a.has_pending() && a.held() == 0
+        b.abandon()
+        a.close(START)?
+    }
+}
+
+test "a bounce staged during a failed sync survives and finishes only its own original" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let failures: u64 = 0
+        for fail_at in 1..24u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (e, _) = Engine.open("/q", settings(), 7, START)?
+            defer e.abandon()
+            e.accept(incoming("a@x.test", ["b@y.test"]), b"", b"Subject: hi\r\n\r\nbody\r\n", START)?
+            e.commit(START)?
+            let _ = e.take_events()
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            e.accept(incoming("a@x.test", ["late@z.test"]), b"", b"Subject: new\r\n\r\n", START)?
+            let pending = e.begin_sync(START)?
+            e.refused(m, "mx.y.test", reply(550, "no"), START)
+            e.closed(site)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fail_at, space: 0, drop_dirty_on_sync_eio: true })
+            pending.sync()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if (try e.complete_sync(move pending, START)) is .Ok(_) { continue }
+            failures += 1
+            assert e.held() == 2 && e.has_pending()
+            let error = e.take_events()
+            assert error.len() == 1 && error[0] is .DiskTrouble { .. }
+            e.commit(START)?
+            assert e.held() == 2
+            let events = e.take_events()
+            assert events.len() == 2 && events[0] is .Accepted { recipient, .. } && recipient == "a@x.test"
+            assert events[1] is .Bounced { id, .. } && id == 1
+            e.commit(START)?
+            assert e.held() == 1 && e.take_events().is_empty()
+            let .Some((_, bounce)) = next_out(mut e, START) else { assert false; return }
+            assert bounce.message.sender == "" && bounce.message.recipient == "a@x.test"
+            assert text_of(bounce).contains("Subject: hi")
+        }
+        assert failures == 1
+    }
+}

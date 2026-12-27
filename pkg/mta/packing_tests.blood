@@ -1,0 +1,412 @@
+namespace mta
+
+priv fn packed_settings() -> Settings { Settings { pack_bodies: true, ..settings() } }
+
+priv fn canonical_tail() -> str {
+    let row = std.text.repeat("QUJD", 19)
+    std.text.repeat("$row\r\n", 320)
+}
+
+test "packed bodies round-trip the standard encoder across full lines and final padding" {
+    provide { spool.Hardware } {
+        for extra in [0u64, 1, 2, 3, 54, 55, 56] {
+            let raw = std.bytes.Bytes.zeroed(57 * 320 + extra)
+            for i in 0..raw.len() { raw.set(i, (i % 256).to_u8()) }
+            let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+            let wire = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while at < encoded.len() {
+                let end = std.num.min(at + 76, encoded.len())
+                wire.push_str(encoded[at..end])
+                wire.push_str("\r\n")
+                at = end
+            }
+            let .Some((packed, crc)) = spool.pack_body(wire.view_of()) else { assert false; return }
+            assert std.bytes.eq(packed.view_of(), raw.view_of()) && crc == std.hash.crc32c(wire.view_of())
+            let stored = std.bytes.Bytes.new()
+            stored.push_str("X: a\r\n\r\n")
+            let prefix = stored.len()
+            stored.push_bytes(packed.view_of())
+            let .Some(back) = spool.unpack_body(stored.view_of(), prefix, wire.len(), crc) else { assert false; return }
+            assert std.bytes.eq(back.view_range(0, prefix), b"X: a\r\n\r\n")
+            assert std.bytes.eq(back.view_range(prefix, back.len()), wire.view_of())
+            assert spool.unpack_body(stored.view_of(), prefix + 1, wire.len(), crc) is .None
+            assert spool.unpack_body(stored.view_of(), prefix, std.u64.MAX, crc) is .None
+            assert spool.unpack_body(stored.view_of(), prefix, wire.len(), crc ^ 1) is .None
+            stored.set(prefix, stored.byte(prefix) ^ 1)
+            assert spool.unpack_body(stored.view_of(), prefix, wire.len(), crc) is .None
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pack_warm(wire: [u8], mut scratch: std.bytes.Bytes) -> Option<(u64, u32)> needs { spool.Hardware } {
+    spool.pack_into(wire, mut scratch)
+}
+
+test "reusing a packed buffer across shorter messages and invalid tails never leaks stale bytes" {
+    provide { spool.Hardware } {
+        let scratch = std.bytes.Bytes.new()
+        let tail = canonical_tail()
+        let large = "$tail$tail"
+        let .Some((size, _)) = spool.pack_into(std.bytes.of_str(large), mut scratch) else { assert false; return }
+        assert size == 57 * 640
+        let bad = "$tail/wA!\r\n"
+        assert pack_warm(std.bytes.of_str(bad), mut scratch) is .None
+        for pad in ["/w==\r\n", "/wA=\r\n", "/wAA\r\n", ""] {
+            let input = "$tail$pad"
+            let wire: [u8] = std.bytes.of_str(input)
+            let .Some((n, crc)) = pack_warm(wire, mut scratch) else { assert false; return }
+            assert n < size && crc == std.hash.crc32c(wire)
+            let stored = std.bytes.Bytes.new()
+            stored.push_str("\r\n")
+            stored.push_bytes(scratch.view_range(0, n))
+            let .Some(decoded) = spool.unpack_body(stored.view_of(), 2, wire.len, crc) else { assert false; return }
+            assert std.bytes.eq(decoded.view_range(2, decoded.len()), wire)
+        }
+    }
+}
+
+test "an oversized packing workspace is dropped on a rejected delivery" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        let config = Settings { max_stored: 65_536, ..packed_settings() }
+        let (e, _) = Engine.open("/q/worker-0", move config, 2, START)?
+        defer e.abandon()
+        let tail = canonical_tail()
+        let huge = std.text.repeat(tail, 16)
+        let m = incoming("a@x.test", ["ok@y.test"])
+        let headers = "Subject: packed\r\n\r\n"
+        assert (try e.accept(m, b"", std.bytes.of_str("$headers$huge"), START)) is .Err(.TooLarge)
+        assert e.packing.cap() == 0 && !e.has_pending()
+        e.accept(m, b"", std.bytes.of_str("$headers$tail"), START)?
+        assert e.packing.cap() >= 57 * 320 && e.packing.cap() <= 262144
+    }
+}
+
+test "only complete canonical tails can be packed and every other byte takes the raw path" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        let (e, _) = Engine.open("/q/worker-0", packed_settings(), 23, START)?
+        defer e.abandon()
+        let tail = canonical_tail()
+        // Nonzero pad bits, malformed padding, bad alphabet, short interior
+        // line and missing final CRLF must all preserve the raw message.
+        for ending in ["AB==\r\n", "AAB=\r\n", "AA=A\r\n", "AA_A\r\n", "AA==\r\nAAAA\r\n", "AAAA"] {
+            let original = "Subject: bad encoding\r\n\r\n$tail$ending"
+            e.accept(incoming("a@x.test", ["one@y.test"]), b"", std.bytes.of_str(original), START)?
+            e.commit(START)?
+            let r = e.store.refs()[0]
+            assert load_envelope(mut e, r)?.packed is .None
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            assert text_of(m).ends_with(original)
+            e.delivered(move m, reply(250, "ok"))
+            e.closed(site)
+            e.commit(START)?
+        }
+        assert spool.pack_body(b"YWJj\r\n") is .None
+        e.settings.pack_bodies = false
+        e.accept(incoming("a@x.test", ["two@y.test"]), b"", std.bytes.of_str("From: a@x.test\r\n\r\n$tail"), START)?
+        e.commit(START)?
+        let ref = e.store.refs()[0]
+        assert load_envelope(mut e, ref)?.packed is .None
+    }
+}
+
+test "packing cannot shrink an oversized envelope and content into an acceptable batch" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        let tail = canonical_tail()
+        let body = "From: a@x.test\r\n\r\n$tail"
+        let config = Settings { max_stored: body.len() + 256, ..packed_settings() }
+        let (e, _) = Engine.open("/q/worker-0", move config, 2, START)?
+        defer e.abandon()
+        let long = std.text.repeat("z", 300)
+        let many = incoming("a@x.test", ["ok@y.test", "$long@y.test"])
+        assert (try e.accept(many, b"", std.bytes.of_str(body), START)) is .Err(.TooLarge)
+        assert e.held() == 0 && !e.has_pending()
+        e.accept(incoming("a@x.test", ["ok@y.test"]), b"", std.bytes.of_str(body), START)?
+        assert e.held() == 1 && e.staged_bytes() < body.len()
+    }
+}
+
+test "a shared packed message survives a crash, retry, compaction and bounce as exact wire bytes" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let tail = canonical_tail()
+        let input = "Subject: packed copy\r\nFrom: a@x.test\r\n\r\n$tail/w==\r\n"
+        let signed = "DKIM-Signature: v=1; b=example\r\nMessage-ID: <test@x.test>\r\n"
+        let sent = ""
+        {
+            let root = spool.lock_workers("/q", 2)?
+            defer std.sys.close_quiet(move root)
+            let (e, _) = Engine.open("/q/worker-0", packed_settings(), 23, START)?
+            defer e.abandon()
+            let submission = incoming("a@x.test", ["one@y.test", "two@y.test"])
+            submission.tenant = "account"
+            let ids = e.accept_with_ids(submission, std.bytes.of_str(signed), std.bytes.of_str(input), START)?
+            let slots = e.arrival_slots(ids)
+            assert ids.len() == 2 && e.staged_bytes() < input.len()
+            e.commit(START)?
+            let snapshot = e.queue_snapshot("account", ids, slots)?
+            assert snapshot.messages.len() == 2 && !snapshot.limited
+            for r in e.store.refs() {
+                let env = load_envelope(mut e, r)?
+                assert env.packed is .Some(p) && p.original.to_u64() == tail.len() + 6
+            }
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            sent = text_of(m)
+            assert sent.starts_with("Received: ") && sent.ends_with("$signed$input")
+            assert m.message.size == sent.len() && m.message.recipient == "one@y.test"
+            e.delivered(move m, reply(250, "ok"))
+            e.closed(site)
+            e.commit(START)?
+        }
+        std.sim.Disk.crash(77)
+        {
+            let root = spool.lock_workers("/q", 2)?
+            defer std.sys.close_quiet(move root)
+            // Disable new packing. Existing v2 envelopes remain readable.
+            let (e, report) = Engine.open("/q/worker-0", Settings { worker: true, ..settings() }, 99, START)?
+            defer e.abandon()
+            assert report.messages == 1 && report.damage.is_empty()
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            assert text_of(m) == sent && m.message.recipient == "two@y.test"
+            e.refused(move m, "mx", reply(451, "later"), START)
+            e.closed(site)
+            e.commit(START)?
+            assert e.store.compact(100)?
+        }
+        std.sim.Disk.crash(92)
+        {
+            let root = spool.lock_workers("/q", 2)?
+            defer std.sys.close_quiet(move root)
+            let now = START + 600
+            let (e, report) = Engine.open("/q/worker-0", packed_settings(), 42, now)?
+            defer e.abandon()
+            assert report.messages == 1 && report.damage.is_empty()
+            assert e.store.info(e.store.refs()[0])?.attempts == 1
+            let .Some((site, m)) = next_out(mut e, now) else { assert false; return }
+            assert text_of(m) == sent && m.message.size == sent.len()
+            e.refused(move m, "mx", reply(550, "bad mailbox"), now)
+            e.closed(site)
+            e.commit(now)?
+            e.commit(now)?
+            let .Some((_, bounce)) = next_out(mut e, now) else { assert false; return }
+            assert bounce.message.sender.is_empty() && bounce.message.recipient == "a@x.test"
+            let notice = text_of(bounce)
+            assert notice.contains("Subject: packed copy") && notice.contains("Message-ID: <test@x.test>")
+            assert !notice.contains("QUJDQUJD") && !notice.contains("ABCABC")
+        }
+    }
+}
+
+test "packed tail corruption is quarantined even inside a checksummed spool record" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        let (e, _) = Engine.open("/q/worker-0", packed_settings(), 1, START)?
+        defer e.abandon()
+        let tail = canonical_tail()
+        let .Some((packed, crc)) = spool.pack_body(std.bytes.of_str(tail)) else { assert false; return }
+        let stored = std.bytes.Bytes.new()
+        stored.push_str("Subject: damaged\r\n\r\n")
+        let prefix = stored.len()
+        stored.push_bytes(packed.view_of())
+        stored.set(prefix + 10, stored.byte(prefix + 10) ^ 1)
+        let info = mail.PackedBody { prefix: prefix.to_u32(), original: tail.len().to_u32(), crc }
+        let env = mail.Envelope {
+            sender: "a@x.test", recipient: "b@y.test", received: START,
+            eight_bit: false, utf8: false, tenant: "", campaign: "", packed: .Some(info),
+        }
+        let ref = e.store.append(env.encode()?.view_of(), stored.view_of(), START)?
+        e.store.commit()?
+        assert schedule(mut e, ref, START)
+        assert next_out(mut e, START) is .None
+        assert e.take_events() == [Event.Damaged { id: ref.id }]
+        e.commit(START)?
+        assert e.held() == 0
+    }
+}
+
+test "the cached first attempt and packed retry preserve the same signed message" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, dkim.Ed25519Signer([7u8; 32]) } {
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        let config = Settings { recent_slots: 1, ..packed_settings() }
+        let (e, _) = Engine.open("/q/worker-0", move config, 2, START)?
+        defer e.abandon()
+        let tail = canonical_tail()
+        let input = "Subject: cache\r\nFrom: a@x.test\r\nContent-Transfer-Encoding: base64\r\n\r\n$tail/w==\r\n"
+        let signing: Vec<dkim.Setup> = [dkim.Setup { key: "k", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }]
+        let top = prepare(signing, "mx.test", "1", "a@x.test", std.bytes.of_str(input), START)?
+        e.accept(incoming("a@x.test", ["one@y.test"]), top.view_of(), std.bytes.of_str(input), START)?
+        assert next_out(mut e, START) is .None
+        e.commit(START)?
+        let ref = e.store.refs()[0]
+        assert load_envelope(mut e, ref)?.packed is .Some(_) && e.recent[0] is .Some(_)
+        let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+        assert e.recent[0] is .None && m.envelope.packed is .None
+        let sent = text_of(m)
+        assert sent.ends_with(input) && sent.contains("Message-ID: <")
+        e.refused(move m, "mx", reply(451, "later"), START)
+        e.closed(site)
+        e.commit(START)?
+        let .Some((_, retry)) = next_out(mut e, START + 600) else { assert false; return }
+        assert text_of(retry) == sent && retry.message.size == sent.len() && retry.envelope.packed is .None
+        let key = std.crypto.ed25519_public([7u8; 32])
+        let result = dkim.verify(retry.bytes.view_range(retry.body_from, retry.bytes.len()), 0, { algo, domain, selector, digest, signature =>
+            algo == "ed25519-sha256" && domain == "x.test" && selector == "s" &&
+                std.crypto.ed25519_verify_bytes(key, digest, signature) is .Valid
+        })
+        assert result == .Pass
+    }
+}
+
+priv fn mixed_wire() -> str {
+    let tail = canonical_tail()
+    let hint = "Content-Transfer-Encoding: base64\r\n\r\n"
+    let intro = "preamble\r\n--b\r\nContent-Type: text/plain\r\n\r\nHello!\r\n--b\r\n"
+    let nested = "Content-Type: multipart/related; boundary=c\r\n\r\n--c\r\n"
+    let part = "content-TrAnsfer-encoding:\tBASE64 \r\n\r\n"
+    // The middle part has bad pad bits and must be retained literally.
+    "$intro$hint$tail/w==\r\n\r\n--b\r\n$hint$tail//9=\r\n--b\r\n$nested$part$tail/wA=\r\n--c--\r\n--b--\r\nepilogue\r\n"
+}
+
+test "packed runs preserve literal bytes, ignore invalid runs and reject corrupt dimensions" {
+    provide { spool.Hardware } {
+        let wire = mixed_wire()
+        let scratch = std.bytes.Bytes.new()
+        assert spool.pack_message(std.bytes.of_str(wire), mut scratch, false) is .None
+        let .Some((n, crc, parts)) = spool.pack_message(std.bytes.of_str(wire), mut scratch, true) else { assert false; return }
+        assert parts == 2 && crc == std.hash.crc32c(std.bytes.of_str(wire))
+        assert n == wire.len() - (canonical_tail().len() + 6) * 2 + 57 * 640 + 3 + 16
+        let prefix = "Subject: Copy\r\n\r\n"
+        let stored = std.bytes.Bytes.new()
+        stored.push_str(prefix)
+        stored.push_bytes(scratch.view_range(0, n))
+        let p = prefix.len()
+        let .Some(out) = spool.unpack_parts(stored.view_of(), p, wire.len(), crc, parts) else { assert false; return }
+        assert std.bytes.eq(out.view_of(), std.bytes.of_str("$prefix$wire"))
+        for count in [0u16, 1, 3, 65535] {
+            assert spool.unpack_parts(stored.view_of(), p, wire.len(), crc, count) is .None
+        }
+        for size in [0u64, p, p + 7, stored.len() - 1] {
+            assert spool.unpack_parts(stored.view_range(0, size), p, wire.len(), crc, parts) is .None
+        }
+        for offset in [p, p + 4] {
+            for length in [0u32, 1, std.u32.MAX] {
+                let broken = stored.clone()
+                broken.put_u32_le(offset, length)
+                assert spool.unpack_parts(broken.view_of(), p, wire.len(), crc, parts) is .None
+            }
+        }
+        for offset in [p + 8, p + 1024, stored.len() - 1] {
+            let broken = stored.clone()
+            broken.set(offset, broken.byte(offset) ^ 1)
+            assert spool.unpack_parts(broken.view_of(), p, wire.len(), crc, parts) is .None
+        }
+        assert spool.unpack_parts(stored.view_of(), std.u64.MAX, wire.len(), crc, parts) is .None
+        assert spool.unpack_parts(stored.view_of(), p, std.u64.MAX, crc, parts) is .None
+        assert spool.unpack_parts(stored.view_of(), p, wire.len(), crc ^ 1, parts) is .None
+    }
+}
+
+test "noncanonical MIME bodies take the raw path and cannot leak failed scratch bytes" {
+    provide { spool.Hardware } {
+        let scratch = std.bytes.Bytes.new()
+        let tail = canonical_tail()
+        let head = "--case-mixed\r\nContent-Disposition: attachment; filename=\"report.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        let end = "--case-mixed--\r\n"
+        for wire in ["$head$tail//9=\r\n$end", "$head$tail--other--\r\n", "$head$tail--", "$head$tail",
+                     "--case-mixed\r\nContent-Transfer-Encoding: binary\r\n\r\n$tail$end",
+                     "--case-mixed\r\nContent-Transfer-Encoding: base64\r\n$tail$end"] {
+            assert spool.pack_message(std.bytes.of_str(wire), mut scratch, true) is .None
+        }
+        let wire = "$head$tail$end"
+        let .Some((size, crc, parts)) = spool.pack_message(std.bytes.of_str(wire), mut scratch, true) else { assert false; return }
+        assert parts == 1 && size == head.len() + 8 + 57 * 320 + end.len()
+        let stored = std.bytes.Bytes.new()
+        stored.push_str("\r\n")
+        stored.push_bytes(scratch.view_range(0, size))
+        let .Some(out) = spool.unpack_parts(stored.view_of(), 2, wire.len(), crc, parts) else { assert false; return }
+        assert std.bytes.eq(out.view_range(2, out.len()), std.bytes.of_str(wire))
+    }
+}
+
+test "shared MIME attachments survive a finished source, restart, retry and compaction" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let wire = mixed_wire()
+        let input = "Subject: mixed\r\nFrom: a@x.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n$wire"
+        let signed = "DKIM-Signature: v=1; b=example\r\n"
+        let sent = ""
+        {
+            let root = spool.lock_workers("/q", 2)?
+            defer std.sys.close_quiet(move root)
+            let (e, _) = Engine.open("/q/worker-0", packed_settings(), 23, START)?
+            defer e.abandon()
+            e.accept(incoming("a@x.test", ["one@y.test", "two@y.test"]), std.bytes.of_str(signed), std.bytes.of_str(input), START)?
+            assert e.staged_bytes() < input.len()
+            e.commit(START)?
+            for ref in e.store.refs() {
+                let env = load_envelope(mut e, ref)?
+                assert env.packed is .Some(p) && p.parts == 2 && p.original.to_u64() == wire.len()
+            }
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            sent = text_of(m)
+            assert sent.ends_with("$signed$input") && m.message.size == sent.len()
+            e.delivered(move m, reply(250, "ok"))
+            e.closed(site)
+            e.commit(START)?
+        }
+        std.sim.Disk.crash(77)
+        {
+            let root = spool.lock_workers("/q", 2)?
+            defer std.sys.close_quiet(move root)
+            let (e, report) = Engine.open("/q/worker-0", Settings { worker: true, ..settings() }, 99, START)?
+            defer e.abandon()
+            assert report.messages == 1 && report.damage.is_empty()
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            assert text_of(m) == sent && m.message.recipient == "two@y.test"
+            e.refused(move m, "mx", reply(451, "later"), START)
+            e.closed(site)
+            e.commit(START)?
+            assert e.store.compact(100)?
+        }
+        std.sim.Disk.crash(92)
+        {
+            let root = spool.lock_workers("/q", 2)?
+            defer std.sys.close_quiet(move root)
+            let (e, report) = Engine.open("/q/worker-0", packed_settings(), 42, START + 600)?
+            defer e.abandon()
+            assert report.messages == 1 && report.damage.is_empty()
+            let .Some((_, m)) = next_out(mut e, START + 600) else { assert false; return }
+            assert text_of(m) == sent && m.message.size == sent.len() && m.envelope.packed is .None
+        }
+    }
+}
+
+test "legacy worker queues keep multipart mail raw and still pack a complete canonical body" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let guard = spool.lock_workers("/q", 2)?
+        std.sys.close_quiet(move guard)
+        for i in 0..2u64 { std.sys.Fs.rename("/q/worker-$i/LOCK/v4", "/q/worker-$i/LOCK/v3")? }
+        let root = spool.lock_workers("/q", 2)?
+        defer std.sys.close_quiet(move root)
+        let (e, _) = Engine.open("/q/worker-0", packed_settings(), 42, START)?
+        defer e.abandon()
+        let tail = canonical_tail()
+        let wire = mixed_wire()
+        let original = "Subject: test\r\n\r\n$wire"
+        e.accept(incoming("a@x.test", ["one@y.test"]), b"", std.bytes.of_str(original), START)?
+        e.accept(incoming("a@x.test", ["two@y.test"]), b"", std.bytes.of_str("Subject: test\r\n\r\n$tail"), START)?
+        e.commit(START)?
+        let refs = e.store.refs()
+        assert load_envelope(mut e, refs[0])?.packed is .None
+        assert load_envelope(mut e, refs[1])?.packed is .Some(p) && p.parts == 0
+        let .Some((_, m)) = next_out(mut e, START) else { assert false; return }
+        assert text_of(m).ends_with(original)
+    }
+}

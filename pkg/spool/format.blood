@@ -1,0 +1,161 @@
+/// The on-disk format. All integers are little-endian.
+///
+///     segment header, 72 bytes: magic[8] id:u64 salt:u64 next_id:u64 prev_id:u64
+///                               prev_len:u64 prev_torn:u64 prev_sound:u64 sum:u64
+///     record header,  48 bytes: magic:u32 kind:u8 pad:u8 attempts:u16 id:u64 env_len:u32
+///                               body_len:u32 batch:u32 payload_crc:u32 due:u32 env_crc:u32 sum:u64
+///
+/// A message stores its envelope followed by its body. A Shared record stores
+/// its envelope, the private prefix of the body and a trailer (backward distance
+/// from this record to the suffix, suffix CRC32C, both u32). The envelope and
+/// prefix lengths are the low and high halves of env_len. body_len is always
+/// logical. The record CRC protects the stored bytes including the trailer.
+/// Only new spools with a versioned writer lock can emit Shared records.
+///
+/// `batch` is the length known durable when this header was written. Normally this is the
+/// start of its commit. A v6 writer may write a second group while the first sync is in
+/// progress, so both groups can initially carry the same offset. After that sync succeeds,
+/// a later header in the second group records the new boundary. If needed, an empty Finish
+/// with the reserved id 0 serves as that header. Damage before the highest such boundary is
+/// corruption. A crash may have cut short writes beyond it.
+///
+/// `prev_id` and `prev_len` name the segment before this one and its committed length. Bytes
+/// past that length were never acknowledged, and missing bytes before it are corruption.
+/// `prev_torn` is the start of the unconfirmed tail if a crash left holes in it, or
+/// [[NOT_TORN]], and `prev_sound` is how many records in it were good. Old holes are not
+/// corruption, but if fewer records are good later, some of them decayed.
+///
+/// `sum` is keyed with the segment's salt. Recovery searches damaged areas for record headers,
+/// and a message body is chosen by strangers: without the salt, a body could hold a forged
+/// record.
+namespace spool
+
+priv const SEGMENT_MAGIC: [u8; 8] = b"BLODSPL1"
+priv const SEGMENT_HEADER: u64 = 72
+priv const RECORD_MAGIC: u32 = 0x31524D42
+priv const RECORD_HEADER: u64 = 48
+priv const NOT_TORN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Message,
+    Shared,
+    /// A v5 or v6 submission. The next attempts records are its recipients.
+    Receipt,
+    /// The message is done. A v6 Finish with id 0 records a sync boundary only.
+    Finish,
+    /// A new due time and attempt count.
+    Retry,
+    /// Like `Finish`, for a message whose stored bytes were damaged. Its file must be kept.
+    Quarantine,
+}
+
+priv fn Kind.code(k: Kind) -> u8 {
+    match k { .Message => 1, .Finish => 2, .Retry => 3, .Quarantine => 4, .Shared => 5, .Receipt => 6 }
+}
+
+priv fn Kind.of(code: u8) -> Option<Kind> {
+    match code { 1 => .Some(.Message), 2 => .Some(.Finish), 3 => .Some(.Retry), 4 => .Some(.Quarantine), 5 => .Some(.Shared), 6 => .Some(.Receipt), _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SegmentHeader {
+    priv id: u64
+    priv salt: u64
+    /// No smaller message id is ever assigned again.
+    priv next_id: u64
+    /// `0` when this is the store's first segment.
+    priv prev_id: u64
+    priv prev_len: u64
+    priv prev_torn: u64
+    priv prev_sound: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct Record {
+    priv kind: Kind
+    priv bound: bool = false
+    priv id: u64
+    priv env_len: u32
+    priv body_len: u32
+    priv due: u32
+    priv attempts: u16
+    priv batch: u32
+    priv crc: u32
+    /// Of the envelope alone, so that it can be read without the body.
+    priv env_crc: u32
+}
+
+/// Payload bytes that follow the header.
+priv fn Record.payload_len(r: Record) -> u64 {
+    match r.kind {
+        .Message => r.env_len.to_u64() + r.body_len.to_u64()
+        .Shared => shared_size(r.env_len)
+        .Receipt => PROOF_BYTES
+        _ => 0
+    }
+}
+
+priv fn record_len(r: Record) -> u64 { RECORD_HEADER + r.payload_len() }
+
+priv fn encode_segment_header(h: SegmentHeader) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(SEGMENT_HEADER)
+    out.push_bytes(SEGMENT_MAGIC)
+    out.push_u64_le(h.id)
+    out.push_u64_le(h.salt)
+    out.push_u64_le(h.next_id)
+    out.push_u64_le(h.prev_id)
+    out.push_u64_le(h.prev_len)
+    out.push_u64_le(h.prev_torn)
+    out.push_u64_le(h.prev_sound)
+    let sum = std.hash.xxh64(out.view_of(), 0)
+    out.push_u64_le(sum)
+    out
+}
+
+priv fn decode_segment_header(bytes: [u8]) -> Option<SegmentHeader> {
+    if bytes.len < SEGMENT_HEADER || !std.bytes.eq(bytes[0..8], SEGMENT_MAGIC) { return .None }
+    if std.bytes.load_u64_le(bytes, 64) != std.hash.xxh64(bytes[0..64], 0) { return .None }
+    .Some(SegmentHeader {
+        id: std.bytes.load_u64_le(bytes, 8),
+        salt: std.bytes.load_u64_le(bytes, 16),
+        next_id: std.bytes.load_u64_le(bytes, 24),
+        prev_id: std.bytes.load_u64_le(bytes, 32),
+        prev_len: std.bytes.load_u64_le(bytes, 40),
+        prev_torn: std.bytes.load_u64_le(bytes, 48),
+        prev_sound: std.bytes.load_u64_le(bytes, 56),
+    })
+}
+
+/// Writes `r` over the [[RECORD_HEADER]] bytes at `at`, which must exist.
+priv fn put_record_header(mut out: std.bytes.Bytes, at: u64, r: Record, salt: u64) {
+    out.put_u32_le(at, RECORD_MAGIC)
+    out.put_u32_le(at + 4, r.kind.code().to_u32() | (if r.bound { 256u32 } else { 0 }) | (r.attempts.to_u32() << 16))
+    out.put_u64_le(at + 8, r.id)
+    out.put_u32_le(at + 16, r.env_len)
+    out.put_u32_le(at + 20, r.body_len)
+    out.put_u32_le(at + 24, r.batch)
+    out.put_u32_le(at + 28, r.crc)
+    out.put_u32_le(at + 32, r.due)
+    out.put_u32_le(at + 36, r.env_crc)
+    let sum = std.hash.xxh64(out.view_range(at, at + 40), salt)
+    out.put_u64_le(at + 40, sum)
+}
+
+/// The record header at the start of `bytes`, or `.None` when it is not a valid one.
+priv fn decode_record_header(bytes: [u8], salt: u64) -> Option<Record> {
+    if bytes.len < RECORD_HEADER || std.bytes.load_u32_le(bytes, 0) != RECORD_MAGIC { return .None }
+    if std.bytes.load_u64_le(bytes, 40) != std.hash.xxh64(bytes[0..40], salt) { return .None }
+    let .Some(kind) = Kind.of(bytes[4]) else { return .None }
+    .Some(Record {
+        kind, bound: bytes[5] != 0,
+        id: std.bytes.load_u64_le(bytes, 8),
+        env_len: std.bytes.load_u32_le(bytes, 16),
+        body_len: std.bytes.load_u32_le(bytes, 20),
+        batch: std.bytes.load_u32_le(bytes, 24),
+        crc: std.bytes.load_u32_le(bytes, 28),
+        due: std.bytes.load_u32_le(bytes, 32),
+        env_crc: std.bytes.load_u32_le(bytes, 36),
+        attempts: std.bytes.load_u16_le(bytes, 6),
+    })
+}

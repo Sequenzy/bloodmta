@@ -1,0 +1,146 @@
+namespace server
+
+priv fn route_config(limit: u64) -> Config {
+    Config {
+        hostname: "mx.test", listen: [], relay_from: [],
+        api: .Some(ApiConfig { port: 8000, login: quota_login("agent", 1, 60_000), max_receipts: limit }),
+    }
+}
+
+priv fn submit_request(key: str) -> HttpRequest {
+    HttpRequest {
+        method: "POST", path: "/v1/submissions", authorized: true, key: key.clone(),
+        body: single("{\"subject\":\"hi\",\"text\":\"test\"}"),
+    }
+}
+
+test "API replay bypasses full receipts and quota without charging twice or refilling on a wall clock jump" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(route_config(2), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let first = submit_request("key")
+        let second = submit_request("next")
+        let check = HttpRequest { path: "/v1/validate", ..first.clone() }
+        assert route_api(mut s, check, 1000).status == 200
+        assert s.held() == 0 && s.receipt_count == 0 && s.quotas[0].credit == 60_000
+        let created = route_api(mut s, first, 1000)
+        assert created.status == 201 && s.held() == 1 && s.receipt_count == 1 && s.quotas[0].credit == 0
+        let blocked = route_api(mut s, second, 100_000)
+        assert blocked.status == 429 && blocked.retry_after == 60
+        let again = route_api(mut s, first, 100_000)
+        assert again.status == 200 && again.body == created.body
+        assert route_api(mut s, check, 100_000).status == 200
+        std.sim.ClockCtrl.advance(60_000_000_000)
+        assert route_api(mut s, second, 1000).status == 201
+        assert s.held() == 2 && s.receipt_count == 2 && s.quotas[0].credit == 0
+        let limited = route_api(mut s, submit_request("extra"), 1000)
+        assert limited.status == 503 && limited.body == problem(503, "receipt_limit", "idempotency_key", false).body
+        let full = route_api(mut s, first, 1000)
+        assert full.status == 200 && full.body == created.body
+        let changed = first.clone()
+        changed.body.push(" ")
+        let conflict = route_api(mut s, changed, 1000)
+        assert conflict.status == 409 && conflict.body == problem(409, "idempotency_conflict", "idempotency_key", false).body
+        assert s.held() == 2 && s.receipt_count == 2 && s.quotas[0].credit == 0
+    }
+}
+
+test "API distinguishes intent, spool and completed receipt failures and never resubmits an uncertain key" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]) } {
+        let key = submit_request("key")
+        let intent_failure = false
+        let spool_failure = false
+        let final_failure = false
+        let success = false
+        for at in 0..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(route_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+            // Fault counters include opening the spool. Sweep write and sync
+            // positions independently of the current number of startup calls.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            let result = route_api(mut s, key, 1000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if result.status == 503 {
+                intent_failure = true
+                assert result.body == problem(503, "receipt_unavailable", "idempotency_key", true).body
+                assert s.receipt_error && !s.disk_error && s.receipt_count == 0
+                assert s.held() == 0 && s.quotas[0].credit == 60_000
+            } else {
+                assert s.receipt_count == 1 && s.quotas[0].credit == 0
+                if s.disk_error {
+                    spool_failure = true
+                    assert !s.receipt_error && s.held() == 0
+                    assert result.status == 409 && result.body == unknown().body
+                } else if s.receipt_error {
+                    final_failure = true
+                    assert s.held() == 1 && result.status == 409 && result.body == unknown().body
+                } else {
+                    success = true
+                    assert s.held() == 1 && result.status == 201
+                }
+                let before = s.held()
+                let retry = route_api(mut s, key, 1000)
+                if retry.status == 409 {
+                    assert result.status == 409 && retry.body == unknown().body
+                } else {
+                    // A directory sync can fail after the completed receipt is visible.
+                    assert retry.status == 200 && before == 1 && retry.body == queued(200, [1], fingerprint(key.body)).body
+                }
+                assert s.held() == before && s.receipt_count == 1 && s.quotas[0].credit == 0
+            }
+            s.stop_now()
+            std.sim.Disk.crash(100 + at)
+            let (fresh, _) = Server.start(route_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+            defer fresh.stop_now()
+            let held = fresh.held()
+            let replayed = route_api(mut fresh, key, 2000)
+            if result.status == 503 {
+                assert held == 0 && replayed.status == 201 && fresh.held() == 1 && fresh.quotas[0].credit == 0
+            } else {
+                assert fresh.receipt_count == 1 && fresh.held() == held && fresh.quotas[0].credit == 60_000
+                if result.status == 201 {
+                    assert held == 1 && replayed.status == 200 && replayed.body == result.body
+                } else if replayed.status == 409 {
+                    assert replayed.body == unknown().body
+                } else {
+                    assert replayed.status == 200 && held == 1 && replayed.body == queued(200, [1], fingerprint(key.body)).body
+                }
+            }
+        }
+        assert intent_failure && spool_failure && final_failure && success
+    }
+}
+
+test "a failed directory sync after removing an API intent does not consume the last receipt slot" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]) } {
+        let key = submit_request("key")
+        let name = receipt_name("agent", key.key)
+        let failed_removal = false
+        let failed_sync = false
+        for at in 1..64u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(route_config(1), "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let path = std.path.join(s.receipts, name)
+            assert save_receipt(path, name, fingerprint(key.body), []) == .Durable
+            s.receipt_count = 1
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, meta_eio_at: at, space: 0 })
+            let removed = undo_intent(mut s, path)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if !s.receipt_error { continue }
+            assert health(s, 1).status == 503
+            if removed {
+                failed_sync = true
+                assert s.receipt_count == 0 && !std.sys.Fs.exists(path)?
+                assert route_api(mut s, key, 1000).status == 201
+                assert s.held() == 1 && s.receipt_count == 1 && !s.receipt_error
+            } else {
+                failed_removal = true
+                assert s.receipt_count == 1 && std.sys.Fs.exists(path)?
+                assert route_api(mut s, key, 1000).body == unknown().body
+                assert s.held() == 0 && s.quotas[0].credit == 60_000
+            }
+        }
+        assert failed_removal && failed_sync
+    }
+}

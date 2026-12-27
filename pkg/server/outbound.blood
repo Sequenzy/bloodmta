@@ -1,0 +1,354 @@
+/// Servers that we send mail to.
+namespace server
+
+priv const DIAL_MS: u64 = 30_000
+priv const REPLY_MS: u64 = 300_000
+/// Servers may scan a message for minutes before they answer (RFC 5321 4.5.3.2.6).
+priv const ACCEPT_MS: u64 = 600_000
+/// Mail has already been accounted for. A silent peer cannot hold a provider slot for long.
+priv const QUIT_MS: u64 = 1_000
+/// A connection does not hold still longer than this for a rate limit.
+priv const HOLD_MS: u64 = 10_000
+/// At most 16 parts (under 1 MiB) before another socket gets its turn.
+priv const BODY_PARTS: u64 = 16
+
+/// Starts one connection to a site, at its best server.
+priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock } {
+    let source = Source { name: way.source.clone(), ehlo: s.config.hostname.clone() }
+    let known = way.source.is_empty()
+    for x in s.config.sources { if x.name == way.source { source = x.clone(); known = true } }
+    // The system picks our address.
+    let picks = known && source.ipv4 is .None && source.ipv6 is .None
+    let targets = Vec.new<Target>()
+    for h in way.route.hosts {
+        for a in h.addresses {
+            let address: std.sys.SocketAddr = match a {
+                .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, s.config.remote_port)
+                .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, s.config.remote_port)
+            }
+            let from: Option<std.sys.IpAddr> = if address.is_v4() {
+                if source.ipv4 is .Some(own) { .Some(.V4(own)) } else { .None }
+            } else if source.ipv6 is .Some(own) { .Some(.V6(own)) } else { .None }
+            if from is .Some(_) || picks { targets.push(Target { name: h.name.clone(), address, from }) }
+        }
+    }
+    let trouble = if !known { "there is no source ${source.name}" } else if targets.is_empty() && !picks { "source ${source.name} has no address of the kind that the server has" } else { "" }
+    let place = s.free_outbound.pop() ?? s.outbound.len()
+    let link = new_link(-1, 0, 0)
+    link.live = false
+    let fresh = Outbound {
+        link, client: smtp.Client.new("", .Off, false), ehlo: source.ehlo.clone(), site, targets, at: 0, dialing: false,
+        ready: false, plain: false, flight: .None, carried: 0, most: way.per_connection, resume_ms: 0, trouble,
+    }
+    if place == s.outbound.len() { s.outbound.push(fresh) } else { s.outbound[place] = fresh }
+    dial_next(mut s, place, now_ms())
+}
+
+/// Tries the targets from `at` on until one starts to connect. When none is left, the site is
+/// down.
+priv fn dial_next(mut s: Server, i: u64, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
+    while s.outbound[i].at < s.outbound[i].targets.len() {
+        let target = s.outbound[i].targets[s.outbound[i].at].address
+        let raw = start_dial(target, s.outbound[i].targets[s.outbound[i].at].from) catch {
+            peer.CannotDial { why } => { note_trouble(mut s, i, why); next_target(mut s, i); continue }
+        }
+        s.serial = s.serial.wrapping_add(1)
+        s.outbound[i].link = new_link(raw, s.serial, now + DIAL_MS)
+        s.outbound[i].link.writing = true
+        let mode: smtp.TlsMode = match s.config.outbound_tls {
+            .Off => .Off
+            .Opportunistic => if s.outbound[i].plain { .Off } else { .Opportunistic }
+            .Required | .Verified => .Required
+        }
+        s.outbound[i].client = smtp.Client.new(s.outbound[i].ehlo, mode, false)
+        // Both cases become writable at once or later, and `connect_finish` tells how it went.
+        s.outbound[i].dialing = true
+        let interest = std.sys.Interest.of(.Readable).with(.Writable)
+        if (try std.sys.Poll.register(mut s.poller, raw, token(OUTBOUND, i, s.serial), interest)) is .Ok(_) { return }
+        close_link(mut s.outbound[i].link, mut s.poller)
+        next_target(mut s, i)
+    }
+    let why = if s.outbound[i].trouble.is_empty() { "no usable address" } else { s.outbound[i].trouble.clone() }
+    s.engine.connect_failed(s.outbound[i].site, why, now)
+    free_outbound(mut s, i)
+}
+
+/// A socket that is connected or on its way.
+priv fn start_dial(target: std.sys.SocketAddr, from: Option<std.sys.IpAddr>) -> i32 needs { std.sys.Net, peer.Peers } fails { peer.CannotDial } {
+    if from is .Some(own) { return peer.Peers.dial(own, target)? }
+    let started = try std.sys.Net.connect_start(target)
+    match move started {
+        .Ok(.Connected { fd }) => std.os.into_raw(move fd)
+        .Ok(.InProgress { fd }) => std.os.into_raw(move fd)
+        .Err(e) => fail peer.CannotDial { why: "cannot connect: ${e.kind.message()}" }
+    }
+}
+
+/// Gives a place back once its site needs nothing more from it.
+priv fn free_outbound(mut s: Server, i: u64) {
+    s.outbound[i].targets.clear()
+    s.outbound[i].client = smtp.Client.new("", .Off, false)
+    s.free_outbound.push(i)
+}
+
+/// Moves on to the next server, which gets its own chance to use TLS.
+priv fn next_target(mut s: Server, i: u64) {
+    s.outbound[i].at += 1
+    s.outbound[i].plain = false
+}
+
+/// Keeps the first problem for the log, with the server it belongs to.
+priv fn note_trouble(mut s: Server, i: u64, why: str) {
+    if s.outbound[i].trouble.is_empty() { s.outbound[i].trouble = "${server_name(s, i)}: $why" }
+}
+
+priv fn server_name(s: Server, i: u64) -> str {
+    let c = s.outbound[i]
+    if c.at < c.targets.len() { c.targets[c.at].name.clone() } else { "" }
+}
+
+/// The connection is gone, or must go. What it carried is sorted out.
+priv fn lose_outbound(mut s: Server, i: u64, why: str, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
+    if !s.outbound[i].link.live { return }
+    close_link(mut s.outbound[i].link, mut s.poller)
+    if !s.outbound[i].ready {
+        note_trouble(mut s, i, why)
+        let retry_plain = s.outbound[i].client.tls_failed() && s.config.outbound_tls == .Opportunistic && !s.outbound[i].plain
+        if retry_plain { s.outbound[i].plain = true } else { next_target(mut s, i) }
+        dial_next(mut s, i, now)
+        return
+    }
+    if std.mem.replace(mut s.outbound[i].flight, .None) is .Some(m) {
+        if s.outbound[i].promoted { s.engine.put_back(move m, seconds(now)) }
+        else { s.engine.interrupted(m, server_name(s, i), "${server_name(s, i)}: $why", seconds(now)) }
+    }
+    if std.mem.replace(mut s.outbound[i].following, .None) is .Some(next) {
+        s.engine.put_back(next, seconds(now))
+    }
+    s.engine.closed(s.outbound[i].site)
+    free_outbound(mut s, i)
+}
+
+priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock } {
+    let now = now_ms()
+    if s.outbound[i].sealing {
+        // No envelope was sent. A reply already waiting here cannot
+        // belong to this message. The job still owns its queue token.
+        if ev.error || ev.hangup || ev.readable { lose_outbound(mut s, i, "closed before MAIL", now) }
+        return
+    }
+    if s.outbound[i].dialing {
+        if !ev.writable && !ev.error && !ev.hangup { return }
+        let problem = ""
+        let _ = with_fd(s.outbound[i].link.fd) { f =>
+            std.sys.Net.connect_finish(f) catch { std.sys.IoError { kind, .. } => problem = "cannot connect: ${kind.message()}" }
+            true
+        }
+        if !problem.is_empty() { lose_outbound(mut s, i, problem, now); return }
+        s.outbound[i].dialing = false
+        s.outbound[i].link.deadline_ms = now + REPLY_MS
+    }
+    if (ev.error || ev.hangup) && !ev.readable { lose_outbound(mut s, i, "connection lost", now); return }
+    // If both directions are ready the reply arrived BEFORE this write. A premature 250
+    // cannot count as a delivery even when the last write would drain the buffer.
+    let sending = s.outbound[i].client.waiting_for() == .Accept && s.outbound[i].client.awaiting_write(backlog(s.outbound[i].link))
+    if ev.writable && !ev.readable && s.outbound[i].client.needs_body() && is_flushed(s.outbound[i].link) {
+        pump_outbound(mut s, i, now)
+        return
+    }
+    // A positive DATA verdict can arrive while a later envelope is
+    // blocked. Read it even if writing to the peer would now fail.
+    let read_first = ev.readable && s.outbound[i].client.waiting_for() == .Accept
+    if ev.writable && !read_first && !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) { lose_outbound(mut s, i, "connection lost", now); return }
+    if s.outbound[i].link.closing && is_flushed(s.outbound[i].link) { lose_outbound(mut s, i, "closed", now); return }
+    if !ev.readable {
+        if s.outbound[i].client.needs_body() && is_flushed(s.outbound[i].link) { pump_outbound(mut s, i, now) }
+        return
+    }
+    match read_link(mut s.outbound[i].link, mut s.buf, mut s.raw) {
+        .Nothing => {
+            if !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) { lose_outbound(mut s, i, "connection lost", now); return }
+            if s.outbound[i].client.needs_body() && is_flushed(s.outbound[i].link) { pump_outbound(mut s, i, now) }
+            return
+        }
+        .Broken => {
+            let _ = flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i)
+            lose_outbound(mut s, i, s.outbound[i].link.problem.clone(), now)
+            return
+        }
+        .Secured => s.outbound[i].client.tls_started(mut s.outbound[i].link.out)
+        .Closed => { lose_outbound(mut s, i, "the server closed the connection", now); return }
+        .Bytes => if sending { lose_outbound(mut s, i, "server replied before the message was sent", now); return }
+    }
+    s.outbound[i].client.feed(s.buf.view_of())
+    pump_outbound(mut s, i, now)
+}
+
+priv fn send_plain(raw: i32, a: [u8], b: [u8]) -> Option<u64> needs { std.sys.Net } {
+    with_fd(raw) { fd =>
+        // The native scatter/gather operation retries EINTR. A transport that
+        // still reports it can resume from the same offset on the next event.
+        match try std.sys.Net.send_vectored2(fd, a, b) {
+            .Ok(n) => .Some(n)
+            .Err(e) => if is_retry(e.kind) { .Some(0) } else { .None }
+        }
+    }
+}
+
+/// With direct writes, a body can still be pending even when the link's
+/// buffers are empty. Keep reading too, to catch premature acceptance.
+priv fn wait_for_write(mut link: Link, mut poller: std.sys.Poller, at: u64) -> bool needs { std.sys.Poll } {
+    if link.writing && link.reading { return true }
+    let interest = std.sys.Interest.of(.Readable).with(.Writable)
+    if (try std.sys.Poll.modify(mut poller, link.fd, token(OUTBOUND, at, link.serial), interest)) is .Err(_) { return false }
+    link.writing = true
+    link.reading = true
+    true
+}
+
+/// Lets the client session work until it needs more bytes.
+priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
+    s.outbound[i].resume_ms = 0
+    let quitting = s.outbound[i].client.waiting_for() == .Quit
+    let resuming = s.outbound[i].client.needs_body()
+    // A final 250 normally leads straight to Ready. Recycle the read allocation
+    // only across that transition, never while idle, rate limited or quitting.
+    let spare = std.bytes.Bytes.new()
+    let parts: u64 = 0
+    loop {
+        match s.outbound[i].client.step(mut s.outbound[i].link.out) {
+            .NeedInput => break
+            .Down { why } => {
+                if quitting { s.outbound[i].link.closing = true; break }
+                lose_outbound(mut s, i, why, now)
+                return
+            }
+            .StartTls => {
+                let name = server_name(s, i)
+                // A name that is not one cannot be asked for, and cannot be verified either.
+                let host = if dns.is_host_name(name) { name } else { "" }
+                if !secure_link(mut s.outbound[i].link, true, host, s.config.outbound_tls == .Verified) {
+                    lose_outbound(mut s, i, s.outbound[i].link.problem.clone(), now)
+                    return
+                }
+                break
+            }
+            .Ready => if !next_message(mut s, i, now, std.mem.replace(mut spare, std.bytes.Bytes.new())) { break }
+            .SendBody => {
+                s.outbound[i].promoted = false
+                if s.config.worker != 0 && !s.stopping && !resuming && s.outbound[i].carried < s.outbound[i].most &&
+                    s.engine.backlogged(s.outbound[i].site, s.paused.len()) &&
+                    is_flushed(s.outbound[i].link) && s.outbound[i].flight is .Some(here) &&
+                    s.outbound[i].client.can_follow(here.bytes.view_range(here.body_from, here.bytes.len())) {
+                    if s.engine.take(s.outbound[i].site, now) is .Send { message } {
+                        s.outbound[i].following = .Some(move message)
+                        s.outbound[i].carried += 1
+                    }
+                }
+                let .Some(m) = s.outbound[i].flight else { lose_outbound(mut s, i, "no message to send", now); return }
+                let body = m.bytes.view_range(m.body_from, m.bytes.len())
+                let blocked = if s.outbound[i].link.tls is .None && is_flushed(s.outbound[i].link) {
+                    let fd = s.outbound[i].link.fd
+                    if s.outbound[i].following is .Some(next) {
+                        s.outbound[i].client.write_followed(body, next.message.clone(), mut s.outbound[i].link.out, { a, b => send_plain(fd, a, b) })
+                    } else { s.outbound[i].client.write_plain_body(body, mut s.outbound[i].link.out, { a, b => send_plain(fd, a, b) }) }
+                } else {
+                    s.outbound[i].client.push_body(body, mut s.outbound[i].link.out)
+                    false
+                }
+                parts += 1
+                if blocked || (parts >= BODY_PARTS && s.outbound[i].client.needs_body()) {
+                    // A spurious writable event with no progress must not renew the timeout.
+                    if !resuming || parts > 1 || !is_flushed(s.outbound[i].link) {
+                        s.outbound[i].link.deadline_ms = now + (if s.outbound[i].client.needs_body() { REPLY_MS } else { ACCEPT_MS })
+                    }
+                    if !wait_for_write(mut s.outbound[i].link, mut s.poller, i) { lose_outbound(mut s, i, "connection lost", now) }
+                    return
+                }
+                if s.outbound[i].client.needs_body() && !is_flushed(s.outbound[i].link) {
+                    if !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) { lose_outbound(mut s, i, "connection lost", now); return }
+                    // A blocked write resumes on the next writable event.
+                    if !is_flushed(s.outbound[i].link) { s.outbound[i].link.deadline_ms = now + REPLY_MS; return }
+                }
+            }
+            .Delivered { reply } => if take_verdict(mut s.outbound[i]) is .Some(m) { spare = s.engine.delivered_buffer(move m, reply) }
+            .Refused { reply } => if take_verdict(mut s.outbound[i]) is .Some(m) { s.engine.refused(m, server_name(s, i), reply, seconds(now)) }
+        }
+    }
+    // Neither partial QUIT replies nor a slow TLS close extend the original deadline.
+    if s.outbound[i].resume_ms == 0 && !quitting && s.outbound[i].client.waiting_for() != .Quit {
+        s.outbound[i].link.deadline_ms = now + (if s.outbound[i].client.waiting_for() == .Accept { ACCEPT_MS } else { REPLY_MS })
+    }
+    if !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) { lose_outbound(mut s, i, "connection lost", now); return }
+    if s.outbound[i].link.closing && is_flushed(s.outbound[i].link) { lose_outbound(mut s, i, "closed", now) }
+}
+
+/// Gives an idle connection its next message, or ends it. Returns false when there is nothing to
+/// do now.
+priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Bytes) -> bool needs { spool.Hardware, std.sys.Fs } {
+    let site = s.outbound[i].site
+    if !s.outbound[i].ready { s.outbound[i].ready = true; s.engine.connected(site) }
+    let quit = s.stopping || s.outbound[i].carried >= s.outbound[i].most
+    // Even with a full signer queue, let an empty site reach its idle
+    // deadline instead of rearming a one-millisecond signing wait forever.
+    if !quit && s.sealing >= MAX_SEALS && s.engine.has_ready(site) {
+        // The relay can wait on the next signer completion, like an idle
+        // socket waiting for an arrival. No rate token was taken yet.
+        if s.config.reuse_relay {
+            s.outbound[i].idle_until_ms = now + 50
+            s.outbound[i].resume_ms = s.outbound[i].idle_until_ms
+        } else {
+            s.outbound[i].resume_ms = now + 1
+            s.outbound[i].idle_until_ms = 0
+        }
+        s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
+        return false
+    }
+    if !quit {
+        match s.engine.take_reusing(site, now, move spare) {
+            .Send { message } => { send_envelope(mut s, i, move message); return true }
+            .Sign { job } => {
+                s.outbound[i].idle_until_ms = 0
+                s.outbound[i].sealing = true
+                s.sealing += 1
+                s.seals.push(Seal { socket: Waiting { at: i, serial: s.outbound[i].link.serial }, job: move job })
+                return false
+            }
+            .Wait { until_ms } => if until_ms <= now + HOLD_MS {
+                s.outbound[i].idle_until_ms = 0
+                s.outbound[i].resume_ms = until_ms
+                s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
+                return false
+            }
+            .Empty => if s.config.worker != 0 || s.config.reuse_relay {
+                // In relay mode the next commit goes to this same smart
+                // host. Reuse an idle connection across short batch gaps.
+                if s.outbound[i].idle_until_ms == 0 { s.outbound[i].idle_until_ms = now + 50 }
+                if now < s.outbound[i].idle_until_ms {
+                    s.outbound[i].resume_ms = s.outbound[i].idle_until_ms
+                    s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
+                    return false
+                }
+            }
+        }
+    }
+    s.outbound[i].client.quit(mut s.outbound[i].link.out)
+    // The other end still counts this connection until it handles QUIT.
+    s.outbound[i].link.deadline_ms = now + QUIT_MS
+    false
+}
+
+priv fn send_envelope(mut s: Server, i: u64, move message: mta.Outbound) {
+    s.outbound[i].idle_until_ms = 0
+    let m = message.message
+    if s.config.worker != 0 { s.outbound[i].client.prefer_pipeline() }
+    s.outbound[i].client.send(smtp.Outgoing { sender: m.sender.clone(), recipient: m.recipient.clone(), size: m.size, eight_bit: m.eight_bit, utf8: m.utf8 }, mut s.outbound[i].link.out)
+    s.outbound[i].flight = .Some(move message)
+    s.outbound[i].carried += 1
+}
+
+priv fn take_verdict(mut c: Outbound) -> Option<mta.Outbound> {
+    let next = std.mem.replace(mut c.following, .None)
+    c.promoted = next is .Some(_)
+    std.mem.replace(mut c.flight, move next)
+}

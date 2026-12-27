@@ -1,0 +1,119 @@
+namespace bloodmta
+
+test "a full or closed worker inbox passes the same socket to the next worker" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let first = std.sync.Channel.new<std.os.Fd>(1)
+        let second = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move first) { move fd => std.sys.Net.close_quiet(move fd) }
+        defer std.sync.Channel.close_drain(move second) { move fd => std.sys.Net.close_quiet(move fd) }
+        let inboxes = Vec.new_linear<Inbox>()
+        defer std.Vec.drain_with(move inboxes) { move inbox => release_inbox(move inbox) }
+        inboxes.push_linear(Inbox { clients: first.sink(), wake: poller.waker(std.sys.WAKE_TOKEN)?, limit: 3, released: std.sync.Shared.new_atomic<u64>(0) })
+        inboxes.push_linear(Inbox { clients: second.sink(), wake: poller.waker(std.sys.WAKE_TOKEN)?, limit: 3, released: std.sync.Shared.new_atomic<u64>(0) })
+        let next = 0u64
+        let sent = Vec.filled<u64>(2, 0)
+        let (held, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer)
+        hand_off(move held, inboxes, mut sent, mut next)
+        assert next == 1 && first.len() == 1
+        for closed in [false, true] {
+            if closed { std.sync.Channel.close(first) }
+            let (fd, other) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move other)
+            let raw = fd.borrow().raw_fd()
+            next = 0
+            hand_off(move fd, inboxes, mut sent, mut next)
+            assert next == 0 && second.len() == 1
+            let received = second.recv()?
+            defer std.sys.Net.close_quiet(move received)
+            assert received.borrow().raw_fd() == raw
+        }
+        assert sent[0] == 1 && sent[1] == 2
+    }
+}
+
+test "multiple loops divide the configured limits with no extra capacity" {
+    for count in 2..9u64 {
+        for total in [count, count + 1, 50, 2000, server.DEFAULT_INBOUND_BYTES] {
+            let all = 0u64
+            for i in 0..count {
+                let part = portion(total, i, count)
+                assert part > 0 && part >= total / count && part <= total / count + 1
+                all += part
+            }
+            assert all == total
+        }
+    }
+}
+
+test "worker settings reject incompatible policy and capacity combinations" {
+    provide { std.sys.MemFs } {
+        let base = "hostname = \"mx.test\"\nlisten = [\"127.0.0.1:2525\"]\nspool = \"/q\"\n"
+        assert parse_config(base)?.workers == 1
+        assert (try parse_config("${base}workers = 4\n")) is .Err(_)
+        let relay = "${base}smart_host = \"127.0.0.1\"\n"
+        assert parse_config("${relay}workers = 8\n")?.workers == 8
+        for extra in ["workers = 0", "workers = 9", "workers = 2.0", "workers = \"3\"",
+            "workers = 4\nmax_inbound = 3", "workers = 4\nmax_inbound_bytes = 4095",
+            "workers = 4\n[limits]\nconnections = 3", "workers = 4\n[limits]\nmessage_rate = \"1/s\"",
+            "workers = 2\n[limits]\nconnect_rate = \"1/min\"",
+            "workers = 2\n[[provider]]\nname = \"bulk\"\ndomains = [\"x.test\"]"] {
+            assert (try parse_config("$relay$extra\n")) is .Err(_)
+        }
+    }
+}
+
+test "worker listeners share one configuration and every endpoint must parse" {
+    provide { std.sys.MemFs } {
+        let base = "hostname = \"mx.test\"\nspool = \"/q\"\nworkers = 4\n"
+        let relay = "smart_host = \"127.0.0.1\"\n"
+        let both = "listen = [\"127.0.0.1:2525\", \"[::1]:2587\"]\n"
+        let cfg = parse_config("$base$relay$both")?
+        assert cfg.server.listen.len() == 2 && cfg.server.listen[1] == "[::1]:2587"
+        assert (try parse_config("$base$both")) is .Err(_)
+        assert (try parse_config("$base$relay\nlisten = []\n")) is .Err(_)
+        assert (try parse_config("$base$relay\nlisten = [\"127.0.0.1:2525\", \"bad\"]\n")) is .Err(_)
+    }
+}
+
+test "worker submission allows TLS, signing and login quotas and excludes the API" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/certificate", [1])?
+        std.sys.Fs.write("/key", [2])?
+        let relay = "hostname = \"mx.test\"\nlisten = [\"127.0.0.1:2525\"]\nspool = \"/q\"\nsmart_host = \"127.0.0.1\"\nworkers = 4\n"
+        let tls = "[tls]\ncert_file = \"/certificate\"\nkey_file = \"/key\"\n"
+        let sign = "[[dkim]]\ndomain = \"x.test\"\nselector = \"sender\"\nkey_file = \"/key\"\n"
+        let hash = std.text.repeat("00", 32)
+        let account = "username = \"bob\"\ntoken_sha256 = \"$hash\"\nsender_domains = [\"x.test\"]\n"
+        let auth = "[[auth]]\n$account"
+        assert parse_config("$relay$sign")?.server.signing.len() == 1
+        let cfg = parse_config("$relay$tls$sign$auth")?
+        assert cfg.identity is .Some(_) && cfg.server.auth.len() == 1 && cfg.keys.len() == 1
+        assert (try parse_config("$relay$auth")) is .Err(_)
+        assert parse_config("$relay$tls$auth\nmessage_rate = \"1/min\"\n")?.server.auth[0].message_rate.count == 1
+        assert (try parse_config("$relay[api]\n$account")) is .Err(_)
+    }
+}
+
+test "delivery CPUs name distinct loop and signer threads, only with delivery signing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/key", [1])?
+        let base = "hostname = \"mx.test\"\nlisten = [\"127.0.0.1:2525\"]\nspool = \"/q\"\nrelay_from = []\n"
+        let sign = "[[dkim]]\ndomain = \"x.test\"\nselector = \"sender\"\nkey_file = \"/key\"\n"
+        let hash = std.text.repeat("00", 32)
+        let api = "[api]\nusername = \"bob\"\ntoken_sha256 = \"$hash\"\nsender_domains = [\"x.test\"]\njournal_receipts = true\n"
+        let setup = "$base$sign$api"
+        assert (try parse_config("${setup}delivery_cpus = [0, 1]\n")) is .Err(_)
+        let enabled = "${setup}sign_on_delivery = true\n"
+        assert parse_config(enabled)?.server.api is .Some(a) && a.delivery_cpus.is_empty() && a.auto_placement
+        assert parse_config("${enabled}delivery_cpus = []\n")?.server.api is .Some(a) && a.delivery_cpus.is_empty() && !a.auto_placement
+        let cfg = parse_config("${enabled}delivery_cpus = [3, 0, 2]\n")?
+        assert cfg.server.api is .Some(a) && !a.auto_placement && a.delivery_cpus.len() == 3 && a.delivery_cpus[0] == 3 && a.delivery_cpus[1] == 0
+        for bad in ["true", "3", "[1]", "[1, 1]", "[2, 1, 1]", "[1, -2]", "[1024, 0]", "[0, 1.0]", "[0, \"1\"]",
+                    "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]"] {
+            assert (try parse_config("${enabled}delivery_cpus = $bad\n")) is .Err(_)
+        }
+    }
+}

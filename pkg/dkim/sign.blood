@@ -1,0 +1,225 @@
+/// Making signatures.
+namespace dkim
+
+@derive(Copy, Eq, Show)
+pub enum Algorithm { RsaSha256, Ed25519Sha256 }
+
+priv fn algorithm_tag(a: Algorithm) -> str { match a { .RsaSha256 => "rsa-sha256", .Ed25519Sha256 => "ed25519-sha256" } }
+
+@derive(Eq, Show)
+pub enum SignError {
+    /// The message's headers cannot be read.
+    BadMessage,
+    /// There is no From field, or more than one. Receivers reject such mail.
+    From,
+    /// The domain, selector or a header name has characters that do not belong there.
+    BadSetup,
+    /// The signer does not know the key, or could not use it.
+    Key { why: str },
+}
+
+/// Whoever holds the private keys. Several tasks may sign at once.
+pub shareable service Signer {
+    fn algorithm(key: str) -> Algorithm fails { SignError };
+    /// Signs a SHA-256 digest: PKCS#1 v1.5 for RSA, and for Ed25519 the 32 digest bytes are the
+    /// message (RFC 8463).
+    fn sign(key: str, digest: [u8]) -> Vec<u8> fails { SignError };
+}
+
+pub struct Setup {
+    /// The name the signer knows the key by.
+    pub key: str
+    /// The `d=` domain, which vouches for the message.
+    pub domain: str
+    /// The `s=` selector: the key's record is at `selector._domainkey.domain`.
+    pub selector: str
+    /// Fields to sign when present. From is always signed.
+    pub headers: Vec<str>
+    /// Fields that nobody may add later: signed once more than they occur.
+    pub oversign: Vec<str>
+    /// Seconds until the signature expires, or 0 for never.
+    pub lifetime: u32 = 0
+}
+
+/// The fields that matter to a reader, plus those bulk senders need.
+priv const DEFAULT_HEADERS: [str; 16] = ["from", "to", "cc", "subject", "date", "message-id", "reply-to", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding", "list-unsubscribe", "list-unsubscribe-post", "list-id", "feedback-id"]
+
+pub fn default_headers() -> Vec<str> { DEFAULT_HEADERS.to_vec() }
+
+priv fn is_name(text: str, extra: u8) -> bool {
+    for byte in std.bytes.of_str(text) {
+        let c = lower(byte)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == extra) { return false }
+    }
+    !text.is_empty() && text.len() <= 253
+}
+
+/// Adds a field name in lowercase, once.
+priv fn add_name(mut names: Vec<str>, name: str) fails { SignError } {
+    if !is_name(name, '-') { fail .BadSetup }
+    let text = std.text.ascii_lower_str(name)
+    if !names.contains(text) { names.push(text) }
+}
+
+/// Picks fields for `h=`: the names in order, and for each its fields from the bottom up. A name
+/// without a field means that adding one later breaks the signature. Field number `skip` is
+/// never picked.
+priv fn choose_fields(m: [u8], fields: Vec<Field>, names: Vec<str>, skip: Option<u64>) -> Vec<Option<u64>> {
+    let used = Vec.filled<bool>(fields.len(), false)
+    if skip is .Some(own) { used[own] = true }
+    let out = Vec.new<Option<u64>>()
+    for name in names {
+        let found: Option<u64> = .None
+        for k in 0..fields.len() {
+            let i = fields.len() - 1 - k
+            if !used[i] && has_name(m, fields[i], name) { used[i] = true; found = .Some(i); break }
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// The h= list and canonicalized fields selected by one header policy.
+/// These are valid only for the current message. Each selector still signs
+/// its own DKIM-Signature field using its own algorithm and key.
+priv struct Selected {
+    priv names: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    priv line: u64
+}
+
+priv fn append_name(mut selected: Selected, name: str) {
+    if !selected.names.is_empty() { selected.names.push_byte(':') }
+    if selected.line + name.len() > 70 { selected.names.push_str("\r\n\t "); selected.line = 2 }
+    selected.names.push_str(name)
+    selected.line += name.len() + 1
+}
+
+priv fn select_headers(m: [u8], fields: Vec<Field>, setup: Setup) -> Selected fails { SignError } {
+    // The built-in policy is already lowercase and unique, with From
+    // first. Arbitrary policies still go through validation and deduplication.
+    if setup.headers.len() == 16 && setup.oversign.len() == 1 && setup.oversign[0] == "from" {
+        let same = true
+        for i in 0..setup.headers.len() { if setup.headers[i] != DEFAULT_HEADERS[i] { same = false; break } }
+        if same { return select_names(m, fields, setup.headers, setup.oversign)? }
+    }
+    let wanted = Vec.with_capacity<str>(1 + setup.headers.len() + setup.oversign.len())
+    wanted.push("from")
+    let extra = Vec.with_capacity<str>(setup.oversign.len())
+    for name in setup.headers { add_name(mut wanted, name)? }
+    for name in setup.oversign { add_name(mut wanted, name)?; add_name(mut extra, name)? }
+    select_names(m, fields, wanted, extra)?
+}
+
+priv fn select_names(m: [u8], fields: Vec<Field>, wanted: Vec<str>, extra: Vec<str>) -> Selected fails { SignError } {
+    let selected = Selected { names: std.bytes.Bytes.with_capacity(128), data: std.bytes.Bytes.with_capacity(2048), line: 3 }
+    // Every wanted name is unique. Visiting its fields bottom-up gives both
+    // the names and the hash input directly, without a second lookup pass.
+    for name in wanted {
+        let count = 0u64
+        for offset in 0..fields.len() {
+            let f = fields[fields.len() - offset - 1]
+            if !has_name(m, f, name) { continue }
+            count += 1
+            append_name(mut selected, name)
+            push_field(mut selected.data, m, f, .Relaxed)
+        }
+        if name == "from" && count != 1 { fail .From }
+        if extra.contains(name) { append_name(mut selected, name) }
+    }
+    move selected
+}
+
+/// Appends a complete `DKIM-Signature` field for `message` to `out`. Put it in front of the
+/// message. `body_hash` comes from a relaxed [[BodyHasher]] fed with the bytes after the header
+/// section: see [[body_of]]. `now` is in Unix seconds.
+pub fn sign(message: [u8], body_hash: [u8; 32], setup: Setup, now: u32, mut out: std.bytes.Bytes) needs { Signer } fails { SignError } {
+    if !is_name(setup.domain, '.') || !is_name(setup.selector, '.') { fail .BadSetup }
+    let (fields, _) = split_message(message) catch { _ => fail .BadMessage }
+    let selected = select_headers(message, fields, setup)?
+    sign_selected(mut selected, body_hash, setup, now, mut out)?
+}
+
+/// Sign a complete message with all matching setups in configured order.
+/// Parse and hash once. A failed key discards the entire set of signatures.
+pub fn sign_domain(message: [u8], domain: str, setups: Vec<Setup>, now: u32) -> std.bytes.Bytes needs { Signer } fails { SignError } {
+    let (fields, body) = split_message(message) catch { _ => fail .BadMessage }
+    let hasher = BodyHasher.new(.Relaxed)
+    hasher.update(message[body..message.len])
+    let hash = hasher.finish()
+    let out = std.bytes.Bytes.with_capacity(if setups.len() > 1 { 1536 } else { 768 })
+    let last: Option<u64> = .None
+    let selected = Selected { names: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), line: 3 }
+    for i in 0..setups.len() {
+        let setup = setups[i]
+        if !std.text.eq_ignore_ascii_case(setup.domain, domain) { continue }
+        if !is_name(setup.domain, '.') || !is_name(setup.selector, '.') { fail .BadSetup }
+        if !(last is .Some(k) && setups[k].headers == setup.headers && setups[k].oversign == setup.oversign) {
+            selected = select_headers(message, fields, setup)?
+            last = .Some(i)
+        }
+        sign_selected(mut selected, hash, setup, now, mut out)?
+    }
+    move out
+}
+
+priv fn sign_selected(mut selected: Selected, body_hash: [u8; 32], setup: Setup, now: u32, mut out: std.bytes.Bytes) needs { Signer } fails { SignError } {
+    let algorithm = Signer.algorithm(setup.key)?
+    let start = out.len()
+    out.push_str("DKIM-Signature: v=1; a=")
+    out.push_str(algorithm_tag(algorithm))
+    out.push_str("; c=relaxed/relaxed;\r\n\td=")
+    out.push_str(setup.domain)
+    out.push_str("; s=")
+    out.push_str(setup.selector)
+    out.push_str(";\r\n\tt=")
+    out.push_u64(now.to_u64())
+    if setup.lifetime > 0 { out.push_str("; x="); out.push_u64(now.to_u64() + setup.lifetime.to_u64()) }
+    out.push_str(";\r\n\th=")
+    out.push_bytes(selected.names.view_of())
+    out.push_str(";\r\n\tbh=")
+    push_base64(mut out, body_hash)
+    out.push_str(";\r\n\tb=")
+
+    let digest = finish_digest(mut selected.data, out.view_range(start, out.len()), .Relaxed)
+    let signature = Signer.sign(setup.key, digest) catch { e => { out.truncate(start); fail e } }
+    push_base64(mut out, signature)
+    out.push_str("\r\n")
+}
+
+/// The bytes after the header section, to feed to a [[BodyHasher]].
+pub fn body_of(message: [u8]) -> [u8] from { message } fails { BadMessage } {
+    let (_, body) = scan_fields(message, false)?
+    message[body..message.len]
+}
+
+/// Hashes the chosen fields and then the signature field itself, whose `b=` must be empty.
+priv fn header_digest(m: [u8], fields: Vec<Field>, chosen: Vec<Option<u64>>, signature_field: [u8], form: Form) -> [u8; 32] {
+    let data = std.bytes.Bytes.with_capacity(2048)
+    for pick in chosen { if pick is .Some(i) { push_field(mut data, m, fields[i], form) } }
+    finish_digest(mut data, signature_field, form)
+}
+
+priv fn finish_digest(mut data: std.bytes.Bytes, signature_field: [u8], form: Form) -> [u8; 32] {
+    let prefix = data.len()
+    let colon = std.bytes.find_byte(signature_field, 0, signature_field.len, ':')
+    let name_end = colon
+    while name_end > 0 && is_blank(signature_field[name_end - 1]) { name_end -= 1 }
+    push_field(mut data, signature_field, Field { from: 0, name_end, value: std.num.min(colon + 1, signature_field.len), end: signature_field.len }, form)
+    // The signature field is hashed without its line end.
+    let digest = std.crypto.sha256(data.view_range(0, data.len() - 2))
+    data.truncate(prefix)
+    digest
+}
+
+/// Base64 in lines that fit any mail system.
+priv fn push_base64(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let text = std.enc.base64_str(bytes, .Standard)
+    let at: u64 = 0
+    while at < text.len() {
+        if at > 0 { out.push_str("\r\n\t ") }
+        let end = std.num.min(at + 72, text.len())
+        out.push_str(text[at..end])
+        at = end
+    }
+}

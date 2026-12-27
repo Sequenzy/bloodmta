@@ -1,0 +1,198 @@
+namespace server
+
+/// Only long-lived workers and the socket loop use CPU affinity.
+/// PoolTasks runs each on one OS thread. Other tasks may borrow the same
+/// carrier later, so restore its inherited mask before returning.
+pub shareable extern service NativePlacement {
+    priv fn allowed(cpu: u32) -> i32 = "bloodmta_allowed";
+    priv fn pin(cpu: u32) -> i32 = "bloodmta_pin";
+    priv fn unpin() -> i32 = "bloodmta_unpin";
+    priv fn capacity(cpu: u32) -> i32 = "bloodmta_capacity";
+    priv fn siblings(cpu: u32) -> i32 = "bloodmta_siblings";
+    priv fn cluster(cpu: u32) -> i32 = "bloodmta_cluster";
+    priv fn unlimited() -> i32 = "bloodmta_unlimited";
+    priv fn relax() = "bloodmta_relax";
+    priv fn claim() -> i32 = "bloodmta_claim";
+}
+
+pub shareable service Placement {
+    fn unlimited() -> bool;
+    fn relax();
+    fn allowed(cpu: u32) -> bool;
+    fn pin(cpu: u32) -> bool;
+    fn unpin() -> bool;
+    /// One allowed logical CPU per physical core when topology is available.
+    /// Empty when another instance on this host already placed itself.
+    fn cores() -> Vec<Core>;
+}
+
+pub struct Core {
+    pub cpu: u32
+    /// Relative speed, 1024 for the fastest core and -1 if unavailable.
+    pub capacity: i32
+    /// CPUs in one cluster share a clock.
+    pub cluster: i32
+}
+
+pub layer SystemPlacement: Placement needs { NativePlacement } {
+    fn unlimited() -> bool { NativePlacement.unlimited() != 0 }
+    fn relax() { NativePlacement.relax() }
+    fn allowed(cpu: u32) -> bool { NativePlacement.allowed(cpu) != 0 }
+    fn pin(cpu: u32) -> bool { NativePlacement.pin(cpu) != 0 }
+    fn unpin() -> bool { NativePlacement.unpin() != 0 }
+    fn cores() -> Vec<Core> {
+        if NativePlacement.claim() == 0 { return [] }
+        let out = Vec.new<Core>()
+        let seen = Vec.new<i32>()
+        for cpu in 0u32..1024 {
+            if NativePlacement.allowed(cpu) == 0 { continue }
+            let group = NativePlacement.siblings(cpu)
+            if group >= 0 {
+                if seen.contains(group) { continue }
+                seen.push(group)
+            }
+            let capacity = NativePlacement.capacity(cpu)
+            out.push(Core { cpu, capacity, cluster: NativePlacement.cluster(cpu) })
+        }
+        out
+    }
+}
+
+/// Embedders using Server.run without OS placement capabilities still
+/// get ordinary scheduling. Never silently ignore a requested CPU list.
+priv layer Unpinned: Placement {
+    fn unlimited() -> bool { false }
+    fn relax() {}
+    fn allowed(cpu: u32) -> bool { false }
+    fn pin(cpu: u32) -> bool { false }
+    fn unpin() -> bool { false }
+    fn cores() -> Vec<Core> { [] }
+}
+
+/// The CPUs to use: the configured list, or one picked for this machine
+/// with [[ApiConfig.auto_placement]]. Empty means ordinary scheduling.
+pub fn delivery_plan(config: Config, reserved: u64) -> Vec<u32> needs { Placement, std.tasks.Tasks } {
+    let (cpus, _) = delivery_layout(config, reserved)
+    cpus
+}
+
+priv fn delivery_layout(config: Config, reserved: u64) -> (Vec<u32>, Option<u32>) needs { Placement, std.tasks.Tasks } {
+    let .Some(api) = config.api else { return ([], .None) }
+    if !api.delivery_cpus.is_empty() || !api.auto_placement || !api.sign_on_delivery { return (api.delivery_cpus.clone(), .None) }
+    // The background journal writer would inherit the loop's single CPU.
+    if api.async_pipeline { return ([], .None) }
+    let cores = Placement.cores()
+    let width = std.tasks.Tasks.width()
+    if is_shared(cores, width) { return ([], .None) }
+    let budget = signing_budget(reserved)
+    let keys = signing_keys(config)
+    let cpus = plan_cores(cores, keys, std.num.min(budget, MAX_SEALS))
+    // Heavy signing already keeps the machine busy. On mixed cores and
+    // with multiple keys, warming competed with useful work.
+    if cpus.is_empty() || keys != 1 || api.async_submissions || !api.journal_receipts ||
+        cores.any({ c => c.capacity != cores[0].capacity }) || !Placement.unlimited() {
+        return (cpus, .None)
+    }
+    if cpus.len() == 4 && cores.len() == 4 { cpus.truncate(3) }
+    let spare = spare_cpu(cores, cpus, width, budget)
+    (cpus, spare)
+}
+
+priv fn spare_cpu(cores: Vec<Core>, cpus: Vec<u32>, width: u64, budget: u64) -> Option<u32> {
+    if cpus.is_empty() || width < cores.len() || budget < cpus.len() { return .None }
+    let cluster: i32 = -1
+    for c in cores { if c.cpu == cpus[0] { cluster = c.cluster } }
+    let spare: Option<u32> = .None
+    for c in cores {
+        if cpus.contains(c.cpu) { continue }
+        if c.cluster == cluster { return .Some(c.cpu) }
+        spare = .Some(c.cpu)
+    }
+    spare
+}
+
+/// A CPU quota below the core count means others use these cores too. The
+/// scheduler can move away from them, a pinned thread cannot. Mixed cores
+/// are worth the risk: there the loop could land on a slow one.
+priv fn is_shared(cores: Vec<Core>, width: u64) -> bool {
+    width < cores.len() && !cores.any({ c => c.capacity != cores[0].capacity })
+}
+
+priv fn signing_keys(config: Config) -> u64 {
+    let keys: u64 = 0
+    for a in config.signing {
+        let same: u64 = 0
+        for b in config.signing { if std.text.eq_ignore_ascii_case(a.domain, b.domain) { same += 1 } }
+        keys = std.num.max(keys, same)
+    }
+    keys
+}
+
+/// Missing speed data on every core is treated as uniform speed. The loop
+/// gets a fast core in the last fast cluster. The list is also the order in
+/// which signers get work: slow cores, then the other fast clusters, and cores
+/// beside the loop last. Kernel threads finishing a sync run best beside it.
+/// Leave a core free on larger machines, or two with a single key on
+/// mixed cores. A four-core uniform machine can use all three signers.
+priv fn plan_cores(cores: Vec<Core>, keys: u64, budget: u64) -> Vec<u32> {
+    let fastest: i32 = -1
+    let slowest: i32 = 1 << 30
+    for c in cores {
+        fastest = std.num.max(fastest, c.capacity)
+        slowest = std.num.min(slowest, c.capacity)
+    }
+    if cores.len() < 4 || keys == 0 { return [] }
+    // A partial inventory cannot distinguish missing data from slow cores.
+    if slowest <= 0 && fastest > 0 { return [] }
+    let cluster: i32 = -2
+    let count: u64 = 0
+    for c in cores { if c.capacity == fastest { cluster = c.cluster; count += 1 } }
+    if count < 2 { return [] }
+    let near = Vec.new<u32>()
+    let far = Vec.new<u32>()
+    let out = Vec.new<u32>()
+    for c in cores { if c.capacity == fastest && c.cluster == cluster { near.push(c.cpu) } }
+    out.push(near[0])
+    for c in cores {
+        if c.capacity < fastest { out.push(c.cpu) }
+        else if c.cluster != cluster { far.push(c.cpu) }
+    }
+    for cpu in far { out.push(cpu) }
+    if near.len() > 1 { out.push(near[near.len() - 1]) }
+    for i in 1..near.len().saturating_sub(1) { out.push(near[i]) }
+    let spare: u64 = if slowest == fastest { std.num.min(2, cores.len() - 3) }
+        else if keys > 1 { 2 } else { 3 }
+    let signers = std.num.min(budget, cores.len() - spare)
+    // A single signer is a bottleneck however well it is placed.
+    if signers < 2 { return [] }
+    out.truncate(signers + 1)
+    out
+}
+
+priv fn signing_budget(reserved: u64) -> u64 needs { std.tasks.Tasks } {
+    let available = std.tasks.Tasks.carrier_limit().saturating_sub(reserved).saturating_sub(2)
+    std.num.min(std.tasks.Tasks.width().saturating_sub(1), available)
+}
+
+/// Run the same preflight for check and serve. The workers also check
+/// their own inherited masks at startup before accepting any requests.
+pub fn placement_problem(config: Option<ApiConfig>, reserved: u64) -> Option<str> needs { Placement, std.tasks.Tasks } {
+    let .Some(api) = config else { return .None }
+    let cpus = api.delivery_cpus
+    if cpus.is_empty() { return .None }
+    if !api.sign_on_delivery || cpus.len() < 2 || cpus.len() > MAX_SEALS + 1 {
+        return .Some("api.delivery_cpus needs sign_on_delivery, one loop CPU and 1 to 16 signer CPUs")
+    }
+    if cpus.len() - 1 > signing_budget(reserved) {
+        return .Some("api.delivery_cpus exceeds BLOOD_THREADS or the available carrier limit")
+    }
+    for i in 0..cpus.len() {
+        for j in 0..i {
+            if cpus[i] == cpus[j] { return .Some("api.delivery_cpus must contain distinct CPUs") }
+        }
+        if !Placement.allowed(cpus[i]) {
+            return .Some("api.delivery_cpus requires CPUs allowed by the inherited Linux affinity mask")
+        }
+    }
+    .None
+}

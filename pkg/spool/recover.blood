@@ -1,0 +1,485 @@
+/// Opening a spool: find the segments, replay their records and report damage.
+///
+/// Sealed segments are read by header only, so a large spool opens without reading bodies. A
+/// damaged body there is found by [[Store.load]]. The newest segment is checked in full,
+/// because a crash may have cut its last commit short.
+///
+/// A damaged file is left as it is, so the damage is reported on every start until a person
+/// moves the file away or, when the rest of it is no longer needed, [[Store.reclaim]] renames
+/// it to `bad-...`.
+namespace spool
+
+@derive(Copy, Eq, Show)
+pub enum DamageKind {
+    /// Part of the last commit is unreadable. Normal after a power loss: a commit that was
+    /// cut short was never acknowledged. Decay of that same commit looks identical.
+    Torn,
+    /// Bytes that were durable once are unreadable. Accepted mail may be lost.
+    Corrupt,
+    /// A whole segment file is missing. Accepted mail may be lost.
+    Missing,
+}
+
+/// A part of the spool that could not be read.
+@derive(Copy, Eq, Show)
+pub struct Damage {
+    pub kind: DamageKind
+    pub segment: u64
+    pub from: u64
+    pub to: u64
+    /// The message there, or `0` when even that is unreadable.
+    pub id: u64
+}
+
+/// What [[open]] found.
+pub struct Report {
+    /// An unidentified gap could hide a receipt. Preserve known keys and refuse new ones.
+    pub receipts_uncertain: bool = false
+    pub messages: u64
+    pub segments: u64
+    pub damage: Vec<Damage>
+}
+
+/// Whether accepted mail may be missing. An operator must look at this.
+pub fn Report.lost_data(r: Report) -> bool { r.damage.any { d => d.kind != .Torn } }
+
+/// A record header found on disk, or a stretch of bytes that holds none.
+priv struct Found {
+    /// `.None` for an unreadable stretch.
+    priv record: Option<Record>
+    priv from: u64
+    priv to: u64
+    /// Whether the payload matched its checksum. Always true when it was not checked.
+    priv sound: bool
+}
+
+priv const WINDOW: u64 = 65_536
+
+/// A sliding read buffer over one file.
+priv struct Window {
+    priv base: u64
+    priv bytes: std.bytes.Bytes
+}
+
+/// Makes the file bytes from `at` available, up to `want` of them, and returns their place in
+/// `w.bytes`. Shorter only at `limit` or the end of the file.
+priv fn fill(mut w: Window, fd: std.os.Fd, at: u64, want: u64, limit: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let need = std.num.min(want, limit - at)
+    if at < w.base || at + need > w.base + w.bytes.len() {
+        w.bytes.clear()
+        w.base = at
+        let _ = std.sys.Fs.read_at(fd, at, std.num.min(std.num.max(need, WINDOW), limit - at), mut w.bytes)?
+    }
+    let from = std.num.min(at - w.base, w.bytes.len())
+    (from, std.num.min(from + need, w.bytes.len()))
+}
+
+/// Reads every record of a segment up to `limit`, and checks payloads from `check_from` on. Also
+/// returns the greatest durable offset certified by any complete record header.
+priv fn scan(fd: std.os.Fd, salt: u64, limit: u64, check_from: u64) -> (Vec<Found>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last_commit: u64 = 0
+    let out = Vec.new<Found>()
+    let w = Window { base: 0, bytes: std.bytes.Bytes.new() }
+    let pos = SEGMENT_HEADER
+    while pos < limit {
+        if record_at(mut w, fd, salt, pos, limit, mut last_commit)? is .Some(r) {
+            let end = pos + record_len(r)
+            out.push(Found { record: .Some(r), from: pos, to: end, sound: true })
+            pos = end
+            continue
+        }
+        let next = pos + 1
+        while next < limit && record_at(mut w, fd, salt, next, limit, mut last_commit)? is .None { next += 1 }
+        out.push(Found { record: .None, from: pos, to: next, sound: false })
+        pos = next
+    }
+    let tails = Map.new<u64, u32>()
+    for i in 0..out.len() {
+        let x = out[i]
+        let .Some(r) = x.record else { continue }
+        if x.from >= check_from || r.kind == .Receipt {
+            let sound = payload_crc(mut w, fd, x.from + RECORD_HEADER, x.to)? == r.crc
+            if sound && r.kind == .Shared {
+                sound = suffix_sound(mut w, fd, r, x.from, x.to, mut tails)?
+            }
+            out[i] = Found { sound, ..x }
+        }
+    }
+    (move out, last_commit)
+}
+
+/// A valid record header at `pos` whose whole record fits before `limit`.
+priv fn record_at(mut w: Window, fd: std.os.Fd, salt: u64, pos: u64, limit: u64, mut last_commit: u64) -> Option<Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (from, to) = fill(mut w, fd, pos, RECORD_HEADER, limit)?
+    let r = decode_record_header(w.bytes.view_range(from, to), salt)
+    if r is .Some(got) {
+        // A complete, checksummed header certifies the previous sync
+        // even if the crash cut its own payload short.
+        last_commit = std.num.max(last_commit, got.batch.to_u64())
+        if record_len(got) > limit - pos { return .None }
+    }
+    r
+}
+
+priv fn payload_crc(mut w: Window, fd: std.os.Fd, from: u64, end: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let crc: u32 = std.hash.crc32c(b"")
+    let pos = from
+    while pos < end {
+        let (a, b) = fill(mut w, fd, pos, std.num.min(end - pos, WINDOW), end)?
+        if a == b { break }
+        crc = std.hash.crc32c_from(crc, w.bytes.view_range(a, b))
+        pos += b - a
+    }
+    crc
+}
+
+priv struct File {
+    priv id: u64
+    priv size: u64
+    priv header: Option<SegmentHeader>
+}
+
+priv fn parse_segment_name(name: str) -> Option<u64> {
+    if name.len() != 24 || !name.starts_with("seg-") || !name.ends_with(".log") { return .None }
+    let id: u64 = 0
+    for i in 4..20u64 {
+        let c = name.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else { return .None }
+        id = id * 16 + digit.to_u64()
+    }
+    if id == 0 || id > std.u32.MAX.to_u64() { .None } else { .Some(id) }
+}
+
+priv fn list_segments(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = Vec.new<File>()
+    for entry in std.sys.Fs.list(dir)? {
+        // Never overlook subqueues after a backup restored the wrong root lock.
+        if worker_entry(entry) { fail std.sys.io(.Invalid, dir) }
+        let .Some(id) = parse_segment_name(entry.name) else { continue }
+        let fd = std.sys.Fs.open(segment_path(dir, id), .Read)?
+        defer std.sys.close_quiet(move fd)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, SEGMENT_HEADER, mut head)?
+        let decoded = decode_segment_header(head.view_of())
+        let header: Option<SegmentHeader> = if decoded is .Some(h) && h.id != id { .None } else { decoded }
+        files.push(File { id, size: std.sys.Fs.size(fd)?, header })
+    }
+    files.sort_by { a, b => a.id.cmp(b.id) }
+    files
+}
+
+/// Opens the spool in `dir`, creating it if needed, and recovers its messages.
+///
+/// Check [[Report.lost_data]]: damage is reported, never hidden and never delivered.
+pub fn open(dir: str, move options: Options) -> (Store, Report) needs { std.sys.Fs } fails { Error } {
+    check_options(options)?
+    let (lock, shared, multipart) = take_lock(dir, options.share_bodies, options.worker, options.journal, options.sign_on_delivery)?
+    let s = Store {
+        dir: dir.clone(), options: move options, lock: .Some(move lock), active: .None,
+        segments: [], last_segment: 0, strays: [], entries: [], free: [], next_id: 1, live: 0,
+        buf: std.bytes.Bytes.new(), staged: [], shared, multipart, sources: [], syncing: 0, writer: -1,
+    }
+    let report = Report { messages: 0, segments: 0, damage: [] }
+    try { recover(mut s, mut report)? } catch {
+        e => { s.abandon(); fail io_error(e) }
+    }
+    report.receipts_uncertain = s.book.uncertain
+    report.messages = s.live
+    report.segments = s.segments.len()
+    (move s, move report)
+}
+
+priv fn take_lock(dir: str, enable: bool, worker: bool, journal: bool, sign_on_delivery: bool) -> (std.os.Fd, bool, bool) needs { std.sys.Fs } fails { Error } {
+    try {
+        if worker {
+            let (fd, multipart) = open_worker_lock(dir)?
+            return (move fd, true, multipart)
+        }
+        check_single_path(dir)?
+        if journal { prepare_worker_root(dir)? }
+        else { std.sys.Fs.make_dir_all(dir)? }
+        // Serialize the choice of layout with the first multi-worker launch.
+        let guard = directory_guard(dir)?
+        defer std.sys.close_quiet(move guard)
+        // Old writers open LOCK for reading and writing. A directory at
+        // that path excludes them from spools containing shared records.
+        // Never replace a live lock or convert an existing v1 spool.
+        let root = std.path.join(dir, "LOCK")
+        if journal {
+            let entries = layout_entries(dir)?
+            if entries.any({ item => item.name == "receipts" || worker_entry(item) }) { fail std.sys.io(.Invalid, dir) }
+            let fresh = entries.all({ item => item.name == "LOCK" })
+            let version = if sign_on_delivery { "v6" } else { "v5" }
+            layout_marker(root, version, fresh)?
+            let lock = std.sys.Fs.open(std.path.join(root, version), .ReadWriteNoFollow)?
+            errdefer std.sys.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            sync_dir(root)?
+            sync_dir(dir)?
+            return (move lock, true, true)
+        }
+        if has_archives(dir)? { fail std.sys.io(.Invalid, dir) }
+        let initial = try std.sys.Fs.lstat(root)
+        if initial is .Err(e) {
+            if e.kind != .NotFound { fail e.clone() }
+            // A backup that omitted the version lock is ambiguous.
+            if std.sys.Fs.list(dir)?.any({ item => parse_segment_name(item.name) is .Some(_)
+                || worker_entry(item) }) {
+                fail std.sys.io(.Invalid, root)
+            }
+            if enable && (try std.sys.Fs.create_dir_mode(root, 448)) is .Err(why) && why.kind != .Exists { fail why }
+        }
+        let current = try std.sys.Fs.lstat(root)
+        if current is .Err(e) && e.kind != .NotFound { fail e.clone() }
+        let versioned = current is .Ok(st) && st.kind == .Dir
+        if !versioned && current is .Ok(st) && st.kind != .File { fail std.sys.io(.Invalid, root) }
+        let path = if versioned { std.path.join(root, "v2") } else { root.clone() }
+        if versioned {
+            if std.sys.Fs.lstat(root)?.mode & 63 != 0 { fail std.sys.io(.Denied, root) }
+            let entries = layout_entries(root)?
+            if entries.is_empty() && std.sys.Fs.list(dir)?.any({ item => parse_segment_name(item.name) is .Some(_) || worker_entry(item) }) {
+                fail std.sys.io(.Invalid, root)
+            }
+            for item in entries {
+                if item.name != "v2" || std.sys.Fs.lstat(path)?.kind != .File { fail std.sys.io(.Invalid, root) }
+            }
+        }
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        errdefer std.sys.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        if versioned { sync_dir(root)? }
+        (move fd, enable && versioned, false)
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Locked
+        e => fail io_error(e)
+    }
+}
+
+priv fn recover(mut s: Store, mut report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.options.journal { s.book.uncertain = std.sys.Fs.exists(std.path.join(s.dir, "receipts-uncertain"))? }
+    let files = list_segments(s.dir)?
+    if files.is_empty() {
+        if s.options.journal && has_archives(s.dir)? { fail std.sys.io(.Invalid, s.dir) }
+        return
+    }
+    s.last_segment = files[files.len() - 1].id
+    let slots = Map.new<u64, u32>()
+    let chain = committed_chain(mut s, files, mut report)?
+    if s.options.journal {
+        if report.lost_data() || chain.is_empty() && has_archives(s.dir)? { fail std.sys.io(.Invalid, s.dir) }
+        if !chain.is_empty() { restore_archives(mut s, chain[0].header.prev_id)? }
+    }
+    for i in 0..chain.len() {
+        replay(mut s, chain[i], i + 1 == chain.len(), mut slots, mut report)?
+    }
+    if s.options.journal { restore_hints(mut s.book, slots) }
+    // The same goes for a file that cannot be read at all.
+    for f in files { if f.header is .None { s.next_id += f.size / RECORD_HEADER } }
+}
+
+priv struct Link {
+    priv id: u64
+    priv header: SegmentHeader
+    priv limit: u64
+    /// See `prev_torn` and `prev_sound` in [[SegmentHeader]].
+    priv torn: u64
+    priv sound: u64
+    /// Part of the file is known to be gone.
+    priv damaged: bool
+}
+
+/// The segments that hold committed records, oldest first, each with its committed length.
+///
+/// Walks back from the newest through `prev_id`. A readable file the chain skips was created by
+/// a commit that failed, so it holds nothing anyone was promised, and it is removed. Anything
+/// else that does not fit is reported and left where it is, so the next start reports it again.
+priv fn committed_chain(mut s: Store, files: Vec<File>, mut report: Report) -> Vec<Link> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let back = Vec.new<Link>()
+    // The newer neighbour's header, which describes the segment expected next.
+    let after: Option<SegmentHeader> = .None
+    // Whether a file newer than this one was kept or reported.
+    let settled = false
+    for k in 0..files.len() {
+        let f = files[files.len() - 1 - k]
+        if after is .Some(n) && f.id < n.prev_id {
+            // Only the oldest segments are ever reclaimed, so a gap means a file was lost.
+            report.damage.push(Damage { kind: .Missing, segment: n.prev_id, from: 0, to: n.prev_len, id: 0 })
+            after = .None
+        }
+        let skipped = if after is .Some(n) { f.id > n.prev_id } else { false }
+        let .Some(h) = f.header else {
+            if f.size <= SEGMENT_HEADER && (skipped || !settled) {
+                // A crash or an error came while the file was being created.
+                drop_segment(s.dir, f.id, false)?
+                continue
+            }
+            // A header is synced before any record is written, so it was good once.
+            let len: u64 = if after is .Some(n) && !skipped { n.prev_len } else { 0 }
+            report.damage.push(Damage { kind: .Corrupt, segment: f.id, from: 0, to: std.num.max(f.size, len), id: 0 })
+            settled = true
+            if !skipped { after = .None }
+            continue
+        }
+        if skipped {
+            drop_segment(s.dir, f.id, false)?
+            continue
+        }
+        let link = Link { id: f.id, header: h, limit: f.size, torn: NOT_TORN, sound: 0, damaged: false }
+        if after is .Some(n) {
+            link.limit = std.num.min(n.prev_len, f.size)
+            link.torn = n.prev_torn
+            link.sound = n.prev_sound
+            link.damaged = f.size < n.prev_len
+            if link.damaged {
+                report.damage.push(Damage { kind: .Corrupt, segment: f.id, from: f.size, to: n.prev_len, id: 0 })
+            }
+        }
+        back.push(link)
+        settled = true
+        after = .Some(h)
+    }
+    back.reverse()
+    back
+}
+
+priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>, mut report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(segment_path(s.dir, link.id), .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    // The process may have died between write and sync. What is about to be trusted must
+    // be on the disk, not only in the page cache.
+    if newest { std.sys.Fs.sync(fd, .Stable)? }
+    let (found, last_commit) = scan(fd, link.header.salt, link.limit, if newest { 0 } else { link.torn })?
+
+    // Pipelined writes may include two groups since the last certified sync.
+    // A sealed segment remembers the extent of the tail that had holes.
+    let torn_from = if newest { last_commit } else { link.torn }
+    let segment = Segment {
+        previous: link.header.prev_id, first_proof: s.book.rows.len(),
+        id: link.id, salt: link.header.salt, len: link.limit, live: 0, live_bytes: 0,
+        torn: link.torn, sound: link.sound, damaged: link.damaged,
+    }
+    let sound: u64 = 0
+    for x in found { if x.sound && x.from >= torn_from { sound += 1 } }
+    // Fewer good records than when the holes were first seen: some have decayed since, and
+    // there is no telling which holes are old.
+    let decayed = !newest && link.torn != NOT_TORN && sound < link.sound
+    if newest {
+        // Nothing after the last sound record was acknowledged. The next segment's header will
+        // leave it out.
+        segment.len = SEGMENT_HEADER
+        for x in found { if x.sound { segment.len = x.to } }
+        for x in found { if !x.sound && x.from >= torn_from && x.from < segment.len { segment.torn = torn_from } }
+        segment.sound = if segment.torn == NOT_TORN { 0 } else { sound }
+    }
+    // Unreadable bytes may hide ids that were used: skip as many as fit.
+    let hidden_ids: u64 = 0
+    for x in found {
+        let id: u64 = if x.record is .Some(r) { r.id } else { 0 }
+        if id >= s.next_id { s.next_id = id + 1 }
+        if x.sound { continue }
+        if x.record is .None {
+            hidden_ids += (x.to - x.from) / RECORD_HEADER
+            if s.options.journal && x.to - x.from >= PROOF_BYTES + 2 * RECORD_HEADER {
+                // A short final payload can have an intact header. An
+                // unidentified hole this large could instead contain a
+                // complete key and all of its members. Fail closed.
+                let head = std.bytes.Bytes.new()
+                let _ = std.sys.Fs.read_at(fd, x.from, RECORD_HEADER, mut head)?
+                if !(decode_record_header(head.view_of(), link.header.salt) is .Some(h) &&
+                    x.to == link.limit && record_len(h) > x.to - x.from) { block_new_keys(mut s)? }
+            }
+        }
+        let torn = x.from >= torn_from && !decayed
+        report.damage.push(Damage { kind: if torn { .Torn } else { .Corrupt }, segment: link.id, from: x.from, to: x.to, id })
+        if !torn { segment.damaged = true }
+    }
+    s.next_id = std.num.max(s.next_id, link.header.next_id) + hidden_ids
+    if s.options.journal && segment.damaged { fail std.sys.io(.Invalid, s.dir) }
+    s.segments.push(segment)
+    let accepted_until = 0u64
+    let partial: Option<Record> = .None
+    for i in 0..found.len() {
+        let x = found[i]
+        if !x.sound {
+            // A complete marker with a failed checksum could be an
+            // acknowledged key. Never silently turn it into a new key.
+            if x.record is .Some(bad) && bad.kind == .Receipt { fail std.sys.io(.Invalid, s.dir) }
+            continue
+        }
+        let .Some(r) = x.record else { continue }
+        if r.kind == .Receipt {
+            if !s.options.journal { fail std.sys.io(.Invalid, s.dir) }
+            let full = restore_submission(mut s, fd, found, i, r)?
+            if !full && x.from < torn_from { fail std.sys.io(.Invalid, s.dir) }
+            if full { accepted_until = i + 1 + r.attempts.to_u64() }
+            else {
+                partial = .Some(r)
+                // This receipt may predate the preceding group's sync. A later
+                // header can already certify that group, even if this one tore.
+                if newest { mark_incomplete(mut s, last_commit.to_u32(), found) }
+            }
+        } else {
+            if r.bound && i >= accepted_until {
+                // An intact member with no readable receipt must not
+                // authorize another submission of an unidentified key.
+                if !(partial is .Some(p) && r.batch == p.batch && r.id >= p.id && r.id - p.id < p.attempts.to_u64()) {
+                    fail std.sys.io(.Invalid, s.dir)
+                }
+                continue
+            }
+            replay_record(mut s, x.from, r, link.id.to_u32(), mut slots)
+        }
+    }
+}
+
+priv fn replay_record(mut s: Store, at: u64, r: Record, segment: u32, mut slots: Map<u64, u32>) {
+    let known = slots.lookup(r.id)
+    match r.kind {
+        .Receipt => {}
+        .Message | .Shared => {
+            let e = Entry {
+                id: r.id, offset: at.to_u32(), env_len: r.env_len, body_len: r.body_len,
+                segment, due: r.due, attempts: r.attempts, shared: r.kind == .Shared, state: .Live,
+            }
+            if known is .Some(slot) {
+                // Copied forward by a compaction: the newer copy wins.
+                let old = s.entries[slot.to_u64()]
+                release(mut s, old)
+                s.entries[slot.to_u64()] = e
+            } else {
+                let slot = add_entry(mut s, e)
+                slots.insert(r.id, slot)
+            }
+            let last = s.segments.len() - 1
+            s.segments[last].live += 1
+            s.segments[last].live_bytes += expanded_len(e)
+        }
+        .Finish | .Quarantine => if known is .Some(slot) {
+            let old = s.entries[slot.to_u64()]
+            if r.kind == .Quarantine {
+                if (try segment_index(s, old.segment.to_u64())) is .Ok(i) { s.segments[i].damaged = true }
+            }
+            release(mut s, old)
+            free_slot(mut s, slot)
+            let _ = slots.remove(r.id)
+        }
+        .Retry => if known is .Some(slot) {
+            let old = s.entries[slot.to_u64()]
+            s.entries[slot.to_u64()] = Entry { due: r.due, attempts: r.attempts, ..old }
+        }
+    }
+}
+
+/// Opens `dir`, runs `body`, then commits and closes. When `body` fails, the store is closed
+/// without committing and the failure is passed on.
+pub fn with_store(dir: str, move options: Options, body: |mut Store, Report| -> std.Result<(), Error>) needs { Hardware, std.sys.Fs } fails { Error } {
+    let (s, report) = open(dir, move options)?
+    let result = body(mut s, report)
+    if result is .Err(e) {
+        s.abandon()
+        fail e
+    }
+    s.close()?
+}

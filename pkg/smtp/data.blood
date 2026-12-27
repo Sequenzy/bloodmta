@@ -1,0 +1,189 @@
+/// Message content on the wire: the leading-dot rule and its end marker (RFC 5321 4.5.2).
+namespace smtp
+
+@derive(Copy, Eq)
+priv enum At {
+    LineStart,
+    Middle,
+    /// After a CR that may begin a line end.
+    Cr,
+    /// After a dot at the start of a line.
+    Dot,
+    DotCr,
+}
+
+/// Reads message content that arrives in any pieces, removing the extra dots.
+///
+/// Only CRLF ends a line, and only `CRLF . CRLF` ends the message. A bare CR or LF spoils the
+/// message, but reading goes on to its real end. Servers that take `LF . LF` for the end let a
+/// sender hide a second message inside the first (SMTP smuggling).
+@derive(Copy)
+pub struct DataReader {
+    priv at: At
+    priv limit: u64
+    priv capacity_limit: u64 = std.u64.MAX
+    priv pressure: bool = false
+    /// Bytes kept or, past the limit, thrown away.
+    pub size: u64
+    pub bare_newline: bool
+    pub eight_bit: bool
+    pub done: bool
+}
+
+/// Keeps at most `limit` bytes.
+pub fn DataReader.new(limit: u64) -> DataReader {
+    DataReader { at: .LineStart, limit, size: 0, bare_newline: false, eight_bit: false, done: false }
+}
+
+pub fn DataReader.too_big(d: DataReader) -> bool { d.size > d.limit }
+
+priv fn keep(mut d: DataReader, mut out: std.bytes.Bytes, piece: [u8]) {
+    d.size = d.size.saturating_add(piece.len)
+    if d.size > d.limit || d.pressure { return }
+    if !make_room(mut out, piece.len, d.capacity_limit) {
+        // Drain through the real terminator. A later increase in the budget
+        // cannot restore discarded bytes or make this message acceptable.
+        out = std.bytes.Bytes.new()
+        d.pressure = true
+        return
+    }
+    out.push_bytes(piece)
+}
+
+/// Check adjacent bytes in parallel. Every CR must precede LF and every LF
+/// must follow CR. A dot after LF is left to the scalar state machine. Reduce
+/// the masks only once per 128 bytes, including pairs across vector boundaries.
+priv fn ordinary_data(mut d: DataReader, input: [u8], from: u64) -> u64 {
+    if input[from] == '\n' { return from }
+    let at = from
+    let high = std.simd.u8x32.splat(0u8)
+    while input.len - at > 128 {
+        let special = std.simd.boolx32.splat(false)
+        let block = high
+        for i in 0..4u64 {
+            let k = at + 32 * i
+            let v = std.simd.u8x32.load(input, k)
+            let next = std.simd.u8x32.load(input, k + 1)
+            special = special | ((v == '\r') ^ (next == '\n')) | ((v == '\n') & (next == '.'))
+            block = block | v
+        }
+        if special.any() { break }
+        high = block
+        at += 128
+    }
+    if (high >= 128u8).any() { d.eight_bit = true }
+    // A final CR was validated by looking ahead but its LF is still unread.
+    if at > from && input[at - 1] == '\r' { at -= 1 }
+    at
+}
+
+/// Reads from `input` at `at`, appending content to `out` and moving `at` past what was used.
+/// Once `done`, what is left of `input` belongs to the next command. The content is only good
+/// if neither `bare_newline` nor [[DataReader.too_big]] is set.
+pub fn DataReader.read(mut d: DataReader, input: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    while at < input.len && !d.done {
+        let c = input[at]
+        match d.at {
+            .LineStart => if c == '.' { at += 1; d.at = .Dot } else { d.at = .Middle }
+            .Dot => if c == '\r' { at += 1; d.at = .DotCr } else { d.at = .Middle }
+            .DotCr => {
+                if c == '\n' {
+                    at += 1
+                    d.done = true
+                } else {
+                    // The dot was only stuffing, and the CR after it stands alone.
+                    d.bare_newline = true
+                    keep(mut d, mut out, b"\r")
+                    d.at = .Middle
+                }
+            }
+            .Cr => {
+                keep(mut d, mut out, b"\r")
+                if c == '\n' {
+                    at += 1
+                    keep(mut d, mut out, b"\n")
+                    d.at = .LineStart
+                } else {
+                    d.bare_newline = true
+                    d.at = .Middle
+                }
+            }
+            .Middle => {
+                // Copy through any number of ordinary CRLFs at once. Stop before a
+                // leading dot, a split CRLF, or a malformed line ending.
+                let start = at
+                if input.len - at > 128 { at = ordinary_data(mut d, input, at) }
+                let tail = at
+                while at < input.len && d.at == .Middle {
+                    at = std.bytes.find_byte2(input, at, input.len, '\r', '\n')
+                    if at == input.len { break }
+                    if input[at] == '\n' || at + 1 == input.len || input[at + 1] != '\n' { break }
+                    at += 2
+                    if at == input.len || input[at] == '.' { d.at = .LineStart; break }
+                }
+                if !d.eight_bit && tail < at && std.bytes.find_non_ascii(input, tail, at) < at { d.eight_bit = true }
+                keep(mut d, mut out, input[start..at])
+                if at == input.len { return }
+                if d.at == .LineStart { continue }
+                if input[at] == '\r' { d.at = .Cr } else {
+                    d.bare_newline = true
+                    keep(mut d, mut out, b"\n")
+                }
+                at += 1
+            }
+        }
+    }
+}
+
+/// Check a complete socket read before taking its allocation as the body.
+/// A zero storage limit lets the normal parser count and validate every byte
+/// without copying the payload. Any unstuffed dot would reduce the count,
+/// and any pipelined command would leave bytes after the terminator.
+priv fn whole_body(mut d: DataReader, wire: [u8]) -> bool {
+    if d.at != .LineStart || d.size != 0 || d.done || d.pressure || d.bare_newline { return false }
+    if wire.len < 5 || wire.len - 3 > d.limit || !std.bytes.eq(wire[wire.len - 5..wire.len], b"\r\n.\r\n") { return false }
+    let probe = DataReader.new(0)
+    let used: u64 = 0
+    probe.read(wire, mut used, mut std.bytes.Bytes.new())
+    if !probe.done || probe.bare_newline || used != wire.len || probe.size != wire.len - 3 { return false }
+    probe.limit = d.limit
+    probe.capacity_limit = d.capacity_limit
+    d = probe
+    true
+}
+
+/// Appends a whole message as DATA content, with its end marker. The message's lines must end
+/// in CRLF: check with [[has_bare_newline]] when it did not come through a [[DataReader]].
+pub fn push_data(mut out: std.bytes.Bytes, message: [u8]) {
+    push_data_part(mut out, message, 0, message.len)
+}
+
+/// The first byte of this piece can be a dot whose LF was in the previous one.
+priv fn push_data_part(mut out: std.bytes.Bytes, message: [u8], start: u64, end: u64) {
+    let from = start
+    if start < end && message[start] == '.' && (start == 0 || message[start - 1] == '\n') { out.push_byte('.') }
+    while from < end {
+        let lf = std.bytes.find(message, from, end, b"\n.")
+        if lf == end { break }
+        out.push_bytes(message[from..lf + 1])
+        out.push_byte('.')
+        from = lf + 1
+    }
+    out.push_bytes(message[from..end])
+    if end != message.len { return }
+    let n = message.len
+    if n > 0 && !(n >= 2 && message[n - 2] == '\r' && message[n - 1] == '\n') { out.push_str("\r\n") }
+    out.push_str(".\r\n")
+}
+
+/// Whether some CR or LF is not part of a CRLF.
+pub fn has_bare_newline(message: [u8]) -> bool {
+    let at: u64 = 0
+    while at < message.len {
+        at = std.bytes.find_byte2(message, at, message.len, '\r', '\n')
+        if at == message.len { return false }
+        if message[at] == '\n' || at + 1 == message.len || message[at + 1] != '\n' { return true }
+        at += 2
+    }
+    false
+}

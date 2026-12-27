@@ -1,0 +1,309 @@
+/// Parsing one command line (RFC 5321 section 4.1).
+namespace smtp
+
+@derive(Eq, Show)
+pub enum Command {
+    Ehlo { name: str },
+    Helo { name: str },
+    Mail { from: Sender },
+    Rcpt { to: str },
+    Data,
+    /// This much content follows the line. The message ends with the `last` piece.
+    Bdat { size: u64, last: bool },
+    Rset,
+    Noop,
+    Quit,
+    Vrfy,
+    Help,
+    StartTls,
+    Auth { mechanism: str, initial: str },
+}
+
+/// The arguments of MAIL.
+@derive(Eq, Show)
+pub struct Sender {
+    /// Empty for `<>`, the sender of bounces.
+    pub address: str
+    /// What the client says the message will weigh, or `0`.
+    pub size: u64 = 0
+    pub eight_bit: bool = false
+    pub utf8: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyntaxError {
+    /// No such command.
+    Unknown,
+    /// Missing, extra or malformed arguments.
+    Arguments,
+    /// Not a usable address.
+    Address,
+    /// A MAIL or RCPT parameter we do not offer.
+    Parameter,
+    /// A bad BDAT, or a line with a CR or LF inside, which can hide one. What comes next could be
+    /// content or commands, so the conversation cannot go on.
+    Unclear,
+}
+
+/// Longer addresses are refused. RFC 5321 allows 256 for a whole path, but senders that encode
+/// the recipient in the return address go past the 64 it allows before the `@`.
+pub const MAX_ADDRESS: u64 = 320
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Compares ASCII without case. `word` must be lowercase.
+priv fn is_word(bytes: [u8], word: str) -> bool {
+    if bytes.len != word.len() { return false }
+    for i in 0..bytes.len { if lower(bytes[i]) != word.byte(i) { return false } }
+    true
+}
+
+priv fn starts_with_word(bytes: [u8], word: str) -> bool {
+    bytes.len >= word.len() && is_word(bytes[0..word.len()], word)
+}
+
+priv fn skip_spaces(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len && bytes[at] == ' ' { at += 1 }
+    at
+}
+
+priv fn find_space(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len && bytes[at] != ' ' { at += 1 }
+    at
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { SyntaxError } {
+    std.text.from_utf8_slice(bytes) catch { _ => fail .Arguments }
+}
+
+/// Parses a command line, given without its CRLF. Never traps, whatever the bytes are.
+pub fn parse_command(line: [u8]) -> Command fails { SyntaxError } {
+    let start: u64 = 0
+    while start < line.len && (line[start] == ' ' || line[start] == '\t') { start += 1 }
+    let chunk = starts_with_word(line[start..line.len], "bdat")
+    for c in line {
+        if c == '\r' || c == '\n' { fail .Unclear }
+        if (c < 32 && c != '\t') || c == 127 {
+            if chunk || std.bytes.find_byte2(line, 0, line.len, '\r', '\n') < line.len { fail .Unclear }
+            fail .Arguments
+        }
+    }
+    let text = std.bytes.trim_ascii_end(line)
+    let verb_end = find_space(text, 0)
+    let verb = text[0..verb_end]
+    let rest = text[skip_spaces(text, verb_end)..text.len]
+    if is_word(verb, "mail") { return parse_mail(rest)? }
+    if is_word(verb, "rcpt") { return parse_rcpt(rest)? }
+    if is_word(verb, "bdat") { return parse_chunk(rest)? }
+    if is_word(verb, "ehlo") { return Command.Ehlo { name: parse_greeting_name(rest)? } }
+    if is_word(verb, "helo") { return Command.Helo { name: parse_greeting_name(rest)? } }
+    if is_word(verb, "noop") { return .Noop }
+    if is_word(verb, "help") { return .Help }
+    if is_word(verb, "vrfy") {
+        if rest.len == 0 { fail .Arguments }
+        return .Vrfy
+    }
+    if is_word(verb, "auth") {
+        let (end, initial) = auth_fields(line)?
+        return .Auth { mechanism: text_of(line[5..end])?, initial: text_of(line[initial..line.len])? }
+    }
+    let plain: Command = if is_word(verb, "data") { .Data }
+        else if is_word(verb, "rset") { .Rset }
+        else if is_word(verb, "quit") { .Quit }
+        else if is_word(verb, "starttls") { .StartTls }
+        else if chunk { fail .Unclear }
+        else { fail .Unknown }
+    if rest.len != 0 { fail .Arguments }
+    plain
+}
+
+priv fn parse_chunk(rest: [u8]) -> Command fails { SyntaxError } {
+    let end = find_space(rest, 0)
+    let size = parse_size(rest[0..end]) catch { _ => fail .Unclear }
+    let word = rest[skip_spaces(rest, end)..rest.len]
+    if word.len != 0 && !is_word(word, "last") { fail .Unclear }
+    .Bdat { size, last: word.len != 0 }
+}
+
+/// The name a client greets with. Lenient about its form, because many real clients get it
+/// wrong, but it must be printable ASCII without spaces: it ends up in a header.
+priv fn parse_greeting_name(rest: [u8]) -> str fails { SyntaxError } {
+    if rest.len == 0 || rest.len > 255 { fail .Arguments }
+    for c in rest { if c <= 32 || c >= 127 { fail .Arguments } }
+    text_of(rest)?
+}
+
+priv fn parse_mail(rest: [u8]) -> Command fails { SyntaxError } {
+    if !starts_with_word(rest, "from:") { fail .Arguments }
+    let from = skip_spaces(rest, 5)
+    let end = path_end(rest, from)?
+    let sender = Sender { address: "" }
+    if end - from > 2 { sender.address = parse_path(rest[from + 1..end - 1])? }
+    let at = end
+    let seen: u32 = 0
+    while at < rest.len {
+        if rest[at] != ' ' { fail .Arguments }
+        at = skip_spaces(rest, at)
+        let stop = find_space(rest, at)
+        let param = rest[at..stop]
+        at = stop
+        let bit: u32 = if starts_with_word(param, "size=") {
+            sender.size = parse_size(param[5..param.len])?
+            1
+        } else if is_word(param, "body=8bitmime") {
+            sender.eight_bit = true
+            2
+        } else if is_word(param, "body=7bit") {
+            2
+        } else if is_word(param, "smtputf8") {
+            sender.utf8 = true
+            4
+        } else if starts_with_word(param, "auth=") {
+            // Says who first submitted the message. We do not vouch for it, so it is dropped.
+            8
+        } else { fail .Parameter }
+        if seen & bit != 0 { fail .Arguments }
+        seen |= bit
+    }
+    .Mail { from: sender }
+}
+
+priv fn parse_size(digits: [u8]) -> u64 fails { SyntaxError } {
+    if digits.len == 0 || digits.len > 20 { fail .Arguments }
+    let n: u64 = 0
+    for c in digits {
+        if c < '0' || c > '9' { fail .Arguments }
+        n = n.saturating_mul(10).saturating_add((c - '0').to_u64())
+    }
+    n
+}
+
+priv fn parse_rcpt(rest: [u8]) -> Command fails { SyntaxError } {
+    if !starts_with_word(rest, "to:") { fail .Arguments }
+    let from = skip_spaces(rest, 3)
+    let end = path_end(rest, from)?
+    // No RCPT parameters are offered.
+    if end != rest.len { fail .Parameter }
+    let inside = rest[from + 1..end - 1]
+    if is_word(inside, "postmaster") { return .Rcpt { to: "postmaster" } }
+    .Rcpt { to: parse_path(inside)? }
+}
+
+/// Where the `<...>` at `from` ends. A `>` inside quotes does not count.
+priv fn path_end(bytes: [u8], from: u64) -> u64 fails { SyntaxError } {
+    if from >= bytes.len || bytes[from] != '<' { fail .Arguments }
+    let quoted = false
+    let at = from + 1
+    while at < bytes.len {
+        let c = bytes[at]
+        if quoted && c == '\\' { at += 2; continue }
+        if c == '"' { quoted = !quoted }
+        if c == '>' && !quoted { return at + 1 }
+        at += 1
+    }
+    fail .Arguments
+}
+
+/// An address, without its angle brackets. An old-style source route is dropped.
+priv fn parse_path(inside: [u8]) -> str fails { SyntaxError } {
+    let from: u64 = 0
+    if inside.len > 0 && inside[0] == '@' {
+        while from < inside.len && inside[from] != ':' { from += 1 }
+        if from == inside.len { fail .Address }
+        from += 1
+    }
+    let address = inside[from..inside.len]
+    if is_address(address) { return text_of(address)? }
+    let text = std.text.from_utf8_slice(address) catch { _ => fail .Address }
+    let domain = domain_of(text)
+    if domain.is_empty() || std.text.is_ascii(text) { fail .Address }
+    // Domains beyond ASCII have an ASCII form that means the same and that every server knows.
+    let plain = std.url.domain_to_ascii(domain) catch { _ => fail .Address }
+    let whole = "${text[0..text.len() - domain.len()]}$plain"
+    if !is_utf8_address(std.bytes.of_str(whole)) { fail .Address }
+    whole
+}
+
+priv fn is_atom_char(c: u8) -> bool {
+    match lower(c) {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' => true
+        l => (l >= 'a' && l <= 'z') || (l >= '0' && l <= '9')
+    }
+}
+
+/// Whether this is `local@domain` or `local@[literal]`, in ASCII and of a usable length.
+pub fn is_address(a: [u8]) -> bool { has_address_form(a, false) }
+
+/// Like [[is_address]], but the part before the `@` can have characters beyond ASCII. Only
+/// servers with SMTPUTF8 take such an address.
+pub fn is_utf8_address(a: [u8]) -> bool { (try std.text.from_utf8_slice(a)) is .Ok(_) && has_address_form(a, true) }
+
+priv fn has_address_form(a: [u8], wide: bool) -> bool {
+    if a.len == 0 || a.len > MAX_ADDRESS { return false }
+    let at: u64 = 0
+    if a[0] == '"' {
+        at = 1
+        while at < a.len && a[at] != '"' {
+            if a[at] == '\\' { at += 1 }
+            if at >= a.len || a[at] < 32 || a[at] == 127 || (a[at] > 127 && !wide) { return false }
+            at += 1
+        }
+        at += 1
+    } else {
+        let dot = true
+        while at < a.len && a[at] != '@' {
+            if a[at] == '.' {
+                if dot { return false }
+                dot = true
+            } else {
+                if !is_atom_char(a[at]) && !(wide && a[at] > 127) { return false }
+                dot = false
+            }
+            at += 1
+        }
+        if dot { return false }
+    }
+    at < a.len && a[at] == '@' && is_domain(a[at + 1..a.len])
+}
+
+/// The inside of `[192.0.2.1]` or `[IPv6:2001:db8::1]`. Checks the characters, so that nothing
+/// in it can end a command or a header; whether it is a real address shows when it is used.
+priv fn is_literal(text: [u8]) -> bool {
+    let six = starts_with_word(text, "ipv6:")
+    let digits = if six { text[5..text.len] } else { text }
+    for c in digits {
+        let l = lower(c)
+        if !((c >= '0' && c <= '9') || c == '.' || (six && (c == ':' || (l >= 'a' && l <= 'f')))) { return false }
+    }
+    digits.len > 0
+}
+
+/// Whether this is a host name or an address literal.
+priv fn is_domain(d: [u8]) -> bool {
+    // 253 is the longest name that fits in a DNS packet.
+    if d.len == 0 || d.len > 253 { return false }
+    if d[0] == '[' { return d[d.len - 1] == ']' && d.len > 2 && is_literal(d[1..d.len - 1]) }
+    let label: u64 = 0
+    for i in 0..d.len {
+        let c = lower(d[i])
+        if c == '.' {
+            if label == 0 || d[i - 1] == '-' { return false }
+            label = 0
+            continue
+        }
+        // Underscores are not legal in host names, but exist in real mail domains.
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || (c == '-' && label > 0)
+        label += 1
+        if !ok || label > 63 { return false }
+    }
+    label > 0 && d[d.len - 1] != '-'
+}
+
+/// The part after the last `@`, or an empty text for `<>` and `postmaster`.
+pub fn domain_of(address: str) -> str {
+    let i = address.len()
+    while i > 0 { i -= 1; if address.byte(i) == '@' { return address[i + 1..address.len()].clone() } }
+    ""
+}
