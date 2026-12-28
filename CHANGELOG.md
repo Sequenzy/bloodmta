@@ -12,6 +12,11 @@ First experimental preview. Use only with local test mail.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
+- Add opt-in [parallel signing](API.md#optional-parallel-dkim-signing)
+  for two RSA selectors and a [paired delivery benchmark](bench/mta/signing_delivery.md).
+- Prepare concurrent journal submissions for rate-limited accounts when
+  enough credit is available. Preserve ordered quota checks and durable
+  acknowledgments. Add sustained delivery and restart checks to the benchmark.
 - Add optional queue inspection, holds, cancellation and label changes with
   a dedicated admin token. Preserve holds and labels across restart.
 - Support static customer and platform DKIM profiles. Verified TLS to a
