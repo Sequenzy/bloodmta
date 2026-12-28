@@ -12,6 +12,11 @@ First experimental preview. Use only with local test mail.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
+- Add opt-in [parallel signing](API.md#optional-parallel-dkim-signing)
+  for two RSA selectors and a [paired delivery benchmark](bench/mta/signing_delivery.md).
+- Prepare concurrent journal submissions for rate-limited accounts when
+  enough credit is available. Preserve ordered quota checks and durable
+  acknowledgments. Add sustained delivery and restart checks to the benchmark.
 - Add optional queue inspection, holds, cancellation and label changes with
   a dedicated admin token. Preserve holds and labels across restart.
 - Support static customer and platform DKIM profiles. Verified TLS to a
@@ -39,6 +44,11 @@ First experimental preview. Use only with local test mail.
   journal receipts. Extend the [Python adapter](docs/kumo-static.md)
   with single-recipient MIME building, attachments and optional simple
   substitutions. Add raw and structured loopback comparisons with KumoMTA.
+- Add native [remote webhook delivery](docs/webhooks.md) (`[[webhook]]`) in
+  Blood with verified HTTPS (plain HTTP restricted to loopback), HMAC-SHA256
+  signing over timestamp and exact body, count/size/time batching, durable
+  per-endpoint consumer positions, `Retry-After` and jittered backoff,
+  dead-letter quarantine or halt on permanent errors, and Prometheus metrics.
 - Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
   with RFC 8601 `Authentication-Results` headers, forged-header stripping,
   OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List

@@ -5,8 +5,19 @@ priv const AUTH_WORKERS: u64 = 8
 priv const AUTH_SLOTS: u64 = 128
 priv const AUTH_CACHE_SIZE: u64 = 20_000
 
-priv fn auth_width(already_reserved: u64) -> u64 needs { std.tasks.Tasks } {
-    std.num.min(AUTH_WORKERS, std.tasks.Tasks.carrier_limit().saturating_sub(already_reserved + 2))
+/// Cooperatively budgets carrier threads between MX lookup workers and inbound auth workers
+/// (accounting for reserved webhook workers) so direct MX mode never starves inbound auth.
+priv fn worker_widths(direct_mx: bool, auth_on: bool, reserved_webhooks: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let avail = std.tasks.Tasks.carrier_limit().saturating_sub(reserved_webhooks.saturating_add(2))
+    if !direct_mx && !auth_on { return (0, 0) }
+    if direct_mx && !auth_on { return (lookup_width(reserved_webhooks), 0) }
+    if !direct_mx && auth_on { return (0, std.num.min(AUTH_WORKERS, avail)) }
+    if avail < 2 { return (0, 0) }
+    let auth_w = std.num.min(AUTH_WORKERS, std.num.max(1, avail / 3))
+    let lookup_w = std.num.min(LOOKUPS, avail - auth_w)
+    let extra = avail - auth_w - lookup_w
+    auth_w = std.num.min(AUTH_WORKERS, auth_w + extra)
+    (lookup_w, auth_w)
 }
 
 /// Parses `[[inbound_auth]]` sections, matching each one to a configured `listen` entry.
@@ -15,6 +26,7 @@ priv fn parse_inbound_auth(doc: toml.Value, listen: Vec<str>, hostname: str) -> 
     let psl_path = ""
     let psl_icann_only = false
     let has_psl_icann_setting = false
+    let enabled_without_psl = false
     for t in sections(doc, "inbound_auth")? {
         only(t, "inbound_auth.", ["listen", "mode", "authserv_id", "public_suffix_list", "psl_icann_only", "max_dkim_signatures", "max_lookups", "timeout_ms"])?
         let target = text(t, "listen", "")?
@@ -40,6 +52,8 @@ priv fn parse_inbound_auth(doc: toml.Value, listen: Vec<str>, hostname: str) -> 
                 fail bad("all [[inbound_auth]] sections must use the same `public_suffix_list`")
             }
             psl_path = path
+        } else if mode != .Off {
+            enabled_without_psl = true
         }
         if t.get("psl_icann_only") is .Some(_) {
             let v = t.get_bool("psl_icann_only") ?? { fail bad("`inbound_auth.psl_icann_only` must be true or false") }
@@ -55,9 +69,21 @@ priv fn parse_inbound_auth(doc: toml.Value, listen: Vec<str>, hostname: str) -> 
             config: mailauth.CheckConfig { authserv_id, max_dkim_signatures, max_lookups, timeout_ms },
         })
     }
+    if has_psl_icann_setting && psl_path.is_empty() {
+        fail bad("`inbound_auth.psl_icann_only` requires `public_suffix_list`")
+    }
+    if !psl_path.is_empty() && enabled_without_psl {
+        fail bad("all enabled [[inbound_auth]] sections must use the same `public_suffix_list`")
+    }
     let psl = if psl_path.is_empty() {
         mailauth.Psl.builtin()
     } else {
+        let meta = std.sys.Fs.stat(psl_path) catch {
+            std.sys.IoError { kind, .. } => fail bad("cannot read `public_suffix_list` \"$psl_path\": ${kind.message()}")
+        }
+        if meta.len > mailauth.MAX_PSL_BYTES {
+            fail bad("`public_suffix_list` \"$psl_path\" exceeds the size limit")
+        }
         let raw = std.sys.Fs.read_text(psl_path) catch {
             std.sys.IoError { kind, .. } => fail bad("cannot read `public_suffix_list` \"$psl_path\": ${kind.message()}")
             std.Malformed { .. } => fail bad("`public_suffix_list` \"$psl_path\" is not valid UTF-8")
@@ -79,10 +105,13 @@ priv fn auth_forever(
     psl: mailauth.Psl,
     cache_size: u64,
     wake: std.sys.Waker,
+    stop: std.sync.Atomic<bool>,
 ) needs { dns.Transport, dkim.Verifier, std.sys.Random } {
     let cache = dns.Cache.new(cache_size) catch {
         std.sys.IoError { .. } => {
-            while (try jobs.recv()) is .Ok(req) {
+            while !stop.load(.Acquire) {
+                let req = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+                if stop.load(.Acquire) { return }
                 let server.AuthRequest { at, serial, listener, config, ctx, body } = move req
                 let fail_res = mailauth.MessageAuth {
                     authserv_id: config.authserv_id,
@@ -100,11 +129,11 @@ priv fn auth_forever(
             return
         }
     }
-    loop {
+    while !stop.load(.Acquire) {
         let req = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let server.AuthRequest { at, serial, listener, config, ctx, body } = move req
-        let result = mailauth.check_message(mut cache, resolver, psl, config, ctx, body.view_of())
-        std.sync.Shared.with_mutex(answers, { mut q => q.push(server.AuthDone { at, serial, listener, body, result }) })
+        if stop.load(.Acquire) { return }
+        let done = server.run_auth_request(mut cache, resolver, psl, move req)
+        std.sync.Shared.with_mutex(answers, { mut q => q.push(move done) })
         wake.wake()
     }
 }

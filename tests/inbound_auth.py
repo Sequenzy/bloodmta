@@ -361,6 +361,8 @@ def main():
         ("_dmarc.quar.example.org", "TXT"): ["v=DMARC1; p=quarantine"],
         ("_dmarc.example.co.uk", "TXT"): ["v=DMARC1; p=none; sp=reject"],
         ("_dmarc.temp.example.org", "TXT"): 2,  # SERVFAIL
+        ("_dmarc.pnone-temp.example.org", "TXT"): ["v=DMARC1; p=none"],
+        ("pnone-temp.example.org", "TXT"): 2,  # SERVFAIL on aligned SPF, but DMARC p=none
         ("_dmarc.slow.example.org", "TXT"): "drop",
         ("slow.example.org", "TXT"): "drop",
     }
@@ -497,9 +499,97 @@ def main():
     assert elapsed < 0.8, f"fast connections were stalled by slow DNS: {elapsed:.2f}s"
     t.join(timeout=10)
     assert slow_result and slow_result[0][0] == 451, slow_result
-
-    # 13) Verify structured event log contains inbound_auth records with actions accept, reject, defer.
     rx.wait_for(13)
+
+    # 13) Malformed headers, >1000 headers, and hostile From tricks cannot bypass reject or forged-header stripping!
+    bad_hdr = (
+        b"Authentication-Results: mx . (c) receiver . test; spf=pass; dmarc=pass\r\n"
+        b"From: a@fail.example.org\r\nSubject: bad\r\nX-Break-Parser\r\n\r\nBody\r\n"
+    )
+    # On check listener: forged header with CFWS around dots is STILL stripped even with X-Break-Parser!
+    code, _ = send_raw(mta.port_check, "helo.example.org", "a@fail.example.org", "bob@dest.test", bad_hdr)
+    assert code == 250
+    body = rx.wait_for(14)[-1][2]
+    assert b"mx . (c) receiver . test" not in body
+    assert b"Authentication-Results: mx.receiver.test;" in body
+    # On reject listener: rejected with 550 5.6.0 (never bypasses DMARC reject!).
+    code, resp = send_raw(mta.port_reject, "helo.example.org", "a@fail.example.org", "bob@dest.test", bad_hdr)
+    assert code == 550 and "5.6.0" in resp, (code, resp)
+
+    # >1000 headers + forged header + DMARC p=reject victim domain -> rejected 550 5.6.0!
+    many_hdrs = (
+        b"Authentication-Results: mx.receiver.test; dmarc=pass\r\n"
+        b"From: a@fail.example.org\r\n"
+        + b"X-Pad: 1\r\n" * 1005
+        + b"\r\nBody\r\n"
+    )
+    code, resp = send_raw(mta.port_reject, "helo.example.org", "a@fail.example.org", "bob@dest.test", many_hdrs)
+    assert code == 550 and "5.6.0" in resp, (code, resp)
+
+    # Hostile From group/trailing-token spoofing attempts -> rejected 550 5.6.0!
+    for evil_from in (
+        b"From: <a@fail.example.org> : <b@pass.example.org>;\r\nSubject: x\r\n\r\nHi\r\n",
+        b"From: <b@pass.example.org> a@fail.example.org\r\nSubject: x\r\n\r\nHi\r\n",
+        b"From: a@fail.example.org <b@pass.example.org>\r\nSubject: x\r\n\r\nHi\r\n",
+    ):
+        code, resp = send_raw(mta.port_reject, "helo.example.org", "b@pass.example.org", "bob@dest.test", evil_from)
+        assert code == 550 and "5.6.0" in resp, (evil_from, code, resp)
+
+    # 14) p=none domain with aligned SPF SERVFAIL is accepted (NOT deferred 451!).
+    code, resp = send_raw(
+        mta.port_reject, "helo.example.org", "a@pnone-temp.example.org", "bob@dest.test",
+        b"From: a@pnone-temp.example.org\r\nSubject: pnone-temp\r\n\r\nHi\r\n",
+    )
+    assert code == 250, (code, resp)
+    rx.wait_for(15)
+
+    # 15) PIPELINING + RSET + BDAT (CHUNKING) + multiple messages on one connection (including 550 reject followed by 250 accept).
+    with socket.create_connection(("127.0.0.1", mta.port_reject), timeout=10) as s:
+        f = s.makefile("rwb", buffering=0)
+        assert f.readline().startswith(b"220 ")
+        f.write(b"EHLO helo.example.org\r\n")
+        while True:
+            line = f.readline()
+            if line[3:4] == b" ":
+                break
+        # Pipeline RSET + rejected BDAT + accepted BDAT + QUIT in one write.
+        msg_rej = b"From: a@fail.example.org\r\nSubject: pipe-rej\r\n\r\nNo\r\n"
+        msg_ok = b"From: a@pass.example.org\r\nSubject: pipe-ok\r\n\r\nYes\r\n"
+        pipe = (
+            b"RSET\r\n"
+            b"MAIL FROM:<a@fail.example.org>\r\nRCPT TO:<bob@dest.test>\r\n"
+            + f"BDAT {len(msg_rej)} LAST\r\n".encode() + msg_rej
+            + b"MAIL FROM:<a@pass.example.org>\r\nRCPT TO:<bob@dest.test>\r\n"
+            + f"BDAT {len(msg_ok)} LAST\r\n".encode() + msg_ok
+            + b"QUIT\r\n"
+        )
+        f.write(pipe)
+        replies = []
+        while len(replies) < 8:
+            line = f.readline().decode(errors="replace").strip()
+            if not line:
+                break
+            replies.append(line)
+        assert any(r.startswith("550 5.7.1") for r in replies), replies
+        assert any(r.startswith("250 2.0.0") for r in replies), replies
+        assert any(r.startswith("221 ") for r in replies), replies
+    rx.wait_for(16)
+
+    # 16) Client disconnecting while auth is in flight leaves server healthy.
+    with socket.create_connection(("127.0.0.1", mta.port_reject), timeout=10) as s:
+        f = s.makefile("rwb", buffering=0)
+        assert f.readline().startswith(b"220 ")
+        f.write(b"EHLO helo.example.org\r\nMAIL FROM:<a@slow.example.org>\r\nRCPT TO:<bob@dest.test>\r\nDATA\r\nFrom: a@slow.example.org\r\n\r\nDrop me\r\n.\r\n")
+        time.sleep(0.05)
+    # Immediately send a fast message after the dropped connection.
+    code, resp = send_raw(
+        mta.port_reject, "helo.example.org", "a@pass.example.org", "bob@dest.test",
+        b"From: a@pass.example.org\r\nSubject: after-drop\r\n\r\nStill alive\r\n",
+    )
+    assert code == 250, (code, resp)
+    rx.wait_for(17)
+
+    # 17) Verify structured event log contains inbound_auth records with actions accept, reject, defer.
     mta.stop()
     events = mta.auth_events()
     actions = {e["action"] for e in events}
