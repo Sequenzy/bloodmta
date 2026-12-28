@@ -31,15 +31,20 @@ First experimental preview. Use only with local test mail.
 - Add an optional SMTP suppression list. Reject individual recipients at
   `RCPT TO` and keep the HTTP list independent.
 - Read up to 128 journal receipts with `tools/submit.py lookup`.
+- Accept [exact queue names and compound durations](docs/queue-admin.md)
+  from Kumo clients. Reject empty lists and ambiguous selectors.
+- Expose [queue and provider gauges, traffic counters and redacted server
+  information](docs/kumo-monitor.md) with the admin token.
+- Add opt-in [native Static injection](docs/kumo-native.md) with durable
+  journal receipts. Extend the [Python adapter](docs/kumo-static.md)
+  with single-recipient MIME building, attachments and optional simple
+  substitutions. Add raw and structured loopback comparisons with KumoMTA.
 - Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
   with RFC 8601 `Authentication-Results` headers, forged-header stripping,
   OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
   loading, `inbound_auth` JSON events and optional DMARC enforcement.
-- Reject empty scheduled queue lists and null selector fields to prevent
-  unintended broad holds, bounces or rebinds. Omit unused selectors.
 
-The optional [Static adapter](docs/kumo-static.md) supports a small
-subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)
+A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.
 
 Check [storage compatibility](docs/configuration.md#spool-compatibility)

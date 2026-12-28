@@ -103,6 +103,15 @@ class AgentClient(unittest.TestCase):
         self.assertEqual(self.cli("capabilities"), CAPS)
         self.sent([("POST", "/v1/validate")] * 2 + [("GET", "/v1/capabilities")])
 
+    def test_optional_kumo_capability(self):
+        for enabled in (True, False):
+            capabilities = dict(CAPS, kumo_static=enabled)
+            self.peer.responses.append((200, dict(capabilities, extra=TOKEN)))
+            self.assertEqual(self.cli("capabilities"), capabilities)
+        for invalid in (None, 1, "true", {}):
+            self.peer.responses.append((200, dict(CAPS, kumo_static=invalid)))
+            self.assertEqual(self.cli("capabilities", status=3), error("invalid_response", "api"))
+
     def test_receipt_lookup_limit_in_capabilities(self):
         for limit in (0, 128):
             capabilities = dict(CAPS, max_receipt_lookup_keys=limit)
