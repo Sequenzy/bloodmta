@@ -103,6 +103,7 @@ priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
         idle_timeout_ms: cfg.idle_timeout_ms,
         mx_rollup: cfg.mx_rollup,
         suspended: cfg.suspended,
+        shared_limits: cfg.shared_limits,
     }
 }
 
@@ -185,6 +186,8 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         route: move stored_route, source, pool, per_connection: effective.per_connection,
         tls: effective.tls, idle_timeout_ms: effective.idle_timeout_ms,
         mx_rollup, suspended: effective.suspended,
+        shared_limits: effective.shared_limits,
+        effective_limits: effective.limits,
         shared_domains,
         domain: way_domain,
         mx_hosts,
@@ -217,6 +220,8 @@ pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
         w.tls = cfg.tls
         w.idle_timeout_ms = cfg.idle_timeout_ms
         w.suspended = cfg.suspended
+        w.shared_limits = cfg.shared_limits
+        w.effective_limits = cfg.limits
     }
 }
 
@@ -236,6 +241,16 @@ pub fn Engine.refresh_sites(mut e: Engine) needs { policy.Policy } {
                 sender: "", pool: lane.pool.clone(), source: lane.source.clone(),
             }, policy.QueueConfig { retry: e.settings.retry, pool: lane.pool.clone() })
             lane.policy_held = cfg.suspended
+            match cfg.shared_throttle {
+                .Some(st) => {
+                    lane.shared_throttle_key = st.key
+                    lane.shared_throttle_rate = st.message_rate
+                }
+                .None => {
+                    lane.shared_throttle_key = ""
+                    lane.shared_throttle_rate = queue.Rate {}
+                }
+            }
         }
     }
     for i in 0..e.lanes.len() { refresh_hold(mut e, i.to_u32()) }
@@ -310,7 +325,29 @@ pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) 
 /// [[Engine.connect_failed]], and later [[Engine.closed]].
 pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
     if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .None }
-    let site = e.scheduler.connect(now_ms)?
+    let site: u32 = match e.throttle {
+        .None => e.scheduler.connect(now_ms)?
+        .Some(th) => {
+            let routes = e.routes
+            let providers = e.settings.providers
+            e.scheduler.connect_gated(now_ms) { s_id =>
+                let .Some(way) = routes.get_view(s_id) else { return .None }
+                let pname = if way.provider is .Some(p) { providers[p].name.clone() } else { "" }
+                let ctx = cluster.ThrottleContext {
+                    source: way.source.clone(),
+                    site: way.route.site.clone(),
+                    provider: pname,
+                    domain: way.domain.clone(),
+                    site_rate: way.effective_limits.connect_rate,
+                    share_site: way.shared_limits,
+                }
+                match th.acquire(.Connect, ctx, now_ms) {
+                    .Allow => .None
+                    .Wait { until_ms } => .Some(until_ms)
+                }
+            }?
+        }
+    }
     let way = e.routes.lookup(site)?
     // A label-only entry cannot become ready without a new routed call.
     assert !way.route.hosts.is_empty()
@@ -517,6 +554,34 @@ pub fn Engine.take(mut e: Engine, site: u32, now_ms: u64) -> Next needs { spool.
 pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: std.bytes.Bytes) -> Next needs { spool.Hardware, std.sys.Fs } {
     if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .Empty }
     loop {
+        if e.throttle is .Some(th) {
+            match e.scheduler.check_take(site, now_ms) {
+                .Empty => return .Empty
+                .Wait { until_ms } => return .Wait { until_ms }
+                .Ready { queue } => {
+                    if e.routes.get_view(site) is .Some(way) {
+                        let pname = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
+                        let lane = if queue.to_u64() < e.lanes.len() { e.lanes[queue.to_u64()].clone() }
+                            else { Lane { source: way.source.clone(), domain: way.domain.clone() } }
+                        let ctx = cluster.ThrottleContext {
+                            source: way.source.clone(),
+                            site: way.route.site.clone(),
+                            provider: pname,
+                            domain: lane.domain,
+                            tenant: lane.tenant,
+                            campaign: lane.campaign,
+                            site_rate: way.effective_limits.message_rate,
+                            share_site: way.shared_limits,
+                            policy_key: lane.shared_throttle_key,
+                            policy_rate: lane.shared_throttle_rate,
+                        }
+                        if th.acquire(.Message, ctx, now_ms) is .Wait { until_ms } {
+                            return .Wait { until_ms }
+                        }
+                    }
+                }
+            }
+        }
         match e.scheduler.take(site, now_ms) {
             .Empty => return .Empty
             .Wait { until_ms } => return .Wait { until_ms }
@@ -714,6 +779,13 @@ priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -
         if r.longest < r.first { r.longest = r.first }
         r
     } else { e.settings.retry }
+    if envelope.expires_at > 0 {
+        if now >= envelope.expires_at { return .None }
+        let natural = envelope.received.to_u64() + retry.max_age.to_u64()
+        if envelope.expires_at.to_u64() < natural {
+            retry.max_age = envelope.expires_at.saturating_sub(envelope.received)
+        }
+    }
     retry.next(attempts, envelope.received, now, random)
 }
 

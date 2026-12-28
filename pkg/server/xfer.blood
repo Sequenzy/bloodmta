@@ -1,0 +1,613 @@
+/// Multi-node queue transfer, node drain, inbound `/api/xfer/inject/v1`,
+/// admin `/api/admin/xfer/v1`, `/api/admin/xfer/cancel/v1`, `/api/admin/cluster/v1`,
+/// and Prometheus cluster/throttle/transfer metrics.
+namespace server
+
+priv const XFER_LISTENER: u64 = 7
+
+@derive(Copy)
+priv struct XferMetrics {
+    priv sent_total: u64 = 0
+    priv received_total: u64 = 0
+    priv duplicates_total: u64 = 0
+    priv failed_total: u64 = 0
+    priv jobs_started_total: u64 = 0
+    priv jobs_completed_total: u64 = 0
+    priv jobs_cancelled_total: u64 = 0
+}
+
+priv struct XferJob {
+    priv id: str
+    priv peer: cluster.PeerUrl
+    priv selector: mta.Selection
+    priv drain_all: bool = false
+    priv stop_intake: bool = false
+    priv max_messages: u64 = 0
+    priv reason: str
+    priv status: cluster.XferStatus = .Running
+    priv transferred: u64 = 0
+    priv failed: u64 = 0
+    priv in_flight: u64 = 0
+    priv consecutive_errors: u64 = 0
+    priv last_error: str = ""
+    priv created_ms: u64 = 0
+    priv updated_ms: u64 = 0
+}
+
+priv fn node_id_of(s: Server) -> str {
+    if s.config.cluster is .Some(c) && !c.node_id.is_empty() { return c.node_id.clone() }
+    s.config.hostname.clone()
+}
+
+/// Extracts the Redis worker hub once after `Server.start` when `[cluster.redis]` is configured.
+pub fn Server.take_redis_hub(mut s: Server) -> Option<RedisHub> needs { std.sys.Poll } {
+    let .Some(th) = s.throttle else { return .None }
+    let .Some(rx) = std.mem.replace(mut s.redis_rx, .None) else { return .None }
+    let .Ok(wake) = try s.waker() else {
+        std.sync.Channel.close(rx)
+        std.sync.Channel.release(move rx)
+        return .None
+    }
+    .Some(RedisHub { throttle: th.share(), wake_rx: move rx, server_wake: move wake })
+}
+
+/// Extracts the outbound transfer worker hub once after `Server.start` when `[cluster]` is configured.
+pub fn Server.take_xfer_hub(mut s: Server) -> Option<XferHub> needs { std.sys.Poll } {
+    let .Some(rx) = std.mem.replace(mut s.xfer_work_rx, .None) else { return .None }
+    let .Some(tx) = std.mem.replace(mut s.xfer_done_tx, .None) else {
+        std.sync.Channel.close(rx)
+        std.sync.Channel.release(move rx)
+        return .None
+    }
+    let .Ok(wake) = try s.waker() else {
+        std.sync.Channel.close(rx)
+        std.sync.Channel.release(move rx)
+        std.sync.Sink.release(move tx)
+        return .None
+    }
+    .Some(XferHub { work_rx: move rx, done_tx: move tx, server_wake: move wake })
+}
+
+/// True when `[cluster.redis]` is in `strict_hold` degraded mode and Redis is unreachable.
+priv fn redis_strict_holding(s: Server) -> bool {
+    if s.throttle is .Some(th) { return th.is_strict_holding() }
+    false
+}
+
+/// Wakes the background Redis worker if the mail loop queued any async lease refill(s).
+priv fn notify_redis_if_needed(s: Server) {
+    let .Some(th) = s.throttle else { return }
+    if !th.take_refill_signal() { return }
+    if s.redis_wake is .Some(sink) { let _ = sink.try_send(1u8) }
+}
+
+/// Handles inbound `POST /api/xfer/inject/v1` on either loopback `api.port` or HTTPS `xfer_listen`.
+/// Commits (`fsync`) the transferred message to disk BEFORE returning `200 OK`.
+priv fn handle_xfer_inject(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, policy.Policy } {
+    if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+    if !request.authorized { return problem(401, "unauthorized", "authorization", false) }
+    let .Some(cfg) = s.config.cluster else { return problem(404, "not_found", "path", false) }
+    if cfg.xfer_token_sha256 is .None { return problem(404, "not_found", "path", false) }
+    if s.stopping { return problem(503, "shutting_down", "request", true) }
+    if s.xfer_draining { return problem(503, "node_draining", "request", true) }
+    if s.damaged || s.disk_error || s.engine.pipeline_failed() || event_status(s) != .Ready {
+        return problem(503, "spool_unavailable", "request", true)
+    }
+
+    let decoded = try {
+        if request.binary {
+            cluster.decode_xfer_binary(request.raw_body.view_of(), s.config.max_message)?
+        } else {
+            cluster.decode_xfer_json(request.body, s.config.max_message)?
+        }
+    } catch {
+        cluster.BadXfer { code, .. } => return problem(422, code, "request", false)
+    }
+    let xfer_id = decoded.meta.xfer_id.clone()
+    if !request.key.is_empty() && request.key != xfer_id {
+        return problem(400, "xfer_id_mismatch", "idempotency_key", false)
+    }
+    if s.xfer_dedup is .Some(dedup) {
+        if dedup.lookup(xfer_id) is .Some(existing_id) {
+            s.xfer_metrics.duplicates_total += 1
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"status\":\"accepted\",\"duplicate\":true,\"id\":\"$existing_id\",\"xfer_id\":")
+            std.json.push_str(mut out, xfer_id)
+            out.push_byte('}')
+            return Answer { status: 200, body: out.to_str() ?? "{}" }
+        }
+    }
+
+    let now_s = seconds(at_ms)
+    let dest_id = s.engine.accept_transferred(decoded, now_s) catch {
+        mta.Rejection.TooLarge => return problem(413, "message_too_large", "body", false)
+        mta.Rejection.Loop => return problem(422, "too_many_hops", "body", false)
+        mta.Rejection.BadEnvelope | mta.Rejection.BadHeaders => return problem(422, "invalid_envelope", "request", false)
+        mta.Rejection.Busy => return problem(503, "queue_busy", "request", true)
+    }
+
+    // Core durability promise: fsync on destination BEFORE answering 200 OK!
+    s.last_commit_ms = at_ms
+    if (try s.engine.commit(now_s)) is .Err(_) {
+        s.disk_error = true
+        return problem(503, "commit_failed", "spool", true)
+    }
+    if std.mem.replace(mut s.xfer_dedup, .None) is .Some(dedup) {
+        dedup.record(xfer_id.clone(), dest_id)
+        s.xfer_dedup = .Some(move dedup)
+    }
+    s.xfer_metrics.received_total += 1
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"accepted\",\"duplicate\":false,\"id\":\"$dest_id\",\"xfer_id\":")
+    std.json.push_str(mut out, xfer_id)
+    out.push_byte('}')
+    Answer { status: 200, body: out.to_str() ?? "{}" }
+}
+
+priv struct XferStartInput {
+    priv target: str = ""
+    priv reason: str = ""
+    priv selector: mta.Selection = mta.Selection {}
+    priv drain_all: bool = false
+    priv stop_intake: bool = false
+    priv max_messages: u64 = 0
+}
+
+priv fn parse_xfer_start(body: str) -> XferStartInput fails { std.json.Bad, BadAdmin } {
+    if body.len() > 65_536 { fail bad_admin("body_too_large", "request") }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    let input = XferStartInput {}
+    let seen = std.Set.new<str>()
+    let null_fields = 0u64
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid_field(key) }
+        if key == "target" {
+            input.target = p.read_str()?
+        } else if key == "reason" {
+            input.reason = p.read_str()?
+        } else if key == "drain_all" {
+            input.drain_all = p.read_bool() catch { _ => fail invalid_field("drain_all") }
+        } else if key == "stop_intake" {
+            input.stop_intake = p.read_bool() catch { _ => fail invalid_field("stop_intake") }
+        } else if key == "max_messages" {
+            let n = p.read_u64() catch { _ => fail invalid_field("max_messages") }
+            if n == 0 || n > 1_000_000 { fail invalid_field("max_messages") }
+            input.max_messages = n
+        } else if key == "queue_names" {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                let name = p.read_str()?
+                if !mta.valid_scheduled_name(name) || input.selector.queue_names.len() >= 64 ||
+                    input.selector.queue_names.contains(name) { fail invalid_field("queue_names") }
+                input.selector.queue_names.push(move name)
+            }
+            if input.selector.queue_names.is_empty() { fail invalid_field("queue_names") }
+        } else if key == "campaign" || key == "tenant" || key == "domain" {
+            if p.peek_kind()? == .Null { p.read_null()?; null_fields += 1; continue }
+            let val = p.read_str() catch { _ => fail invalid_field(key) }
+            if key == "domain" {
+                if !dns.is_host_name(val) { fail invalid_field("domain") }
+                input.selector.domain = dns.to_lower(val)
+            } else {
+                if !mta.valid_label(val) { fail invalid_field(key) }
+                if key == "tenant" { input.selector.tenant = move val }
+                else { input.selector.campaign = move val }
+            }
+        } else if key == "routing_domain" {
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let val = p.read_str() catch { _ => fail invalid_field("routing_domain") }
+            if !dns.is_host_name(val) { fail invalid_field("routing_domain") }
+            input.selector.routing_domain = dns.to_lower(val)
+        } else {
+            fail bad_admin("unknown_field", key)
+        }
+    }
+    if !p.at_end() { fail bad_admin("invalid_json", "request") }
+    if !admin_text(input.reason) { fail invalid_field("reason") }
+    if input.target.is_empty() { fail invalid_field("target") }
+    let by_name = !input.selector.queue_names.is_empty()
+    let by_fields = !input.selector.tenant.is_empty() || !input.selector.campaign.is_empty() ||
+        !input.selector.domain.is_empty() || !input.selector.routing_domain.is_empty()
+    if null_fields != 0 && (null_fields != 3 || !by_name) { fail invalid_field("selector") }
+    if input.drain_all {
+        if by_name || by_fields { fail invalid_field("selector") }
+    } else if by_name == by_fields {
+        fail invalid_field("selector")
+    }
+    input
+}
+
+priv fn parse_xfer_cancel(body: str) -> str fails { std.json.Bad, BadAdmin } {
+    if body.len() > 4096 { fail bad_admin("body_too_large", "request") }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    let id = ""
+    let seen = std.Set.new<str>()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid_field(key) }
+        if key != "id" { fail bad_admin("unknown_field", key) }
+        id = p.read_str()?
+    }
+    if !p.at_end() { fail bad_admin("invalid_json", "request") }
+    if !admin_id(id) { fail invalid_field("id") }
+    normalize_id(id)
+}
+
+priv fn prune_xfer_jobs(mut jobs: Vec<XferJob>) {
+    if jobs.len() < cluster.MAX_XFER_JOBS { return }
+    for i in 0..jobs.len() {
+        if jobs[i].status != .Running && jobs[i].in_flight == 0 {
+            let _ = try jobs.remove(i)
+            return
+        }
+    }
+}
+
+priv fn recompute_draining(mut s: Server) {
+    s.xfer_draining = s.xfer_jobs.any({ j => j.stop_intake && (j.status == .Running || j.status == .Completed) })
+}
+
+priv fn admin_xfer_post(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer {
+    let .Some(cfg) = s.config.cluster else {
+        return problem(400, "cluster_not_configured", "cluster", false)
+    }
+    if cfg.xfer_token.is_empty() || s.xfer_work_tx is .None {
+        return problem(400, "xfer_not_configured", "cluster.xfer_token", false)
+    }
+    let input = parse_xfer_start(request.body) catch {
+        std.json.Bad { .. } => return problem(400, "invalid_admin_request", "request", false)
+        BadAdmin { code, field: fld } => return problem(400, code, fld, false)
+    }
+    let peer = cluster.parse_peer_url(input.target) catch {
+        cluster.BadUrl { .. } => return problem(400, "invalid_target", "target", false)
+    }
+    if !cfg.peer_allowed(peer) {
+        return problem(403, "peer_not_allowed", "target", false)
+    }
+    prune_xfer_jobs(mut s.xfer_jobs)
+    if s.xfer_jobs.len() >= cluster.MAX_XFER_JOBS {
+        return problem(503, "xfer_job_limit", "request", true)
+    }
+    let id = rule_id(mut s, at_ms)
+    let job = XferJob {
+        id: id.clone(),
+        peer: peer.clone(),
+        selector: input.selector,
+        drain_all: input.drain_all,
+        stop_intake: input.stop_intake,
+        max_messages: input.max_messages,
+        reason: input.reason.clone(),
+        status: .Running,
+        created_ms: at_ms,
+        updated_ms: at_ms,
+    }
+    s.xfer_jobs.push(move job)
+    s.xfer_metrics.jobs_started_total += 1
+    recompute_draining(mut s)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, id)
+    field(mut out, "target", peer.normalized)
+    field(mut out, "status", "running")
+    field(mut out, "reason", input.reason)
+    out.push_str(",\"drain_all\":${input.drain_all},\"stop_intake\":${input.stop_intake}}")
+    admin_reply(mut out)
+}
+
+priv fn admin_xfer_list(s: Server) -> Answer {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..s.xfer_jobs.len() {
+        if i > 0 { out.push_byte(',') }
+        let j = s.xfer_jobs[i]
+        let remaining = if j.status == .Running {
+            let qrem = s.engine.matching_queued_count(j.selector, j.drain_all)
+            if j.max_messages > 0 {
+                let left_cap = j.max_messages.saturating_sub(j.transferred.saturating_add(j.in_flight))
+                std.num.min(qrem, left_cap)
+            } else { qrem }
+        } else { 0u64 }
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, j.id)
+        field(mut out, "target", j.peer.normalized)
+        field(mut out, "status", j.status.as_str())
+        field(mut out, "reason", j.reason)
+        out.push_str(",\"drain_all\":${j.drain_all},\"stop_intake\":${j.stop_intake}")
+        if j.max_messages > 0 { out.push_str(",\"max_messages\":${j.max_messages}") }
+        if !j.selector.campaign.is_empty() { field(mut out, "campaign", j.selector.campaign) }
+        if !j.selector.tenant.is_empty() { field(mut out, "tenant", j.selector.tenant) }
+        if !j.selector.domain.is_empty() { field(mut out, "domain", j.selector.domain) }
+        if !j.selector.routing_domain.is_empty() { field(mut out, "routing_domain", j.selector.routing_domain) }
+        if !j.selector.queue_names.is_empty() {
+            out.push_str(",\"queue_names\":")
+            out.push_str(std.json.encode(j.selector.queue_names))
+        }
+        out.push_str(",\"transferred\":${j.transferred},\"failed\":${j.failed},\"in_flight\":${j.in_flight},\"remaining\":$remaining")
+        field(mut out, "created", admin_stamp(j.created_ms))
+        field(mut out, "updated", admin_stamp(j.updated_ms))
+        if !j.last_error.is_empty() { field(mut out, "error", j.last_error) }
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "xfer", false) }
+    }
+    out.push_byte(']')
+    admin_reply(mut out)
+}
+
+priv fn admin_xfer_cancel(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer {
+    let id = parse_xfer_cancel(request.body) catch {
+        std.json.Bad { .. } => return problem(400, "invalid_admin_request", "request", false)
+        BadAdmin { code, field: fld } => return problem(400, code, fld, false)
+    }
+    for i in 0..s.xfer_jobs.len() {
+        if s.xfer_jobs[i].id != id { continue }
+        if s.xfer_jobs[i].status == .Running || (s.xfer_jobs[i].status == .Completed && s.xfer_jobs[i].stop_intake) {
+            if s.xfer_jobs[i].status == .Running {
+                s.xfer_jobs[i].status = .Cancelled
+                s.xfer_metrics.jobs_cancelled_total += 1
+            }
+            s.xfer_jobs[i].stop_intake = false
+            s.xfer_jobs[i].updated_ms = at_ms
+        }
+        recompute_draining(mut s)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, id)
+        field(mut out, "status", s.xfer_jobs[i].status.as_str())
+        out.push_byte('}')
+        return admin_reply(mut out)
+    }
+    problem(404, "not_found", "id", false)
+}
+
+priv fn admin_cluster_inspect(s: Server) -> Answer {
+    let out = std.bytes.Bytes.new()
+    let enabled = s.config.cluster is .Some(_)
+    let nid = node_id_of(s)
+    out.push_str("{\"enabled\":$enabled,\"node_id\":")
+    std.json.push_str(mut out, nid)
+    out.push_str(",\"draining\":${s.xfer_draining},\"xfer\":{\"active_jobs\":")
+    let active = 0u64
+    for j in s.xfer_jobs { if j.status == .Running { active += 1 } }
+    out.push_u64(active)
+    out.push_str(",\"in_flight\":${s.xfer_inflight},\"sent_total\":${s.xfer_metrics.sent_total},\"received_total\":${s.xfer_metrics.received_total},\"duplicates_total\":${s.xfer_metrics.duplicates_total},\"failed_total\":${s.xfer_metrics.failed_total}}")
+    if s.throttle is .Some(th) {
+        let snap = th.snapshot(64)
+        let m = snap.metrics
+        out.push_str(",\"redis\":{\"enabled\":true,\"connected\":${m.redis_connected},\"degraded\":${m.redis_degraded},\"degraded_mode\":")
+        std.json.push_str(mut out, m.degraded_mode.as_str())
+        out.push_str(",\"pool_size\":${m.pool_size},\"pool_active\":${m.pool_active},\"active_keys\":${m.active_keys},\"pending_refills\":${m.pending_refills},\"leases_granted_total\":${m.leases_granted_total},\"tokens_leased_total\":${m.tokens_leased_total},\"local_hits_total\":${m.local_hits_total},\"throttled_total\":${m.throttled_total},\"fallback_total\":${m.fallback_total},\"strict_holds_total\":${m.strict_holds_total},\"redis_errors_total\":${m.redis_errors_total},\"evictions_total\":${m.evictions_total},\"keys\":[")
+        for i in 0..snap.keys.len() {
+            if i > 0 { out.push_byte(',') }
+            let k = snap.keys[i]
+            out.push_str("{\"key\":")
+            std.json.push_str(mut out, k.key)
+            out.push_str(",\"rate_count\":${k.rate_count},\"rate_per_ms\":${k.rate_per_ms},\"local_tokens\":${k.local_tokens},\"in_flight\":${k.in_flight}}")
+        }
+        out.push_str("]}")
+    } else {
+        out.push_str(",\"redis\":{\"enabled\":false}")
+    }
+    out.push_byte('}')
+    admin_reply(mut out)
+}
+
+/// Pumps outbound queue transfer completions and dispatches new batches without blocking.
+priv fn pump_xfer(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, dkim.Signer, policy.Policy } {
+    if s.xfer_done_rx is .None && s.xfer_jobs.is_empty() { return }
+    let now_s = seconds(now)
+
+    // 1. Drain completed transfer confirmations/failures from the background worker.
+    if s.xfer_done_rx is .Some(rx) {
+        loop {
+            let res = match rx.try_recv() {
+                .Ok(r) => move r
+                .Err(_) => break
+            }
+            s.xfer_inflight = s.xfer_inflight.saturating_sub(1)
+            let target_str = ""
+            let reason_str = ""
+            let job_idx: Option<u64> = .None
+            for i in 0..s.xfer_jobs.len() {
+                if s.xfer_jobs[i].id == res.job_id {
+                    job_idx = .Some(i)
+                    target_str = s.xfer_jobs[i].peer.normalized.clone()
+                    reason_str = s.xfer_jobs[i].reason.clone()
+                    s.xfer_jobs[i].in_flight = s.xfer_jobs[i].in_flight.saturating_sub(1)
+                    s.xfer_jobs[i].updated_ms = now
+                    break
+                }
+            }
+            if res.confirmed {
+                // Destination durably committed the message! Retire on source now.
+                let finished = s.engine.finish_transferred(
+                    res.queue, res.token_slot, res.msg_id, res.recipient,
+                    res.meta, target_str, res.remote_id, res.xfer_id, reason_str, now_s,
+                ) catch { _ => { s.disk_error = true; false } }
+                if finished {
+                    s.xfer_metrics.sent_total += 1
+                    if job_idx is .Some(idx) {
+                        s.xfer_jobs[idx].transferred += 1
+                        s.xfer_jobs[idx].consecutive_errors = 0
+                    }
+                } else {
+                    s.xfer_metrics.failed_total += 1
+                }
+            } else {
+                // Destination did NOT confirm durability -> return message to source scheduler!
+                s.engine.restore_transferred(res.queue, res.token_slot, res.msg_id, res.due)
+                s.xfer_metrics.failed_total += 1
+                if job_idx is .Some(idx) {
+                    s.xfer_jobs[idx].failed += 1
+                    s.xfer_jobs[idx].consecutive_errors += 1
+                    s.xfer_jobs[idx].last_error = res.error.clone()
+                    let permanent = res.status == 401 || res.status == 403 || res.status == 404
+                    if permanent || s.xfer_jobs[idx].consecutive_errors >= 3 {
+                        if s.xfer_jobs[idx].status == .Running {
+                            s.xfer_jobs[idx].status = .Failed
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if s.stopping { return }
+    let .Some(cfg) = s.config.cluster else { return }
+    let .Some(tx) = s.xfer_work_tx else { return }
+    let max_conc = std.num.clamp(cfg.xfer_concurrency, 1, cluster.MAX_XFER_CONCURRENCY)
+    let nid = node_id_of(s)
+
+    // 2. Dispatch next batch for any Running transfer job.
+    for i in 0..s.xfer_jobs.len() {
+        if s.xfer_jobs[i].status != .Running { continue }
+        if s.xfer_jobs[i].max_messages > 0 &&
+            s.xfer_jobs[i].transferred + s.xfer_jobs[i].in_flight >= s.xfer_jobs[i].max_messages {
+            if s.xfer_jobs[i].in_flight == 0 {
+                s.xfer_jobs[i].status = .Completed
+                s.xfer_jobs[i].updated_ms = now
+                s.xfer_metrics.jobs_completed_total += 1
+            }
+            continue
+        }
+        if s.xfer_inflight >= max_conc { break }
+        let room = max_conc - s.xfer_inflight
+        let want = if s.xfer_jobs[i].max_messages > 0 {
+            let cap_left = s.xfer_jobs[i].max_messages.saturating_sub(s.xfer_jobs[i].transferred + s.xfer_jobs[i].in_flight)
+            std.num.min(room, cap_left)
+        } else { room }
+        if want == 0 { continue }
+
+        let withdrawn = s.engine.withdraw_for_xfer(s.xfer_jobs[i].selector, s.xfer_jobs[i].drain_all, want)
+        if withdrawn.is_empty() {
+            if s.xfer_jobs[i].in_flight == 0 {
+                s.xfer_jobs[i].status = .Completed
+                s.xfer_jobs[i].updated_ms = now
+                s.xfer_metrics.jobs_completed_total += 1
+            }
+            continue
+        }
+        for sched in withdrawn {
+            let loaded_opt = s.engine.load_for_xfer(sched)
+            let .Some(loaded) = move loaded_opt else {
+                // Message unreadable/quarantined or gone.
+                continue
+            }
+            let body_bytes = loaded.bytes
+            let body_from = loaded.body_from
+            // If this is a v6 sign-on-delivery message, sign it before sending to peer so any
+            // destination node can deliver it without requiring an identical signing_policy hash.
+            if move loaded.unsigned is .Some(unsigned_job) {
+                match unsigned_job.sign(s.config.signing, s.config.signing_policy) {
+                    .Ok(signed_ob) => {
+                        body_bytes = move signed_ob.bytes
+                        body_from = signed_ob.body_from
+                    }
+                    .Err(_) => {
+                        s.engine.restore_transferred(loaded.queue, loaded.token, loaded.id, loaded.due)
+                        s.xfer_jobs[i].failed += 1
+                        s.xfer_jobs[i].last_error = "DKIM signing failed before transfer"
+                        continue
+                    }
+                }
+            }
+            let xfer_id = "${s.xfer_jobs[i].id}-${loaded.id}"
+            let xmeta = cluster.XferMeta {
+                xfer_id: xfer_id.clone(),
+                source_node: nid.clone(),
+                sender: loaded.envelope.sender.clone(),
+                recipient: loaded.envelope.recipient.clone(),
+                received: loaded.envelope.received,
+                due: loaded.due,
+                attempts: loaded.attempts,
+                expires_at: loaded.expires_at,
+                eight_bit: loaded.envelope.eight_bit,
+                utf8: loaded.envelope.utf8,
+                tenant: loaded.envelope.tenant.clone(),
+                campaign: loaded.envelope.campaign.clone(),
+                pool: loaded.envelope.pool.clone(),
+                routing_domain: loaded.routing_domain.clone(),
+                meta: cluster.to_xfer_meta_entries(loaded.envelope.meta.view_of()),
+            }
+            let frame = cluster.encode_xfer_binary(xmeta, body_bytes.view_range(body_from, body_bytes.len())) catch {
+                cluster.BadXfer { why, .. } => {
+                    s.engine.restore_transferred(loaded.queue, loaded.token, loaded.id, loaded.due)
+                    s.xfer_jobs[i].failed += 1
+                    s.xfer_jobs[i].last_error = why
+                    continue
+                }
+            }
+            let work = XferWorkItem {
+                job_id: s.xfer_jobs[i].id.clone(),
+                peer: s.xfer_jobs[i].peer.clone(),
+                token: cfg.xfer_token.clone(),
+                timeout_ms: cfg.xfer_timeout_ms,
+                queue: loaded.queue,
+                token_slot: loaded.token,
+                msg_id: loaded.id,
+                due: loaded.due,
+                recipient: loaded.envelope.recipient.clone(),
+                meta: loaded.envelope.meta.clone(),
+                xfer_id,
+                frame: move frame,
+            }
+            match tx.try_send(move work) {
+                .Ok(_) => {
+                    s.xfer_inflight += 1
+                    s.xfer_jobs[i].in_flight += 1
+                    s.xfer_jobs[i].updated_ms = now
+                }
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    s.engine.restore_transferred(item.queue, item.token_slot, item.msg_id, item.due)
+                    break
+                }
+            }
+        }
+    }
+    recompute_draining(mut s)
+}
+
+/// Emits Prometheus metrics for Redis shared throttles and queue transfers ONLY when `[cluster]` is configured.
+priv fn append_cluster_metrics(mut out: std.bytes.Bytes, s: Server) {
+    if s.config.cluster is .None { return }
+    let draining: u64 = if s.xfer_draining { 1 } else { 0 }
+    let active_jobs = 0u64
+    for j in s.xfer_jobs { if j.status == .Running { active_jobs += 1 } }
+    out.push_str("# TYPE bloodmta_cluster_draining gauge\nbloodmta_cluster_draining $draining\n")
+    out.push_str("# TYPE bloodmta_xfer_active_jobs gauge\nbloodmta_xfer_active_jobs $active_jobs\n")
+    out.push_str("# TYPE bloodmta_xfer_in_flight gauge\nbloodmta_xfer_in_flight ${s.xfer_inflight}\n")
+    out.push_str("# TYPE bloodmta_xfer_messages_sent_total counter\nbloodmta_xfer_messages_sent_total ${s.xfer_metrics.sent_total}\n")
+    out.push_str("# TYPE bloodmta_xfer_messages_received_total counter\nbloodmta_xfer_messages_received_total ${s.xfer_metrics.received_total}\n")
+    out.push_str("# TYPE bloodmta_xfer_duplicates_total counter\nbloodmta_xfer_duplicates_total ${s.xfer_metrics.duplicates_total}\n")
+    out.push_str("# TYPE bloodmta_xfer_failures_total counter\nbloodmta_xfer_failures_total ${s.xfer_metrics.failed_total}\n")
+    out.push_str("# TYPE bloodmta_xfer_jobs_total counter\n")
+    out.push_str("bloodmta_xfer_jobs_total{outcome=\"started\"} ${s.xfer_metrics.jobs_started_total}\n")
+    out.push_str("bloodmta_xfer_jobs_total{outcome=\"completed\"} ${s.xfer_metrics.jobs_completed_total}\n")
+    out.push_str("bloodmta_xfer_jobs_total{outcome=\"cancelled\"} ${s.xfer_metrics.jobs_cancelled_total}\n")
+
+    let .Some(th) = s.throttle else { return }
+    let m = th.metrics()
+    let conn: u64 = if m.redis_connected { 1 } else { 0 }
+    let deg: u64 = if m.redis_degraded { 1 } else { 0 }
+    out.push_str("# TYPE bloodmta_redis_connected gauge\nbloodmta_redis_connected $conn\n")
+    out.push_str("# TYPE bloodmta_redis_degraded gauge\nbloodmta_redis_degraded $deg\n")
+    out.push_str("# TYPE bloodmta_redis_pool_size gauge\nbloodmta_redis_pool_size ${m.pool_size}\n")
+    out.push_str("# TYPE bloodmta_redis_pool_active gauge\nbloodmta_redis_pool_active ${m.pool_active}\n")
+    out.push_str("# TYPE bloodmta_redis_requests_total counter\nbloodmta_redis_requests_total ${m.redis_requests_total}\n")
+    out.push_str("# TYPE bloodmta_redis_errors_total counter\nbloodmta_redis_errors_total ${m.redis_errors_total}\n")
+    out.push_str("# TYPE bloodmta_redis_reconnects_total counter\nbloodmta_redis_reconnects_total ${m.redis_reconnects_total}\n")
+    out.push_str("# TYPE bloodmta_redis_latency_ms_sum counter\nbloodmta_redis_latency_ms_sum ${m.redis_latency_sum_ms}\n")
+    out.push_str("# TYPE bloodmta_redis_latency_ms_count counter\nbloodmta_redis_latency_ms_count ${m.redis_latency_count}\n")
+    out.push_str("# TYPE bloodmta_redis_latency_ms_max gauge\nbloodmta_redis_latency_ms_max ${m.redis_latency_max_ms}\n")
+    out.push_str("# TYPE bloodmta_throttle_active_keys gauge\nbloodmta_throttle_active_keys ${m.active_keys}\n")
+    out.push_str("# TYPE bloodmta_throttle_pending_refills gauge\nbloodmta_throttle_pending_refills ${m.pending_refills}\n")
+    out.push_str("# TYPE bloodmta_throttle_leases_total counter\nbloodmta_throttle_leases_total ${m.leases_granted_total}\n")
+    out.push_str("# TYPE bloodmta_throttle_tokens_leased_total counter\nbloodmta_throttle_tokens_leased_total ${m.tokens_leased_total}\n")
+    out.push_str("# TYPE bloodmta_throttle_local_hits_total counter\nbloodmta_throttle_local_hits_total ${m.local_hits_total}\n")
+    out.push_str("# TYPE bloodmta_throttle_throttled_total counter\nbloodmta_throttle_throttled_total ${m.throttled_total}\n")
+    out.push_str("# TYPE bloodmta_throttle_fallback_total counter\nbloodmta_throttle_fallback_total ${m.fallback_total}\n")
+    out.push_str("# TYPE bloodmta_throttle_strict_holds_total counter\nbloodmta_throttle_strict_holds_total ${m.strict_holds_total}\n")
+    out.push_str("# TYPE bloodmta_throttle_evictions_total counter\nbloodmta_throttle_evictions_total ${m.evictions_total}\n")
+}

@@ -49,6 +49,33 @@ before startup. Omit `shaping_files` (or set `[]`) to stay on the zero-overhead
 `POST /api/admin/shaping/reload/v1` and inspect active slowdowns or suspensions
 with `GET /api/admin/shaping/v1`. See [Automatic Traffic Shaping](traffic-shaping.md).
 
+## Multi-node coordination (Redis throttles and queue transfer)
+
+Configure `[cluster]`, `[cluster.redis]`, and `[[cluster.throttle]]` (single-worker
+mode) to share message and connection rate limits across nodes via Redis with local
+lease batching and to move or drain queued mail between nodes with durable
+confirm-before-retire handoff.
+
+```toml
+[cluster]
+node_id = "node-a"
+xfer_listen = "192.0.2.10:8443"
+xfer_token_sha256 = "<64-hex-sha256>"
+xfer_token_file = "/etc/bloodmta/xfer.tok"
+xfer_ca_file = "/etc/bloodmta/cluster-ca.pem"
+allowed_peers = ["https://node-b.example.org:8443"]
+
+[cluster.redis]
+url = "rediss://redis.example.org:6379/0"
+password_file = "/etc/bloodmta/redis.pass"
+ca_file = "/etc/bloodmta/redis-ca.pem"
+degraded_mode = "fail_local"
+```
+
+Omit `[cluster]` to disable all multi-node workers with zero runtime overhead.
+See [Multi-Node Coordination](multi-node.md) for all settings, degraded-mode
+behavior, transfer endpoints, and Prometheus metrics.
+
 ## Direct MX isolation
 
 By default, the [delivery resolver](../pkg/dns/mx.blood) filters private
