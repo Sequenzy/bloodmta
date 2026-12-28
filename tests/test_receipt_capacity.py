@@ -161,7 +161,7 @@ class Checks(unittest.TestCase):
     def test_invalid_inputs(self):
         cases = ["--journal-reserve-bytes 0", "--journal-reserve-bytes 1099511627777",
                  "--budget 0", "--budget +2", "--budget ١", "--budget 1_000", "--budget -1",
-                 "--bud 10", "--reserve 0", "--reserve 1000001", "--port 0", "--port 65536",
+                 "--bud 10", "--reserve 0", "--reserve 10000001", "--port 0", "--port 65536",
                  "--port 127.0.0.1", "--sample-seconds 3601", "--sample-seconds 0", "--min-seconds 1",
                  "--rate-per-hour 1 --sample-seconds 1", "--rate-per-hour 0", "--rate-per-hour NaN",
                  "--rate-per-hour 1.0", "--rate-per-hour inf", "--rate-per-hour 1e5", "--budget " + "9" * 5000,
@@ -171,10 +171,13 @@ class Checks(unittest.TestCase):
                 capacity.options(case.split())
 
     def test_invalid_gauges(self):
-        self.assertEqual(capacity.gauges(metrics(0, 1_000_000)), (0, 1_000_000))
-        cases = [metrics(101), metrics(0, 0), metrics(limit=1_000_001), metrics(failed=2),
+        self.assertEqual(capacity.gauges(metrics(0, 10_000_000)), (0, 10_000_000))
+        cases = [metrics(101), metrics(0, 0), metrics(limit=10_000_001), metrics(failed=2),
                  metrics()[:-1], metrics() + b"\r\n", metrics() + b"\xff", metrics() * 2,
-                 b"# TYPE blodmta_receipts gauge\n" + metrics(), metrics() + b"blodmta_extra 18446744073709551616\n"]
+                 b"# TYPE blodmta_receipts gauge\n" + metrics(), metrics() + b"blodmta_extra 18446744073709551616\n",
+                 metrics(10, 100) + b"blodmta_receipts_remaining 89\n",
+                 metrics(0, 100) + b"blodmta_receipt_oldest_seconds 1700000000\n",
+                 metrics(10, 100) + b"blodmta_receipt_retention_seconds 31536001\n"]
         for name in (b"blodmta_receipts 10", b"blodmta_receipt_limit 100", b"blodmta_event_log_failed 0"):
             cases.extend([metrics().replace(name + b"\n", b""), metrics() + name + b"\n",
                           metrics() + name.replace(b" ", b'{} ') + b"\n"])
@@ -230,13 +233,13 @@ class Checks(unittest.TestCase):
             conn = factory.return_value.__enter__.return_value
             conn.recv.side_effect = [body[:8], body[8:-1], body[-1:], b""]
             self.assertEqual(capacity.read_metrics(8000, TOKEN), (10, 100))
-        with patch.object(capacity, "read_metrics", side_effect=[(10, 100), OSError(TOKEN)]), \
+        with patch.object(capacity, "read_snapshot", side_effect=[(10, 100), OSError(TOKEN)]), \
                 patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(capacity.main(["--sample-seconds", "1"]), 3)
             self.assertEqual(json.loads(out.getvalue()), {"code": "unavailable"})
 
-    def sample(self, end, elapsed=2_500_000_000):
-        with patch.object(capacity, "read_metrics", side_effect=[(10, 100), end]), \
+    def sample(self, end, elapsed=2_500_000_000, start=(10, 100)):
+        with patch.object(capacity, "read_snapshot", side_effect=[start, end]), \
                 patch("time.sleep") as delay, patch("time.monotonic_ns", side_effect=[0, elapsed]):
             result = capacity.run(["--sample-seconds", "2", "--min-seconds", "5"])
             delay.assert_called_once_with(2)
@@ -249,6 +252,28 @@ class Checks(unittest.TestCase):
         self.assertEqual(result["rate_per_hour"], 4320)
         self.assertEqual(result["required"], 7)
         self.assertEqual(result["seconds_to_exhaustion"], 72)
+
+    def test_sample_handles_receipt_expiry_offsetting_growth(self):
+        s1 = dict(used=50, limit=100, expired=10, oldest_receipt_seconds=1000, retention_seconds=604800)
+        # Expiry freed 20 receipts while 15 new ones arrived: retained dropped from 50 to 45.
+        s2 = dict(used=45, limit=100, expired=30, oldest_receipt_seconds=1010, retention_seconds=604800)
+        status, result = self.sample(s2, start=s1)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["code"], "capacity_ok")
+        self.assertEqual(result["used"], 45)
+        self.assertEqual(result["remaining"], 55)
+        self.assertEqual(result["expired"], 30)
+        self.assertEqual(result["oldest_receipt_seconds"], 1010)
+        self.assertEqual(result["retention_seconds"], 604800)
+        self.assertEqual(result["rate_per_hour"], 0)
+        self.assertIsNone(result["seconds_to_exhaustion"])
+        # Regression in expired count or total (used + expired) is still rejected.
+        for bad in (
+            dict(used=45, limit=100, expired=9, oldest_receipt_seconds=1010, retention_seconds=604800),
+            dict(used=45, limit=100, expired=10, oldest_receipt_seconds=1010, retention_seconds=604800),
+        ):
+            with self.assertRaisesRegex(capacity.Failure, "inconsistent_samples"):
+                self.sample(bad, start=s1)
 
     def test_no_infinite_runway_or_cross_reset_projection(self):
         status, result = self.sample((10, 100))

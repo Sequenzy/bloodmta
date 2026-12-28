@@ -93,6 +93,100 @@ priv fn verify(dir: str, size: u64) -> u8 needs { spool.Hardware, std.sys.Fs, st
     if bad == 0 && !lost && count == highest { 0 } else { 1 }
 }
 
+priv fn receipt_options() -> spool.Options needs { std.sys.Random } fails { Failed } {
+    let salt = std.sys.Random.bytes(8) catch { _ => fail Failed { why: "no random numbers" } }
+    spool.Options {
+        salt: std.bytes.load_u64_le(salt, 0),
+        journal: true,
+        share_bodies: true,
+        receipt_retention_seconds: spool.DEFAULT_RECEIPT_RETENTION_SECONDS,
+        receipt_retention_explicit: true,
+        segment_bytes: 16 * 1024 * 1024,
+        sync: .Ordered,
+    }
+}
+
+priv fn key_binding(n: u64) -> spool.Binding {
+    let name = std.bytes.Bytes.with_capacity(64)
+    name.push_hex(std.hash.mix64(n ^ 0x1111_2222_3333_4444), 16, .Lower)
+    name.push_hex(std.hash.mix64(n ^ 0x5555_6666_7777_8888), 16, .Lower)
+    name.push_hex(std.hash.mix64(n ^ 0x9999_AAAA_BBBB_CCCC), 16, .Lower)
+    name.push_hex(n, 16, .Lower)
+    let hash = std.bytes.Bytes.with_capacity(64)
+    hash.push_hex(std.hash.mix64(n.wrapping_mul(31)), 16, .Lower)
+    hash.push_hex(std.hash.mix64(n.wrapping_mul(37)), 16, .Lower)
+    hash.push_hex(std.hash.mix64(n.wrapping_mul(41)), 16, .Lower)
+    hash.push_hex(std.hash.mix64(n.wrapping_mul(43)), 16, .Lower)
+    spool.Binding { name: name.into_str() ?? "", hash: hash.into_str() ?? "" }
+}
+
+priv fn proc_kb(field: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    for line in text.lines() {
+        if (try line.strip_prefix(field)) is .Ok(rest) {
+            let trimmed = rest.trim()
+            let parts = trimmed.split(" ")
+            if !parts.is_empty() { return std.num.parse_u64(parts[0]) ?? 0 }
+        }
+    }
+    0
+}
+
+priv fn seed_receipts(dir: str, count: u64, batch: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Failed, std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let chosen = receipt_options()?
+    spool.with_store(dir, chosen) { mut s, _ => try {
+        let env = std.bytes.Bytes.from_vec(std.bytes.of_str("env"))
+        let refs = Vec.with_capacity<spool.Ref>(batch)
+        for n in 1..=count {
+            let pair = s.append_submission(key_binding(n), [env.clone()], b"", b"body", 0, "t", 1_700_000_000)?
+            refs.push(pair[0])
+            if refs.len() >= batch || n == count {
+                s.commit()?
+                for r in refs { s.finish(r)? }
+                refs.clear()
+                s.commit()?
+                let _ = s.reclaim()?
+            }
+        }
+    } } catch { e => fail failed(e) }
+    let ms = std.num.max((std.perf.now_ns() - started) / 1_000_000, 1)
+    let rss = proc_kb("VmRSS:") * 1024
+    let hwm = proc_kb("VmHWM:") * 1024
+    std.sys.Stdio.write_out("seed count=$count ms=$ms rss_bytes=$rss hwm_bytes=$hwm\n")?
+}
+
+priv fn open_receipts(dir: str, count: u64) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Failed, std.sys.IoError } {
+    let base_rss = proc_kb("VmRSS:") * 1024
+    let started = std.perf.now_ns()
+    let chosen = receipt_options()?
+    let opened_us = 0u64
+    let loaded = 0u64
+    let rss = 0u64
+    let hwm = 0u64
+    let lookup_ok = true
+    spool.with_store(dir, chosen) { mut s, report => {
+        opened_us = (std.perf.now_ns() - started) / 1000
+        loaded = s.proof_count()
+        rss = proc_kb("VmRSS:") * 1024
+        hwm = proc_kb("VmHWM:") * 1024
+        if report.lost_data() || loaded != count { lookup_ok = false }
+        if count > 0 {
+            for probe in [1u64, count / 2, count] {
+                let k = key_binding(probe)
+                if !(s.proof(k.name) is .Some(p) && p.first == probe && p.count == 1 && p.binding.hash == k.hash) {
+                    lookup_ok = false
+                }
+            }
+        }
+        .Ok(())
+    } } catch { e => fail failed(e) }
+    let delta = rss.saturating_sub(base_rss)
+    let bpr = if count > 0 { delta / count } else { 0 }
+    std.sys.Stdio.write_out("open count=$loaded ok=$lookup_ok open_us=$opened_us base_rss=$base_rss rss_bytes=$rss hwm_bytes=$hwm delta_bytes=$delta bytes_per_receipt=$bpr\n")?
+    if lookup_ok { 0 } else { 1 }
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     provide { spool.Hardware } { run(std.os.args()) }
 }
@@ -104,6 +198,8 @@ priv fn run(args: Vec<str>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.St
             "write" => { write(args[1], number(args, 2)?, number(args, 3)?, std.num.max(number(args, 4)?, 1))?; 0 }
             "stream" => { stream(args[1], number(args, 2)?, std.num.max(number(args, 3)?, 1))?; 0 }
             "verify" => verify(args[1], number(args, 2)?)?
+            "seed-receipts" => { seed_receipts(args[1], number(args, 2)?, if args.len() > 3 { std.num.max(number(args, 3)?, 1) } else { 4096 })?; 0 }
+            "open-receipts" => open_receipts(args[1], number(args, 2)?)?
             _ => fail Usage {}
         }
     } catch {

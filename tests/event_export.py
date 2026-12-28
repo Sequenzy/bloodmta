@@ -80,7 +80,7 @@ def verify_export(config, receipts):
 
 
 def exercise(reserved=False):
-    layout = "v11" if reserved else "v10"
+    layout = "v16" if reserved else "v15"
     # v8 crosses 1 MiB with the second message. In v9 the first fourteen
     # messages fit in the startup reservation. The fifteenth needs a second
     # segment, charging the full 16 MiB even after all deliveries finish.

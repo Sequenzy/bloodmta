@@ -26,13 +26,20 @@ def monitor(*args, status=0):
     return json.loads(proc.stdout)
 
 
-def capacity(used, budget=0, limit=2):
+def capacity(used, budget=0, limit=2, *, expirable=False):
     enough = limit - used >= budget + 1
     args = ["--budget", str(budget)] if budget else []
     report = monitor(*args, status=0 if enough else 1)
+    oldest = report.pop("oldest_receipt_seconds")
+    if expirable and used > 0:
+        assert oldest > 0, oldest
+    else:
+        assert oldest == 0, oldest
     assert report == dict(code="capacity_ok" if enough else "insufficient_capacity",
                           budget=budget, reserve=1, required=budget + 1, limit=limit,
-                          used=used, remaining=limit - used, rate_per_hour=None,
+                          used=used, remaining=limit - used, expired=0,
+                          retention_seconds=604800 if expirable else 0,
+                          rate_per_hour=None,
                           seconds_to_exhaustion=None if limit > used else 0), report
 
 
@@ -60,15 +67,16 @@ max_receipts = 2
     verify = None
     if reserved is not None:
         config, _, verify = delivery_policy(config, reserved)
+    expirable = reserved is not None
     with Receiver(0) as sink:
         mta = ApiMta(name, sink.server_address[1], relay="[]", extra=config)
-        capacity(0, budget=1)
+        capacity(0, budget=1, expirable=expirable)
         first = submit("first", BODY, 2)
         replay("first", BODY, first)
         # Two recipients charge one key. One free slot satisfies the default
         # reserve, but planning another key against that reserve must fail.
-        capacity(1)
-        capacity(1, budget=1)
+        capacity(1, expirable=expirable)
+        capacity(1, budget=1, expirable=expirable)
         assert request("/v1/health") == (200, {"live": True, "ready": True})
         second = submit("second", SECOND, 1)
         ids = first["message_ids"] + second["message_ids"]
@@ -78,14 +86,14 @@ max_receipts = 2
         for restart in (False, True):
             if restart:
                 mta.start()
-            capacity(2)
+            capacity(2, expirable=expirable)
             assert request("/v1/health") == (503, {"live": True, "ready": False})
             status, error = request(POST, SECOND, "overflow")
-            assert status == 503 and error["code"] == "receipt_limit"
+            assert status == 503 and error["code"] == "receipt_limit" and error["retryable"] == expirable
             assert request(POST + "/overflow")[0] == 404
             replay("first", BODY, first)
             replay("second", SECOND, second)
-            capacity(2)
+            capacity(2, expirable=expirable)
             mta.stop()
             mta.log.close()
         sink.shutdown()
@@ -108,7 +116,7 @@ def log_failure():
     read, write = os.pipe()
     os.close(read)
     with os.fdopen(write, "wb") as broken, Receiver(0) as sink, relay(root, sink.server_address[1], broken):
-        capacity(0, limit=100_000)
+        capacity(0, limit=100_000, expirable=True)
         receipt = submit("accepted", SECOND, 1)
         wait_for(lambda: b"event log write failed" in (root / "stderr").read_bytes())
         assert monitor(status=1) == {"code": "event_log_failed"}

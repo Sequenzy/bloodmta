@@ -187,11 +187,13 @@ priv fn list_segments(dir: str, retained: bool) -> Vec<File> needs { std.sys.Fs 
 /// Check [[Report.lost_data]]: damage is reported, never hidden and never delivered.
 pub fn open(dir: str, move options: Options) -> (Store, Report) needs { std.sys.Fs } fails { Error } {
     check_options(options)?
-    let (lock, shared, multipart, event_reclaimable) = take_lock(dir, options)?
+    let (lock, shared, multipart, event_reclaimable, receipt_expirable) = take_lock(dir, options)?
+    let seed = std.hash.mix64(options.salt ^ 0x9E37_79B9_7F4A_7C15)
     let s = Store {
         dir: dir.clone(), options: move options, lock: .Some(move lock), active: .None, active_read: .None,
-        segments: [], event_reclaimable, last_segment: 0, strays: [], entries: [], free: [], next_id: 1, live: 0,
+        segments: [], event_reclaimable, receipt_expirable, last_segment: 0, strays: [], entries: [], free: [], next_id: 1, live: 0,
         buf: std.bytes.Bytes.new(), staged: [], shared, multipart, sources: [], syncing: 0, writer: -1,
+        book: Book { hash_seed: seed },
     }
     let report = Report { messages: 0, segments: 0, damage: [] }
     try { recover(mut s, mut report)? } catch {
@@ -203,13 +205,13 @@ pub fn open(dir: str, move options: Options) -> (Store, Report) needs { std.sys.
     (move s, move report)
 }
 
-priv fn take_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool, bool) needs { std.sys.Fs } fails { Error } {
+priv fn take_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool, bool, bool) needs { std.sys.Fs } fails { Error } {
     let enable = options.share_bodies
     let journal = options.journal
     try {
         if options.worker {
             let (fd, multipart) = open_worker_lock(dir)?
-            return (move fd, true, multipart, false)
+            return (move fd, true, multipart, false, false)
         }
         check_single_path(dir)?
         if journal { prepare_worker_root(dir)? }
@@ -225,17 +227,18 @@ priv fn take_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool, bool) n
             let entries = layout_entries(dir)?
             if entries.any({ item => item.name == "receipts" || worker_entry(item) }) { fail std.sys.io(.Invalid, dir) }
             let fresh = entries.all({ item => item.name == "LOCK" })
-            let (version, event_reclaimable) = if options.event_journal_bytes != 0 {
+            let (version, event_reclaimable, receipt_expirable) = if options.event_journal_bytes != 0 {
                 event_version(root, options)?
-            } else if options.reserved { ("v7", false) }
-            else if options.sign_on_delivery { ("v6", false) } else { ("v5", false) }
+            } else {
+                journal_version(root, options)?
+            }
             layout_marker(root, version, fresh)?
             let lock = std.sys.Fs.open(std.path.join(root, version), .ReadWriteNoFollow)?
             errdefer std.sys.close_quiet(move lock)
             std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
             sync_dir(root)?
             sync_dir(dir)?
-            return (move lock, true, true, event_reclaimable)
+            return (move lock, true, true, event_reclaimable, receipt_expirable)
         }
         if has_archives(dir)? { fail std.sys.io(.Invalid, dir) }
         let initial = try std.sys.Fs.lstat(root)
@@ -267,7 +270,7 @@ priv fn take_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool, bool) n
         errdefer std.sys.close_quiet(move fd)
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
         if versioned { sync_dir(root)? }
-        (move fd, enable && versioned, false, false)
+        (move fd, enable && versioned, false, false, false)
     } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail .Locked
         e => fail io_error(e)
@@ -275,17 +278,26 @@ priv fn take_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool, bool) n
 }
 
 priv fn recover(mut s: Store, mut report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.options.reserved || s.event_reclaimable { cleanup_reserved(s.dir)? }
+    if s.options.reserved || s.event_reclaimable || s.receipt_expirable { cleanup_reserved(s.dir)? }
     if s.options.journal { s.book.uncertain = std.sys.Fs.exists(std.path.join(s.dir, "receipts-uncertain"))? }
+    if !s.receipt_expirable && std.sys.Fs.exists(std.path.join(s.dir, "receipt-floor-v1"))? {
+        fail std.sys.io(.Invalid, s.dir)
+    }
     let retained = s.options.event_journal_bytes != 0
     let files = list_segments(s.dir, retained)?
-    let (tip, floor, has_ack) = if retained {
-        verify_event_chain(s.dir, mut files, s.options.reserved, s.event_reclaimable)?
+    let (tip, floor, rfloor, has_ack) = if retained {
+        verify_event_chain(s.dir, mut files, s.options.reserved, s.event_reclaimable, s.receipt_expirable)?
     } else {
         if std.sys.Fs.exists(std.path.join(s.dir, "event-tip-v1"))? ||
             std.sys.Fs.exists(std.path.join(s.dir, "event-floor-v1"))? ||
             std.sys.Fs.exists(std.path.join(s.dir, "event-ack-v1"))? { fail std.sys.io(.Invalid, s.dir) }
-        (0u64, EventFloor {}, false)
+        let saved_rf: Option<ReceiptFloor> = if s.receipt_expirable { load_receipt_floor(s.dir)? } else { .None }
+        if saved_rf is .Some(rf) {
+            if rf.stream_salt != 0 || files.is_empty() { fail std.sys.io(.Invalid, s.dir) }
+            (0u64, EventFloor {}, rf, false)
+        } else {
+            (0u64, EventFloor {}, ReceiptFloor {}, false)
+        }
     }
     if files.is_empty() {
         if s.options.journal && has_archives(s.dir)? { fail std.sys.io(.Invalid, s.dir) }
@@ -296,12 +308,18 @@ priv fn recover(mut s: Store, mut report: Report) needs { std.sys.Fs } fails { s
         s.stream_salt = floor.stream_salt
         s.has_stream = true
     }
+    if s.receipt_expirable { s.receipt_floor = rfloor }
     s.last_segment = files[files.len() - 1].id
     let slots = Map.new<u64, u32>()
     let chain = committed_chain(mut s, files, mut report)?
     if s.options.journal {
         if report.lost_data() || chain.is_empty() && has_archives(s.dir)? { fail std.sys.io(.Invalid, s.dir) }
-        if !chain.is_empty() { restore_archives(mut s, chain[0].header.prev_id)? }
+        if !chain.is_empty() {
+            if s.receipt_expirable && s.receipt_floor.expired_through >= chain[0].id {
+                fail std.sys.io(.Invalid, s.dir)
+            }
+            restore_archives(mut s, chain[0].header.prev_id, chain[0].id, chain[0].header.salt)?
+        }
     }
     let first_next = s.floor.reclaimed_max_id + 1
     let state = EventReplay { first_next_id: first_next, highest: s.floor.reclaimed_max_id }
@@ -474,7 +492,6 @@ priv fn replay_file(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, 
     }
     let segment = Segment {
         previous: link.header.prev_id, previous_len: link.header.prev_len, max_accepted_id: state.highest,
-        first_proof: s.book.rows.len(),
         id: link.id, salt: link.header.salt, len: link.limit, allocation,
         start_cursor: cursor, end_cursor: cursor + 1, live: 0, live_bytes: 0,
         torn: link.torn, sound: link.sound, damaged: link.damaged,
@@ -536,6 +553,7 @@ priv fn replay_file(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, 
     let oldest_event_time = 0u32
     let newest_event_time = 0u32
     let max_accepted = state.highest
+    let min_event_id = 0u64
     for x in found {
         if !x.sound { continue }
         let .Some(r) = x.record else { continue }
@@ -550,6 +568,7 @@ priv fn replay_file(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, 
         }
         if is_ev {
             event_count += 1
+            if r.id > 0 && (min_event_id == 0 || r.id < min_event_id) { min_event_id = r.id }
             if ev_time > 0 {
                 if oldest_event_time == 0 || ev_time < oldest_event_time { oldest_event_time = ev_time }
                 if ev_time > newest_event_time { newest_event_time = ev_time }
@@ -557,6 +576,7 @@ priv fn replay_file(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, 
         }
     }
     segment.max_accepted_id = max_accepted
+    segment.min_event_id = min_event_id
     segment.end_cursor = cursor + 1 + record_count
     segment.event_count = event_count
     segment.oldest_event_time = oldest_event_time
@@ -565,6 +585,7 @@ priv fn replay_file(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, 
     s.next_id = std.num.max(s.next_id, link.header.next_id) + hidden_ids
     if s.options.journal && segment.damaged { fail std.sys.io(.Invalid, s.dir) }
     add_segment(mut s, segment)
+    if s.options.journal { book_add_batch(mut s.book, link.id, link.header.prev_id, link.header.salt, false) }
     let accepted_until = 0u64
     let partial: Option<Record> = .None
     for i in 0..found.len() {

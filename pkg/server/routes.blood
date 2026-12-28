@@ -69,7 +69,8 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
 
 priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Intent needs { std.sys.Fs, dkim.Signer, std.sys.Clock } fails { Answer } {
     s.rounds = s.rounds.wrapping_add(1)
-    prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), event_status(s), s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000)?
+    let now = seconds(at_ms)
+    prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, now), s.rounds, now, std.sys.Clock.now() / 1_000_000)?
 }
 
 /// One read barrier covers all keys. Bound both the work on the loop and the
@@ -162,9 +163,28 @@ priv fn require_events(status: EventStatus) fails { Answer } {
     }
 }
 
+@derive(Copy)
+priv struct ReceiptState {
+    priv expirable: bool = false
+    priv retry_after: u64 = 0
+}
+
+priv fn receipt_state(s: Server, now: u32) -> ReceiptState {
+    if !(s.config.api is .Some(api) && api.journal_receipts && s.engine.expirable_receipts()) {
+        return ReceiptState {}
+    }
+    let oldest = s.engine.oldest_receipt_time()
+    let retention = s.engine.receipt_retention_seconds()
+    let wait = if oldest > 0 {
+        let due = oldest.saturating_add(retention)
+        std.num.max(1u64, due.saturating_sub(now).to_u64())
+    } else { 1u64 }
+    ReceiptState { expirable: true, retry_after: wait }
+}
+
 /// An early answer (including replay and successful validation) never stages
 /// mail. Every new key must have its own durable intent before entering the log.
-priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer } fails { Answer } {
+priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, receipts: ReceiptState, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let bucket = api.login.message_rate.count
@@ -195,7 +215,12 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         // Keep replays and conflicts authoritative, even after losing a log
         // record. Refuse fresh keys before writing an intent or charging quota.
         require_events(events)?
-        if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+        if counted >= api.max_receipts {
+            if receipts.expirable {
+                fail Answer { retry_after: receipts.retry_after, ..problem(503, "receipt_limit", "idempotency_key", true) }
+            }
+            fail problem(503, "receipt_limit", "idempotency_key", false)
+        }
     }
     let kumo_success: Option<u64> = .None
     let message = try {
@@ -342,7 +367,15 @@ priv fn metrics_at(s: Server, now: u32) -> Answer {
     out.push_str("# TYPE blodmta_receipts gauge\nblodmta_receipts $count\n")
     out.push_str("# TYPE blodmta_event_log_failed gauge\nblodmta_event_log_failed $log_failed\n")
     if s.config.api is .Some(api) {
+        let remaining = api.max_receipts.saturating_sub(count)
+        let expired = if api.journal_receipts { s.engine.expired_receipts() } else { 0u64 }
+        let oldest_rcpt = if api.journal_receipts { s.engine.oldest_receipt_time() } else { 0u32 }
+        let retention_rcpt = if api.journal_receipts { s.engine.receipt_retention_seconds() } else { 0u32 }
         out.push_str("# TYPE blodmta_receipt_limit gauge\nblodmta_receipt_limit ${api.max_receipts}\n")
+        out.push_str("# TYPE blodmta_receipts_remaining gauge\nblodmta_receipts_remaining $remaining\n")
+        out.push_str("# TYPE blodmta_receipts_expired gauge\nblodmta_receipts_expired $expired\n")
+        out.push_str("# TYPE blodmta_receipt_oldest_seconds gauge\nblodmta_receipt_oldest_seconds $oldest_rcpt\n")
+        out.push_str("# TYPE blodmta_receipt_retention_seconds gauge\nblodmta_receipt_retention_seconds $retention_rcpt\n")
         if api.event_journal_bytes != 0 {
             let charge = s.engine.event_charge()
             let full: u64 = if charge >= api.event_journal_bytes { 1 } else { 0 }

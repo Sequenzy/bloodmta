@@ -15,11 +15,17 @@ pub struct Settings {
     pub queue_admin: bool = false
     pub journal: bool = false
     pub reserved_journal: bool = false
-    /// Nonzero retains event history, using v10/v11 for new spools and keeping
-    /// existing v8/v9 spools without conversion.
+    /// Nonzero retains event history, using v15/v16 (or v10/v11 without expiry)
+    /// for new spools and keeping existing v8/v9/v10/v11 spools without conversion.
     pub event_journal_bytes: u64 = 0
-    /// Optional minimum retention time in seconds after consumer acknowledgment (v10/v11).
+    /// Optional minimum retention time in seconds after consumer acknowledgment (v10/v11/v15/v16).
     pub event_retention_seconds: u32 = 0
+    /// Positive enables crash-safe receipt expiry (v12–v16 on new spools).
+    pub receipt_retention_seconds: u32 = 0
+    /// True when receipt_retention_seconds was explicitly configured.
+    pub receipt_retention_explicit: bool = false
+    /// Optional configured max_receipts hint for reserved-segment rollover.
+    pub max_receipts: u64 = 0
     pub signing_policy: str = ""
     /// Our host name, for `Received` fields and bounces.
     pub hostname: str
@@ -167,6 +173,9 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
         salt, journal: settings.journal, sign_on_delivery: !settings.signing_policy.is_empty(), worker: settings.worker || (settings.pack_bodies && !settings.journal),
         reserved: settings.reserved_journal, event_journal_bytes: settings.event_journal_bytes,
         event_retention_seconds: settings.event_retention_seconds,
+        receipt_retention_seconds: settings.receipt_retention_seconds,
+        receipt_retention_explicit: settings.receipt_retention_explicit,
+        max_receipts: settings.max_receipts,
         share_bodies: true, max_message: settings.max_stored,
         sync: if settings.journal && std.os.target() is .MacOs { .Stable } else { .Ordered },
     }
@@ -592,17 +601,22 @@ priv fn finish(mut e: Engine, ref: spool.Ref) {
     }
 }
 
-/// Release one empty sealed segment between full maintenance passes.
-/// Never commits staged mail or removes a segment that contains a live copy.
+/// Release one empty sealed segment and expire at most one oldest eligible
+/// receipt archive between full maintenance passes, scrubbing a bounded batch
+/// of stale hash-table slots. Never commits staged mail or removes live copies.
 pub fn Engine.trim(mut e: Engine, now: u32) needs { std.sys.Fs } fails { spool.Error } {
-    let min_segments = if e.store.reclaimable_events() { 1u64 } else { 2u64 }
-    if e.store.segment_count() > min_segments && !e.store.syncing() { let _ = e.store.reclaim_one_at(now)? }
+    if e.store.syncing() { return }
+    let _ = e.store.scrub_expired_receipts()
+    let min_segments = if e.store.reclaimable_events() || e.store.expirable_receipts() { 1u64 } else { 2u64 }
+    if e.store.segment_count() > min_segments { let _ = e.store.reclaim_one_at(now)? }
+    if e.store.expirable_receipts() { let _ = e.store.expire_receipts_one_at(now)? }
 }
 
-/// Frees disk space. Cheap when there is nothing to do: call it every few seconds, right after a
-/// commit. Does nothing while messages wait for theirs.
+/// Frees disk space and expires aged receipts. Cheap when there is nothing to do:
+/// call it every few seconds, right after a commit. Does nothing while messages wait for theirs.
 pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
     if e.store.syncing() { return }
+    let _ = e.store.scrub_expired_receipts()
     let unread = std.mem.replace(mut e.unread, Vec.new<spool.Ref>())
     for ref in unread { let _ = schedule(mut e, ref, now) }
     tidy_routes(mut e, ROUTE_TIDY_STEPS)
@@ -612,10 +626,17 @@ pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs }
         // Empty sealed segments can always go. Keep staged bounces with the
         // engine until it can publish them in a regular commit.
         let _ = e.store.reclaim_at(now)?
+        if e.store.expirable_receipts() { let _ = e.store.expire_receipts_one_at(now)? }
         return
     }
     let pct = if e.store.reclaimable_events() && !e.event_budget_available() { 90u64 } else { 25u64 }
     let _ = e.store.compact_at(pct, now)?
+    if e.store.expirable_receipts() {
+        if e.store.seal_for_expiry(now)? { let _ = e.store.reclaim_at(now)? }
+        for _ in 0..8 {
+            if !e.store.expire_receipts_one_at(now)? { break }
+        }
+    }
 }
 
 /// Commits and closes.
