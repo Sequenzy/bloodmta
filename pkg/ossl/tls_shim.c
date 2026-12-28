@@ -39,6 +39,10 @@ static int no_password(char *buf, int size, int writing, void *arg) {
 static SSL_CTX *new_context(const SSL_METHOD *method) {
     SSL_CTX *ctx = SSL_CTX_new(method);
     if (!ctx) return NULL;
+    if (method == TLS_client_method() && SSL_CTX_dane_enable(ctx) <= 0) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS | SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -175,6 +179,47 @@ int64_t blodmta_tls_new(uint64_t ctx, uint32_t is_client, const uint8_t *host, s
     if (!ok) { SSL_free(ssl); return failed("bad host name"); }
     *out = (uint64_t)(uintptr_t)ssl;
     return 0;
+}
+
+/* SMTP DANE-EE authenticates the binding itself. DANE-TA still requires a
+ * verified certification path and a matching reference identifier. */
+int64_t blodmta_tls_policy(uint64_t id, const uint8_t *host, size_t len, uint32_t dane) {
+    SSL *ssl = (SSL *)(uintptr_t)id;
+    char name[256];
+    if (!len || len >= sizeof name || memchr(host, 0, len)) return failed("invalid reference name");
+    memcpy(name, host, len);
+    name[len] = 0;
+    ERR_clear_error();
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | (dane ? 0 : X509_CHECK_FLAG_NEVER_CHECK_SUBJECT));
+    if (!dane) return SSL_set1_host(ssl, name) == 1 ? 1 : failed("invalid MX name");
+    if (SSL_dane_enable(ssl, name) <= 0) return failed("cannot enable DANE");
+    SSL_dane_set_flags(ssl, DANE_FLAG_NO_DANE_EE_NAMECHECKS);
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    return 1;
+}
+
+int64_t blodmta_tls_reference(uint64_t id, const uint8_t *host, size_t len) {
+    if (!len || len > 253 || memchr(host, 0, len)) return failed("invalid reference name");
+    if (X509_VERIFY_PARAM_add1_host(SSL_get0_param((SSL *)(uintptr_t)id), (const char *)host, len) != 1)
+        return failed("cannot configure DANE reference name");
+    return 1;
+}
+
+int64_t blodmta_tls_add_tlsa(uint64_t id, const uint8_t *rr, size_t len) {
+    if (len <= 3 || (rr[0] != 2 && rr[0] != 3) || rr[1] > 1 || rr[2] > 2) return 0;
+    int r = SSL_dane_tlsa_add((SSL *)(uintptr_t)id, rr[0], rr[1], rr[2], rr + 3, len - 3);
+    if (r < 0) return failed("cannot load TLSA");
+    ERR_clear_error();
+    return r;
+}
+
+int64_t blodmta_tls_verdict(uint64_t id) {
+    SSL *ssl = (SSL *)(uintptr_t)id;
+    if (!SSL_get0_peer_certificate(ssl)) return failed("missing certificate");
+    long verdict = SSL_get_verify_result(ssl);
+    if (verdict == X509_V_OK) return 1;
+    snprintf(why, sizeof why, "certificate: %s", X509_verify_cert_error_string(verdict));
+    return FAILED;
 }
 
 void blodmta_tls_free(uint64_t id) { SSL_free((SSL *)(uintptr_t)id); }

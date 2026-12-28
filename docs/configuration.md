@@ -68,6 +68,25 @@ This limit counts entries, not bytes. The fixed relay bypasses this pool.
 The [loopback drill](../tests/mx_budget.py) exercises 512 stalled domains,
 the filter, restart and delivery through an explicit local override.
 
+## Direct MX transport security
+
+All options default to disabled. A fixed smart host and disabled outbound
+TLS are incompatible with enabled transport policies. Both DANE modes
+require explicit loopback DNSSEC validators.
+
+```toml
+[dns]
+servers = ["127.0.0.1"]
+
+[transport_security]
+mta_sts = true
+dane = "validating"  # off, validating, strict
+tls_rpt = true
+```
+
+See [transport security](transport-security.md) for AD trust, strict mode,
+cache limits, test-only HTTPS settings and daily report export.
+
 ## Verify a fixed SMTP relay
 
 For an isolated test with a TLS-capable loopback receiver, use the

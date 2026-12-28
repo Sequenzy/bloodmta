@@ -189,6 +189,7 @@ class FakeDns:
         out = b""
         for r in records:
             data = {"A": lambda: socket.inet_aton(r), "AAAA": lambda: socket.inet_pton(socket.AF_INET6, r),
+                    "TXT": lambda: bytes([len(r)]) + r, "TLSA": lambda: r,
                     "MX": lambda: r[0].to_bytes(2, "big") + self.name(r[1])}[kind]()
             out += b"\xc0\x0c" + question[-4:] + (60).to_bytes(4, "big") + len(data).to_bytes(2, "big") + data
         return query[:2] + bytes([0x81 | (2 if cut else 0), 0x80 | code]) + b"\0\1" + len(records).to_bytes(2, "big") + b"\0\0\0\0" + question + out
