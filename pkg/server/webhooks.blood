@@ -412,15 +412,31 @@ priv fn publish_webhooks(mut s: Server) needs { std.sys.Fs } {
         }
         let added = 0u64
         let admin_changed = false
+        let pending_admin = std.mem.replace(mut wh.wal_retry, Vec.new<webhook.Event>())
         for d in move details {
             if d.kind == "admin_rebind" {
-                let ev = convert_detail(move d, wh.sources.view_of())
-                if (try webhook.append_admin_event(wh.spool_dir, stream, ev)) is .Ok(new_len) {
+                pending_admin.push(convert_detail(move d, wh.sources.view_of()))
+            } else {
+                added += 1
+            }
+        }
+        let admin_failed = false
+        for ev in move pending_admin {
+            if admin_failed {
+                if wh.wal_retry.len() < 4096 { wh.wal_retry.push(move ev) }
+                continue
+            }
+            match try webhook.append_admin_event(wh.spool_dir, stream, ev) {
+                .Ok(new_len) => {
                     wh.admin_len = new_len
                     admin_changed = true
                 }
-            } else {
-                added += 1
+                .Err(_) => {
+                    admin_failed = true
+                    wh.wal_errors = wh.wal_errors.saturating_add(1)
+                    s.disk_error = true
+                    if wh.wal_retry.len() < 4096 { wh.wal_retry.push(move ev) }
+                }
             }
         }
         let total_bytes = 0u64
@@ -973,8 +989,9 @@ pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx
     let conn: Option<WebhookConn> = .None
     defer { match move conn { .Some(c) => close_conn(move c), .None => {} } }
 
+    let wrapper_bytes: u64 = 134 + cfg.name.len()
     let pending_raw = Vec.new<std.bytes.Bytes>()
-    let pending_bytes = 128u64
+    let pending_bytes = wrapper_bytes
     let batch_deadline_ns = 0u64
     let oldest_ms = 0u64
     let read_seg = pos.acknowledged_segment
@@ -1094,21 +1111,23 @@ pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx
                     !pending_raw.is_empty(), cfg.events.view_of()
                 )
                 match proj_res {
-                    .Ok((evs, next_seg, next_off, recs, next_seq, scanned_source)) => {
-                        if next_seg != read_seg || next_off != read_off { advanced_any = true }
-                        read_seg = next_seg
-                        read_off = next_off
-                        read_cursor += recs
-                        read_source_events += scanned_source
-                        read_seq = next_seq
-                        for ev in move evs {
+                    .Ok(batch) => {
+                        if batch.segment != read_seg || batch.offset != read_off { advanced_any = true }
+                        read_seg = batch.segment
+                        read_off = batch.offset
+                        read_cursor += batch.records
+                        read_source_events += batch.scanned_source
+                        read_seq = batch.next_seq
+                        for ev in move batch.events {
                             let line = std.bytes.Bytes.with_capacity(320)
                             webhook.append_event_json(mut line, ev)
                             if oldest_ms == 0 && ev.timestamp_ms > 0 { oldest_ms = ev.timestamp_ms }
                             pending_bytes += line.len() + 1
                             pending_raw.push(move line)
                         }
-                        if pending_raw.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes { hit_limit = true }
+                        if batch.hit_bytes_limit || pending_raw.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes {
+                            hit_limit = true
+                        }
                     }
                     .Err(why) => read_err = .Some("journal read failed: $why")
                 }
@@ -1201,9 +1220,14 @@ pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx
         }
 
         // If we skipped filtered-out events and have nothing buffered, advance position without
-        // sleeping while unread backlog remains on disk.
+        // sleeping while unread backlog remains on disk. Check persisted `pos` (not just `advanced_any`)
+        // so a transient position-save failure is always retried even when no new mail arrives.
+        let unpersisted_skip = read_seg != pos.acknowledged_segment || read_off != pos.acknowledged_offset ||
+            read_admin_off != pos.acknowledged_admin_offset || read_cursor != pos.acknowledged_cursor ||
+            read_source_events != pos.acknowledged_event_seq
+        let _ = advanced_any
         if pending_raw.is_empty() {
-            if advanced_any && (caught_up_disk || read_source_events >= pos.acknowledged_event_seq.saturating_add(4096) || flush.load(.Acquire)) {
+            if unpersisted_skip && (caught_up_disk || read_source_events >= pos.acknowledged_event_seq.saturating_add(4096) || flush.load(.Acquire)) {
                 let next_pos = webhook.ConsumerPosition {
                     endpoint: cfg.name.clone(),
                     consumer: webhook.consumer_name(cfg.name),
@@ -1216,10 +1240,22 @@ pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx
                     acknowledged_admin_offset: read_admin_off,
                     updated_ms: now_ms(),
                 }
-                if (try webhook.save_consumer_position(hub.spool_dir, next_pos)) is .Ok(_) {
-                    pos = next_pos
-                    publish_ack(hub, pos)
-                    update_metrics_skip(hub, idx, pos, read_source_events, caught_up_disk)
+                match try webhook.save_consumer_position(hub.spool_dir, next_pos) {
+                    .Ok(_) => {
+                        pos = next_pos
+                        publish_ack(hub, pos)
+                        update_metrics_skip(hub, idx, pos, read_source_events, caught_up_disk)
+                    }
+                    .Err(why) => {
+                        let now_ns = std.sys.Clock.now()
+                        if last_read_err_ns == 0 || now_ns >= last_read_err_ns + 5_000_000_000 {
+                            std.sys.Stdio.eprintln("BloodMTA: webhook \"${cfg.name}\" position save failed: ${why.kind.message()}")
+                            last_read_err_ns = now_ns
+                        }
+                        update_metrics_temp_fail(hub, idx, oldest_ms)
+                        sleep_backoff(std.num.min(cfg.retry_max_ms, 1000), stop)
+                        continue
+                    }
                 }
             }
             if !caught_up_disk { continue }
@@ -1264,7 +1300,7 @@ pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx
             next_pos: move next_pos,
             next_source_events: read_source_events,
         })
-        pending_bytes = 128
+        pending_bytes = wrapper_bytes
         batch_deadline_ns = 0
         oldest_ms = 0
     }
