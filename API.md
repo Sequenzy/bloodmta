@@ -36,7 +36,7 @@ response cannot infer the original result from those counts alone.
 | Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
 | Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. No templates, deferred generation or per-recipient substitutions |
 | Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
-| Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional v8/v9 journals support offline export | No live delivery-history API. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
+| Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional v8/v9 journals support [live admin reads](docs/live-events.md) and offline export | One reader per relay. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
 | Manage queued mail | An optional admin token permits inspection, suspension, bounce and label changes | Temporary rules persist until removed or expired. Assigned work can still finish. No live trace or routing changes |
 | Operate from an agent | The client validates by default, submits explicitly, returns JSON, and never resends automatically | No privilege separation between validation, read access and submission |
 
@@ -358,6 +358,16 @@ receipt reads and validation remain available. A crossing group and later
 delivery decisions can consume more disk. No segments are archived,
 compacted or reclaimed, including after drain and export. Check [receipt capacity](docs/receipt-capacity.md)
 and monitor free disk space separately.
+
+After an orderly close, v9 can resume at the next unused block of a
+verified segment. A crash or missing hint can cost a new reservation.
+Budget for full segments and preserve the whole directory.
+
+With a separate administrator credential, one [live event reader](docs/live-events.md)
+can page through committed decisions using `GET /api/admin/events/v1/0`.
+Use the returned `next` cursor. Recheck the entire prefix on a lost
+cursor. The feed exposes addresses and SMTP replies across tenants.
+It has no retention effect. Use the independent offline audit below.
 
 Stop the relay before running `bloodmta export-events CONFIG` with the
 original configuration. It takes the exclusive lock, runs full recovery

@@ -68,12 +68,15 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Templates, recipient substitutions and deferred generation
 - [ ] Bounce classification, VERP, bounce mailbox parsing
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
-- [ ] Authenticated feedback ingestion and complaint handling
+- [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
+- [ ] Built-in feedback collection and automated complaint handling
 - [x] [Static raw HTTP adapter](docs/kumo-static.md) with a required idempotency key
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
-- [ ] Live webhook delivery, downstream reconciliation and automatic event retention
+- [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
+- [ ] Remote webhook delivery, downstream reconciliation and automatic event retention
 - [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce and label changes
-- [ ] Admin CLI, routing changes and live trace
+- [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
+- [ ] Routing changes and live trace
 - [x] Basic Prometheus gauges, liveness and readiness through the local API
 - [x] Aggregate SMTP input and body buffer limit with backpressure
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
@@ -101,4 +104,5 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Network simulation: resets, partitions and slow peers never lose or corrupt mail
 - [ ] Fuzzing for every parser that reads network bytes
 - [x] Real-disk SIGKILL tests for the spool and live SMTP server
+- [x] [Endurance driver](docs/endurance.md) and restart capacity regression on a retained journal
 - [x] Reproducible benchmark against KumoMTA: DKIM on, durable mode, same hardware

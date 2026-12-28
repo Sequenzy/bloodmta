@@ -300,25 +300,30 @@ def database(stack, args, name):
     return db
 
 
+def create_outbox(db, source, port, checksum):
+    """Begin the outbox transaction. The caller adds its source-specific checkpoint and commits."""
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE progress (
+            node TEXT PRIMARY KEY, source TEXT, port INTEGER, pos INTEGER DEFAULT 0,
+            checksum BLOB, highest TEXT DEFAULT '0', sent INTEGER DEFAULT 0,
+            failed_posts INTEGER DEFAULT 0, last_failure_at INTEGER);
+        CREATE TABLE active(id TEXT PRIMARY KEY, recipient TEXT, dsn INTEGER, attempts INTEGER);
+        CREATE TABLE pending(seq INTEGER PRIMARY KEY, record BLOB, enqueued INTEGER);
+        CREATE TABLE outgoing(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), body BLOB, n INTEGER,
+            enqueued INTEGER, tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0);
+    """)
+    db.execute("INSERT INTO progress(node,source,port,checksum) VALUES (?,?,?,?)",
+               (str(uuid.uuid4()), source, port, checksum))
+
+
 def initialize(db, log, port, init):
     source = check_file(os.fstat(log.fileno()))
     if init:
-        db.executescript("""
-            BEGIN IMMEDIATE;
-            CREATE TABLE progress (
-                node TEXT PRIMARY KEY, source TEXT, port INTEGER, pos INTEGER DEFAULT 0,
-                checksum BLOB, highest TEXT DEFAULT '0', sent INTEGER DEFAULT 0,
-                failed_posts INTEGER DEFAULT 0, last_failure_at INTEGER);
-            CREATE TABLE active(id TEXT PRIMARY KEY, recipient TEXT, dsn INTEGER, attempts INTEGER);
-            CREATE TABLE log_blocks(start INTEGER PRIMARY KEY, digest BLOB NOT NULL);
-            CREATE TABLE pending(seq INTEGER PRIMARY KEY, record BLOB, enqueued INTEGER);
-            CREATE TABLE outgoing(
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1), body BLOB, n INTEGER,
-                enqueued INTEGER, tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0);
-        """)
         with db:
-            db.execute("INSERT INTO progress(node,source,port,checksum) VALUES (?,?,?,?)",
-                       (str(uuid.uuid4()), source, port, checkpoint(0, 0, b"")))
+            create_outbox(db, source, port, checkpoint(0, 0, b""))
+            db.execute("CREATE TABLE log_blocks(start INTEGER PRIMARY KEY, digest BLOB NOT NULL)")
     else:
         rows = db.execute("SELECT source,port,pos,checksum FROM progress").fetchall()
         require(len(rows) == 1, "invalid_checkpoint")

@@ -1,0 +1,271 @@
+/// A v9 clean close can authorize the next writer to use the spare blocks
+/// in the newest segment. All ordinary recovery checks still apply.
+namespace spool
+
+priv fn seed_resume(dir: str, options: Options) needs { Hardware, std.sys.Fs } fails { Error } {
+    with_store(dir, options) { mut s, _ => try {
+        let _ = v7_submit(mut s, 1, 128)?
+    } }?
+}
+
+test "v9 resumes at the committed block across clean closes and rolls over only once full" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let options = Options { event_journal_bytes: 5 * BLOCK_BYTES, ..v9_options() }
+        seed_resume("/q", options)?
+        let original = std.sys.Fs.read(path_of(1))?
+        let tip = std.sys.Fs.read("/q/event-tip-v1")?
+        std.sim.Disk.crash(401)
+        // A successful offline inspection and an idle restart leave the
+        // authorization available to the first actual writer.
+        let inspected = 0u64
+        read_events("/q", options) { _, _ => inspected += 1; true }?
+        assert inspected == 2
+        with_store("/q", options) { mut _s, _ => .Ok(()) }?
+        with_store("/q", Options { salt: 88, ..options }) { mut s, report => try {
+            assert report.damage.is_empty() && report.segments == 1 && !report.receipts_uncertain
+            v7_live(s, 1, 128)?
+            assert (try v7_submit(mut s, 1, 128)) is .Err(.BatchFull)
+            let .Some(a) = s.find_live(1) else { fail Error.BadRef }
+            let .Some(b) = s.find_live(2) else { fail Error.BadRef }
+            s.retry_event(a, 456, 1, b"busy")?
+            s.finish_event(b, b"sent")?
+            s.commit()?
+            assert s.segment_count() == 1 && s.segments[0].len == 3 * BLOCK_BYTES
+            assert s.event_charge() == options.segment_bytes && s.event_budget_available()
+        } }?
+        std.sim.Disk.crash(402)
+        let after = std.sys.Fs.read(path_of(1))?
+        let at = 2 * BLOCK_BYTES
+        assert after.len() == original.len() && after.slice(0, at) == original.slice(0, at)
+        assert after.slice(3 * BLOCK_BYTES, after.len()) == original.slice(3 * BLOCK_BYTES, original.len())
+        let end = check_outcome(after.view_of(), at, at, .Retry, 1, 456, 1, b"busy")
+        let _ = check_outcome(after.view_of(), end, at, .Finish, 2, 123, 0, b"sent")
+        with_store("/q", Options { salt: 77, ..options }) { mut s, _ => try {
+            let .Some(r) = s.find_live(1) else { fail Error.BadRef }
+            assert s.info(r)?.due == 456 && s.info(r)?.attempts == 1 && s.find_live(2) is .None
+            assert v7_proof(s, 1)?.slots == [r.token(), std.u32.MAX]
+            let pair = v7_submit(mut s, 2, 128)?
+            assert pair[0].id == 3 && s.event_charge() == options.segment_bytes + s.staged_bytes()
+            let pending = s.begin_sync()?
+            assert s.proof_count() == 1 && s.by_token(pair[0].token()) is .None
+            pending.sync()
+            assert s.proof_count() == 1 && s.by_token(pair[1].token()) is .None
+            s.complete_sync(move pending)?
+            v7_live(s, 2, 128)?
+            assert s.segment_count() == 1 && s.segments[0].len == options.segment_bytes
+        } }?
+        assert !std.sys.Fs.exists(path_of(2))? && std.sys.Fs.read("/q/event-tip-v1")? == tip
+        with_store("/q", options) { mut s, _ => try {
+            v7_live(s, 2, 128)?
+            let .Some(r) = s.find_live(1) else { fail Error.BadRef }
+            s.finish_event(r, b"done")?
+            s.commit()?
+            assert s.segment_count() == 2 && s.disk_bytes() == 2 * options.segment_bytes
+            assert !s.event_budget_available()
+        } }?
+        let expected = ["1-a", "1-b", "busy", "sent", "2-a", "2-b", "done"]
+        let count = 0u64
+        read_events("/q", options) { _, payload =>
+            assert count < expected.len() && std.bytes.eq(payload, std.bytes.of_str(expected[count]))
+            count += 1
+            true
+        }?
+        assert count == expected.len()
+    }
+}
+
+/// One more small group would fit in the original file. Check both the
+/// new segment and the entire old image, including its unused reservation.
+priv fn expect_fresh_segment(options: Options) needs { Hardware, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let before = std.sys.Fs.read(path_of(1))?
+    with_store("/q", options) { mut s, report => try {
+        assert report.segments == 1 && report.damage.is_empty() && !report.receipts_uncertain
+        v7_live(s, 1, 128)?
+        let _ = v7_submit(mut s, 2, 128)?
+        s.commit()?
+        assert s.segment_count() == 2
+    } }?
+    assert std.sys.Fs.read(path_of(1))? == before
+    with_store("/q", options) { mut s, _ => try {
+        v7_live(s, 1, 128)?
+        v7_live(s, 2, 128)?
+    } }?
+}
+
+test "v9 cannot use a clean close twice after an abandoned write or a failed sync" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = v9_options()
+        let interrupted = 0u64
+        let failed_sync = 0u64
+        let abandoned = 0u64
+        for at in 1..64u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            seed_resume("/q", options)?
+            let before = std.sys.Fs.read(path_of(1))?
+            let started = false
+            let synced = false
+            {
+                let (s, _) = open("/q", options)?
+                defer s.abandon()
+                let .Some(r) = s.find_live(1) else { assert false; return }
+                s.retry_event(r, 456, 1, b"busy")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, meta_eio_at: at,
+                    space: 0, drop_dirty_on_sync_eio: true })
+                match try s.begin_sync() {
+                    .Err(why) => {
+                        assert why is .Io { .. } && s.pipeline_failed()
+                        interrupted += 1
+                    }
+                    .Ok(pending) => {
+                        started = true
+                        assert pending.segment == 1
+                        pending.sync()
+                        let outcome = try s.complete_sync(move pending)
+                        if outcome is .Err(why) {
+                            assert why is .Io { .. } && s.pipeline_failed()
+                            failed_sync += 1
+                        } else {
+                            synced = true
+                            abandoned += 1
+                        }
+                    }
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if !synced { assert (try s.commit()) is .Err(.Corrupt) && s.staged_bytes() == 0 }
+            }
+            std.sim.Disk.crash(403 * at)
+            // After a dropped write even the old lengths and checksums
+            // match again. Invalidation must already have reached disk.
+            assert (std.sys.Fs.read(path_of(1))? != before) == synced
+            if started { expect_fresh_segment(options)? }
+            else { with_store("/q", options) { mut s, _ => try { v7_live(s, 1, 128)? } }? }
+        }
+        assert interrupted >= 2 && failed_sync == 1 && abandoned > 0
+    }
+}
+
+test "v9 ignores absent, corrupt, stale and foreign resume hints without sacrificing readable mail" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        let hint = "/q/resume-v9"
+        seed_resume("/other", Options { salt: 11, ..options })?
+        for variant in ["missing", "short", "altered", "foreign", "symlink", "stale"] {
+            seed_resume("/q", options)?
+            let original = std.sys.Fs.read(hint)?
+            if variant == "missing" { std.sys.Fs.remove(hint)? }
+            else if variant == "short" { std.sys.Fs.write(hint, original.slice(0, original.len() - 1))? }
+            else if variant == "altered" { flip(hint, original.len() - 1)? }
+            else if variant == "foreign" { std.sys.Fs.write(hint, std.sys.Fs.read("/other/resume-v9")?)? }
+            else if variant == "symlink" {
+                std.sys.Fs.rename(hint, "/original")?
+                std.sys.Fs.symlink("/original", hint)?
+            }
+            else {
+                // Same segment header, salt, allocation and next message ID.
+                // Only the logical end moved after the earlier clean close.
+                with_store("/q", options) { mut s, _ => try {
+                    let .Some(r) = s.find_live(1) else { fail Error.BadRef }
+                    s.retry_event(r, 456, 1, b"busy")?
+                } }?
+                std.sys.Fs.write(hint, original)?
+            }
+            expect_fresh_segment(options)?
+            std.sys.Fs.remove_tree("/q")?
+        }
+    }
+}
+
+test "v9 an empty successor beyond the durable tip stays sealed even after a clean idle restart" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        let tip = "/q/event-tip-v1"
+        with_store("/q", options) { mut s, _ => try {
+            let _ = v7_submit(mut s, 1, 128)?
+            s.commit()?
+            start_segment(mut s) catch { why => fail io_error(why) }
+        } }?
+        let first = std.sys.Fs.read(path_of(1))?
+        let second = std.sys.Fs.read(path_of(2))?
+        assert std.sys.Fs.read(tip)? == second.slice(0, SEGMENT_HEADER)
+        assert std.sys.Fs.exists("/q/resume-v9")?
+        std.sys.Fs.write(tip, first.slice(0, SEGMENT_HEADER))?
+        with_store("/q", options) { mut s, _ => try { v7_live(s, 1, 128)? } }?
+        with_store("/q", options) { mut s, _ => try {
+            let _ = v7_submit(mut s, 2, 128)?
+            s.commit()?
+            assert s.segment_count() == 3
+        } }?
+        assert std.sys.Fs.read(path_of(1))? == first && std.sys.Fs.read(path_of(2))? == second
+        let third = std.sys.Fs.read(path_of(3))?
+        assert std.sys.Fs.read(tip)? == third.slice(0, SEGMENT_HEADER)
+        assert decode_segment_header(third.view_of()) is .Some(h) && h.prev_id == 2 && h.prev_len == BLOCK_BYTES
+    }
+}
+
+test "v9 a clean close never overrides damaged records, padding or an ambiguous event chain" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        seed_resume("/q", options)?
+        let hint = std.sys.Fs.read("/q/resume-v9")?
+        for pos in [BLOCK_BYTES + RECORD_HEADER, 2 * BLOCK_BYTES, options.segment_bytes - 1] {
+            flip(path_of(1), pos)?
+            v9_refuse(options)
+            flip(path_of(1), pos)?
+            std.sys.Fs.write("/q/resume-v9", hint)?
+        }
+        std.sys.Fs.remove("/q/event-tip-v1")?
+        v9_refuse(options)
+    }
+}
+
+test "v9 a larger segment target cannot extend a recovered reservation" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        seed_resume("/q", options)?
+        let first = std.sys.Fs.read(path_of(1))?
+        let larger = Options { segment_bytes: 8 * BLOCK_BYTES, ..options }
+        with_store("/q", larger) { mut s, _ => try {
+            let .Some(r) = s.find_live(1) else { fail Error.BadRef }
+            let event = body_for(55, 2 * BLOCK_BYTES)
+            s.retry_event(r, 456, 1, event.view_of())?
+            s.commit()?
+            assert s.segment_count() == 2 && s.disk_bytes() == options.segment_bytes + larger.segment_bytes
+        } }?
+        assert std.sys.Fs.read(path_of(1))? == first
+        with_store("/q", larger) { mut s, _ => try {
+            v7_live(s, 1, 128)?
+            let .Some(r) = s.find_live(1) else { fail Error.BadRef }
+            assert s.info(r)?.due == 456 && s.info(r)?.attempts == 1
+        } }?
+    }
+}
+
+test "v7 and v8 still start new segments on reopen even with a stray v9 hint" {
+    provide { Hardware, std.sys.MemFs } {
+        seed_resume("/other", v9_options())?
+        for options in [v7_options(), event_writer_options()] {
+            seed_resume("/q", options)?
+            assert !std.sys.Fs.exists("/q/resume-v9")?
+            std.sys.Fs.write("/q/resume-v9", std.sys.Fs.read("/other/resume-v9")?)?
+            expect_fresh_segment(options)?
+            std.sys.Fs.remove_tree("/q")?
+        }
+    }
+}
+
+test "v9 a quarantine in a successor prevents reuse even when the new segment itself is sound" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        with_store("/q", options) { mut s, _ => try {
+            let item = s.append(b"x", b"quarantine", 8)?
+            s.commit()?
+            start_segment(mut s) catch { why => fail io_error(why) }
+            s.quarantine(item)?
+            s.commit()?
+            assert s.segments[0].damaged && !s.segments[1].damaged
+            assert !resumable(s, s.segments[1])
+        } }?
+        assert !std.sys.Fs.exists("/q/resume-v9")?
+    }
+}

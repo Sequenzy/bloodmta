@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Forward committed events from one local retained journal to a signed loopback inbox."""
+from contextlib import ExitStack
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+
+if __package__:
+    from . import notify, sync_events
+else:
+    import notify, sync_events
+
+
+EMPTY = hashlib.sha256(b"BloodMTA live events v1").digest()
+ONCE_PAGES = 64
+
+
+class LostCursor(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    pass
+
+
+def extend(checksum, event):
+    # Bind event order and every field without depending on JSON object key order.
+    notify.require(isinstance(event, dict))
+    line = notify.encode(dict(sorted(event.items()))) + b"\n"
+    notify.require(len(line) <= notify.MAX_LINE, "event_too_large")
+    return hashlib.sha256(checksum + line).digest()
+
+
+def fetch(port, token, cursor):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request("GET", f"/api/admin/events/v1/{cursor}",
+                     headers={"Authorization": "Bearer " + token, "Connection": "close"})
+        with conn.getresponse() as reply:
+            if reply.status == 409:
+                raise LostCursor()
+            if reply.status == 503:
+                raise Unavailable()
+            if reply.status == 422:
+                raise notify.Invalid("event_projection_limit")
+            fields = reply.headers
+            lengths = fields.get_all("Content-Length", [])
+            notify.require(reply.status == 200 and not fields.defects and "Transfer-Encoding" not in fields
+                           and "Content-Encoding" not in fields and fields.get_all("Content-Type") == ["application/json"]
+                           and len(lengths) == 1 and re.fullmatch(r"[1-9][0-9]{0,5}", lengths[0])
+                           and int(lengths[0]) <= notify.MAX_BATCH, "invalid_api_response")
+            raw = reply.read(int(lengths[0]))
+            notify.require(len(raw) == int(lengths[0]), "short_api_response")
+    except OSError:
+        raise Unavailable() from None
+    finally:
+        conn.close()
+    page = notify.decode(raw.decode("utf-8"))
+    notify.require(page.keys() == {"stream", "start", "next", "more", "events"}
+                   and isinstance(page["stream"], str) and re.fullmatch(r"[0-9a-f]{64}", page["stream"])
+                   and type(page["start"]) is int and page["start"] == cursor
+                   and type(page["next"]) is int and page["next"] < 2**64
+                   and type(page["more"]) is bool and isinstance(page["events"], list)
+                   and len(page["events"]) <= 128 and len(page["events"]) <= page["next"] - cursor <= 256
+                   and (page["next"] > cursor or not page["more"]), "invalid_event_page")
+    return page
+
+
+def initialize(db, args):
+    if args.init:
+        with db:
+            notify.create_outbox(db, None, args.port, EMPTY)
+            db.execute("CREATE TABLE feed(api_port INTEGER PRIMARY KEY, cursor TEXT NOT NULL)")
+            db.execute("INSERT INTO feed VALUES (?, '0')", (args.api_port,))
+    rows = db.execute("SELECT api_port,port,source,cursor,pos,checksum FROM feed,progress").fetchall()
+    notify.require(len(rows) == 1, "invalid_checkpoint")
+    api_port, port, stream, cursor, count, checksum = rows[0]
+    state = notify.status(db)
+    notify.require(0 <= state["sent"] <= count == state["sent"] + state["pending"]
+                   and 0 <= state["active"] <= count <= int(cursor) < 2**64
+                   and isinstance(checksum, bytes) and len(checksum) == len(EMPTY)
+                   and (count or checksum == EMPTY)
+                   and ((stream is None and cursor == "0") or re.fullmatch(r"[0-9a-f]{64}", stream or "")),
+                   "invalid_checkpoint")
+    if not args.status:
+        notify.require(port == args.port and api_port == args.api_port, "changed_destination")
+
+
+def unacknowledged(db):
+    """Stream the exact suffix still held locally, including the frozen retry."""
+    node, sent = db.execute("SELECT node,sent FROM progress").fetchone()
+    for body, count in db.execute("SELECT body,n FROM outgoing"):
+        notify.require(isinstance(body, bytes) and len(body) <= notify.MAX_BATCH, "changed_outbox")
+        batch = notify.decode(body.decode("utf-8"))
+        records = batch["events"]
+        notify.require(isinstance(records, list) and 0 < len(records) == count <= 128
+                       and body == notify.encode(dict(node=node, start=sent, events=records)),
+                       "changed_outbox")
+        yield from records
+    for (record,) in db.execute("SELECT record FROM pending ORDER BY seq"):
+        notify.require(isinstance(record, bytes) and len(record) < notify.MAX_LINE, "changed_outbox")
+        yield notify.decode(record.decode("utf-8"))
+
+
+def verified_event(checksum, event, index, sent, pending):
+    if index >= sent:
+        saved = next(pending, None)
+        notify.require(saved is not None and extend(EMPTY, saved) == extend(EMPTY, event),
+                       "changed_outbox")
+    return extend(checksum, event)
+
+
+def read_new(db, port, token, rewind):
+    """On restart, prove the complete consumed prefix before returning any suffix."""
+    source, mark, count, expected, sent = db.execute(
+        "SELECT source,cursor,pos,checksum,sent FROM feed,progress").fetchone()
+    mark = int(mark)
+    pending = unacknowledged(db)
+    cursor, seen, checksum = (0, 0, EMPTY) if rewind else (mark, count, expected)
+    while True:
+        page = fetch(port, token, cursor)
+        notify.require(source is None or page["stream"] == source, "changed_stream")
+        cursor = page["next"]
+        records = page["events"]
+        old = min(len(records), count - seen)
+        for event in records[:old]:
+            checksum = verified_event(checksum, event, seen, sent, pending)
+            seen += 1
+        # The cursor counts raw records. A receipt or padding can advance
+        # it without yielding an event. Page boundaries may change on replay.
+        if cursor < mark:
+            notify.require(page["more"] and old == len(records) and count - seen <= mark - cursor,
+                           "shorter_history")
+            continue
+        notify.require(seen == count and checksum == expected and len(records) - old <= cursor - mark,
+                       "changed_history")
+        if rewind:
+            notify.require(next(pending, None) is None, "changed_outbox")
+        page["events"] = records[old:]
+        return page
+
+
+def enqueue(db, page, now):
+    high, checksum, stream = db.execute("SELECT highest,checksum,source FROM progress").fetchone()
+    if page["next"] == page["start"] and stream is not None:
+        return
+    highest = int(high)
+    with db:
+        for event in page["events"]:
+            highest = notify.validate_event(db, event, highest)
+            checksum = extend(checksum, event)
+            db.execute("INSERT INTO pending(record,enqueued) VALUES (?,?)", (notify.encode(event), now))
+        db.execute("UPDATE progress SET source=?,pos=pos+?,checksum=?,highest=?",
+                   (page["stream"], len(page["events"]), checksum, str(highest)))
+        db.execute("UPDATE feed SET cursor=?", (str(page["next"]),))
+
+
+def report(db):
+    result = notify.status(db)
+    result["events"] = result.pop("offset")
+    result["cursor"] = int(db.execute("SELECT cursor FROM feed").fetchone()[0])
+    return result
+
+
+def compare_export(db, path):
+    """Read only a private, completed sync_events feed, never a running spool."""
+    count, expected, sent = db.execute("SELECT pos,checksum,sent FROM progress").fetchone()
+    pending = unacknowledged(db)
+    with notify.private_directory(path.parent) as directory, notify.private_log(path) as log:
+        fd = log.fileno()
+        sync_events.lock(fd)
+        before = sync_events.check_sink(path, directory, fd)
+        total = sync_events.validate(log, before[1])
+        notify.require(total >= count, "shorter_history")
+        log.seek(0)
+        checksum = EMPTY
+        for index in range(count):
+            event = notify.decode(log.readline(notify.MAX_LINE + 1).decode("utf-8"))
+            checksum = verified_event(checksum, event, index, sent, pending)
+        notify.require(next(pending, None) is None, "changed_outbox")
+        notify.require(sync_events.check_sink(path, directory, fd) == before, "changed_export")
+        notify.require(checksum == expected, "changed_history")
+        return total
+
+
+def forward(db, args, token, secret):
+    rewind = True
+    recovering = False
+    pages = 0
+    last = None
+    cutoff = int(time.time())
+
+    def show(**extra):
+        nonlocal last
+        result = report(db) | extra
+        if result != last:
+            print(json.dumps(result), flush=True)
+            last = result
+        return result
+
+    def deliver():
+        now = cutoff if args.once else int(time.time())
+        notify.prepare(db)
+        return notify.deliver(db, args.port, secret, now)
+
+    while True:
+        try:
+            page = read_new(db, args.api_port, token, rewind)
+        except LostCursor:
+            # A second conflict without a successful continuation may
+            # indicate another reader. Never spin replaying the same pages.
+            notify.require(not rewind and not recovering, "cursor_replay_failed")
+            rewind = recovering = True
+            continue
+        except Unavailable:
+            show(caught_up=False, unavailable=True)
+            if args.once:
+                return 1
+            time.sleep(2)
+            continue
+        if not rewind:
+            recovering = False
+        rewind = False
+        # Hold at most one bounded page in memory while waiting for inbox space.
+        room = notify.MAX_PENDING - len(page["events"])
+        while page["events"] and db.execute("SELECT count(*) FROM pending").fetchone()[0] > room:
+            if deliver():
+                continue
+            show(caught_up=False)
+            if args.once:
+                return 1
+            time.sleep(.25)
+        enqueue(db, page, int(time.time()))
+        while deliver():
+            pass
+        pages += 1
+        if page["more"] and (not args.once or pages < ONCE_PAGES):
+            continue
+        result = show(caught_up=not page["more"])
+        if args.once:
+            return int(bool(result["pending"] or page["more"]))
+        time.sleep(.25)
+
+
+def run(args):
+    with ExitStack() as stack:
+        if args.verify_export:
+            args.status = True
+        if not args.status:
+            secret = notify.credentials(args, 1)
+            notify.require(args.api_port and 1 <= args.api_port <= 65535 and args.port != args.api_port,
+                           "invalid_api_port")
+            token = os.environ.get("BLOODMTA_ADMIN_TOKEN", "")
+            notify.require(re.fullmatch(r"bm1_[0-9a-f]{64}", token) and token.encode() != secret, "invalid_admin_token")
+        db = notify.database(stack, args, "live.sqlite3")
+        if args.status:
+            db.execute("BEGIN")
+        initialize(db, args)
+        if args.status:
+            result = report(db)
+            if args.verify_export:
+                result["export_events"] = compare_export(db, args.verify_export)
+                result["missing"] = result["export_events"] - result["events"]
+            print(json.dumps(result))
+            return int(bool(result.get("missing")))
+        return forward(db, args, token, secret)
+
+
+def main():
+    parser = notify.Parser(description=__doc__, allow_abbrev=False, epilog="See docs/live-events.md.")
+    parser.add_argument("--state", type=Path, required=True, help="private live outbox directory")
+    parser.add_argument("--api-port", type=int, help="loopback relay administrator API port")
+    parser.add_argument("--port", type=int, help="loopback signed inbox port")
+    parser.add_argument("--once", action="store_true", help="read up to 64 new pages after replay, exit 1 if behind")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", action="store_true", help="create a fresh live outbox on first use only")
+    mode.add_argument("--status", action="store_true", help="read outbox counts without connecting")
+    mode.add_argument("--verify-export", type=Path, help="compare a completed offline sync feed without connecting")
+    os.umask(0o077)
+    try:
+        return run(parser.parse_args())
+    except notify.Invalid as exc:
+        error = str(exc)
+    except (http.client.HTTPException, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        error = "invalid_input_or_storage_error"
+    except KeyboardInterrupt:
+        return 130
+    print(json.dumps({"error": error}), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

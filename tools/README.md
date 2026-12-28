@@ -145,7 +145,12 @@ unrecognized files or directories for inspection.
 - [Signed notifications](../docs/notifications.md) synchronize the
   stopped relay's retained events and send them to a loopback inbox with
   authenticated acknowledgments. Use dedicated private storage.
-
+- [Live event sender](../docs/live-events.md) reads one retained relay
+  and checks its outbox against a stopped export.
+- [Queue CLI](../docs/queue-cli.md) inspects counts and manages temporary
+  holds using a separate administrator credential.
+- [Feedback import](../docs/feedback.md) checks collector authentication
+  and delivery evidence before proposing suppressions for human review.
 - [Receipt capacity](../docs/receipt-capacity.md) checks available receipt
   slots and estimates exhaustion from authenticated local metrics. It
   cannot reserve slots or guarantee enough free disk.

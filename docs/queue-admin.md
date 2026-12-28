@@ -6,6 +6,10 @@ Test with a disposable spool and a loopback sink. Administrative access
 allows reading other tenants’ addresses and permanently removing queued
 messages. Restrict it to trusted operators.
 
+For counts and exact temporary holds, see the [queue CLI](queue-cli.md).
+This credential also permits reading the [live event feed](live-events.md)
+on retained journals.
+
 ## Enable the API
 
 Use a single server with an existing [submission API](../API.md). Add

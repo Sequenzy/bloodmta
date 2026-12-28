@@ -22,6 +22,12 @@ First experimental preview. Use only with local test mail.
 - Add opt-in reserved segments and retained event journals for new spools.
   Use `export-events` on a stopped retained journal. These layouts keep
   all history and suppress SMTP DSNs for receipt-bound mail.
+- Reuse verified free v9 blocks after a clean stop. Add a restart budget
+  regression and a configurable loopback endurance test.
+- Forward committed v8 and v9 events while the relay runs. Verify the
+  signed local inbox against a stopped export in the crash drill.
+- Add a queue CLI for temporary holds and a collector-authenticated
+  feedback importer for manual review.
 
 The optional [Static adapter](docs/kumo-static.md) supports a small
 subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)
