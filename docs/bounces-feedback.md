@@ -141,7 +141,7 @@ dkim_sign = true
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` (when section is present) | Turns tracking header injection and decoding on or off. |
-| `header_name` | `"X-BloodMTA-Ref"` | RFC 5322 header name (2–64 ASCII letters, digits or `-`). |
+| `header_name` | `"X-BloodMTA-Ref"` | RFC 5322 header name (2–64 ASCII letters, digits or `-`; reserved RFC 5322, MIME, and authentication headers are rejected). |
 | `secret_file` | required | Path to a secret of at least 32 bytes. |
 | `previous_secret_file` | optional | Previous secret accepted when decoding returned reports. |
 | `include_recipient` | `true` | Embeds recipient mailbox for single-recipient messages. |
@@ -153,7 +153,9 @@ dkim_sign = true
   before BloodMTA inserts its own header and signs with DKIM.
 - Values use AES-256-GCM (`v1.<base64url>`) with a synthetic IV derived via
   HMAC-SHA256 and associated data bound to `header_name`. Embedded metadata is
-  both unforgeable and confidential to external relays.
+  both unforgeable and confidential to external relays. Per NIST SP 800-38D for
+  96-bit PRF nonces, rotate `secret_file` (using `previous_secret_file`) well
+  before $2^{32}$ unique messages per key.
 - On SMTP and eager HTTP submissions, the generated identifier is also emitted
   as `tracking_id` on the `accepted` event. On v6 sign-on-delivery queues, the
   tracking header is injected before delivery-time DKIM signing and carries the
@@ -192,8 +194,11 @@ max_quarantine_files = 10000
 
 - Report recipients are accepted over SMTP without `relay_from` or SMTP AUTH
   so external mailbox providers can deliver bounces and FBL reports. Mixing
-  report recipients and normal relay recipients in one SMTP transaction is
-  refused with `451 4.5.3`.
+  report recipients with normal relay recipients or with recipients belonging to
+  a different `[[report_receiver]]` in one SMTP transaction is refused with
+  `451 4.5.3`. At most 16 report recipients are accepted per SMTP transaction
+  (excess recipients are refused with `452 4.5.3`), and duplicate recipients
+  are deduplicated case-insensitively.
 - Parsed report events are appended to `<spool>/reports/events.log` and
   `fsync`ed **before** BloodMTA answers `250 OK`, then emitted to the live
   JSON-lines event stream and finished. Processed reports are **never relayed**

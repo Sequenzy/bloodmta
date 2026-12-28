@@ -67,8 +67,28 @@ priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoErr
     }
 }
 
+/// Maximum report recipients accepted in one SMTP transaction (prevents report amplification DoS).
+priv const MAX_REPORT_RCPTS: u64 = 16
+
+@derive(Copy, Eq, Show)
+priv enum QuarantineError {
+    Full,
+    Io { kind: std.sys.IoKind },
+}
+
+priv fn read_exact_at(fd: std.os.Fd, offset: u64, want: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    let got = 0u64
+    while got < want {
+        let n = std.sys.Fs.read_at(fd, offset + got, want - got, mut out)?
+        if n == 0 { break }
+        got += n
+    }
+}
+
 /// Opens `<spool>/reports/` and truncates any torn trailing line left by a prior crash
-/// before 250 OK.
+/// before 250 OK. Scans backward in 64 KiB chunks so even large ARF records (> 64 KiB)
+/// are truncated cleanly to the previous newline.
 priv fn open_report_store(spool_dir: str) -> ReportStore needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.join(spool_dir, "reports")
     let qdir = std.path.join(dir, "quarantine")
@@ -81,17 +101,28 @@ priv fn open_report_store(spool_dir: str) -> ReportStore needs { std.sys.Fs } fa
     defer std.sys.close_quiet(move fd)
     let len = std.sys.Fs.size(fd)?
     if len > 0 {
-        let probe = std.num.min(len, 65_536)
-        let tail = std.bytes.Bytes.with_capacity(probe)
-        let _ = std.sys.Fs.read_at(fd, len - probe, probe, mut tail)?
-        let view = tail.view_of()
-        if view.len > 0 && view[view.len - 1] != '\n' {
-            // Find the last complete newline and truncate the incomplete tail.
-            let cut = len - probe
-            let i = view.len
-            while i > 0 {
-                i -= 1
-                if view[i] == '\n' { cut = len - probe + i + 1; break }
+        let last_byte = std.bytes.Bytes.with_capacity(1)
+        read_exact_at(fd, len - 1, 1, mut last_byte)?
+        if last_byte.len() == 1 && last_byte.view_of()[0] != '\n' {
+            let cut = 0u64
+            let cursor = len
+            let chunk = std.bytes.Bytes.with_capacity(65_536)
+            let found = false
+            while cursor > 0 && !found {
+                let probe = std.num.min(cursor, 65_536)
+                let base = cursor - probe
+                read_exact_at(fd, base, probe, mut chunk)?
+                let view = chunk.view_of()
+                let i = view.len
+                while i > 0 {
+                    i -= 1
+                    if view[i] == '\n' {
+                        cut = base + i + 1
+                        found = true
+                        break
+                    }
+                }
+                cursor = base
             }
             std.sys.Fs.truncate(fd, cut)?
             std.sys.Fs.sync(fd, .Ordered)?
@@ -152,19 +183,40 @@ priv fn quarantine_report_durable(
     now: u64,
     max_bytes: u64,
     max_files: u64,
-) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> str needs { std.sys.Fs } fails { QuarantineError } {
     if store.quarantine_files >= max_files || store.quarantine_bytes.saturating_add(raw.len) > max_bytes {
-        fail std.sys.io(.Other { code: 0 }, "report quarantine full")
+        fail .Full
     }
     store.seq = store.seq.wrapping_add(1)
     let name = "$now-${store.seq}.eml"
     let path = std.path.join(store.quarantine_dir, name)
-    let file = std.sys.AtomicFile.create(path, 384)?
-    file.write_all(raw) catch { why => { file.abort(); fail why } }
-    file.commit_durable(.Stable)?
+    let file = std.sys.AtomicFile.create(path, 384) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    file.write_all(raw) catch { std.sys.IoError { kind, .. } => { file.abort(); fail .Io { kind } } }
+    file.commit_durable(.Stable) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
     store.quarantine_files += 1
     store.quarantine_bytes = store.quarantine_bytes.saturating_add(raw.len)
     name
+}
+
+priv fn undo_quarantine_file(mut store: ReportStore, name: str, size: u64) needs { std.sys.Fs } {
+    if name.is_empty() { return }
+    let path = std.path.join(store.quarantine_dir, name)
+    if (try std.sys.Fs.remove(path)) is .Ok(_) {
+        store.quarantine_files = store.quarantine_files.saturating_sub(1)
+        store.quarantine_bytes = store.quarantine_bytes.saturating_sub(size)
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.quarantine_dir))
+    }
+}
+
+priv fn dedupe_report_recipients(recipients: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(std.num.min(recipients.len, MAX_REPORT_RCPTS))
+    let seen = std.Set.new<str>()
+    for to in recipients {
+        if out.len() >= MAX_REPORT_RCPTS { break }
+        let key = dns.to_lower(to)
+        if seen.insert(move key) { out.push(to.clone()) }
+    }
+    out
 }
 
 /// Returns the matching `ReportReceiver` index for `(listener, recipient)`, if any.
@@ -465,8 +517,14 @@ priv fn handle_report_message(mut s: Server, w: Waiting, now: u64) needs { std.s
     } else { .None }
     let raw = s.inbound[i].session.body()
     let sender = s.inbound[i].session.sender().address
-    let recipients = s.inbound[i].session.recipients()
+    let recipients = dedupe_report_recipients(s.inbound[i].session.recipients())
     let client_ip = s.inbound[i].ip.clone()
+    if recipients.is_empty() {
+        s.inbound[i].waiting = false
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Report receiver unavailable" })
+        pump_inbound(mut s, i, now)
+        return
+    }
     let .Some(rx_idx) = match_report_receiver(s.config.report_receivers, report_listener_of(s, i), recipients[0]) else {
         s.inbound[i].waiting = false
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Report receiver unavailable" })
@@ -491,26 +549,34 @@ priv fn handle_report_message(mut s: Server, w: Waiting, now: u64) needs { std.s
     })
     let event_lines = std.bytes.Bytes.new()
     let unparseable_reason = ""
+    let q_file = ""
     match move parsed {
         .Ok(.Dsn { report }) => {
             if !rx.accept_dsn { unparseable_reason = "report_type_disabled" }
-            else { event_lines = build_dsn_events(s.config, report, recipients, sender, client_ip, sha256, auth, now) }
+            else { event_lines = build_dsn_events(s.config, report, recipients.view_of(), sender, client_ip, sha256, auth, now) }
         }
         .Ok(.Arf { report }) => {
             if !rx.accept_arf { unparseable_reason = "report_type_disabled" }
-            else { event_lines = build_arf_events(s.config, report, recipients, sender, client_ip, sha256, auth, now) }
+            else { event_lines = build_arf_events(s.config, report, recipients.view_of(), sender, client_ip, sha256, auth, now) }
         }
         .Err(err) => { unparseable_reason = err.code }
     }
     if !unparseable_reason.is_empty() {
-        let q_file = ""
         if rx.on_unparseable == .Quarantine {
             let .Some(store) = std.mem.replace(mut s.report_store, .None) else { return }
             let saved = try quarantine_report_durable(mut store, raw, now, rx.max_quarantine_bytes, rx.max_quarantine_files)
             s.report_store = .Some(move store)
             match saved {
                 .Ok(fname) => q_file = fname
-                .Err(_) => {
+                .Err(.Full) => {
+                    // Quarantine cap reached by untrusted traffic: refuse with 452 without
+                    // tripping `s.disk_error`, which would degrade `/v1/health` readiness.
+                    s.inbound[i].waiting = false
+                    s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Report quarantine full, try again later" })
+                    pump_inbound(mut s, i, now)
+                    return
+                }
+                .Err(.Io { .. }) => {
                     s.disk_error = true
                     s.inbound[i].waiting = false
                     s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store report now, try again later" })
@@ -520,7 +586,7 @@ priv fn handle_report_message(mut s: Server, w: Waiting, now: u64) needs { std.s
             }
         }
         event_lines = build_unparseable_events(
-            s.config, recipients, sender, client_ip, unparseable_reason,
+            s.config, recipients.view_of(), sender, client_ip, unparseable_reason,
             rx.on_unparseable, raw.len, sha256, q_file, auth, now,
         )
         if rx.on_unparseable == .Reject {
@@ -538,6 +604,12 @@ priv fn handle_report_message(mut s: Server, w: Waiting, now: u64) needs { std.s
         (try append_report_durable(store, event_lines.view_of())) is .Ok(_)
     } else { false }
     if !durable {
+        if !q_file.is_empty() {
+            if std.mem.replace(mut s.report_store, .None) is .Some(store) {
+                undo_quarantine_file(mut store, q_file, raw.len)
+                s.report_store = .Some(move store)
+            }
+        }
         s.disk_error = true
         s.inbound[i].waiting = false
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store report now, try again later" })

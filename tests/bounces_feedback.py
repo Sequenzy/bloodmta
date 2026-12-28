@@ -337,6 +337,7 @@ relay_from = ["127.0.0.1"]
 spool = "SPOOL_DIR"
 smart_host = "127.0.0.1"
 remote_port = {rx_port}
+max_inbound_bytes = 131072
 
 [dns]
 servers = ["127.0.0.1:{dns.port}"]
@@ -386,6 +387,12 @@ domains = ["bounce.example.org"]
 addresses = ["fbl@example.org"]
 types = ["dsn", "arf"]
 on_unparseable = "quarantine"
+
+[[report_receiver]]
+listen = "127.0.0.1:{port_reports}"
+domains = ["dsn-only.example.org"]
+types = ["dsn"]
+on_unparseable = "reject"
 
 [[report_receiver]]
 listen = "127.0.0.1:{port_reject_unp}"
@@ -562,6 +569,28 @@ on_unparseable = "reject"
     # Mixing report recipient and relay recipient in one transaction is refused cleanly.
     code, resp = send_smtp(port_reports, "mx.provider.example", "a@example.org", ["fbl@example.org", "alice@dest.example"], arf_msg)
     assert code == 451 and "4.5.3" in resp, (code, resp)
+
+    # M1: Mixing recipients from two different [[report_receiver]] entries on the same listener is refused cleanly.
+    code, resp = send_smtp(port_reports, "mx.provider.example", "fbl@provider.example", ["fbl@example.org", "u@dsn-only.example.org"], arf_msg)
+    assert code == 451 and "4.5.3" in resp, (code, resp)
+
+    # H3: Exceeding the 16-recipient report cap in one SMTP transaction is refused with 452 4.5.3.
+    too_many_rcpts = [f"r{i}@bounce.example.org" for i in range(17)]
+    code, resp = send_smtp(port_reports, "mx.provider.example", "", too_many_rcpts, arf_msg)
+    assert code == 452 and "4.5.3" in resp, (code, resp)
+
+    # H1: Stripping forged tracking headers repeatedly under a tight 128 KiB inbound budget
+    # must never leak `inbound_bytes` (each connection reads into a 64 KiB buffer).
+    with rx.lock:
+        before_leak_check = len(rx.mail)
+    for k in range(12):
+        fmsg = (
+            f"From: news@example.org\r\nTo: alice@dest.example\r\n"
+            f"X-BloodMTA-Ref: v1.forged-{k}\r\nSubject: LeakCheck {k}\r\n\r\nBody {k}\r\n"
+        ).encode()
+        code, resp = send_smtp(port_relay, "client.example", "news@example.org", "alice@dest.example", fmsg)
+        assert code == 250, (k, code, resp)
+    rx.wait_for(before_leak_check + 12)
 
     # Verify processed reports were NEVER relayed to the outbound smart host!
     time.sleep(0.3)

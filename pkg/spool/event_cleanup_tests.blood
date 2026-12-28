@@ -1,0 +1,711 @@
+namespace spool
+
+priv fn v10_options() -> Options {
+    Options { segment_bytes: 4096, event_journal_bytes: 1_048_576, ..pipeline_options() }
+}
+
+priv fn v11_options() -> Options {
+    Options { reserved: true, segment_bytes: 2 * BLOCK_BYTES, event_journal_bytes: 1_048_576, ..pipeline_options() }
+}
+
+priv fn event_json(ms: u64, kind: str, id: u64, to: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ms\":$ms,\"event\":\"$kind\",\"id\":\"$id\",\"to\":\"$to\",\"reply\":\"250 ok\"}\n")
+    out
+}
+
+priv fn retry_json(ms: u64, id: u64, to: str, attempts: u16, until: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ms\":$ms,\"event\":\"deferred\",\"id\":\"$id\",\"to\":\"$to\",\"why\":\"451 later\",\"attempts\":$attempts,\"until\":$until}\n")
+    out
+}
+
+priv fn fill_segments(mut s: Store, start_key: u64, count: u64, body_len: u64, now: u32) -> Vec<Ref> needs { Hardware, std.sys.Fs } fails { Error } {
+    let refs = Vec.new<Ref>()
+    for i in 0..count {
+        let k = start_key + i
+        let body = body_for(k, body_len)
+        let env = envelope("rcpt-$k")
+        let pair = s.append_submission(numbered_binding(k), [env], b"", body.view_of(), body_len, "t", now)?
+        s.commit()?
+        refs.push(pair[0])
+    }
+    refs
+}
+
+priv fn open_fails(dir: str, opts: Options) -> bool needs { Hardware, std.sys.Fs } {
+    (try with_store(dir, opts, { mut _s, _ => .Ok(()) })) is .Err(_)
+}
+
+priv fn scan_all_cursor(s: Store) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let c = s.history_start()
+    let events = 0u64
+    loop {
+        let (_, more) = s.history_page(mut c) { item, _ =>
+            if !(item is .Relocated { .. }) { events += 1 }
+            true
+        }?
+        if !more { break }
+    }
+    (c.position(), events)
+}
+
+test "v10 and v11 never reclaim without acknowledgment and enforce monotonic multi-consumer acks" {
+    provide { Hardware, std.sys.MemFs } {
+        for reserved in [false, true] {
+            let dir = if reserved { "/v11" } else { "/v10" }
+            let opts = if reserved { v11_options() } else { v10_options() }
+            let (s, _) = open(dir, opts)?
+            defer s.abandon()
+            assert s.reclaimable_events()
+            assert s.ack_position() == 0 && s.event_head_cursor() == 0 && s.event_stream() is .None
+            assert (try s.record_ack("0".repeat(64), "live", 0, 100)) is .Err(.Unavailable)
+            let refs = fill_segments(mut s, 1, 4, 2400, 1000)?
+            assert s.segment_count() >= 3
+            for r in refs {
+                s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            assert s.len() == 0
+            // No consumer ack: neither reclaim nor compact may remove any segment.
+            assert s.reclaimable_bytes(2000) == 0
+            assert s.reclaim_at(2000)? == 0 && !s.compact_at(100, 2000)?
+            let segs_before = s.segment_count()
+            let (page_end, _) = scan_all_cursor(s)?
+            assert page_end == s.event_head_cursor()
+            let .Some(stream) = s.event_stream() else { assert false; return }
+            let seg1_end = s.segments[0].end_cursor
+            let head = s.event_head_cursor()
+            // Validation failures leave no ack recorded.
+            assert (try s.record_ack("0".repeat(64), "c1", seg1_end, 1001)) is .Err(.StreamMismatch)
+            assert (try s.record_ack(stream, "", seg1_end, 1001)) is .Err(.InvalidConsumer)
+            assert (try s.record_ack(stream, "bad/name", seg1_end, 1001)) is .Err(.InvalidConsumer)
+            assert (try s.record_ack(stream, "c1", head + 1, 1001)) is .Err(.OutOfRange)
+            assert s.ack_position() == 0
+            // Two consumers: slowest one decides.
+            s.record_ack(stream, "fast", head, 1001)?
+            assert s.ack_position() == head
+            s.record_ack(stream, "slow", seg1_end - 1, 1001)?
+            assert s.ack_position() == seg1_end - 1
+            assert s.reclaimable_bytes(2000) == 0 && s.reclaim_at(2000)? == 0
+            // Regression rejected; exact repeat is idempotent.
+            assert (try s.record_ack(stream, "slow", seg1_end - 2, 1002)) is .Err(.Regression)
+            s.record_ack(stream, "slow", seg1_end - 1, 1002)?
+            // Advance slow to cover segment 1.
+            s.record_ack(stream, "slow", seg1_end, 1003)?
+            assert s.ack_position() == seg1_end
+            assert s.reclaimable_bytes(2000) == std.num.max(s.segments[0].len, s.segments[0].allocation)
+            assert s.reclaim_at(2000)? == 1
+            assert s.segment_count() == segs_before - 1
+            assert s.event_floor().reclaimed_through == 1 && s.event_floor().first_retained == 2
+            assert s.event_floor().first_retained_cursor == seg1_end
+            assert s.event_stream() == .Some(stream.clone())
+            // New consumer behind floor is rejected.
+            assert (try s.record_ack(stream, "late", seg1_end - 1, 1004)) is .Err(.Reclaimed)
+            // Deleting the slow consumer lets fast's cursor reclaim remaining sealed segments.
+            s.delete_ack(stream, "slow")?
+            assert s.ack_position() == head
+            assert s.reclaim_at(2000)? == segs_before - 2
+            assert s.segment_count() == 1
+            // Deleting the last consumer drops effective ack to 0, safely pausing cleanup.
+            s.delete_ack(stream, "fast")?
+            assert s.ack_position() == 0
+            assert (try s.delete_ack(stream, "fast")) is .Err(.NotFound)
+            // All old submission proofs remain queryable.
+            for i in 1..=4u64 {
+                assert s.proof(numbered_binding(i).name) is .Some(p) && p.first == i && p.count == 1
+            }
+        }
+    }
+}
+
+test "minimum retention time holds acknowledged segments until elapsed" {
+    provide { Hardware, std.sys.MemFs } {
+        let opts = Options { event_retention_seconds: 60, ..v10_options() }
+        let (s, _) = open("/ret", opts)?
+        defer s.abandon()
+        let refs = fill_segments(mut s, 1, 4, 2400, 1000)?
+        for r in refs {
+            s.finish_event(r, event_json(1_010_000, "delivered", r.id, "a@x.test").view_of())?
+        }
+        s.commit()?
+        let .Some(stream) = s.event_stream() else { assert false; return }
+        s.record_ack(stream, "live", s.event_head_cursor(), 1010)?
+        assert s.oldest_retained_event_time() == 1000
+        let newest_seg0 = s.segments[0].newest_event_time
+        assert newest_seg0 >= 1000
+        assert s.reclaimable_bytes(newest_seg0 + 59) == 0
+        assert s.reclaim_at(newest_seg0 + 59)? == 0
+        assert !s.compact_at(100, newest_seg0 + 59)?
+        assert s.reclaimable_bytes(newest_seg0 + 60) > 0
+        assert s.reclaim_at(newest_seg0 + 60)? >= 1
+    }
+}
+
+test "compaction moves an old live message forward without duplicating acceptance events across restart" {
+    provide { Hardware, std.sys.MemFs } {
+        for reserved in [false, true] {
+            let dir = if reserved { "/comp-v11" } else { "/comp-v10" }
+            let opts = if reserved { v11_options() } else { v10_options() }
+            let stream = ""
+            let stuck_id = 0u64
+            let floor_cursor = 0u64
+            with_store(dir, opts) { mut s, _ => try {
+                // Message 1 stays live; messages 2..6 finish across multiple segments.
+                let refs = fill_segments(mut s, 1, 6, 2800, 1000)?
+                stuck_id = refs[0].id
+                assert s.segment_count() >= 4
+                // Defer message 1 once in the active segment (after seg 1 rolled over).
+                s.retry_event(refs[0], 1500, 1, retry_json(1_005_000, refs[0].id, "a@x.test", 1, 1500).view_of())?
+                for i in 1..refs.len() {
+                    s.finish_event(refs[i], event_json(1_006_000, "delivered", refs[i].id, "a@x.test").view_of())?
+                }
+                s.commit()?
+                assert s.len() == 1 && s.segments[0].live == 1
+                // Before ack, compact must not copy message 1 forward.
+                assert !s.compact_at(100, 2000)?
+                assert s.segments[0].live == 1
+                let .Some(st) = s.event_stream() else { assert false; return .Ok(()) }
+                stream = move st
+                let ack_to = s.segments[1].end_cursor
+                s.record_ack(stream, "live", ack_to, 2000) catch { _ => fail Error.Corrupt }
+                // Compact copies message 1 forward as Kind.Relocated and reclaims segments 1..2.
+                assert s.compact_at(100, 2000)?
+                assert s.event_floor().reclaimed_through >= 1
+                floor_cursor = s.event_floor().first_retained_cursor
+                assert s.len() == 1 && s.is_submission(refs[0])
+                // Verify live message is readable from its relocated copy.
+                let out = std.bytes.Bytes.new()
+                let got = s.load(refs[0], mut out)?
+                assert got.body_to - got.body_from == 2800
+            } }?
+            // Reopen after restart: relocated message is live, submission proof order preserved.
+            with_store(dir, opts) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain
+                assert s.event_stream() == .Some(stream.clone())
+                assert s.event_floor().first_retained_cursor == floor_cursor
+                assert s.len() == 1
+                let live = s.refs()
+                assert live.len() == 1 && live[0].id == stuck_id
+                assert s.is_submission(live[0])
+                assert s.info(live[0])?.due == 1500 && s.info(live[0])?.attempts == 1
+                // All 6 historical receipts survive cleanup + restart in order.
+                for i in 1..=6u64 {
+                    assert s.proof(numbered_binding(i).name) is .Some(p) && p.first == i && p.count == 1
+                }
+                // Cursor position from history_page matches event_head_cursor.
+                let (pos, _) = scan_all_cursor(s)?
+                assert pos == s.event_head_cursor()
+                // Now finish the relocated message.
+                s.finish_event(live[0], event_json(2_000_000, "delivered", live[0].id, "a@x.test").view_of())?
+                s.commit()?
+            } }?
+            // Offline read_events_summary sees Relocated (not a second Envelope) and Finish.
+            let envelopes = 0u64
+            let relocated = 0u64
+            let finishes = 0u64
+            let summary = read_events_summary(dir, opts) { first_next, item, _ =>
+                match item {
+                    .Envelope { id } => { assert id >= first_next; envelopes += 1 }
+                    .Relocated { id } => { assert id == stuck_id && id < first_next; relocated += 1 }
+                    .Finish { .. } => finishes += 1
+                    .Retry { .. } => {}
+                }
+                true
+            }?
+            assert summary.stream == stream && summary.reclaimed_through >= 1 && summary.reclaimed_events > 0
+            assert relocated == 1 && finishes >= 1
+            // No duplicate acceptance for stuck_id.
+            assert summary.first_next_id > stuck_id
+        }
+    }
+}
+
+test "cleanup distinguishes intentional reclaim from missing or damaged files" {
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/tamper"
+        let opts = v10_options()
+        with_store(dir, opts) { mut s, _ => try {
+            let refs = fill_segments(mut s, 1, 5, 2400, 1000)?
+            for r in refs {
+                s.finish_event(r, event_json(1_005_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.segments[1].end_cursor, 1006) catch { _ => fail Error.Corrupt }
+            assert s.reclaim_at(1006)? == 2
+        } }?
+        // Baseline healthy reopen and export succeed.
+        let summary = read_events_summary(dir, opts) { _, _, _ => true }?
+        assert summary.reclaimed_through == 2 && summary.first_retained == 3
+
+        // 1. Corrupting or deleting event-floor-v1 fails recovery and export.
+        let floor_path = "$dir/event-floor-v1"
+        let floor_bytes = std.sys.Fs.read(floor_path)?
+        flip(floor_path, 10)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.remove(floor_path)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.write(floor_path, floor_bytes)?
+
+        // 2. Corrupting or deleting event-ack-v1 fails recovery.
+        let ack_path = "$dir/event-ack-v1"
+        let ack_bytes = std.sys.Fs.read(ack_path)?
+        flip(ack_path, ack_bytes.len() - 1)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.remove(ack_path)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.write(ack_path, ack_bytes)?
+
+        // 3. Deleting or corrupting a receipt archive fails recovery.
+        let arc_path = file_path(dir, "receipts-", 1)
+        let arc_bytes = std.sys.Fs.read(arc_path)?
+        flip(arc_path, 4)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.remove(arc_path)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.write(arc_path, arc_bytes)?
+
+        // 4. Deleting the oldest retained segment (seg 3) fails recovery.
+        let seg3_path = segment_path(dir, 3)
+        let seg3_bytes = std.sys.Fs.read(seg3_path)?
+        std.sys.Fs.remove(seg3_path)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.write(seg3_path, seg3_bytes)?
+
+        // 5. Healthy again once all files are intact.
+        let (s, report) = open(dir, opts)?
+        assert report.damage.is_empty() && s.event_floor().reclaimed_through == 2
+        s.abandon()
+    }
+}
+
+test "simulated crashes and disk failures at every step of cleanup preserve all mail and receipts" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for reserved in [false, true] {
+            let dir = "/sim"
+            let opts = if reserved { v11_options() } else { v10_options() }
+            let body_len = if reserved { 4200u64 } else { 2400u64 }
+            for fail_op in 1..28u64 {
+                for dropped in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    let stream = ""
+                    let stuck_id = 0u64
+                    {
+                        let (s, _) = open(dir, opts)?
+                        defer s.abandon()
+                        let refs = fill_segments(mut s, 1, 5, body_len, 1000)?
+                        stuck_id = refs[0].id
+                        for i in 1..refs.len() {
+                            s.finish_event(refs[i], event_json(1_005_000, "delivered", refs[i].id, "a@x.test").view_of())?
+                        }
+                        s.commit()?
+                        let .Some(st) = s.event_stream() else { assert false; return }
+                        stream = move st
+                        // Fail disk operation `fail_op` during ack + compaction + archive + floor + unlink + sync_dir.
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fail_op, space: 0, drop_dirty_on_sync_eio: dropped })
+                        let ack_ok = (try s.record_ack(stream, "live", s.segments[1].end_cursor, 1006)) is .Ok(_)
+                        if ack_ok {
+                            let _ = try s.compact_at(100, 1006)
+                        }
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    }
+                    std.sim.Disk.crash(100 + fail_op * 3 + (if dropped { 1 } else { 0 }))
+                    // Recovery must ALWAYS succeed with zero lost mail and all 5 receipts intact.
+                    with_store(dir, opts) { mut s, report => try {
+                        assert report.damage.is_empty() && !report.receipts_uncertain
+                        assert s.event_stream() == .Some(stream.clone())
+                        assert s.len() == 1 && s.refs()[0].id == stuck_id && s.is_submission(s.refs()[0])
+                        for i in 1..=5u64 {
+                            assert s.proof(numbered_binding(i).name) is .Some(p) && p.first == i && p.count == 1
+                        }
+                        // Recording ack (idempotent if it survived) and retrying cleanup converges cleanly.
+                        if s.segments.len() >= 2 && s.ack_position() < s.segments[0].end_cursor {
+                            s.record_ack(stream, "live", s.segments[0].end_cursor, 1006) catch { _ => fail Error.Corrupt }
+                        }
+                        let _ = s.compact_at(100, 1006)?
+                        assert s.event_floor().reclaimed_through >= 1
+                        assert s.len() == 1 && s.refs()[0].id == stuck_id
+                    } }?
+                }
+            }
+        }
+    }
+}
+
+test "existing v8 and v9 spools stay in legacy mode and are never reinterpreted or reclaimed" {
+    provide { Hardware, std.sys.MemFs } {
+        for reserved in [false, true] {
+            let dir = if reserved { "/old-v9" } else { "/old-v8" }
+            let marker = if reserved { "v9" } else { "v8" }
+            let opts = if reserved { v11_options() } else { v10_options() }
+            // Simulate an existing v8 or v9 spool created by an older binary.
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            std.sys.Fs.create_dir_mode("$dir/LOCK", 448)?
+            let fd = std.sys.Fs.open("$dir/LOCK/$marker", .ReadWriteCreateNew)?
+            std.sys.Fs.close(move fd)?
+            // Opening with event_retention_seconds > 0 must refuse legacy layout.
+            assert open_fails(dir, Options { event_retention_seconds: 10, ..opts })
+            // Opening with default retention keeps v8/v9 intact without converting.
+            let stream = ""
+            with_store(dir, opts) { mut s, _ => try {
+                assert !s.reclaimable_events()
+                assert std.sys.Fs.exists("$dir/LOCK/$marker") catch { std.sys.IoError { .. } => false }
+                assert !(std.sys.Fs.exists("$dir/LOCK/v10") catch { std.sys.IoError { .. } => true }) && !(std.sys.Fs.exists("$dir/LOCK/v11") catch { std.sys.IoError { .. } => true })
+                let refs = fill_segments(mut s, 1, 4, 2400, 1000)?
+                for r in refs {
+                    s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())?
+                }
+                s.commit()?
+                let .Some(st) = s.event_stream() else { assert false; return .Ok(()) }
+                stream = move st
+                assert (try s.record_ack(stream, "live", s.event_head_cursor(), 1002)) is .Err(.NotSupported)
+                assert s.reclaim_at(2000)? == 0 && !s.compact_at(100, 2000)?
+            } }?
+            // Offline export works on legacy v8/v9 spools.
+            let summary = read_events_summary(dir, opts) { _, _, _ => true }?
+            assert summary.reclaimed_through == 0 && summary.stream == stream
+        }
+    }
+}
+
+test "transient unlink failure after floor commit blocks ack/feed divergence and converges on retry" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let dir = "/eio-live"
+        let opts = v10_options()
+        // Part 1: Step-3 (remove_segment) failure right after save_event_floor commits.
+        let _ = std.sim.Disk.run(.Reset)?
+        {
+            let (s, _) = open(dir, opts)?
+            defer s.abandon()
+            let refs = fill_segments(mut s, 1, 5, 2400, 1000)?
+            for r in refs {
+                s.finish_event(r, event_json(1_002_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            assert s.segment_count() >= 3
+            let .Some(stream) = s.event_stream() else { assert false; return }
+            let seg1_end = s.segments[0].end_cursor
+            s.record_ack(stream, "live", seg1_end, 1003) catch { _ => assert false }
+            // Temporarily move seg-1 aside so archive_segment + save_event_floor succeed and remove_segment fails.
+            let seg1 = segment_path(dir, 1)
+            let held = "$dir/held-seg1"
+            std.sys.Fs.rename(seg1, held)?
+            let outcome = try s.reclaim_at(1003)
+            assert outcome is .Err(.Io { .. })
+            let .Some(pf) = s.pending_floor else { assert false; return }
+            assert !s.removed_oldest && s.floor.reclaimed_through == 0
+            // Live process must refuse ack writes, consumer deletion and feed reads until unlink completes.
+            assert (try s.record_ack(stream, "late", 1, 1004)) is .Err(.Unavailable)
+            assert (try s.delete_ack(stream, "live")) is .Err(.Unavailable)
+            let cur = s.history_start()
+            assert (try s.history_page(mut cur) { _, _ => true }) is .Err(.BadOption)
+            // Restore seg-1 and retry reclaim even if wall clock steps backward (now=0).
+            std.sys.Fs.rename(held, seg1)?
+            assert s.reclaim_at(0)? >= 1
+            assert s.pending_floor is .None && !s.removed_oldest
+            assert s.event_floor().first_retained_cursor == pf.first_retained_cursor
+            // Late consumer below new floor is cleanly rejected with .Reclaimed rather than bricking disk.
+            assert (try s.record_ack(stream, "late", 1, 1005)) is .Err(.Reclaimed)
+            let cur2 = s.history_start()
+            assert (try s.history_page(mut cur2) { _, _ => true }) is .Ok(_)
+        }
+        let (reopened, report) = open(dir, opts)?
+        assert report.damage.is_empty() && reopened.event_floor().reclaimed_through >= 1
+        for i in 1..=5u64 { assert reopened.proof(numbered_binding(i).name) is .Some(_) }
+        reopened.abandon()
+
+        // Part 2: Step-4 state (seg-1 already unlinked, sync_dir pending) also blocks ack/feed and converges on retry.
+        let _ = std.sim.Disk.run(.Reset)?
+        {
+            let (s, _) = open(dir, opts)?
+            defer s.abandon()
+            let refs = fill_segments(mut s, 1, 5, 2400, 1000)?
+            for r in refs {
+                s.finish_event(r, event_json(1_002_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            let .Some(stream) = s.event_stream() else { assert false; return }
+            s.record_ack(stream, "live", s.segments[0].end_cursor, 1003) catch { _ => assert false }
+            let seg1 = segment_path(dir, 1)
+            let held = "$dir/held-seg1"
+            std.sys.Fs.rename(seg1, held)?
+            assert (try s.reclaim_at(1003)) is .Err(.Io { .. })
+            std.sys.Fs.remove(held)?
+            // Simulate step 3 having unlinked seg-1 while step 4 (sync_dir) failed transiently.
+            s.removed_oldest = true
+            let .Some(pf) = s.pending_floor else { assert false; return }
+            assert (try s.record_ack(stream, "late", 1, 1004)) is .Err(.Unavailable)
+            assert (try s.delete_ack(stream, "live")) is .Err(.Unavailable)
+            let cur = s.history_start()
+            assert (try s.history_page(mut cur) { _, _ => true }) is .Err(.BadOption)
+            assert s.reclaim_at(0)? >= 1
+            assert s.pending_floor is .None && !s.removed_oldest
+            assert s.event_floor().first_retained_cursor == pf.first_retained_cursor
+        }
+        let (reopened2, report2) = open(dir, opts)?
+        assert report2.damage.is_empty() && reopened2.event_floor().reclaimed_through >= 1
+        for i in 1..=5u64 { assert reopened2.proof(numbered_binding(i).name) is .Some(_) }
+        reopened2.abandon()
+    }
+}
+
+test "large >90%-live message compacts forward to unlock finished successors and survives double relocation" {
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/large-pin"
+        let opts = Options { segment_bytes: 8192, event_journal_bytes: 512 * 1024, ..v10_options() }
+        let stream = ""
+        let big_id = 0u64
+        with_store(dir, opts) { mut s, _ => try {
+            // Put one large 7,000-byte live message (>90% of segment 1) in segment 1.
+            let big = fill_segments(mut s, 1, 1, 7000, 1000)?[0]
+            big_id = big.id
+            // Fill segments 2..3 with finished messages; segment 4 stays active.
+            let more = fill_segments(mut s, 2, 10, 2600, 1001)?
+            for r in more {
+                s.finish_event(r, event_json(1_002_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            assert s.segment_count() >= 4
+            let .Some(st) = s.event_stream() else { assert false; return .Ok(()) }
+            stream = move st
+            let ack_to = s.segments[s.segment_count() - 2].end_cursor
+            s.record_ack(stream, "live", ack_to, 1003) catch { _ => fail Error.Corrupt }
+            // Even with percent=25, net-positive compaction relocates the >90%-live message and reclaims segs 1..3.
+            assert s.segments[0].live_bytes * 100 > std.num.max(s.segments[0].len, s.segments[0].allocation) * 90
+            assert s.compact_at(25, 1003)?
+            assert s.event_floor().reclaimed_through >= 3
+            assert s.len() == 1 && s.refs()[0].id == big_id
+            // With no dead successor segments behind it, compact must not ping-pong.
+            assert !s.compact_at(25, 1003)?
+            // Fill more finished segments behind the relocated message and compact a SECOND time (double relocation).
+            let second_wave = fill_segments(mut s, 12, 10, 2600, 1010)?
+            for r in second_wave {
+                s.finish_event(r, event_json(1_011_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            let ack_to2 = s.segments[s.segment_count() - 2].end_cursor
+            s.record_ack(stream, "live", ack_to2, 1012) catch { _ => fail Error.Corrupt }
+            let before_floor = s.event_floor().reclaimed_through
+            assert s.compact_at(25, 1012)?
+            assert s.event_floor().reclaimed_through > before_floor
+            assert s.len() == 1 && s.refs()[0].id == big_id
+            // Finish the twice-relocated message.
+            s.finish_event(s.refs()[0], event_json(1_015_000, "delivered", big_id, "big@x.test").view_of())?
+            s.commit()?
+        } }?
+        // Offline export sees Relocated + Finish for big_id with zero duplicate Envelopes, and all receipts survive.
+        let env_big = 0u64
+        let reloc_big = 0u64
+        let fin_big = 0u64
+        let summary = read_events_summary(dir, opts) { _, item, _ => {
+            match item {
+                .Envelope { id } => if id == big_id { env_big += 1 }
+                .Relocated { id } => if id == big_id { reloc_big += 1 }
+                .Finish { id } => if id == big_id { fin_big += 1 }
+                .Retry { .. } => {}
+            }
+            true
+        } }?
+        assert summary.stream == stream && env_big == 0 && reloc_big >= 1 && fin_big == 1
+        let (s, report) = open(dir, opts)?
+        assert report.damage.is_empty() && s.len() == 0
+        assert s.proof(numbered_binding(1).name) is .Some(p) && p.first == 1
+        s.abandon()
+    }
+}
+
+test "verify_event_chain fails closed without mutating disk and rejects invalid floor/archive bounds" {
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/fail-closed"
+        let opts = v10_options()
+        let seg1_bytes = Vec.new<u8>()
+        let floor = EventFloor {}
+        with_store(dir, opts) { mut s, _ => try {
+            let refs = fill_segments(mut s, 1, 5, 2400, 1000)?
+            for r in refs {
+                s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())?
+            }
+            s.commit()?
+            seg1_bytes = std.sys.Fs.read(segment_path(dir, 1)) catch { e => fail io_error(e) }
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.segments[0].end_cursor, 1002) catch { _ => fail Error.Corrupt }
+            // Damaged non-oldest segment must suppress reclaimable_bytes.
+            s.segments[1].damaged = true
+            assert s.reclaimable_bytes(1002) == 0
+            s.segments[1].damaged = false
+            assert s.reclaim_at(1002)? >= 1
+            floor = s.event_floor()
+        } }?
+        assert floor.reclaimed_through == 1
+
+        // 1. Corrupt event-ack-v1 with seg-1 still present (interrupted unlink) and an orphan receipts-2:
+        //    recovery MUST fail closed WITHOUT deleting seg-1 or the orphan archive.
+        let ack_path = "$dir/event-ack-v1"
+        let saved_ack = std.sys.Fs.read(ack_path)?
+        let seg1_path = segment_path(dir, 1)
+        let orphan_path = file_path(dir, "receipts-", 2)
+        std.sys.Fs.write(seg1_path, seg1_bytes)?
+        std.sys.Fs.write(orphan_path, std.sys.Fs.read(file_path(dir, "receipts-", 1))?)?
+        flip(ack_path, 20)?
+        assert open_fails(dir, opts)
+        assert std.sys.Fs.exists(seg1_path)? && std.sys.Fs.exists(orphan_path)?
+        std.sys.Fs.write(ack_path, saved_ack)?
+
+        // 2. Corrupt event-tip-v1 with seg-1 still present: recovery MUST fail closed WITHOUT deleting seg-1.
+        let tip_path = "$dir/event-tip-v1"
+        let saved_tip = std.sys.Fs.read(tip_path)?
+        flip(tip_path, 12)?
+        assert open_fails(dir, opts)
+        assert std.sys.Fs.exists(seg1_path)? && std.sys.Fs.exists(orphan_path)?
+        std.sys.Fs.write(tip_path, saved_tip)?
+
+        // 2b. Simultaneous seg-1 (interrupted unlink) AND orphan receipts-2 is impossible and must fail closed without deleting either.
+        assert open_fails(dir, opts)
+        assert std.sys.Fs.exists(seg1_path)? && std.sys.Fs.exists(orphan_path)?
+        std.sys.Fs.remove(orphan_path)?
+
+        // 2c. Valid-checksum ack cursor past replayed head with seg-1 still present: recovery MUST fail closed WITHOUT deleting seg-1.
+        save_event_acks(dir, floor.stream_salt, [ConsumerAck { name: "live", cursor: floor.first_retained_cursor + 99_999, updated: 1002 }])?
+        assert open_fails(dir, opts)
+        assert std.sys.Fs.exists(seg1_path)?
+        std.sys.Fs.write(ack_path, saved_ack)?
+
+        // 2d. Valid-checksum retained archive with count == 0 while seg-1 still present: recovery MUST fail closed WITHOUT deleting seg-1.
+        let arc_path = file_path(dir, "receipts-", 1)
+        let saved_arc = std.sys.Fs.read(arc_path)?
+        let bad_arc = saved_arc.clone()
+        bad_arc[16 + PROOF_BYTES + 8] = 0
+        bad_arc[16 + PROOF_BYTES + 9] = 0
+        let tail = bad_arc.len() - 8
+        let sum = std.hash.xxh64(bad_arc.view_of()[0..tail], 0)
+        for b in 0..8u64 { bad_arc[tail + b] = ((sum >> (b * 8)) & 255).to_u8() }
+        std.sys.Fs.write(arc_path, bad_arc)?
+        assert open_fails(dir, opts)
+        assert std.sys.Fs.exists(seg1_path)?
+        std.sys.Fs.write(arc_path, saved_arc)?
+        std.sys.Fs.remove(seg1_path)?
+
+        // 3. Valid-checksum event-floor-v1 with overflow/out-of-bounds fields must fail cleanly (no trap).
+        let floor_path = "$dir/event-floor-v1"
+        let saved_floor = std.sys.Fs.read(floor_path)?
+        for bad_floor in [
+            EventFloor { reclaimed_max_id: std.u64.MAX, ..floor },
+            EventFloor { reclaimed_max_id: floor.reclaimed_max_id + 100, ..floor },
+            EventFloor { reclaimed_through: std.u64.MAX, ..floor },
+            EventFloor { first_retained_cursor: std.u64.MAX, ..floor },
+            EventFloor { reclaimed_events: floor.first_retained_cursor, ..floor },
+        ] {
+            save_event_floor(dir, bad_floor)?
+            assert open_fails(dir, opts)
+        }
+        std.sys.Fs.write(floor_path, saved_floor)?
+
+        // 4. Valid-checksum retained receipt archive with count == 0 must be rejected.
+        std.sys.Fs.write(arc_path, bad_arc)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.write(arc_path, saved_arc)?
+
+        // 5. Restored spool opens cleanly.
+        let (s, report) = open(dir, opts)?
+        assert report.damage.is_empty() && s.event_floor().reclaimed_through == 1
+        s.abandon()
+    }
+}
+
+test "v11 compaction never ping-pongs for zero net savings and unlocks single finished successor behind oversized live message" {
+    provide { Hardware, std.sys.MemFs } {
+        // Case 1: 4 reserved 12 KiB segments each holding one 5 KiB live message (~42% live, <90%).
+        // Relocating seg 1 would allocate a fresh 12 KiB segment and free 12 KiB (0 net gain) -> MUST NOT ping-pong!
+        let dir1 = "/no-pingpong"
+        let opts12 = Options { segment_bytes: 3 * BLOCK_BYTES, ..v11_options() }
+        with_store(dir1, opts12) { mut s, _ => try {
+            let _ = fill_segments(mut s, 1, 4, 5000, 1000)?
+            assert s.segment_count() == 4
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.segments[2].end_cursor, 1001) catch { _ => fail Error.Corrupt }
+            assert !s.compact_at(25, 1001)?
+            assert !s.compact_at(90, 1001)?
+            assert s.segment_count() == 4 && s.event_floor().reclaimed_through == 0
+        } }?
+
+        // Case 2: One oversized 10 KiB live message (>8 KiB segment_bytes) in seg 1 pinning a single
+        // finished 8 KiB segment (seg 2), with live seg 3 behind it. Urgent compaction (pct=90) unlocks seg 2!
+        let dir2 = "/oversized-pin"
+        let opts = v11_options()
+        with_store(dir2, opts) { mut s, _ => try {
+            let big = fill_segments(mut s, 1, 1, 10_000, 1000)?[0]
+            let mid = fill_segments(mut s, 2, 1, 2000, 1001)?[0]
+            let _ = fill_segments(mut s, 3, 1, 5000, 1002)?
+            s.finish_event(mid, event_json(1_003_000, "delivered", mid.id, "a@x.test").view_of())?
+            s.commit()?
+            assert s.segment_count() == 4 && s.segments[0].live == 1 && s.segments[1].live == 0 && s.segments[2].live == 1
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.segments[1].end_cursor, 1004) catch { _ => fail Error.Corrupt }
+            // Below budget (pct=25): unlocked_bytes (8 KiB) < oldest.live_bytes (~10 KiB) -> waits.
+            assert !s.compact_at(25, 1004)?
+            // Over budget (pct=90): freed (16+8=24 KiB) > added (16 KiB) and unlocked_bytes > 0 -> compacts and reclaims!
+            let before_bytes = s.journal_bytes()
+            assert s.compact_at(90, 1004)?
+            assert s.event_floor().reclaimed_through == 2 && s.journal_bytes() < before_bytes
+            assert s.len() == 2 && s.refs().any({ r => r.id == big.id })
+            // No ping-pong once finished successor is reclaimed.
+            assert !s.compact_at(90, 1004)?
+        } }?
+
+        // Case 3 (Subcase 1a): v11 segment with live=2 and segment_bytes - BLOCK_BYTES < live_bytes <= segment_bytes
+        // (two 2500 B messages in 8 KiB segment_bytes -> 12 KiB occupied). Must not ping-pong for 0 net savings!
+        let dir3 = "/v11-two-msg"
+        with_store(dir3, opts) { mut s, _ => try {
+            let b1 = body_for(1, 2500)
+            let b2 = body_for(2, 2500)
+            let _ = s.append_submission(numbered_binding(1), [envelope("r1")], b"", b1.view_of(), 2500, "t", 1000)?
+            let _ = s.append_submission(numbered_binding(2), [envelope("r2")], b"", b2.view_of(), 2500, "t", 1000)?
+            s.commit()?
+            let _ = fill_segments(mut s, 3, 1, 5000, 1001)?
+            assert s.segment_count() == 2 && s.segments[0].live == 2 && s.segments[0].allocation == 3 * BLOCK_BYTES
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.segments[0].end_cursor, 1002) catch { _ => fail Error.Corrupt }
+            assert !s.compact_at(90, 1002)?
+            assert s.segment_count() == 2 && s.event_floor().reclaimed_through == 0
+        } }?
+
+        // Case 4 (Subcase 1b): v11 oversized segment holding 3 live 4.5 KiB messages (segment_bytes=8 KiB -> 20 KiB occupied).
+        // Splitting across 3 new 12 KiB segments would grow disk -> compact_at(90) MUST refuse!
+        let dir4 = "/v11-three-msg-bloat"
+        with_store(dir4, opts) { mut s, _ => try {
+            for k in 1..=3u64 {
+                let b = body_for(k, 4500)
+                let _ = s.append_submission(numbered_binding(k), [envelope("r$k")], b"", b.view_of(), 4500, "t", 1000)?
+            }
+            s.commit()?
+            let _ = fill_segments(mut s, 4, 1, 5000, 1001)?
+            assert s.segment_count() == 2 && s.segments[0].live == 3
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.segments[0].end_cursor, 1002) catch { _ => fail Error.Corrupt }
+            assert !s.compact_at(90, 1002)?
+            assert s.segment_count() == 2 && s.event_floor().reclaimed_through == 0
+        } }?
+
+        // Case 5 (Subcase 1c): v10 oversized seg-1 with two 4.5 KiB live messages (segment_bytes=8 KiB) and
+        // empty active seg-2 (len=3000). First split batch fits in seg-2, keeping seg-2 live -> MUST NOT miscredit active_frees!
+        let dir5 = "/v10-split-active"
+        let opts10 = Options { segment_bytes: 8192, ..v10_options() }
+        with_store(dir5, opts10) { mut s, _ => try {
+            let b1 = body_for(1, 4500)
+            let b2 = body_for(2, 4500)
+            let _ = s.append_submission(numbered_binding(1), [envelope("r1")], b"", b1.view_of(), 4500, "t", 1000)?
+            let _ = s.append_submission(numbered_binding(2), [envelope("r2")], b"", b2.view_of(), 4500, "t", 1000)?
+            s.commit()?
+            let f = fill_segments(mut s, 3, 1, 2600, 1001)?[0]
+            s.finish_event(f, event_json(1_002_000, "delivered", f.id, "a@x.test").view_of())?
+            s.commit()?
+            assert s.segment_count() == 2 && s.segments[0].live == 2 && s.segments[1].live == 0
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.event_head_cursor(), 1003) catch { _ => fail Error.Corrupt }
+            assert !s.compact_at(90, 1003)?
+            assert s.segment_count() == 2 && s.event_floor().reclaimed_through == 0
+        } }?
+    }
+}
