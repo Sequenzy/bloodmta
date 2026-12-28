@@ -236,7 +236,9 @@ records under one atomic durable receipt:
     after `blodmta_queued_messages == 0`, retained segments can still hold
     historical deferred envelopes that older binaries cannot decode during
     event projection; export needed history and wait for retained segments to
-    reclaim past the last deferred segment (or start a fresh spool).
+    reclaim past the last deferred segment, then stop the writer and remove
+    `LOCK/deferred-v1` before starting a pre-template binary (or start a fresh
+    spool).
   - **Legacy non-reclaimable retained event journals (`v8`, `v9`)**: retained
     history is never reclaimed, so rolling back after writing deferred records
     requires exporting needed history and starting a fresh spool.
