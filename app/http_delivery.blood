@@ -1,0 +1,61 @@
+namespace bloodmta
+
+priv fn parse_http_delivery(doc: toml.Value) -> Vec<server.HttpDelivery> fails { ConfigError } {
+    let routes = Vec.new<server.HttpDelivery>()
+    let total = 0u64
+    for t in sections(doc, "http_delivery")? {
+        only(t, "http_delivery.", ["domain", "url", "concurrency", "timeout_ms", "allow_loopback"])?
+        let domain = dns.to_lower(text(t, "domain", "")?)
+        if !dns.is_host_name(domain) || routes.any({ r => r.domain == domain }) {
+            fail bad("each http_delivery.domain must be a distinct DNS name")
+        }
+        let url = webhook.parse_url(text(t, "url", "")?) catch { _ => fail bad("invalid http_delivery.url") }
+        let allow_loopback = if t.get("allow_loopback") is .Some(_) {
+            t.get_bool("allow_loopback") ?? { fail bad("http_delivery.allow_loopback must be true or false") }
+        } else { false }
+        if url.is_loopback && !allow_loopback { fail bad("loopback http_delivery.url requires allow_loopback = true") }
+        let concurrency = number(t, "concurrency", 1, 1, 16)?
+        total += concurrency
+        if total > 32 { fail bad("at most 32 HTTP delivery workers are supported") }
+        routes.push(server.HttpDelivery {
+            domain, url, allow_loopback, concurrency: concurrency.to_u32(),
+            timeout_ms: number(t, "timeout_ms", 10_000, 100, 120_000)?,
+        })
+    }
+    routes
+}
+
+priv fn run_delivery_worker(pool: server.DeliveryWorkers, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls, dkim.Signer, policy.Policy } {
+    provide { SocketTransport(stop) } {
+        let result = try {
+            provide { ossl.ClientTls(.None) } { pool.run(resolver, stop) }
+        }
+        if result is .Err(_) {
+            provide { secure.NoTls } { pool.run(resolver, stop) }
+        }
+    }
+}
+
+priv fn run_loop_with_delivery(
+    mut s: server.Server, reserved: u64, listen: str, messages: u64, watcher: std.sys.SignalWatcher,
+    auth_on: bool, auth_w: u64, resolver: dns.ResolverConfig, psl: mailauth.Psl, stop: std.sync.Atomic<bool>,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
+    let delivery = s.delivery_workers() catch { _ => { say("cannot create HTTP delivery waker"); return 1 } }
+    let .Some(pool) = move delivery else {
+        return run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver, psl, stop)
+    }
+    defer pool.release()
+    let rc: u8 = 0
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..pool.width {
+            workers.push_linear(fork { run_delivery_worker(pool, resolver, stop) })
+        }
+        rc = run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver, psl, stop)
+        stop.store(true, .Release)
+        pool.stop()
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    rc
+}
