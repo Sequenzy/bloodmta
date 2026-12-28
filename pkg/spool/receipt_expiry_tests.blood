@@ -390,3 +390,174 @@ test "legacy v5–v11 spools never reinterpret silently and refuse explicit rece
         }
     }
 }
+
+test "seal_for_expiry handles post-restart None active fd, consumes resume-v16, and fails closed on start_segment I/O error" {
+    // 1. v15 post-restart sole segment (s.active is None) rotates and expires cleanly.
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/seal-v15-restart"
+        let opts = Options { receipt_retention_seconds: 10, segment_bytes: 65_536, ..v10_options() }
+        with_store(dir, opts) { mut s, _ => try {
+            let refs = fill_segments(mut s, 1, 2, 512, 1000)?
+            for r in refs { s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())? }
+            s.commit()?
+            let .Some(stream) = s.event_stream() else { fail Error.Corrupt }
+            s.record_ack(stream, "c", s.event_head_cursor(), 1002) catch { _ => fail Error.Corrupt }
+        } }?
+
+        with_store(dir, opts) { mut s2, report => try {
+            assert report.damage.is_empty() && s2.active is .None && s2.segment_count() == 1
+            assert s2.seal_for_expiry(1020)?
+            assert s2.reclaim_at(1020)? >= 1
+            assert s2.expire_receipts_at(1020)? >= 1
+            assert s2.proof_count() == 0 && s2.expired_receipts() == 2
+        } }?
+    }
+
+    // 2. v16 cleanly resumed segment consumes resume-v16 before rotating via seal_for_expiry,
+    //    and writes a fresh resume-v16 for seg-2 on clean close.
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/seal-v16-resume"
+        let opts = Options { receipt_retention_seconds: 10, segment_bytes: 4 * BLOCK_BYTES, ..v11_options() }
+        with_store(dir, opts) { mut s, _ => try {
+            let refs = fill_segments(mut s, 1, 1, 512, 1000)?
+            s.finish_event(refs[0], event_json(1_001_000, "delivered", refs[0].id, "a@x.test").view_of())?
+            s.commit()?
+            let .Some(stream) = s.event_stream() else { fail Error.Corrupt }
+            s.record_ack(stream, "c", s.event_head_cursor(), 1002) catch { _ => fail Error.Corrupt }
+        } }?
+        assert std.sys.Fs.exists("$dir/resume-v16")?
+
+        with_store(dir, opts) { mut s2, report => try {
+            assert report.damage.is_empty() && s2.resume_pending && s2.segment_count() == 1
+            assert s2.seal_for_expiry(1020)?
+            let exists = std.sys.Fs.exists("$dir/resume-v16") catch { _ => true }
+            assert !s2.resume_pending && !exists
+            assert s2.reclaim_at(1020)? >= 1
+            assert s2.expire_receipts_at(1020)? >= 1
+            assert s2.proof_count() == 0 && s2.expired_receipts() == 1
+        } }?
+        // Fresh resume-v16 now names seg-2 and resumes cleanly!
+        assert std.sys.Fs.exists("$dir/resume-v16")?
+        with_store(dir, opts) { mut s3, report3 => {
+            assert report3.damage.is_empty() && s3.resume_pending && s3.segments[0].id == 2
+            .Ok(())
+        } }?
+    }
+
+    // 3. v15/v16 start_segment I/O failure inside seal_for_expiry MUST set pipeline_error so
+    //    no non-contiguous segment (seg-3) can be created afterward; reopen recovers cleanly.
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for reserved in [false, true] {
+            let dir = if reserved { "/seal-v16-fail" } else { "/seal-v15-fail" }
+            let opts = if reserved {
+                Options { receipt_retention_seconds: 10, segment_bytes: 4 * BLOCK_BYTES, ..v11_options() }
+            } else {
+                Options { receipt_retention_seconds: 10, segment_bytes: 65_536, ..v10_options() }
+            }
+            for fail_op in 1..10u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                {
+                    let (s, _) = open(dir, opts)?
+                    defer s.abandon()
+                    let refs = fill_segments(mut s, 1, 1, 512, 1000)?
+                    s.finish_event(refs[0], event_json(1_001_000, "delivered", refs[0].id, "a@x.test").view_of())?
+                    s.commit()?
+                    let .Some(stream) = s.event_stream() else { assert false; return }
+                    s.record_ack(stream, "c", s.event_head_cursor(), 1002)?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fail_op, space: 0 })
+                    let res = try s.seal_for_expiry(1020)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    if res is .Err(_) { assert s.pipeline_failed() }
+                }
+                std.sim.Disk.crash(400 + fail_op * 7 + (if reserved { 1 } else { 0 }))
+                let (s2, report) = open(dir, opts)?
+                defer s2.abandon()
+                assert report.damage.is_empty() && s2.proof_count() == 1
+                let _ = s2.seal_for_expiry(1020)?
+                assert s2.reclaim_at(1020)? >= 1 && s2.expire_receipts_at(1020)? >= 1
+                assert s2.proof_count() == 0 && s2.expired_receipts() == 1
+            }
+        }
+    }
+}
+
+test "legacy spools with max_receipts > LEGACY_MAX_PROOFS fail closed before recovery touches disk" {
+    provide { Hardware, std.sys.MemFs } {
+        for marker in ["v5", "v10", "v11"] {
+            let dir = "/leg-cap-$marker"
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            std.sys.Fs.create_dir_mode("$dir/LOCK", 448)?
+            let fd = std.sys.Fs.open("$dir/LOCK/$marker", .ReadWriteCreateNew)?
+            std.sys.Fs.close(move fd)?
+            // Plant a reserved stray file that recover()'s cleanup_reserved would delete if reached.
+            let stray = "$dir/reserved-0000000000000001.tmp"
+            std.sys.Fs.write(stray, b"keep-untouched")?
+            let base = if marker == "v5" {
+                Options { journal: true, share_bodies: true, segment_bytes: 4096, ..disk_options() }
+            } else if marker == "v10" { v10_options() } else { v11_options() }
+            let over = Options { max_receipts: LEGACY_MAX_PROOFS + 1, receipt_retention_seconds: DEFAULT_RECEIPT_RETENTION_SECONDS, ..base }
+            assert open_fails(dir, over)
+            assert std.sys.Fs.exists(stray)?
+            if marker != "v5" {
+                assert (try read_events_summary(dir, over, { _n, _i, _b => true })) is .Err(_)
+                assert std.sys.Fs.exists(stray)?
+            }
+        }
+    }
+}
+
+test "receipt-floor-v1 overflow bounds and v12 archive ordering fail closed" {
+    provide { Hardware, std.sys.MemFs } {
+        // 1. v12 archive with unsorted first IDs when stop_at == 0 must be rejected.
+        let dir = "/v12-order"
+        let opts = Options { journal: true, share_bodies: true, segment_bytes: 4096, receipt_retention_seconds: 10, ..disk_options() }
+        with_store(dir, opts) { mut s, _ => try {
+            let refs = fill_segments(mut s, 1, 4, 1200, 1000)?
+            for r in refs { s.finish(r)? }
+            s.commit()?
+            assert s.reclaim_at(1002)? >= 1
+        } }?
+        let arc_path = file_path(dir, "receipts-", 1)
+        let saved_arc = std.sys.Fs.read(arc_path)?
+        if (saved_arc.len() - ARCHIVE2_HEADER - 8) / ARCHIVE2_ROW >= 2 {
+            // Swap first IDs of row 0 and row 1 and recompute xxh64 checksum.
+            let bad = saved_arc.clone()
+            for i in 0..8u64 {
+                let tmp = bad[ARCHIVE2_HEADER + 64 + i]
+                bad[ARCHIVE2_HEADER + 64 + i] = bad[ARCHIVE2_HEADER + ARCHIVE2_ROW + 64 + i]
+                bad[ARCHIVE2_HEADER + ARCHIVE2_ROW + 64 + i] = tmp
+            }
+            let tail = bad.len() - 8
+            let sum = std.hash.xxh64(bad.view_of()[0..tail], 0)
+            for b in 0..8u64 { bad[tail + b] = ((sum >> (b * 8)) & 255).to_u8() }
+            std.sys.Fs.write(arc_path, bad)?
+            assert open_fails(dir, opts)
+            std.sys.Fs.write(arc_path, saved_arc)?
+        }
+
+        // 2. Expire archive 1 on v12, then test crafted overflow / out-of-range receipt-floor-v1 values.
+        let rf = ReceiptFloor {}
+        with_store(dir, opts) { mut s, _ => try {
+            assert s.expire_receipts_at(1050)? >= 1
+            rf = s.receipt_floor()
+        } }?
+        let rf_path = "$dir/receipt-floor-v1"
+        let saved_rf = std.sys.Fs.read(rf_path)?
+        for bad_rf in [
+            ReceiptFloor { expired_receipts: std.u64.MAX, ..rf },
+            ReceiptFloor { expired_receipts: std.u64.MAX / 2, ..rf },
+            ReceiptFloor { expired_max_id: std.u64.MAX, ..rf },
+            ReceiptFloor { expired_max_id: 99_999, ..rf },
+            ReceiptFloor { expired_through: std.u32.MAX.to_u64(), first_retained: std.u32.MAX.to_u64() + 1, ..rf },
+        ] {
+            let enc = encode_receipt_floor(bad_rf)
+            std.sys.Fs.write(rf_path, enc.into_vec())?
+            assert open_fails(dir, opts)
+        }
+        std.sys.Fs.write(rf_path, saved_rf)?
+        let (s, report) = open(dir, opts)?
+        assert report.damage.is_empty() && s.receipt_floor() == rf
+        s.abandon()
+    }
+}
