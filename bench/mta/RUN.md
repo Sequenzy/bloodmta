@@ -1,7 +1,11 @@
 # Running the performance gate
 
 See [the 10× results](SCALING.md) and [earlier paired runs](RESULTS.md)
-for individual measurements.
+for individual measurements. To isolate RSA signing, use the
+[provider and worker scaling benchmark](signing_provider.md). Measure the time
+for two signatures on spare CPUs with the [latency probe](signing_latency.md). To measure
+two-key signing through durable HTTP and SMTP, use the
+[paired delivery benchmark](signing_delivery.md).
 
 On Linux, build a release binary and point `KUMOD` at a KumoMTA executable. The runner needs
 Python 3.9 or later, OpenSSL and writable space in `~/.cache` for one run at a time. Stop other
