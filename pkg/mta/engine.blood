@@ -106,6 +106,7 @@ pub enum Event {
     },
     AdminBounce { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
     AdminRebind { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
+    Transferred { id: u64, recipient: str, target: str, remote_id: str, xfer_id: str, reason: str, meta: Vec<mail.Meta> = [] },
     Bounced {
         id: u64, recipient: str, why: str, source: str, site: str,
         category: str = "", meta: Vec<mail.Meta> = [],
@@ -177,6 +178,8 @@ pub linear struct Engine {
     priv trace: u64
     priv recent: Vec<Option<Recent>> = []
     priv packing: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Optional shared Redis throttle handle; `.None` keeps the zero-overhead local fast path.
+    priv throttle: Option<cluster.ThrottleHandle> = .None
 }
 
 priv struct Closing {
@@ -195,7 +198,7 @@ priv struct Closing {
 
 priv struct PendingBounce { priv envelopes: Vec<mail.Envelope>, priv body: std.bytes.Bytes }
 
-priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event, priv detail: Option<DetailedEvent> = .None }
+priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv due: u32 = 0, priv event: Event, priv detail: Option<DetailedEvent> = .None }
 
 /// From where to where.
 priv struct Lane {
@@ -206,6 +209,8 @@ priv struct Lane {
     priv tenant: str = ""
     priv campaign: str = ""
     priv policy_held: bool = false
+    priv shared_throttle_key: str = ""
+    priv shared_throttle_rate: queue.Rate = queue.Rate {}
 }
 
 /// How to reach a site.
@@ -227,6 +232,9 @@ pub struct Way {
     pub mx_rollup: bool = true
     /// Whether queues bound to this site are currently held by policy.
     pub suspended: bool = false
+    /// Whether policy requested cluster-wide sharing of this site's effective rate limits.
+    pub shared_limits: bool = false
+    priv effective_limits: queue.Limits = queue.Limits {}
     priv shared_domains: bool = false
     priv domain: str = ""
     priv mx_hosts: Vec<str> = []
@@ -370,10 +378,19 @@ priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane needs { p
     if !active.queue && !active.source && m.pool.is_empty() {
         let (source, pool) = if settings.pools.is_empty() { ("", "") }
             else { source_and_pool(settings.pools, m.sender, pool_key(settings, id)) }
-        return Lane { source, domain, routing_domain: m.routing_domain.clone(), pool }
+        return Lane {
+            source,
+            domain,
+            routing_domain: m.routing_domain.clone(),
+            pool,
+            tenant: if m.tenant.is_empty() { "" } else { visible_tenant(m.tenant) },
+            campaign: m.campaign.clone(),
+        }
     }
     let chosen_pool = m.pool.clone()
     let policy_held = false
+    let shared_throttle_key = ""
+    let shared_throttle_rate = queue.Rate {}
     let vtenant = if active.queue || !m.tenant.is_empty() { visible_tenant(m.tenant) } else { "" }
     if active.queue {
         let base = policy.QueueConfig { retry: settings.retry, pool: chosen_pool.clone() }
@@ -383,6 +400,10 @@ priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane needs { p
         }, base)
         chosen_pool = cfg.pool
         policy_held = cfg.suspended
+        if cfg.shared_throttle is .Some(st) {
+            shared_throttle_key = st.key
+            shared_throttle_rate = st.message_rate
+        }
     }
     let (source, pool) = pick_source_and_pool(settings, m, domain, id, chosen_pool)
     if active.queue && !source.is_empty() {
@@ -391,6 +412,10 @@ priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane needs { p
             sender: m.sender.clone(), meta: m.meta.clone(), pool: pool.clone(), source: source.clone(),
         }, policy.QueueConfig { retry: settings.retry, pool: pool.clone() })
         policy_held = cfg.suspended
+        if cfg.shared_throttle is .Some(st) {
+            shared_throttle_key = st.key
+            shared_throttle_rate = st.message_rate
+        }
     }
     Lane {
         source,
@@ -400,6 +425,8 @@ priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane needs { p
         tenant: vtenant,
         campaign: if active.queue || !m.campaign.is_empty() { m.campaign.clone() } else { "" },
         policy_held,
+        shared_throttle_key,
+        shared_throttle_rate,
     }
 }
 
@@ -870,7 +897,7 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
     let now_ms = if admin_on { now.to_u64() * 1000 } else { 0 }
     for a in move arriving {
         let id = lane_queue(mut e, a.queue, a.lane)
-        e.scheduler.add(id, a.ref.token(), now)
+        e.scheduler.add(id, a.ref.token(), if a.due > 0 { a.due } else { now })
         if admin_on { touch_queue(mut e, id, now_ms) }
         e.events.push(move a.event)
         if move a.detail is .Some(d) { e.detailed.push(move d) }
@@ -946,7 +973,8 @@ pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs
         if first is .Ok(_) && e.event_fault { first = .Err(.Corrupt) }
         if first is .Ok(_) && !e.closing.is_empty() { first = .Err(.BatchFull) }
     }
-    let Engine { store, .. } = move e
+    let Engine { store, throttle, .. } = move e
+    if move throttle is .Some(th) { th.release() }
     if first is .Err(why) {
         store.abandon()
         fail why
@@ -956,8 +984,19 @@ pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs
 
 /// Closes without committing, as a crash would.
 pub fn Engine.abandon(move e: Engine) needs { std.sys.Fs } {
-    let Engine { store, .. } = move e
+    let Engine { store, throttle, .. } = move e
+    if move throttle is .Some(th) { th.release() }
     store.abandon()
+}
+
+/// Attaches a shared Redis throttle handle. Leave unset for zero-overhead local mode.
+pub fn Engine.use_throttle(mut e: Engine, move handle: cluster.ThrottleHandle) {
+    if std.mem.replace(mut e.throttle, .Some(move handle)) is .Some(old) { old.release() }
+}
+
+/// Wakes parked sites early after an async Redis lease grant arrives.
+pub fn Engine.unpark_throttled(mut e: Engine) {
+    e.scheduler.unpark_ready()
 }
 
 /// Whether an idle connection to this site has work to request.

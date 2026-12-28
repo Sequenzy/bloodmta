@@ -1,0 +1,516 @@
+/// Non-blocking background Redis worker managing a bounded pool of persistent TCP/TLS
+/// connections for shared throttle lease batching. Runs on 1 carrier thread and never
+/// stalls the mail event loop.
+namespace server
+
+/// Shareable handle handed from `Server` to the background Redis worker task.
+pub linear struct RedisHub {
+    pub throttle: cluster.ThrottleHandle
+    pub wake_rx: std.sync.Channel<u8>
+    pub server_wake: std.sys.Waker
+}
+
+pub fn RedisHub.release(move hub: RedisHub) {
+    let RedisHub { throttle, wake_rx, server_wake } = move hub
+    throttle.release()
+    std.sync.Channel.close(wake_rx)
+    std.sync.Channel.release(move wake_rx)
+    server_wake.release()
+}
+
+priv linear struct RedisConn {
+    priv fd: std.os.Fd
+    priv tls: Option<secure.Id>
+    priv raw: std.bytes.Bytes
+    priv wire: std.bytes.Bytes
+    priv rx: std.bytes.Bytes
+    priv script_sha: str
+    priv last_ok_ms: u64
+}
+
+priv fn close_redis_conn(move conn: RedisConn) needs { std.sys.Net, secure.Tls } {
+    let RedisConn { fd, tls, .. } = move conn
+    if tls is .Some(id) { secure.Tls.close(id) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn resolve_redis(mut cache: dns.Cache, resolver: dns.ResolverConfig, url: cluster.RedisUrl, now_s: u32, deadline_ns: u64, timeout_ms: u64) -> Vec<std.sys.SocketAddr> needs { dns.Transport, std.sys.Clock } fails { NetProblem } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    if url.is_ip {
+        if (try std.sys.Ipv4Addr.parse(url.host)) is .Ok(v4) {
+            out.push(std.sys.SocketAddr.v4(v4, url.port))
+            return out
+        }
+        if (try std.sys.Ipv6Addr.parse(url.host)) is .Ok(v6) {
+            out.push(std.sys.SocketAddr.v6(v6, url.port))
+            return out
+        }
+        fail net_err("invalid Redis IP address")
+    }
+    if url.host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, url.port))
+        out.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0, lo: 1 }, url.port))
+        return out
+    }
+    let why = "no address found"
+    for kind in [dns.Kind.A, dns.Kind.Aaaa] {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            if !out.is_empty() { break }
+            fail net_err("Redis DNS lookup timed out")
+        }
+        let left_ms = (deadline_ns - now_ns) / 1_000_000
+        if kind == .Aaaa && !out.is_empty() && left_ms < std.num.max(250u64, timeout_ms / 2) { break }
+        let query_timeout_ms = std.num.max(100u64, std.num.min(left_ms, resolver.timeout_ms.to_u64())).to_u32()
+        let bounded = dns.ResolverConfig { timeout_ms: query_timeout_ms, ..resolver.clone() }
+        match try dns.resolve(mut cache, bounded, url.host, kind, now_s) {
+            .Ok(.Found { data, .. }) => for d in data {
+                if d is .Address { address } {
+                    let sock: std.sys.SocketAddr = match address {
+                        .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, url.port)
+                        .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, url.port)
+                    }
+                    if out.len() < 8 { out.push(sock) }
+                }
+            }
+            .Ok(_) => {}
+            .Err(e) => why = e.why
+        }
+    }
+    if out.is_empty() { fail net_err("Redis DNS lookup failed: $why") }
+    out
+}
+
+priv fn redis_send_bytes(mut conn: RedisConn, data: [u8], deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        secure.Tls.seal(id, data, mut conn.wire) catch { e => fail net_err("Redis TLS write failed: ${e.why}") }
+        write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)?
+        conn.wire.clear()
+    } else {
+        write_all_polled(conn.fd, data, deadline_ns, stop)?
+    }
+}
+
+priv fn redis_read_resp(mut conn: RedisConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> cluster.RespValue needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let plain = std.bytes.Bytes.new()
+    loop {
+        match cluster.parse_resp(conn.rx.view_of()) {
+            .Value { value, consumed } => {
+                conn.rx.consume(consumed)
+                return value
+            }
+            .Invalid { why } => fail net_err("Redis protocol error: $why")
+            .NeedMore => {}
+        }
+        if conn.rx.len() > cluster.MAX_RESP_BULK * 2 {
+            fail net_err("Redis reply buffer exceeded limit")
+        }
+        conn.raw.clear()
+        let n = recv_some_polled(conn.fd, mut conn.raw, deadline_ns, stop)?
+        if n == 0 { fail net_err("Redis closed connection") }
+        if conn.tls is .Some(id) {
+            plain.clear()
+            conn.wire.clear()
+            let more = secure.Tls.open(id, conn.raw.view_of(), mut plain, mut conn.wire) catch { e => fail net_err("Redis TLS read failed: ${e.why}") }
+            if !conn.wire.is_empty() {
+                let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+                conn.wire.clear()
+            }
+            if !plain.is_empty() { conn.rx.push_bytes(plain.view_of()) }
+            else if !more { fail net_err("Redis TLS peer closed") }
+        } else {
+            conn.rx.push_bytes(conn.raw.view_of())
+        }
+    }
+}
+
+priv fn dial_redis_conn(addrs: [std.sys.SocketAddr], cfg: cluster.RedisConfig, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> RedisConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let last_err = "no address"
+    for addr in addrs {
+        if stop.load(.Acquire) { fail net_err("shutting down") }
+        if std.sys.Clock.now() >= deadline_ns { fail net_err("Redis connect timed out") }
+        let started = std.sys.Net.connect_start(addr) catch { e => { last_err = "connect failed: ${e.kind.message()}"; continue } }
+        let (fd, waiting): (std.os.Fd, bool) = match move started {
+            .Connected { fd } => (move fd, false)
+            .InProgress { fd } => (move fd, true)
+        }
+        let ok = true
+        if waiting {
+            if (try poll_fd(fd, .Writable, deadline_ns, stop)) is .Err(e) { last_err = e.why; ok = false }
+            else if (try std.sys.Net.connect_finish(fd)) is .Err(e) { last_err = "connect failed: ${e.kind.message()}"; ok = false }
+        }
+        if !ok {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let tls_id: Option<secure.Id> = .None
+        let raw = std.bytes.Bytes.new()
+        let wire = std.bytes.Bytes.new()
+        if cfg.url.tls {
+            let id = secure.Tls.connect(cfg.url.host, true) catch { e => {
+                std.sys.Net.close_quiet(move fd)
+                fail net_err("Redis TLS setup failed: ${e.why}")
+            } }
+            let hs = try {
+                let progress = secure.Tls.handshake(id, b"", mut wire) catch { e => fail net_err("Redis TLS handshake failed: ${e.why}") }
+                while progress == .NeedInput {
+                    if !wire.is_empty() {
+                        write_all_polled(fd, wire.view_of(), deadline_ns, stop)?
+                        wire.clear()
+                    }
+                    raw.clear()
+                    let n = recv_some_polled(fd, mut raw, deadline_ns, stop)?
+                    if n == 0 { fail net_err("Redis TLS closed during handshake") }
+                    progress = secure.Tls.handshake(id, raw.view_of(), mut wire) catch { e => fail net_err("Redis TLS handshake failed: ${e.why}") }
+                }
+                if !wire.is_empty() {
+                    write_all_polled(fd, wire.view_of(), deadline_ns, stop)?
+                    wire.clear()
+                }
+            }
+            if hs is .Err(e) {
+                secure.Tls.close(id)
+                std.sys.Net.close_quiet(move fd)
+                last_err = e.why
+                continue
+            }
+            tls_id = .Some(id)
+        }
+        let conn = RedisConn {
+            fd: move fd,
+            tls: tls_id,
+            raw,
+            wire,
+            rx: std.bytes.Bytes.with_capacity(4096),
+            script_sha: "",
+            last_ok_ms: now_ms(),
+        }
+        let setup_res = try {
+            let cmd = std.bytes.Bytes.new()
+            if !cfg.password.is_empty() {
+                cluster.encode_auth(mut cmd, cfg.username, cfg.password.view_of())
+                redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+                let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+                if rep is .Error(msg) { fail net_err("Redis AUTH failed: $msg") }
+            }
+            if cfg.url.db > 0 {
+                cmd.clear()
+                cluster.encode_select(mut cmd, cfg.url.db)
+                redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+                let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+                if rep is .Error(msg) { fail net_err("Redis SELECT failed: $msg") }
+            }
+            cmd.clear()
+            cluster.encode_script_load(mut cmd)
+            redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+            let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+            match rep {
+                .Bulk(.Some(sha_bytes)) => {
+                    conn.script_sha = std.text.from_utf8_slice(sha_bytes.view_of()) catch { _ => "" }
+                }
+                .Simple(s) => { conn.script_sha = s }
+                .Error(msg) => fail net_err("Redis SCRIPT LOAD failed: $msg")
+                _ => {}
+            }
+            conn.last_ok_ms = now_ms()
+        }
+        if setup_res is .Err(e) {
+            close_redis_conn(move conn)
+            last_err = e.why
+            continue
+        }
+        return move conn
+    }
+    fail net_err(last_err)
+}
+
+priv fn redis_ping_conn(mut conn: RedisConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } {
+    let cmd = std.bytes.Bytes.with_capacity(32)
+    cluster.encode_ping(mut cmd)
+    if (try redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)) is .Err(_) { return false }
+    match try redis_read_resp(mut conn, deadline_ns, stop) {
+        .Ok(.Simple(_)) | .Ok(.Bulk(.Some(_))) => {
+            conn.last_ok_ms = now_ms()
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn redis_load_script(mut conn: RedisConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let cmd = std.bytes.Bytes.with_capacity(cluster.REDIS_LEASE_SCRIPT.len() + 64)
+    cluster.encode_script_load(mut cmd)
+    redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+    let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+    match rep {
+        .Bulk(.Some(sha_bytes)) => {
+            let sha = std.text.from_utf8_slice(sha_bytes.view_of()) catch { _ => return false }
+            if sha.is_empty() { return false }
+            conn.script_sha = sha
+            true
+        }
+        .Simple(s) => {
+            if s.is_empty() { return false }
+            conn.script_sha = s
+            true
+        }
+        .Error(_) => false
+        _ => false
+    }
+}
+
+priv fn redis_exec_lease(mut conn: RedisConn, req: cluster.LeaseRequest, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> (u32, u64, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let cmd = std.bytes.Bytes.with_capacity(256)
+    if conn.script_sha.is_empty() {
+        let _ = redis_load_script(mut conn, deadline_ns, stop)?
+    }
+    if !conn.script_sha.is_empty() {
+        cluster.encode_evalsha_lease(mut cmd, conn.script_sha, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
+        redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+        let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+        if rep is .Error(msg) && msg.starts_with("NOSCRIPT") {
+            conn.script_sha = ""
+            if redis_load_script(mut conn, deadline_ns, stop)? {
+                cmd.clear()
+                cluster.encode_evalsha_lease(mut cmd, conn.script_sha, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
+                redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+                let retry_rep = redis_read_resp(mut conn, deadline_ns, stop)?
+                if retry_rep is .Error(rmsg) { fail net_err("Redis EVALSHA error: $rmsg") }
+                let .Some(parsed) = cluster.parse_lease_reply(retry_rep) else { fail net_err("unexpected Redis lease reply") }
+                conn.last_ok_ms = now_ms()
+                return parsed
+            }
+        } else if rep is .Error(msg) {
+            fail net_err("Redis EVALSHA error: $msg")
+        } else {
+            let .Some(parsed) = cluster.parse_lease_reply(rep) else { fail net_err("unexpected Redis lease reply") }
+            conn.last_ok_ms = now_ms()
+            return parsed
+        }
+    }
+    // Fallback to EVAL if SCRIPT LOAD is unavailable.
+    cmd.clear()
+    cluster.encode_eval_lease(mut cmd, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
+    redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+    let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+    if rep is .Error(msg) { fail net_err("Redis EVAL error: $msg") }
+    let .Some(parsed) = cluster.parse_lease_reply(rep) else { fail net_err("unexpected Redis EVAL lease reply") }
+    conn.last_ok_ms = now_ms()
+    parsed
+}
+
+priv fn redis_exec_pipeline(mut conn: RedisConn, batch: [cluster.LeaseRequest], deadline_ns: u64, stop: std.sync.Atomic<bool>) -> Vec<(u32, u64, u32)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let out = Vec.with_capacity<(u32, u64, u32)>(batch.len)
+    if conn.script_sha.is_empty() {
+        let _ = redis_load_script(mut conn, deadline_ns, stop)?
+    }
+    if batch.len == 1 || conn.script_sha.is_empty() {
+        for req in batch {
+            out.push(redis_exec_lease(mut conn, req, deadline_ns, stop)?)
+        }
+        return out
+    }
+    let cmd = std.bytes.Bytes.with_capacity(batch.len * 160)
+    for req in batch {
+        cluster.encode_evalsha_lease(mut cmd, conn.script_sha, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
+    }
+    redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+    let retry_indices = Vec.new<u64>()
+    for idx in 0..batch.len {
+        let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+        if rep is .Error(msg) && msg.starts_with("NOSCRIPT") {
+            retry_indices.push(idx)
+            out.push((0u32, 0u64, 0u32))
+        } else if rep is .Error(msg) {
+            fail net_err("Redis pipeline error: $msg")
+        } else {
+            let .Some(parsed) = cluster.parse_lease_reply(rep) else { fail net_err("unexpected Redis pipeline reply") }
+            out.push(parsed)
+        }
+    }
+    if !retry_indices.is_empty() {
+        conn.script_sha = ""
+        // Reload script and re-execute ONLY the indices that failed with NOSCRIPT,
+        // preserving already-granted leases so Redis is never double-charged.
+        let _ = redis_load_script(mut conn, deadline_ns, stop)?
+        for idx in retry_indices {
+            out[idx] = redis_exec_lease(mut conn, batch[idx], deadline_ns, stop)?
+        }
+    }
+    conn.last_ok_ms = now_ms()
+    out
+}
+
+priv fn refill_pool(mut pool: Vec<RedisConn>, target: u64, mut cache: dns.Cache, resolver: dns.ResolverConfig, cfg: cluster.RedisConfig, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } {
+    if pool.len() >= target { return true }
+    let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
+    let deadline = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+    let addrs = resolve_redis(mut cache, resolver, cfg.url, now_s, deadline, cfg.timeout_ms) catch { _ => return false }
+    let added = false
+    while pool.len() < target && !stop.load(.Acquire) {
+        let dl = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+        match try dial_redis_conn(addrs.view_of(), cfg, dl, stop) {
+            .Ok(conn) => {
+                pool.push_linear(move conn)
+                added = true
+            }
+            .Err(_) => break
+        }
+    }
+    added || !pool.is_empty()
+}
+
+/// Runs the background Redis connection pool worker until `stop` is set.
+/// Must be provided its own task-local `secure.Tls` layer (`ossl.ClientTls(cfg.ca_pem)`).
+pub fn run_redis_worker(hub: RedisHub, cfg: cluster.RedisConfig, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } {
+    let cache = dns.Cache.new(64) catch { _ => return }
+    let pool = Vec.new_linear<RedisConn>()
+    defer std.Vec.drain_with(move pool) { move c => close_redis_conn(move c) }
+
+    let target_pool = std.num.clamp(cfg.pool_size, 1, cluster.MAX_REDIS_POOL)
+    let rr = 0u64
+    let backoff_ms = 200u64
+    let next_reconnect_ms = 0u64
+    let last_ping_ms = 0u64
+    let was_connected = false
+    let degraded = false
+
+    // Initial connection attempt before entering steady state.
+    if refill_pool(mut pool, target_pool, mut cache, resolver, cfg, stop) && !pool.is_empty() {
+        was_connected = true
+        degraded = false
+        last_ping_ms = now_ms()
+        hub.throttle.set_health(true, false, pool.len(), false)
+        hub.server_wake.wake()
+    } else if !stop.load(.Acquire) {
+        degraded = true
+        hub.throttle.record_redis_error()
+        hub.throttle.set_health(false, true, 0, false)
+        next_reconnect_ms = now_ms().saturating_add(backoff_ms)
+        hub.server_wake.wake()
+    }
+
+    while !stop.load(.Acquire) {
+        let cur_ms = now_ms()
+        if pool.is_empty() {
+            if cur_ms >= next_reconnect_ms {
+                if refill_pool(mut pool, target_pool, mut cache, resolver, cfg, stop) && !pool.is_empty() {
+                    let reconnected = was_connected || degraded
+                    was_connected = true
+                    degraded = false
+                    backoff_ms = 200
+                    last_ping_ms = now_ms()
+                    hub.throttle.set_health(true, false, pool.len(), reconnected)
+                    hub.server_wake.wake()
+                    continue
+                } else {
+                    if !degraded {
+                        degraded = true
+                        hub.throttle.set_health(false, true, 0, false)
+                        hub.server_wake.wake()
+                    }
+                    hub.throttle.record_redis_error()
+                    next_reconnect_ms = now_ms().saturating_add(backoff_ms)
+                    backoff_ms = std.num.min(backoff_ms.saturating_mul(2), 2_000)
+                }
+            }
+            wait_interruptible(hub.wake_rx, 100, stop)
+            continue
+        }
+
+        // Top up pool if any slot dropped earlier.
+        if pool.len() < target_pool && cur_ms >= next_reconnect_ms {
+            let before = pool.len()
+            let _ = refill_pool(mut pool, target_pool, mut cache, resolver, cfg, stop)
+            if pool.len() > before {
+                hub.throttle.set_health(true, false, pool.len(), false)
+            } else {
+                next_reconnect_ms = cur_ms.saturating_add(1_000)
+            }
+        }
+
+        // Drain pending lease refill requests.
+        let batch = hub.throttle.drain_refills(32)
+        if batch.is_empty() {
+            // Periodic health check PING every 500ms so outages are detected quickly.
+            if cur_ms >= last_ping_ms.saturating_add(500) {
+                last_ping_ms = cur_ms
+                let healthy = Vec.new_linear<RedisConn>()
+                for c in move std.mem.replace(mut pool, Vec.new_linear<RedisConn>()) {
+                    let dl = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+                    if redis_ping_conn(mut c, dl, stop) {
+                        healthy.push_linear(move c)
+                    } else {
+                        close_redis_conn(move c)
+                        hub.throttle.record_redis_error()
+                    }
+                }
+                let old_pool = std.mem.replace(mut pool, move healthy)
+                std.Vec.drain_with(move old_pool) { move c => close_redis_conn(move c) }
+                if pool.is_empty() {
+                    degraded = true
+                    backoff_ms = 200
+                    next_reconnect_ms = now_ms().saturating_add(backoff_ms)
+                    hub.throttle.set_health(false, true, 0, false)
+                    hub.server_wake.wake()
+                    continue
+                }
+                hub.throttle.set_health(true, false, pool.len(), false)
+            }
+            wait_interruptible(hub.wake_rx, 100, stop)
+            continue
+        }
+
+        // Execute batch over the next pooled connection (pipelined).
+        let idx = rr % pool.len()
+        rr = rr.wrapping_add(1)
+        let start_ms = now_ms()
+        let dl = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+        // Move selected connection out while running the batch, then return if healthy.
+        let rest = Vec.new_linear<RedisConn>()
+        let chosen: Option<RedisConn> = .None
+        let pos = 0u64
+        for c in move std.mem.replace(mut pool, Vec.new_linear<RedisConn>()) {
+            if pos == idx {
+                if std.mem.replace(mut chosen, .Some(move c)) is .Some(prev) { close_redis_conn(move prev) }
+            } else { rest.push_linear(move c) }
+            pos += 1
+        }
+        let empty_old = std.mem.replace(mut pool, move rest)
+        std.Vec.drain_with(move empty_old) { move c => close_redis_conn(move c) }
+        match move chosen {
+            .None => {}
+            .Some(conn) => {
+                match try redis_exec_pipeline(mut conn, batch.view_of(), dl, stop) {
+                    .Ok(replies) => {
+                        let end_ms = now_ms()
+                        let lat = end_ms.saturating_sub(start_ms)
+                        for i in 0..batch.len() {
+                            let (granted, retry_ms, _) = if i < replies.len() { replies[i] } else { (0u32, 100u64, 0u32) }
+                            hub.throttle.apply_lease_reply(batch[i].key, granted, retry_ms, batch[i].ttl_ms, lat, end_ms)
+                        }
+                        pool.push_linear(move conn)
+                        last_ping_ms = end_ms
+                        hub.server_wake.wake()
+                    }
+                    .Err(_) => {
+                        close_redis_conn(move conn)
+                        let lat = now_ms().saturating_sub(start_ms)
+                        for req in batch { hub.throttle.apply_lease_error(req.key, lat) }
+                        if pool.is_empty() {
+                            degraded = true
+                            backoff_ms = 200
+                            next_reconnect_ms = now_ms().saturating_add(backoff_ms)
+                            hub.throttle.set_health(false, true, 0, false)
+                        } else {
+                            hub.throttle.set_health(true, false, pool.len(), false)
+                        }
+                        hub.server_wake.wake()
+                    }
+                }
+            }
+        }
+    }
+}

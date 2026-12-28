@@ -43,6 +43,8 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
     if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
     now = now_ms()
+    if s.throttle is .Some(th) && th.take_wake_ready() { s.engine.unpark_throttled() }
+    if s.config.cluster is .Some(_) { pump_xfer(mut s, now) }
     if s.config.api is .Some(admin) && admin.admin_token_sha256 is .Some(_) {
         s.engine.admin_tick(now) catch { why => {
             s.disk_error = true
@@ -67,6 +69,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
             else { dial_site(mut s, site, way) }
         }
     }
+    notify_redis_if_needed(s)
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
     else if s.shaping is .Some(sh) && sh.next_expiry_ms() is .Some(exp) && now >= exp {
         let expired = sh.expire(now)
@@ -161,6 +164,7 @@ priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
         wake = std.num.min(wake, now.saturating_add(left))
     } else if s.engine.has_pending() { wake = std.num.min(wake, s.last_commit_ms + LINGER_MS) }
     if s.looking > 0 || s.authenticating > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
+    if s.xfer_inflight > 0 || s.xfer_jobs.any({ j => j.status == .Running }) { wake = std.num.min(wake, now + 50) }
     for p in s.paused {
         if !is_paused(s, p) { continue }
         if can_resume(s, p, now) { return 0 }
@@ -253,6 +257,7 @@ priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Task
         let serial = (ev.token.raw & 0xFFFF_FFFF).to_u32()
         if kind == LISTENER { take_clients(mut s, at) }
         else if kind == API_LISTENER { accept_api(mut s, at) }
+        else if kind == XFER_LISTENER { accept_xfer(mut s, at) }
         else if kind == API && at < s.api_clients.len() && s.api_clients[at].link.live && s.api_clients[at].link.serial == serial {
             if s.api_clients[at].request is .Some(_) || s.api_clients[at].working {
                 if s.api_clients[at].link.reading {
@@ -424,6 +429,12 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
     // Flush replies for work already completed. Do not start new submissions.
     for i in 0..s.api_clients.len() {
         if !s.api_clients[i].link.live || s.api_clients[i].link.closing || s.api_clients[i].working { continue }
+        if s.api_clients[i].sending {
+            s.api_clients[i].reuse = false
+            s.api_clients[i].link.closing = true
+            flush_api(mut s, i)
+            continue
+        }
         if s.api_clients[i].request is .Some(_) {
             s.api_clients[i].request = .None
             reply_api(mut s, i, problem(503, "shutting_down", "request", true))
@@ -441,6 +452,7 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
 pub fn Server.is_idle(s: Server) -> bool {
     let (a, b) = s.connections()
     a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && s.policy_in_flight == 0 &&
+        s.xfer_inflight == 0 &&
         s.rcpt_pending.is_empty() && s.msg_pending.is_empty() && s.api_policy_pending.is_empty() &&
         !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending()
 }
@@ -474,8 +486,15 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
     if !s.tls_events.is_empty() { flush_tls_events(mut s) }
     if s.shaping is .Some(_) { flush_shaping_events(mut s) }
-    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, delivery_pool, shaping, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, delivery_pool, shaping, throttle, redis_wake, redis_rx, xfer_work_tx, xfer_work_rx, xfer_done_rx, xfer_done_tx, .. } = move s
     if move shaping is .Some(sh) { sh.release() }
+    if move throttle is .Some(th) { th.release() }
+    if move redis_wake is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move redis_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_work_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_work_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_done_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_done_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
     release_delivery_pool(move delivery_pool)
     release_auth_pool(move auth_pool)
     match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
@@ -489,8 +508,15 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, delivery_pool, shaping, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, delivery_pool, shaping, throttle, redis_wake, redis_rx, xfer_work_tx, xfer_work_rx, xfer_done_rx, xfer_done_tx, .. } = move s
     if move shaping is .Some(sh) { sh.release() }
+    if move throttle is .Some(th) { th.release() }
+    if move redis_wake is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move redis_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_work_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_work_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_done_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_done_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
     release_delivery_pool(move delivery_pool)
     release_auth_pool(move auth_pool)
     match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
