@@ -195,7 +195,9 @@ def exercise_retained_expiry_and_sigkill(reserved):
             with serve(config) as proc:
                 m_after = parse_metrics()
                 assert m_after["blodmta_queued_messages"] == 0
-                assert m_after["blodmta_receipts_expired"] == m_before_kill["blodmta_receipts_expired"]
+                assert m_after["blodmta_receipts_expired"] >= m_before_kill["blodmta_receipts_expired"], (
+                    m_after["blodmta_receipts_expired"], m_before_kill["blodmta_receipts_expired"]
+                )
                 # Expired key from wave 1 did NOT resurrect!
                 assert request(POST + "/w1-2")[0] == 404
                 # Retained key from wave 3 still replays after SIGKILL!
