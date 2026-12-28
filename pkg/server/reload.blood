@@ -68,21 +68,28 @@ priv struct WorkerSnapshot {
     priv generation: u64 = 0
     priv config: Config
     priv prior_policies: Vec<str> = []
-    /// Per-worker pinned DKIM key-ring generations (0 = idle/exited).
-    priv worker_pins: Vec<u64> = []
+}
+
+priv struct LiveState {
+    priv version: u64 = 0
+    priv generation: u64 = 0
+    priv config: Config
+    priv prior_policies: Vec<str> = []
+    /// Per-worker atomic DKIM key-ring generation pins (0 = idle/exited).
+    priv worker_pins: Vec<std.sync.Shared<std.sync.Atomic<u64>>> = []
 }
 
 /// Atomic-versioned config snapshot shared with background signing, sealing, and HTTP workers.
 ///
-/// Workers keep a local copy and execute a single atomic Acquire load per job, acquiring
-/// the mutex only when the version changes after a live reload. Each worker also pins its
-/// active DKIM generation under `state` (and split-signature pairs pin via `pair_gen`),
-/// guaranteeing the native key ring retains every in-flight generation across arbitrarily
-/// many reloads.
+/// Workers keep a local copy and execute lock-free atomic checks on the hot path, acquiring
+/// `state` only when `version` changes after a live reload. Each worker pins its active DKIM
+/// generation ONLY while executing a job (clearing back to 0 while idle), and split-signature
+/// pairs pin via `pair_gen`, so retired key tables and rotated private keys are promptly
+/// freed while every in-flight job is guaranteed lifetime across arbitrarily many reloads.
 priv struct LiveConfig {
     priv version: std.sync.Shared<std.sync.Atomic<u64>>
     priv pair_gen: std.sync.Shared<std.sync.Atomic<u64>>
-    priv state: std.sync.Shared<std.sync.Mutex<WorkerSnapshot>>
+    priv state: std.sync.Shared<std.sync.Mutex<LiveState>>
 }
 
 priv fn new_live_config(move config: Config, move prior_policies: Vec<str>) -> LiveConfig {
@@ -90,7 +97,7 @@ priv fn new_live_config(move config: Config, move prior_policies: Vec<str>) -> L
     LiveConfig {
         version: std.sync.Shared.new_atomic(0u64),
         pair_gen: std.sync.Shared.new_atomic(0u64),
-        state: std.sync.Shared.new_mutex(WorkerSnapshot { version: 0, generation: gen, config, prior_policies, worker_pins: [] }),
+        state: std.sync.Shared.new_mutex(LiveState { version: 0, generation: gen, config, prior_policies, worker_pins: [] }),
     }
 }
 
@@ -98,29 +105,22 @@ priv fn release_live_config_val(move c: LiveConfig) {
     let LiveConfig { version, pair_gen, state } = move c
     std.sync.Shared.release_atomic(move version)
     std.sync.Shared.release_atomic(move pair_gen)
-    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let LiveState { worker_pins, .. } = move st
+        for p in move worker_pins { std.sync.Shared.release_atomic(move p) }
+    }
 }
 
-priv fn live_version(c: LiveConfig) -> u64 {
-    c.version.with({ v => v.load(.Acquire) })
+priv fn live_version_seqcst(c: LiveConfig) -> u64 {
+    c.version.with({ v => v.load(.SeqCst) })
 }
 
-priv fn live_register_and_load(c: LiveConfig) -> (u64, WorkerSnapshot) {
-    std.sync.Shared.with_mutex(c.state, { mut st =>
-        let slot = st.worker_pins.len()
-        st.worker_pins.push(st.generation)
-        (slot, WorkerSnapshot {
-            version: st.version,
-            generation: st.generation,
-            config: st.config.clone(),
-            prior_policies: st.prior_policies.clone(),
-        })
-    })
-}
-
-priv fn live_reload_slot(c: LiveConfig, slot: u64) -> WorkerSnapshot {
-    std.sync.Shared.with_mutex(c.state, { mut st =>
-        if slot < st.worker_pins.len() { st.worker_pins[slot] = st.generation }
+/// Registers an idle (0) atomic generation pin for a worker thread and returns its
+/// initial snapshot. Callers pin `snap.generation` only around active jobs.
+priv fn live_register_pin(c: LiveConfig) -> (std.sync.Shared<std.sync.Atomic<u64>>, WorkerSnapshot) {
+    let pin = std.sync.Shared.new_atomic(0u64)
+    let snap = std.sync.Shared.with_mutex(c.state, { mut st =>
+        st.worker_pins.push(pin.share())
         WorkerSnapshot {
             version: st.version,
             generation: st.generation,
@@ -128,41 +128,62 @@ priv fn live_reload_slot(c: LiveConfig, slot: u64) -> WorkerSnapshot {
             prior_policies: st.prior_policies.clone(),
         }
     })
+    (move pin, move snap)
 }
 
-priv fn live_release_slot(c: LiveConfig, slot: u64) {
-    std.sync.Shared.with_mutex(c.state, { mut st =>
-        if slot < st.worker_pins.len() { st.worker_pins[slot] = 0u64 }
-    })
+/// Pins `snap.generation` before starting a job, refreshing `snap` under `c.state` if a
+/// newer reload version was published (SeqCst pair with `live_publish` / `live_min_pinned`).
+/// Setting `pin` inside `c.state` closes the race when transitioning from generation 0.
+priv fn live_begin_job(c: LiveConfig, pin: std.sync.Shared<std.sync.Atomic<u64>>, mut snap: WorkerSnapshot) {
+    pin.with({ a => a.store(snap.generation, .SeqCst) })
+    if live_version_seqcst(c) != snap.version {
+        snap = std.sync.Shared.with_mutex(c.state, { st =>
+            let gen = st.generation
+            pin.with({ a => a.store(gen, .SeqCst) })
+            WorkerSnapshot {
+                version: st.version,
+                generation: gen,
+                config: st.config.clone(),
+                prior_policies: st.prior_policies.clone(),
+            }
+        })
+    }
+}
+
+/// Clears the worker's generation pin immediately when the job finishes so idle workers
+/// never keep retired DKIM key tables or rotated private keys alive in memory.
+priv fn live_end_job(pin: std.sync.Shared<std.sync.Atomic<u64>>) {
+    pin.with({ a => a.store(0u64, .Release) })
 }
 
 priv fn live_set_pair_pin(c: LiveConfig, gen: u64) {
-    c.pair_gen.with({ p => p.store(gen, .Release) })
+    c.pair_gen.with({ p => p.store(gen, .SeqCst) })
 }
 
 priv fn live_min_pinned(c: LiveConfig) -> u64 {
     let min_gen = std.sync.Shared.with_mutex(c.state, { st =>
         let m = st.generation
-        for g in st.worker_pins {
+        for p in st.worker_pins {
+            let g = p.with({ a => a.load(.SeqCst) })
             if g != 0 && (m == 0 || g < m) { m = g }
         }
         m
     })
-    let pg = c.pair_gen.with({ p => p.load(.Acquire) })
+    let pg = c.pair_gen.with({ p => p.load(.SeqCst) })
     if pg != 0 && (min_gen == 0 || pg < min_gen) { min_gen = pg }
     min_gen
 }
 
 priv fn live_publish(c: LiveConfig, move config: Config, move prior_policies: Vec<str>) {
     let gen = dkim_generation_of(config.signing.view_of())
-    let next = std.sync.Shared.with_mutex(c.state, { mut st =>
-        st.version = st.version.wrapping_add(1)
+    std.sync.Shared.with_mutex(c.state, { mut st =>
+        let next = st.version.wrapping_add(1)
+        st.version = next
         st.generation = gen
         st.config = move config
         st.prior_policies = move prior_policies
-        st.version
+        c.version.with({ v => v.store(next, .SeqCst) })
     })
-    c.version.with({ v => v.store(next, .Release) })
 }
 
 priv fn ensure_live_config(mut s: Server) -> LiveConfig {
