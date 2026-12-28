@@ -34,6 +34,13 @@ class Unavailable(Exception):
     pass
 
 
+class Reclaimed(Exception):
+    def __init__(self, stream, floor, reclaimed_events):
+        self.stream = stream
+        self.floor = floor
+        self.reclaimed_events = reclaimed_events
+
+
 def extend(checksum, event):
     # Bind event order and every field without depending on JSON object key order.
     notify.require(isinstance(event, dict))
@@ -101,7 +108,7 @@ def fetch(port, token, cursor):
             if status == 422:
                 raise notify.Invalid("event_projection_limit")
             lengths = headers.get("content-length", [])
-            notify.require(status == 200 and "transfer-encoding" not in headers
+            notify.require(status in (200, 410) and "transfer-encoding" not in headers
                            and "content-encoding" not in headers
                            and headers.get("content-type") == ["application/json"]
                            and len(lengths) == 1 and re.fullmatch(r"[1-9][0-9]{0,5}", lengths[0])
@@ -117,6 +124,14 @@ def fetch(port, token, cursor):
     except OSError:
         raise Unavailable() from None
     page = notify.decode(bytes(raw).decode("utf-8"))
+    if status == 410:
+        notify.require(page.get("code") == "events_reclaimed"
+                       and isinstance(page.get("stream"), str)
+                       and re.fullmatch(r"[0-9a-f]{64}", page["stream"])
+                       and type(page.get("floor")) is int and 0 < page["floor"] < 2**64 - 1
+                       and type(page.get("reclaimed_events")) is int
+                       and 0 <= page["reclaimed_events"] < 2**64 - 1, "invalid_api_response")
+        raise Reclaimed(page["stream"], page["floor"], page["reclaimed_events"])
     notify.require(page.keys() == {"stream", "start", "next", "more", "events"}
                    and isinstance(page["stream"], str) and re.fullmatch(r"[0-9a-f]{64}", page["stream"])
                    and type(page["start"]) is int and page["start"] == cursor
@@ -125,6 +140,63 @@ def fetch(port, token, cursor):
                    and len(page["events"]) <= 128 and len(page["events"]) <= page["next"] - cursor <= 256
                    and (page["next"] > cursor or not page["more"]), "invalid_event_page")
     return page
+
+
+def acknowledge(port, token, stream, cursor, consumer):
+    body = notify.encode({"stream": stream, "cursor": cursor, "consumer": consumer})
+    request = (f"POST /api/admin/events/v1/ack HTTP/1.1\r\n"
+               f"Host: 127.0.0.1:{port}\r\n"
+               f"Authorization: Bearer {token}\r\n"
+               f"Content-Type: application/json\r\n"
+               f"Content-Length: {len(body)}\r\n"
+               f"Connection: close\r\n\r\n").encode("ascii") + body
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as sock:
+            sock.sendall(request)
+            buf = bytearray()
+            while True:
+                end = buf.find(b"\r\n\r\n")
+                if end != -1:
+                    notify.require(end <= MAX_HEAD, "invalid_api_response")
+                    break
+                notify.require(len(buf) < MAX_HEAD + 4, "invalid_api_response")
+                chunk = sock.recv(min(4096, MAX_HEAD + 4 - len(buf)))
+                if not chunk:
+                    if is_truncated_head(bytes(buf)):
+                        raise Unavailable()
+                    raise notify.Invalid("invalid_api_response")
+                buf.extend(chunk)
+            lines = bytes(buf[:end]).split(b"\r\n")
+            status_match = STATUS_LINE.fullmatch(lines[0])
+            notify.require(status_match is not None, "invalid_api_response")
+            headers = {}
+            for line in lines[1:]:
+                notify.require(HEADER_LINE.fullmatch(line), "invalid_api_response")
+                name, value = line.decode("ascii").split(":", 1)
+                headers.setdefault(name.lower(), []).append(value.strip(" \t"))
+            status = int(status_match.group(1))
+            if status == 503:
+                raise Unavailable()
+            lengths = headers.get("content-length", [])
+            notify.require(status == 200 and "transfer-encoding" not in headers
+                           and "content-encoding" not in headers
+                           and headers.get("content-type") == ["application/json"]
+                           and len(lengths) == 1 and re.fullmatch(r"[1-9][0-9]{0,5}", lengths[0])
+                           and int(lengths[0]) <= notify.MAX_BATCH, "ack_rejected")
+            expected = int(lengths[0])
+            raw = bytearray(buf[end + 4:])
+            notify.require(len(raw) <= expected, "invalid_api_response")
+            while len(raw) < expected:
+                chunk = sock.recv(min(65536, expected - len(raw)))
+                if not chunk:
+                    raise Unavailable()
+                raw.extend(chunk)
+    except OSError:
+        raise Unavailable() from None
+    reply = notify.decode(bytes(raw).decode("utf-8"))
+    notify.require(reply.get("stream") == stream and isinstance(reply.get("acknowledged"), int),
+                   "invalid_api_response")
+    return reply
 
 
 def initialize(db, args):
@@ -174,14 +246,24 @@ def verified_event(checksum, event, index, sent, pending):
 
 
 def read_new(db, port, token, rewind):
-    """On restart, prove the complete consumed prefix before returning any suffix."""
+    """On restart, prove the complete retained prefix before returning any suffix."""
     source, mark, count, expected, sent = db.execute(
         "SELECT source,cursor,pos,checksum,sent FROM feed,progress").fetchone()
     mark = int(mark)
     pending = unacknowledged(db)
     cursor, seen, checksum = (0, 0, EMPTY) if rewind else (mark, count, expected)
+    reclaimed_rewind = False
     while True:
-        page = fetch(port, token, cursor)
+        try:
+            page = fetch(port, token, cursor)
+        except Reclaimed as gone:
+            notify.require(rewind and cursor == 0 and not reclaimed_rewind, "shorter_history")
+            notify.require(source is not None and gone.stream == source, "changed_stream")
+            notify.require(gone.floor <= mark and gone.reclaimed_events <= sent, "shorter_history")
+            cursor = gone.floor
+            seen = gone.reclaimed_events
+            reclaimed_rewind = True
+            continue
         notify.require(source is None or page["stream"] == source, "changed_stream")
         cursor = page["next"]
         records = page["events"]
@@ -195,8 +277,8 @@ def read_new(db, port, token, rewind):
             notify.require(page["more"] and old == len(records) and count - seen <= mark - cursor,
                            "shorter_history")
             continue
-        notify.require(seen == count and checksum == expected and len(records) - old <= cursor - mark,
-                       "changed_history")
+        notify.require(seen == count and (reclaimed_rewind or checksum == expected)
+                       and len(records) - old <= cursor - mark, "changed_history")
         if rewind:
             notify.require(next(pending, None) is None, "changed_outbox")
         page["events"] = records[old:]
@@ -251,6 +333,7 @@ def forward(db, args, token, secret):
     recovering = False
     pages = 0
     last = None
+    acked = -1
     cutoff = int(time.time())
 
     def show(**extra):
@@ -265,6 +348,25 @@ def forward(db, args, token, secret):
         now = cutoff if args.once else int(time.time())
         notify.prepare(db)
         return notify.deliver(db, args.port, secret, now)
+
+    def maybe_ack():
+        nonlocal acked
+        if not args.ack:
+            return True
+        pending_count = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+        outgoing_count = db.execute("SELECT count(*) FROM outgoing").fetchone()[0]
+        if pending_count or outgoing_count:
+            return False
+        source, mark = db.execute("SELECT source,cursor FROM feed,progress").fetchone()
+        mark = int(mark)
+        if source is None or mark <= acked:
+            return True
+        try:
+            acknowledge(args.api_port, token, source, mark, args.ack_consumer)
+        except Unavailable:
+            return False
+        acked = mark
+        return True
 
     while True:
         try:
@@ -296,12 +398,16 @@ def forward(db, args, token, secret):
         enqueue(db, page, int(time.time()))
         while deliver():
             pass
+        ack_ok = maybe_ack()
         pages += 1
         if page["more"] and (not args.once or pages < ONCE_PAGES):
             continue
-        result = show(caught_up=not page["more"])
+        extra = {"caught_up": not page["more"]}
+        if args.ack and not ack_ok:
+            extra["ack_pending"] = True
+        result = show(**extra)
         if args.once:
-            return int(bool(result["pending"] or page["more"]))
+            return int(bool(result["pending"] or page["more"] or (args.ack and not ack_ok)))
         time.sleep(.25)
 
 
@@ -315,6 +421,7 @@ def run(args):
                            "invalid_api_port")
             token = os.environ.get("BLOODMTA_ADMIN_TOKEN", "")
             notify.require(re.fullmatch(r"bm1_[0-9a-f]{64}", token) and token.encode() != secret, "invalid_admin_token")
+            notify.require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.ack_consumer), "invalid_consumer")
         db = notify.database(stack, args, "live.sqlite3")
         if args.status:
             db.execute("BEGIN")
@@ -335,6 +442,8 @@ def main():
     parser.add_argument("--api-port", type=int, help="loopback relay administrator API port")
     parser.add_argument("--port", type=int, help="loopback signed inbox port")
     parser.add_argument("--once", action="store_true", help="read up to 64 new pages after replay, exit 1 if behind")
+    parser.add_argument("--ack", action="store_true", help="record durably delivered cursor on the relay for journal cleanup")
+    parser.add_argument("--ack-consumer", default="live", help="consumer name for journal acknowledgment (default: live)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="create a fresh live outbox on first use only")
     mode.add_argument("--status", action="store_true", help="read outbox counts without connecting")

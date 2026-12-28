@@ -148,11 +148,13 @@ Metadata set in `on_message` is normalized (sorted by unique key, at most 32
 entries, key ≤ 128 bytes, value ≤ 1024 bytes, total encoded ≤ 8192 bytes) and
 stored inside the spool `Envelope` alongside optional `pool`:
 
-- It survives restarts, retries, and segment compaction.
+- It survives restarts, retries, and segment compaction (including `v10`/`v11`
+  retained-journal compaction).
 - It appears as `"meta": { ... }` in the live JSON-lines event log, retained
-  `v8`/`v9` event records, live `/api/admin/events/v1/<cursor>` pages, offline
-  `export-events`, and `observe_log`.
-- **Effect on existing spools:** Existing spools (`LOCK/v1`–`LOCK/v9`) remain
+  `v8`–`v11` event records, remote webhook payloads, live
+  `/api/admin/events/v1/<cursor>` pages, offline `export-events`, and
+  `observe_log`.
+- **Effect on existing spools:** Existing spools (`LOCK/v1`–`LOCK/v11`) remain
   fully readable with no migration. Messages without policy `pool` or `meta`
   keep the exact same on-disk envelope encoding as earlier releases, and emit
   no `"meta"` field in JSON logs. Messages that carry policy `pool` or `meta`

@@ -182,11 +182,17 @@ Enabling `[[webhook]]` does **not** change any mail spool segment layout, so
 existing spools remain compatible and `bloodmta export-events` continues to work
 unchanged:
 
-- **Retained event journals (`v8`/`v9`, `api.event_journal_bytes > 0`)**:
+- **Retained event journals (`v10`/`v11`, and legacy `v8`/`v9`, `api.event_journal_bytes > 0`)**:
   Webhook workers read committed records directly from the spool's segment files
   (`seg-*.log`) using read-only watermarks published after each durable commit.
   A `SIGKILL` or outage cannot lose committed events. Rare `admin_rebind` events
-  are persisted in `<spool>/webhooks/admin-events.wlog`.
+  are persisted in `<spool>/webhooks/admin-events.wlog`. On `v10`/`v11` spools,
+  each configured endpoint automatically registers as consumer
+  `webhook.<name>` in `event-ack-v1` and advances its monotonic cursor as
+  batches are durably acknowledged (or dead-lettered), so automatic journal
+  cleanup never reclaims events still needed by any webhook endpoint or admin
+  consumer (slowest consumer decides). Compaction `Relocated` records refresh
+  metadata without emitting duplicate `accepted` events.
 - **Ordinary spools (SMTP / HTTP without `event_journal_bytes`)**:
   Committed events are appended in one batched write per commit to a checksummed
   append-only WAL under `<spool>/webhooks/wal/wlog-XXXXXXXX.seg`. On crash

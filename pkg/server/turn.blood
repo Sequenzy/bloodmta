@@ -63,27 +63,38 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         }
     }
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
-    if now >= s.next_tidy_ms && s.waiting.is_empty() {
+    sync_webhook_acks(mut s)
+    let urgent_tidy = now >= s.next_trim_ms && s.waiting.is_empty() && !s.engine.event_budget_available() &&
+        s.engine.event_reclaimable_bytes(seconds(now)) > 0
+    if (now >= s.next_tidy_ms || urgent_tidy) && s.waiting.is_empty() {
         // A busy stream can refill the journal on every turn. Leave the
         // engine free to compact even if a fresh pending reply just went out.
         if !s.pending_api.is_empty() { let _ = commit_journal(mut s, now) }
         if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
         s.next_tidy_ms = now + 10_000
-        s.engine.tidy(seconds(now)) catch { why =>
+        if urgent_tidy { s.next_trim_ms = now + 100 }
+        let before_floor = s.engine.event_floor().reclaimed_through
+        let failed = false
+        s.engine.tidy(seconds(now)) catch { why => {
+            failed = true
             write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker, mut s.event_log_failed)
+        } }
+        if urgent_tidy && (failed || s.engine.event_floor().reclaimed_through == before_floor) {
+            s.next_trim_ms = s.next_tidy_ms
         }
         reclaim_webhook_wal(mut s)
     } else if now >= s.next_trim_ms && (s.config.worker != 0 || s.config.api is .Some(api) && api.journal_receipts) {
         // At high throughput several gigabytes can pass through the spool
         // between full cleanups. Retire at most one file per short interval.
         s.next_trim_ms = now + 100
-        s.engine.trim() catch { why => {
+        s.engine.trim(seconds(now)) catch { why => {
             s.next_trim_ms = s.next_tidy_ms
             write_events([.DiskTrouble { why: "releasing segment: $why" }], now, s.config.worker, mut s.event_log_failed)
         } }
     }
     if !s.async_seals { sign_inline(mut s, now) }
     publish_webhooks(mut s)
+    sync_webhook_acks(mut s)
     let events = s.engine.take_events()
     let had_events = !events.is_empty()
     write_events(events, now, s.config.worker, mut s.event_log_failed)
@@ -216,6 +227,8 @@ priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Task
             inbound_event(mut s, at, ev)
         } else if kind == OUTBOUND && at < s.outbound.len() && s.outbound[at].link.live && s.outbound[at].link.serial == serial {
             outbound_event(mut s, at, ev)
+        } else if kind == TRACE && at < s.tracers.len() && s.tracers[at].link.live && s.tracers[at].link.serial == serial {
+            trace_event(mut s, at, ev, now_ms())
         } else { continue }
         progress = true
     }
@@ -284,25 +297,31 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
 
 /// A poll error and a commit failure are independent. Answer exactly the batch
 /// that reached the disk before propagating any error from the overlapping poll.
-priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } fails { std.sys.IoError } {
+priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } fails { std.sys.IoError } {
     answer_batch(mut s, now, safe)
     if poll_error is .Some(why) { fail why }
 }
 
-priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
+priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     let answered = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
     answer_senders(mut s, move answered, now, safe)
 }
 
-priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
+priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     s.disk_error = !safe
     for w in answered {
         // The client may have hung up meanwhile. Its message is still ours to deliver.
         if !is_there(s, w) { continue }
+        let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
         if safe {
             s.inbound[w.at].session.accept(mut s.inbound[w.at].link.out, "Queued")
         } else {
             s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store the message now, try again later" })
+        }
+        if s.trace_in > 0 && s.inbound[w.at].link.out.len() > from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[w.at].link.out.view_range(from, s.inbound[w.at].link.out.len()))
+            trace_inbound_write(mut s, w.at, sent.view_of(), now)
         }
         s.inbound[w.at].waiting = false
         pump_inbound(mut s, w.at, now)
@@ -310,30 +329,42 @@ priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, saf
 }
 
 /// Ends connections that have been idle for too long.
-priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
+priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, policy.Policy } {
     if policy.Policy.active().site { s.refresh_site_policies() }
     for i in 0..s.api_clients.len() {
         if s.api_clients[i].link.live && !s.api_clients[i].working && now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i) }
     }
     for i in 0..s.inbound.len() {
         if !s.inbound[i].link.live || now < s.inbound[i].link.deadline_ms { continue }
+        let from = if s.trace_in > 0 { s.inbound[i].link.out.len() } else { 0 }
         s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Idle for too long")
+        if s.trace_in > 0 && s.inbound[i].link.out.len() > from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[i].link.out.view_range(from, s.inbound[i].link.out.len()))
+            trace_inbound_write(mut s, i, sent.view_of(), now)
+        }
         let _ = flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i)
         close_inbound(mut s, i)
     }
     for i in 0..s.outbound.len() {
         if s.outbound[i].link.live && now >= s.outbound[i].link.deadline_ms { lose_outbound(mut s, i, "timed out", now) }
     }
+    for i in 0..s.tracers.len() {
+        if s.tracers[i].link.live && s.tracers[i].link.deadline_ms != 0 && now >= s.tracers[i].link.deadline_ms {
+            close_tracer(mut s, i)
+        }
+    }
 }
 
 /// Stops taking mail. Connections finish what they are doing. Call [[Server.turn]] until
 /// [[Server.is_idle]], but not for too long, then [[Server.finish]].
-pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if s.stopping { return }
     s.stopping = true
     close_listeners(mut s)
     s.api_ready.clear()
     s.api_active = false
+    close_all_tracers(mut s)
     // Flush replies for work already completed. Do not start new submissions.
     for i in 0..s.api_clients.len() {
         if !s.api_clients[i].link.live || s.api_clients[i].link.closing || s.api_clients[i].working { continue }
@@ -383,6 +414,7 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
     let left = s.engine.held()
     // `e.detailed` only holds already-committed events, so publish even if a later commit failed.
     publish_webhooks(mut s)
+    sync_webhook_acks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
     let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
     release_auth_pool(move auth_pool)
@@ -407,6 +439,7 @@ pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.
 
 priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     close_listeners(mut s)
+    close_all_tracers(mut s)
     for i in 0..s.api_clients.len() { close_api(mut s, i) }
     for client in mut s.inbound { client.session.wipe_input(); close_link(mut client.link, mut s.poller) }
     for i in 0..s.outbound.len() { close_link(mut s.outbound[i].link, mut s.poller) }

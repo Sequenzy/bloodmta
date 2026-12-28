@@ -33,6 +33,8 @@ repository or external mail account is required.
   can use a second idle worker for two RSA signatures on one message.
   See [sustained delivery results](bench/mta/results/sustained/README.md)
   for the effects of quota checks and signing time on throughput.
+  The [v5 delivery measurements](bench/mta/results/delivery-cpu/README.md)
+  compare CPU time per message and throughput at fixed CPU budgets.
 - [Delivery limits](docs/configuration.md) bound outbound connections,
   message buffers and outstanding MX lookups. A fixed relay with
   `outbound_tls = "verified"` now requires `smart_host_name`.
@@ -50,9 +52,9 @@ The [raw](docs/kumo-compare.md) and [structured](docs/kumo-compare-builder.md)
 loopback checks compare the delivered messages with KumoMTA. See
 [monitoring](docs/kumo-monitor.md) for queue depths and traffic counters.
 
-The [live sender](docs/live-events.md) forwards committed v8 and v9 events to a
-signed loopback inbox. Compare the result against a [stopped journal
-export](docs/notifications.md). A [report importer](docs/feedback.md)
+The [live sender](docs/live-events.md) forwards committed retained journal
+events (`v10`/`v11`, and legacy `v8`/`v9`) to a signed loopback inbox. Compare
+the result against a [stopped journal export](docs/notifications.md). A [report importer](docs/feedback.md)
 matches collector-authenticated feedback to delivered mail for manual review.
 The [crash drill](docs/retained-drill.md) exercises
 both journal layouts and shows how a lost final SMTP reply can still
