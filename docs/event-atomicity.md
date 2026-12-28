@@ -130,3 +130,6 @@ relabel an older spool or retry one of its uncertain keys in a new spool.
   independent DKIM verification for both formats. These tests cover
   controlled process failures and simulated storage faults.
   Physical power loss remains untested.
+- The [crash and replay drill](retained-drill.md) runs both formats
+  with stdout discarded. It checks recovery after SIGKILL and covers
+  a temporary refusal, a permanent refusal and a lost final SMTP reply.

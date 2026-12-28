@@ -33,7 +33,7 @@ def options(argv):
 
     def number(flag, maximum, help_text):
         def parse(value):
-            if not re.fullmatch(r"[1-9][0-9]{0,11}", value) or int(value) > maximum:
+            if not re.fullmatch(r"[1-9][0-9]{0,12}", value) or int(value) > maximum:
                 parser.error("range")
             return int(value)
 
@@ -43,6 +43,7 @@ def options(argv):
     number("--port", 65535, "native port, default 8000")
     number("--budget", MAX_RECEIPTS, "additional distinct keys in a burst, default none")
     number("--reserve", MAX_RECEIPTS, "slots to keep free, default 1")
+    number("--journal-reserve-bytes", 2**40, "require this much retained journal admission headroom")
     number("--rate-per-hour", 999_999_999_999, "project sustained new keys per hour")
     number("--sample-seconds", 3600, "estimate growth from two reads instead of a supplied rate")
     number("--min-seconds", 2**31 - 1, "cover this much sustained growth in addition to the burst")
@@ -82,16 +83,18 @@ def native_gauges(lines):
         sampled.add(sample[1].partition("{")[0])
     if not declared <= sampled:
         raise Failure(3, "invalid_metrics")
-    # Older layouts expose neither gauge. In v8 and v9 the retained journal
+    # Older layouts expose no gauges. In v8 and v9 the retained journal
     # can stop admission while almost every receipt slot is still free.
-    if "event_journal_full" in values or "event_journal_limit_bytes" in values:
+    charge = values.get("event_journal_charged_bytes")
+    if "event_journal_full" in values or "event_journal_limit_bytes" in values or charge is not None:
         if (values.get("event_journal_full") not in (0, 1)
-                or not 2**20 <= values.get("event_journal_limit_bytes", 0) <= 2**40):
+                or not 2**20 <= values.get("event_journal_limit_bytes", 0) <= 2**40
+                or charge is not None and (charge >= values["event_journal_limit_bytes"]) != values["event_journal_full"]):
             raise Failure(3, "invalid_metrics")
     return values
 
 
-def gauges(body, *, expected_journal_bytes=None):
+def gauges(body, *, expected_journal_bytes=None, journal_reserve_bytes=0):
     if not body.endswith(b"\n") or not body.isascii():
         raise Failure(3, "invalid_metrics")
     values = native_gauges(body[:-1].decode("ascii").split("\n"))
@@ -106,10 +109,15 @@ def gauges(body, *, expected_journal_bytes=None):
         raise Failure(1, "event_log_failed")
     if values.get("event_journal_full"):
         raise Failure(1, "event_journal_full")
+    if journal_reserve_bytes:
+        if "event_journal_charged_bytes" not in values:
+            raise Failure(3, "journal_charge_unavailable")
+        if values["event_journal_limit_bytes"] - values["event_journal_charged_bytes"] < journal_reserve_bytes:
+            raise Failure(1, "insufficient_journal_capacity")
     return used, limit
 
 
-def read_metrics(port, token):
+def read_metrics(port, token, *, journal_reserve_bytes=0):
     if type(port) is not int or not 1 <= port <= 65535:
         raise Failure(2, "invalid_arguments")
     if not re.fullmatch(r"bm1_[0-9a-f]{64}", token):
@@ -153,13 +161,13 @@ def read_metrics(port, token):
                 b"Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
                 b"Content-Length: " + str(len(body)).encode("ascii")):
         raise Failure(3, "invalid_response")
-    return gauges(body)
+    return gauges(body, journal_reserve_bytes=journal_reserve_bytes)
 
 
 def run(argv):
     args = options(argv)
     token = os.environ.get("BLOODMTA_TOKEN", os.environ.get("BLODMTA_TOKEN", ""))
-    used, limit = read_metrics(args.port, token)
+    used, limit = read_metrics(args.port, token, journal_reserve_bytes=args.journal_reserve_bytes)
     rate = Fraction(args.rate_per_hour or 0, 3600)
     if args.sample_seconds and used < limit:
         before = used
@@ -168,7 +176,7 @@ def run(argv):
         # Exclude both request latencies. This is a lower bound on the time
         # between counter observations, hence conservative for this interval.
         elapsed = time.monotonic_ns() - start
-        used, new_limit = read_metrics(args.port, token)
+        used, new_limit = read_metrics(args.port, token, journal_reserve_bytes=args.journal_reserve_bytes)
         if new_limit != limit or used < before or elapsed < args.sample_seconds * 1_000_000_000:
             raise Failure(3, "inconsistent_samples")
         rate = Fraction((used - before) * 1_000_000_000, elapsed)
