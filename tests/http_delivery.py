@@ -110,21 +110,27 @@ batch_timeout_ms = 50
             dst.codes.clear()
             m.start()
             assert api.request(INJECT, payload, "group")[0] == 200
-            hook.wait_events(lambda ev: len({r["recipient"] for r in ev if r["type"] == "delivered"}) == 4)
-            assert {r["to"] for r in m.events("delivered")} == set(expected) - {"bad@example.org"}
+
+            def wait_delivered():
+                recipients = set(expected) - {"bad@example.org"}
+                rows = hook.wait_events(lambda ev: {r["recipient"] for r in ev if r["type"] == "delivered"} == recipients)
+                eventually(lambda: {r["to"] for r in m.events("delivered")} == recipients)
+                return rows
+
+            wait_delivered()
             # A lone recipient signs on the HTTP worker after the journal sync.
             expected["signed@example.org"] = {"part": "1"}
             single = encode(dict(JOB, content=dst.large, recipients=[{"email": "signed@example.org", "metadata": {"part": 1}}]))
             assert api.request(INJECT, single, "single")[0] == 200
-            events = hook.wait_events(lambda ev: len({r["recipient"] for r in ev if r["type"] == "delivered"}) == 5)
-            eventually(lambda: len(m.events("delivered")) == 5)
+            events = wait_delivered()
             assert dst.rejected == 0
             dst.secret = secrets.token_bytes(32)
             expected["unauthorized@example.org"] = {}
             refused = encode(dict(JOB, recipients=[{"email": "unauthorized@example.org"}]))
             assert api.request(INJECT, refused, "wrong-secret")[0] == 200
-            eventually(lambda: len(m.events("bounced")) == 2)
-            assert dst.rejected == 1 and "401" in m.events("bounced")[-1]["why"]
+            eventually(lambda: any(r["to"] == "unauthorized@example.org" and "401" in r["why"]
+                                   for r in m.events("bounced")))
+            assert dst.rejected == 1
             assert signing_key not in m.text() and dst.token not in m.text()
             m.stop()
             m.log.close()
