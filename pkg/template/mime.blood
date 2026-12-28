@@ -386,6 +386,19 @@ pub fn validate_raw_header_block(hdrs: [u8], forbid_bcc: bool) -> bool {
     from_text
 }
 
+/// Counts logical header fields (non-continuation lines) up to the blank line.
+pub fn count_header_fields(msg: [u8]) -> u64 {
+    let at = 0u64
+    let count = 0u64
+    while at < msg.len {
+        let end = std.bytes.find_byte(msg, at, msg.len, '\r')
+        if end == at { break }
+        if msg[at] != ' ' && msg[at] != '\t' { count += 1 }
+        if end + 2 <= msg.len { at = end + 2 } else { break }
+    }
+    count
+}
+
 /// Validates a complete CRLF MIME message (headers + blank line + body).
 /// Used identically across admission and deferred delivery materialization.
 pub fn validate_mime_message(msg: [u8], forbid_bcc: bool) -> bool {
@@ -728,9 +741,12 @@ priv fn render_header_field(tpl: Option<Template>, lit: str, vars: [Entry], limi
 /// a complete header-only CRLF MIME probe (ending in `\r\n\r\n`) for every
 /// content format so admission can enforce CRLF safety, custom-header rules,
 /// and full DKIM identity/header-count validation even in deferred mode.
-pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits, forbid_bcc: bool) -> std.bytes.Bytes fails { TemplateError } {
+/// When `exact_cte` is true, single-part bodies also compute exact
+/// `Content-Transfer-Encoding` so `dkim_sign` hooks see identical headers.
+pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits, forbid_bcc: bool, exact_cte: bool) -> std.bytes.Bytes fails { TemplateError } {
     let vars = build_recipient_vars(global_subst, recipient)
     let v = vars.view_of()
+    let max_out = limits.max_output_bytes
     match m.kind {
         .Raw { header_tpl, literal_raw, .. } => {
             let hdr_str = if header_tpl is .Some(ht) {
@@ -739,7 +755,7 @@ pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: Recipien
                 let (h_end, _) = split_raw_mime(literal_raw)?
                 literal_raw[0..h_end].clone()
             }
-            let (norm_hdr, lines_ok, _) = normalize_text_part(hdr_str, limits.max_output_bytes)?
+            let (norm_hdr, lines_ok, _) = normalize_text_part(hdr_str, max_out)?
             if !lines_ok || !validate_raw_header_block(norm_hdr.view_of(), forbid_bcc) {
                 fail .BadValue { detail: "invalid raw MIME headers" }
             }
@@ -748,16 +764,30 @@ pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: Recipien
             probe.push_str("\r\n")
             probe
         }
-        .SimpleText { sender, subject_tpl, literal_subject, .. } => {
+        .SimpleText { sender, subject_tpl, text_tpl, literal_subject, literal_text } => {
             let subj = render_header_field(subject_tpl, literal_subject, v, limits)?
+            let cte = if exact_cte {
+                let body_txt = if text_tpl is .Some(tt) {
+                    tt.render(v, RenderOptions { escape: .None, limits })?
+                } else { literal_text.clone() }
+                let (_, lines_ok, body_eight) = normalize_text_part(body_txt, max_out)?
+                if lines_ok { if body_eight { "8bit" } else { "7bit" } } else { "base64" }
+            } else { "7bit" }
             let out = std.bytes.Bytes.with_capacity(256)
             push_address_header(mut out, "From", sender, "")?
             push_address_header(mut out, "To", recipient.email, recipient.name)?
             push_unstructured_header(mut out, "Subject", subj)?
-            out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n")
+            out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: $cte\r\n\r\n")
             out
         }
-        .Structured { from_email, from_name_tpl, from_name_lit, reply_to_email, reply_to_name_tpl, reply_to_name_lit, has_subject, subject_tpl, subject_lit, header_names, header_tpls, header_lits, .. } => {
+        .Structured {
+            from_email, from_name_tpl, from_name_lit,
+            reply_to_email, reply_to_name_tpl, reply_to_name_lit,
+            has_subject, subject_tpl, subject_lit,
+            header_names, header_tpls, header_lits,
+            text_tpl, text_lit, amp_tpl, amp_lit, html_tpl, html_lit,
+            inline_parts, attached_parts,
+        } => {
             let out = std.bytes.Bytes.with_capacity(512)
             let fname = render_header_field(from_name_tpl, from_name_lit, v, limits)?
             push_address_header(mut out, "From", from_email, fname)?
@@ -781,7 +811,32 @@ pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: Recipien
                     push_unstructured_header(mut out, hname, hval)?
                 }
             }
-            out.push_str("MIME-Version: 1.0\r\n\r\n")
+            out.push_str("MIME-Version: 1.0\r\n")
+            let body_count = (if text_lit is .Some(_) { 1u64 } else { 0u64 }) +
+                (if amp_lit is .Some(_) { 1u64 } else { 0u64 }) +
+                (if html_lit is .Some(_) { 1u64 } else { 0u64 })
+            if !attached_parts.is_empty() {
+                out.push_str("Content-Type: multipart/mixed; boundary=\"=_bloodmta_mixed\"\r\n\r\n")
+            } else if !inline_parts.is_empty() {
+                out.push_str("Content-Type: multipart/related; boundary=\"=_bloodmta_related\"\r\n\r\n")
+            } else if body_count > 1 {
+                out.push_str("Content-Type: multipart/alternative; boundary=\"=_bloodmta_alternative\"\r\n\r\n")
+            } else {
+                let subtype = if text_lit is .Some(_) { "plain" } else if amp_lit is .Some(_) { "x-amp-html" } else { "html" }
+                let cte = if exact_cte {
+                    let rendered = if text_lit is .Some(tl) {
+                        if text_tpl is .Some(tt) { tt.render(v, RenderOptions { escape: .None, limits })? } else { tl.clone() }
+                    } else if amp_lit is .Some(al) {
+                        if amp_tpl is .Some(at) { at.render(v, RenderOptions { escape: .Html, limits })? } else { al.clone() }
+                    } else if html_lit is .Some(hl) {
+                        if html_tpl is .Some(ht) { ht.render(v, RenderOptions { escape: .Html, limits })? } else { hl.clone() }
+                    } else { "" }
+                    let (_, lines_ok, eight_bit) = normalize_text_part(rendered, max_out)?
+                    let has_boundary = rendered.contains("=_bloodmta_")
+                    if lines_ok && !has_boundary { if eight_bit { "8bit" } else { "7bit" } } else { "base64" }
+                } else { "7bit" }
+                out.push_str("Content-Type: text/$subtype; charset=utf-8\r\nContent-Transfer-Encoding: $cte\r\n\r\n")
+            }
             out
         }
     }

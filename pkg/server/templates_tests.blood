@@ -720,7 +720,7 @@ test "Server.run allocates background delivery sealers for deferred templates wh
     }
 }
 
-test "LOCK/deferred-v1 sync failure retries full sync before crash recovery" {
+test "LOCK/deferred-v1 sync failure retries full sync across reopen and missing v2 fails closed" {
     provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
         let cfg = template_config(true, false)
         let def = r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"u@example.test","name":"Ada"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"Hello {{ name }}"}}"#
@@ -738,12 +738,16 @@ test "LOCK/deferred-v1 sync failure retries full sync before crash recovery" {
                 if ans.status == 503 && s.held() == 0 && std.sys.Fs.exists("/q-sync/LOCK/deferred-v1")? {
                     marker_failed = true
                     saw_marker_sync_fail = true
-                    // Retry must repeat both file and directory syncs before acknowledging.
-                    let ok_ans = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "sync-2", body: def.clone() }, 1_800_000_000_000)
-                    assert ok_ans.status == 200 && s.held() == 1
                 }
             }
             if marker_failed {
+                // Reopen spool BEFORE retrying: open() must .Stable-sync the discovered marker!
+                {
+                    let (reopened, _) = Server.start(cfg.clone(), "/q-sync", mta.Settings { hostname: "mx.example.org" })?
+                    defer reopened.stop_now()
+                    let ok_ans = route_api(mut reopened, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "sync-2", body: def.clone() }, 1_800_000_000_000)
+                    assert ok_ans.status == 200 && reopened.held() == 1
+                }
                 std.sim.Disk.crash(99)
                 assert std.sys.Fs.exists("/q-sync/LOCK/deferred-v1")?
                 let (again, _) = Server.start(cfg.clone(), "/q-sync", mta.Settings { hostname: "mx.example.org" })?
@@ -753,6 +757,25 @@ test "LOCK/deferred-v1 sync failure retries full sync before crash recovery" {
             }
         }
         assert saw_marker_sync_fail
+
+        // Missing v2 marker alongside deferred-v1 on a non-journal spool must fail closed (never recreate v2).
+        let _ = std.sim.Disk.run(.Reset)?
+        let v2_cfg = template_config(false, false)
+        {
+            let (s2, _) = Server.start(v2_cfg.clone(), "/q-v2", mta.Settings { hostname: "mx.example.org" })?
+            defer s2.stop_now()
+            let r = route_api(mut s2, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "v2-def",
+                body: r#"{"deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi","text_body":"ok"}}"#,
+            }, 1_800_000_000_000)
+            assert r.status == 201 && std.sys.Fs.exists("/q-v2/LOCK/deferred-v1")?
+        }
+        std.sys.Fs.remove("/q-v2/LOCK/v2")?
+        match try Server.start(v2_cfg, "/q-v2", mta.Settings { hostname: "mx.example.org" }) {
+            .Ok((bad, _)) => { bad.stop_now(); assert false }
+            .Err(_) => {}
+        }
+        assert !std.sys.Fs.exists("/q-v2/LOCK/v2")?
     }
 }
 
@@ -824,7 +847,9 @@ test "deferred DKIM policy preflight honors skip_dkim and alt_dkim, multi-signer
                     s.engine.sign_failed(move failed, 1_800_000_001)
                     for ev in s.engine.take_events() {
                         if ev is .Deferred { why, .. } {
-                            assert why.contains("Temporarily rejected") && !why.contains("DKIM signing failed")
+                            assert why.starts_with("451 4.7.1 ") && why.contains("Temporarily rejected") && !why.contains("DKIM signing failed")
+                            let log = mta.log_record(ev, 1_800_000_001_000, 0)
+                            assert log.reply_code == 451
                             saw_temp_policy = true
                         }
                     }
@@ -833,5 +858,145 @@ test "deferred DKIM policy preflight honors skip_dkim and alt_dkim, multi-signer
         }
         s.engine.closed(site)
         assert saw_temp_policy
+    }
+}
+
+priv struct MimeSelectProbe {
+    priv preflight_ct: str = ""
+    priv delivery_ct: str = ""
+    priv preflight_cte: str = ""
+    priv delivery_cte: str = ""
+    priv calls: u64 = 0
+}
+
+priv layer MimeSelectPolicy(state: std.sync.Shared<std.sync.Mutex<MimeSelectProbe>>): policy.Policy {
+    fn active() -> policy.Active { policy.Active { dkim: true } }
+    fn on_rcpt(_ctx: policy.RcptContext) -> policy.RcptDecision { .Accept }
+    fn on_message(_ctx: policy.MessageContext) -> policy.MessageDecision { .Accept { mutation: policy.MessageMutation {} } }
+    fn queue_config(_ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig { base.clone() }
+    fn select_source(_ctx: policy.SourceContext, default_source: str) -> str { default_source.clone() }
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig { base }
+    fn dkim_sign(ctx: policy.DkimContext, available: [dkim.Setup], _matching: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        let ct = ""
+        let cte = ""
+        for h in ctx.headers {
+            if std.text.eq_ignore_ascii_case(h.name, "content-type") { ct = h.value.clone() }
+            if std.text.eq_ignore_ascii_case(h.name, "content-transfer-encoding") { cte = h.value.clone() }
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.calls += 1
+            if st.calls == 1 {
+                st.preflight_ct = ct.clone()
+                st.preflight_cte = cte.clone()
+            } else {
+                st.delivery_ct = ct.clone()
+                st.delivery_cte = cte.clone()
+            }
+        })
+        // Select setup[1] when Content-Type is multipart/alternative or CTE is 8bit; else setup[0].
+        if ct.starts_with("multipart/alternative") || cte == "8bit" { [available[1].clone()] } else { [available[0].clone()] }
+    }
+    fn observe_log(_record: policy.LogRecord) {}
+}
+
+test "deferred DKIM preflight and delivery expose identical Content-Type/CTE headers and 99/100/101 Received hops" {
+    let probe = std.sync.Shared.new_mutex(MimeSelectProbe {})
+    defer std.sync.Shared.release_mutex(move probe)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        MimeSelectPolicy(probe)
+    } {
+        let cfg = template_config(true, false)
+        cfg.signing = [
+            dkim.Setup {
+                key: "k1", domain: "example.org", selector: "s1",
+                headers: dkim.default_headers(), oversign: ["from"],
+                identity: .Some(dkim.Identity { from_domain: "plain.example.org", signing_domain: "plain.example.org", platform: false }),
+            },
+            dkim.Setup {
+                key: "k2", domain: "example.org", selector: "s2",
+                headers: dkim.default_headers(), oversign: ["from"],
+                identity: .Some(dkim.Identity { from_domain: "rich.example.org", signing_domain: "rich.example.org", platform: false }),
+            },
+        ]
+        let (s, _) = Server.start(cfg, "/q-mime-sel", mta.Settings { hostname: "mx.example.org", limits: queue.Limits { max_connections: 1 } })?
+        defer s.stop_now()
+
+        // 1. Multipart/alternative structured message with From: rich.example.org selects setup[1] at BOTH preflight and delivery.
+        let mp = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"a@rich.example.org"},"subject":"Rich","text_body":"hi","html_body":"<p>hi</p>"}}"#
+        let r1 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "ms-1", body: mp }, 1_800_000_000_000)
+        assert r1.status == 200 && s.held() == 1
+
+        s.engine.advance(1_800_000_001)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        }
+        let .Some((site, _)) = s.engine.connect(1_800_000_001_000) else { assert false; return }
+        s.engine.connected(site)
+        let .Sign { job } = s.engine.take(site, 1_800_000_001_000) else { assert false; return }
+        let .Ok(msg) = job.sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+        s.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        s.engine.closed(site)
+        std.sync.Shared.with_mutex(probe, { st =>
+            assert st.calls == 2 && st.preflight_ct == st.delivery_ct && st.preflight_ct.starts_with("multipart/alternative")
+        })
+
+        // 2. Single-part 8bit text selects setup[1] identically at preflight and delivery.
+        std.sync.Shared.with_mutex(probe, { mut st => st.calls = 0; st.preflight_ct = ""; st.delivery_ct = ""; st.preflight_cte = ""; st.delivery_cte = "" })
+        let utf8_body = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@example.org","recipients":[{"email":"u2@example.test"}],"content":{"from":{"email":"a@rich.example.org"},"subject":"Hi","text_body":"Café"}}"#
+        let r2 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "ms-2", body: utf8_body }, 1_800_000_002_000)
+        assert r2.status == 200
+        s.engine.advance(1_800_000_002)
+        let .Some((site2, _)) = s.engine.connect(1_800_000_002_000) else { assert false; return }
+        s.engine.connected(site2)
+        let .Sign { job: job2 } = s.engine.take(site2, 1_800_000_002_000) else { assert false; return }
+        let .Ok(msg2) = job2.sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+        s.engine.delivered(move msg2, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        s.engine.closed(site2)
+        std.sync.Shared.with_mutex(probe, { st =>
+            assert st.calls == 2 && st.preflight_ct == st.delivery_ct && st.preflight_cte == "8bit" && st.delivery_cte == "8bit"
+        })
+    }
+
+    // 3. Received hop boundary: 99 and 100 accepted and delivered; 101 rejected at admission.
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(template_config(true, false), "/q-hops", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        let h99 = "Received: from hop\\r\\n".repeat(99)
+        let r99 = route_api(mut s, HttpRequest {
+            method: "POST", path: "/api/inject/v1", authorized: true, key: "hop-99",
+            body: "{\"template_dialect\":\"Static\",\"deferred_generation\":true,\"envelope_sender\":\"news@example.org\",\"recipients\":[{\"email\":\"a@example.test\"}],\"content\":\"From: news@example.org\\r\\n$h99\\r\\nbody\"}",
+        }, 1_800_000_000_000)
+        assert r99.status == 200
+
+        let h100 = "Received: from hop\\r\\n".repeat(100)
+        let r100 = route_api(mut s, HttpRequest {
+            method: "POST", path: "/api/inject/v1", authorized: true, key: "hop-100",
+            body: "{\"template_dialect\":\"Static\",\"deferred_generation\":true,\"envelope_sender\":\"news@example.org\",\"recipients\":[{\"email\":\"b@example.test\"}],\"content\":\"From: news@example.org\\r\\n$h100\\r\\nbody\"}",
+        }, 1_800_000_000_000)
+        assert r100.status == 200
+
+        let h101 = "Received: from hop\\r\\n".repeat(101)
+        let r101 = route_api(mut s, HttpRequest {
+            method: "POST", path: "/api/inject/v1", authorized: true, key: "hop-101",
+            body: "{\"template_dialect\":\"Static\",\"deferred_generation\":true,\"envelope_sender\":\"news@example.org\",\"recipients\":[{\"email\":\"c@example.test\"}],\"content\":\"From: news@example.org\\r\\n$h101\\r\\nbody\"}",
+        }, 1_800_000_000_000)
+        assert r101.status == 422 && s.held() == 2
+
+        s.engine.advance(1_800_000_001)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        }
+        let .Some((site, _)) = s.engine.connect(1_800_000_001_000) else { assert false; return }
+        s.engine.connected(site)
+        for _ in 0..2 {
+            let .Sign { job } = s.engine.take(site, 1_800_000_001_000) else { assert false; return }
+            let .Ok(msg) = job.sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+            s.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        }
+        s.engine.closed(site)
     }
 }
