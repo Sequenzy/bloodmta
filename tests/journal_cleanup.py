@@ -377,7 +377,7 @@ def exercise_kumo_native_and_monitor(reserved):
         stuck_rcpt = address("kumo-stuck")
         multi_rcpts = [address("kumo-m1"), address("kumo-m2")]
         # Defer both kumo-stuck (Kind.Message) and kumo-m2 (second recipient of >=16 KiB Kind.Shared).
-        sink.rules = {stuck_rcpt: [TEMPORARY] * 20, multi_rcpts[1]: [TEMPORARY] * 20}
+        sink.rules = {stuck_rcpt: [TEMPORARY] * 50, multi_rcpts[1]: [TEMPORARY] * 50}
         sink.release.set()
         try:
             with serve(config) as proc:
@@ -426,18 +426,20 @@ def exercise_kumo_native_and_monitor(reserved):
 
                 eventually(lambda: parse_metrics()["blodmta_queued_messages"] == 2)
                 eventually(lambda: parse_admin_metrics()["total_messages_transfail"]["smtp_client"] >= 2)
+                eventually(lambda: parse_admin_metrics()["scheduled_count_total"][None] == 2)
                 before = parse_admin_metrics()
                 assert before["blodmta_event_journal_full"][None] == 1
                 assert before["blodmta_event_journal_floor_cursor"][None] == 0
                 assert before["total_messages_received"]["http_listener"] == total_rcpts
                 assert before["total_messages_delivered"]["smtp_client"] == total_rcpts - 2
-                assert before["scheduled_count_total"][None] == 2
+                assert before["blodmta_queued_messages"][None] == 2
 
                 # Acknowledge all committed events -> relocate kumo-stuck + kumo-m2 (Kind.Shared) and reclaim Segment 1.
                 ack_state = admin(ACK_PATH)
                 admin(ACK_PATH, {"stream": ack_state["stream"], "cursor": ack_state["head"], "consumer": "kumo"})
                 eventually(lambda: parse_admin_metrics()["blodmta_event_journal_floor_cursor"][None] > 0)
                 eventually(lambda: request("/v1/health")[0] == 200)
+                eventually(lambda: parse_admin_metrics()["scheduled_count_total"][None] == 2)
 
                 after = parse_admin_metrics()
                 floor = after["blodmta_event_journal_floor_cursor"][None]
@@ -446,7 +448,7 @@ def exercise_kumo_native_and_monitor(reserved):
                 # Relocating live messages forward must NOT double-count received or delivered traffic.
                 assert after["total_messages_received"]["http_listener"] == total_rcpts
                 assert after["total_messages_delivered"]["smtp_client"] == total_rcpts - 2
-                assert after["scheduled_count_total"][None] == 2
+                assert after["blodmta_queued_messages"][None] == 2
                 assert admin("/api/machine-info") == info
                 assert not (spool / "seg-0000000000000001.log").exists()
 
