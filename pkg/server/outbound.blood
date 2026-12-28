@@ -46,16 +46,27 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
     let known = way.source.is_empty()
     for x in s.config.sources { if x.name == way.source { source = x.clone(); known = true } }
     // The system picks our address.
-    let picks = known && source.ipv4 is .None && source.ipv6 is .None
+    let via_socks5 = source.socks5 is .Some(_)
+    let remote_dns = source.socks5 is .Some(sc) && sc.resolve_remote
+    let picks = known && (via_socks5 || (source.ipv4 is .None && source.ipv6 is .None))
     let targets = Vec.new<Target>()
     for host_index in 0..way.route.hosts.len() {
         let h = way.route.hosts[host_index]
+        if remote_dns && !h.addresses.is_empty() && !h.name.is_empty() && dns.is_host_name(h.name) && h.name.len() <= 255 {
+            // Remote DNS resolution via SOCKS5 ATYP=0x03: send the MX hostname once per host.
+            let first_addr: std.sys.SocketAddr = match h.addresses[0] {
+                .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, s.config.remote_port)
+                .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, s.config.remote_port)
+            }
+            targets.push(Target { name: h.name.clone(), address: first_addr, from: .None, host_index })
+            continue
+        }
         for a in h.addresses {
             let address: std.sys.SocketAddr = match a {
                 .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, s.config.remote_port)
                 .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, s.config.remote_port)
             }
-            let from: Option<std.sys.IpAddr> = if address.is_v4() {
+            let from: Option<std.sys.IpAddr> = if via_socks5 { .None } else if address.is_v4() {
                 if source.ipv4 is .Some(own) { .Some(.V4(own)) } else { .None }
             } else if source.ipv6 is .Some(own) { .Some(.V6(own)) } else { .None }
             if from is .Some(_) || picks { targets.push(Target { name: h.name.clone(), address, from, host_index }) }
@@ -72,6 +83,11 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
         idle_timeout_ms: way.idle_timeout_ms, started_ms: started, phase_ms: started, resume_ms: 0, trouble,
     }
     if place == s.outbound.len() { s.outbound.push(fresh) } else { s.outbound[place] = fresh }
+    if source.socks5 is .Some(socks_cfg) {
+        set_socks5_slot(mut s, place, socks_cfg.clone())
+    } else if !s.socks5_slots.is_empty() {
+        clear_socks5_slot(mut s, place)
+    }
     if s.outbound_slot != 0 { charge_outbound(mut s, place, s.outbound_slot) }
     dial_next(mut s, place, started)
 }
@@ -95,11 +111,32 @@ priv fn dial_next(mut s: Server, i: u64, now: u64) needs { spool.Hardware, std.s
                 continue
             }
         }
-        let raw = start_dial(target, s.outbound[i].targets[s.outbound[i].at].from) catch {
-            peer.CannotDial { why } => { note_trouble(mut s, i, why); next_target(mut s, i); continue }
+        let use_socks = !s.socks5_slots.is_empty() && has_socks5_config(s, i)
+        let dial_addr = target
+        let dial_from = s.outbound[i].targets[s.outbound[i].at].from
+        let dial_timeout = DIAL_MS
+        if use_socks {
+            if s.socks5_slots[i].config is .Some(sc) {
+                dial_addr = sc.server
+                dial_from = sc.source_address
+                dial_timeout = sc.timeout_ms
+            }
+        }
+        let raw = start_dial(dial_addr, dial_from) catch {
+            peer.CannotDial { why } => {
+                if use_socks {
+                    s.socks5_failed += 1
+                    note_trouble(mut s, i, "SOCKS5 proxy: $why")
+                    s.outbound[i].at = s.outbound[i].targets.len()
+                    break
+                }
+                note_trouble(mut s, i, why)
+                next_target(mut s, i)
+                continue
+            }
         }
         s.serial = s.serial.wrapping_add(1)
-        s.outbound[i].link = new_link(raw, s.serial, now + DIAL_MS)
+        s.outbound[i].link = new_link(raw, s.serial, now + dial_timeout)
         s.outbound[i].link.writing = true
         let mode: smtp.TlsMode = if mandatory(s.outbound[i]) { .Required } else { match s.outbound[i].tls {
             .Off => .Off
@@ -136,6 +173,7 @@ priv fn free_outbound(mut s: Server, i: u64) {
     // even if this slot is reused in the meantime.
     if s.outbound[i].sealing { s.outbound[i].held_bytes = 0 }
     else if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
+    if !s.socks5_slots.is_empty() { clear_socks5_slot(mut s, i) }
     s.outbound[i].targets = []
     s.outbound[i].security = []
     s.outbound[i].client = smtp.Client.new("", .Off, false)
@@ -217,10 +255,27 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
             std.sys.Net.connect_finish(f) catch { std.sys.IoError { kind, .. } => problem = "cannot connect: ${kind.message()}" }
             true
         }
-        if !problem.is_empty() { lose_outbound(mut s, i, problem, now); return }
+        if !problem.is_empty() {
+            if !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
+                s.socks5_failed += 1
+                s.outbound[i].at = s.outbound[i].targets.len()
+                lose_outbound(mut s, i, "SOCKS5 proxy: $problem", now)
+                return
+            }
+            lose_outbound(mut s, i, problem, now)
+            return
+        }
         s.outbound[i].dialing = false
+        if !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
+            let _ = begin_socks5_handshake(mut s, i, now)
+            return
+        }
         s.outbound[i].link.deadline_ms = now + REPLY_MS
         if s.trace_out > 0 { trace_outbound_event(mut s, i, "Connected", "", now) }
+    }
+    if !s.socks5_slots.is_empty() && is_socks5_handshaking(s, i) {
+        handle_outbound_socks5(mut s, i, ev, now)
+        return
     }
     if (ev.error || ev.hangup) && !ev.readable { lose_outbound(mut s, i, "connection lost", now); return }
     // If both directions are ready the reply arrived BEFORE this write. A premature 250

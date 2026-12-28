@@ -1,0 +1,583 @@
+/// Inbound HAProxy PROXY protocol (v1 text & v2 binary) parser and per-listener
+/// fail-closed trust boundary.
+///
+/// Off by default: when no listener enables `proxy_protocol`, `Server.proxy_slots`
+/// remains empty and inbound connections take the unmodified zero-overhead path.
+namespace server
+
+/// Maximum length of a PROXY v1 header line including trailing CRLF (HAProxy spec 2.1).
+pub const MAX_PROXY_V1_LEN: u64 = 107
+/// Maximum payload length accepted after the 16-byte PROXY v2 fixed header.
+pub const MAX_PROXY_V2_PAYLOAD: u64 = 4096
+/// Maximum total bytes buffered while parsing any PROXY v1/v2 header.
+pub const MAX_PROXY_HEADER_BYTES: u64 = 16 + MAX_PROXY_V2_PAYLOAD
+/// Default timeout for receiving a complete PROXY header from a trusted proxy.
+pub const DEFAULT_PROXY_TIMEOUT_MS: u64 = 5_000
+pub const MIN_PROXY_TIMEOUT_MS: u64 = 100
+pub const MAX_PROXY_TIMEOUT_MS: u64 = 30_000
+pub const MAX_TRUSTED_PROXIES: u64 = 128
+
+priv const PROXY_V1_PREFIX: [u8; 6] = [0x50, 0x52, 0x4F, 0x58, 0x59, 0x20] // "PROXY "
+priv const PROXY_V2_SIG: [u8; 12] = [0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A]
+
+/// Parsed IPv4 or IPv6 host/CIDR matcher for `trusted_proxies`.
+@derive(Copy, Eq, Show)
+pub enum ProxyCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { hi_net: u64, hi_mask: u64, lo_net: u64, lo_mask: u64 },
+}
+
+/// Per-listener SMTP PROXY protocol configuration.
+@derive(Eq, Show)
+pub struct ListenerProxyProtocol {
+    /// Index into `Config.listen`.
+    pub listener: u64
+    pub trusted_proxies: Vec<ProxyCidr>
+    pub timeout_ms: u64 = DEFAULT_PROXY_TIMEOUT_MS
+}
+
+/// Optional PROXY protocol configuration for the local HTTP API listener.
+@derive(Eq, Show)
+pub struct ApiProxyProtocol {
+    pub trusted_proxies: Vec<ProxyCidr>
+    pub timeout_ms: u64 = DEFAULT_PROXY_TIMEOUT_MS
+}
+
+/// Parsed HAProxy PROXY header metadata.
+@derive(Eq, Show)
+pub struct ProxyInfo {
+    /// Protocol version: 1 or 2.
+    pub version: u8
+    /// True when the header carries a proxied client endpoint (`TCP4`/`TCP6` or v2 `PROXY` IPv4/IPv6).
+    /// False for v1 `UNKNOWN` and v2 `LOCAL`/`AF_UNSPEC`/`AF_UNIX`, where transport peer IP is preserved.
+    pub proxied: bool
+    pub client_ip: str = ""
+    pub client_port: u16 = 0
+    pub dst_ip: str = ""
+    pub dst_port: u16 = 0
+}
+
+/// Incremental parse outcome for a PROXY v1/v2 header prefix.
+@derive(Eq, Show)
+pub enum ProxyParse {
+    NeedMore,
+    Complete { info: ProxyInfo, consumed: u64 },
+    Invalid { why: str },
+}
+
+/// Per-connection inbound PROXY protocol state stored in a side table on `Server`.
+/// Remains empty (`len == 0`) when no listener enables `proxy_protocol`.
+priv struct ProxySlot {
+    priv awaiting: bool = false
+    priv listener: u64 = 0
+    priv proxy_ip: str = ""
+    priv client_port: u16 = 0
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Parses an IPv4 or IPv6 address or CIDR prefix (e.g. `192.0.2.0/24`, `2001:db8::/32`, `::1`).
+pub fn parse_proxy_cidr(text: str) -> Option<ProxyCidr> {
+    if text.is_empty() || text.len() > 64 { return .None }
+    if (try text.find("/")) is .Ok(slash) {
+        let addr_part = text[0..slash]
+        let bits_part = text[slash + 1..text.len()]
+        if bits_part.is_empty() || bits_part.len() > 3 { return .None }
+        for b in std.bytes.of_str(bits_part) {
+            if b < '0' || b > '9' { return .None }
+        }
+        if bits_part.len() > 1 && bits_part.byte(0) == '0' { return .None }
+        let bits = std.num.parse_u64(bits_part) ?? 255
+        if (try std.sys.Ipv4Addr.parse(addr_part)) is .Ok(v4) {
+            if bits > 32 { return .None }
+            let mask: u32 = if bits == 0 { 0 } else { std.u32.MAX << (32 - bits).to_u32() }
+            return .Some(.V4 { net: v4.addr & mask, mask })
+        }
+        if (try std.sys.Ipv6Addr.parse(addr_part)) is .Ok(v6) {
+            if bits > 128 { return .None }
+            if bits >= 96 && is_v4_mapped(v6) {
+                let v4_bits = bits - 96
+                let mask: u32 = if v4_bits == 0 { 0 } else { std.u32.MAX << (32 - v4_bits).to_u32() }
+                let addr = (v6.lo & 0xFFFF_FFFF).to_u32()
+                return .Some(.V4 { net: addr & mask, mask })
+            }
+            let (hi_mask, lo_mask) = ipv6_masks(bits)
+            return .Some(.V6 { hi_net: v6.hi & hi_mask, hi_mask, lo_net: v6.lo & lo_mask, lo_mask })
+        }
+        return .None
+    }
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(v4) {
+        return .Some(.V4 { net: v4.addr, mask: std.u32.MAX })
+    }
+    if (try std.sys.Ipv6Addr.parse(text)) is .Ok(v6) {
+        if is_v4_mapped(v6) {
+            return .Some(.V4 { net: (v6.lo & 0xFFFF_FFFF).to_u32(), mask: std.u32.MAX })
+        }
+        return .Some(.V6 { hi_net: v6.hi, hi_mask: std.u64.MAX, lo_net: v6.lo, lo_mask: std.u64.MAX })
+    }
+    .None
+}
+
+priv fn ipv6_masks(bits: u64) -> (u64, u64) {
+    if bits == 0 { (0, 0) }
+    else if bits <= 64 { (std.u64.MAX << (64 - bits), 0) }
+    else { (std.u64.MAX, std.u64.MAX << (128 - bits)) }
+}
+
+priv fn is_v4_mapped(v6: std.sys.Ipv6Addr) -> bool {
+    v6.hi == 0 && (v6.lo >> 32) == 0xFFFF
+}
+
+priv fn format_v4_bits(bits: u32) -> str {
+    let a = (bits >> 24) & 255
+    let b = (bits >> 16) & 255
+    let c = (bits >> 8) & 255
+    let d = bits & 255
+    "$a.$b.$c.$d"
+}
+
+priv fn format_v6_normalized(v6: std.sys.Ipv6Addr) -> str {
+    if is_v4_mapped(v6) {
+        return format_v4_bits((v6.lo & 0xFFFF_FFFF).to_u32())
+    }
+    "$v6"
+}
+
+/// Checks whether a peer IP string matches any CIDR in `trusted`.
+/// Fails closed (returns `false`) on empty or unparseable addresses.
+pub fn is_trusted_proxy(trusted: [ProxyCidr], peer_ip: str) -> bool {
+    if peer_ip.is_empty() || trusted.is_empty() { return false }
+    if (try std.sys.Ipv4Addr.parse(peer_ip)) is .Ok(v4) {
+        for c in trusted {
+            if c is .V4 { net, mask } && (v4.addr & mask) == net { return true }
+        }
+        return false
+    }
+    if (try std.sys.Ipv6Addr.parse(peer_ip)) is .Ok(v6) {
+        if is_v4_mapped(v6) {
+            let addr = (v6.lo & 0xFFFF_FFFF).to_u32()
+            for c in trusted {
+                if c is .V4 { net, mask } && (addr & mask) == net { return true }
+            }
+            return false
+        }
+        for c in trusted {
+            if c is .V6 { hi_net, hi_mask, lo_net, lo_mask } {
+                if (v6.hi & hi_mask) == hi_net && (v6.lo & lo_mask) == lo_net { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_strict_port(bytes: [u8]) -> Option<u16> {
+    if bytes.len == 0 || bytes.len > 5 { return .None }
+    if bytes.len > 1 && bytes[0] == '0' { return .None }
+    let val: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65_535 { return .None }
+    }
+    .Some(val.to_u16())
+}
+
+/// Strict canonical dotted-quad IPv4 parser per HAProxy spec section 2.1 (no leading zeroes).
+priv fn parse_strict_ipv4(bytes: [u8]) -> Option<u32> {
+    if bytes.len < 7 || bytes.len > 15 { return .None }
+    let out: u32 = 0
+    let octet: u64 = 0
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == '.' {
+            if digits == 0 || dots >= 3 { return .None }
+            out = (out << 8) | octet.to_u32()
+            octet = 0
+            digits = 0
+            dots += 1
+        } else if b >= '0' && b <= '9' {
+            if digits == 1 && octet == 0 { return .None }
+            if digits >= 3 { return .None }
+            octet = octet * 10 + (b - '0').to_u64()
+            if octet > 255 { return .None }
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if dots != 3 || digits == 0 { return .None }
+    .Some((out << 8) | octet.to_u32())
+}
+
+priv fn parse_strict_ipv6(bytes: [u8]) -> Option<std.sys.Ipv6Addr> {
+    if bytes.len < 2 || bytes.len > 45 { return .None }
+    for b in bytes {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.'
+        if !ok { return .None }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => return .None }
+    let v6 = std.sys.Ipv6Addr.parse(text) catch { _ => return .None }
+    .Some(v6)
+}
+
+/// Validates TLV framing from `pos..end` inside a PROXY v2 header payload.
+priv fn valid_v2_tlvs(input: [u8], pos: u64, end: u64) -> bool {
+    let at = pos
+    while at < end {
+        if end - at < 3 { return false }
+        let tlv_len = (input[at + 1].to_u64() << 8) | input[at + 2].to_u64()
+        at += 3
+        if tlv_len > end - at { return false }
+        at += tlv_len
+    }
+    true
+}
+
+/// Incrementally parses a HAProxy PROXY protocol v1 or v2 header from `input`.
+/// Returns `.NeedMore` until a complete header or a definite protocol violation is seen,
+/// failing closed on the first mismatched byte or oversized header.
+pub fn parse_proxy_header(input: [u8]) -> ProxyParse {
+    if input.len == 0 { return .NeedMore }
+    let first = input[0]
+    if first == PROXY_V1_PREFIX[0] {
+        return parse_proxy_v1(input)
+    }
+    if first == PROXY_V2_SIG[0] {
+        return parse_proxy_v2(input)
+    }
+    .Invalid { why: "missing PROXY protocol signature" }
+}
+
+priv fn parse_proxy_v1(input: [u8]) -> ProxyParse {
+    let check_prefix = std.num.min(input.len, PROXY_V1_PREFIX.len)
+    for i in 0..check_prefix {
+        if input[i] != PROXY_V1_PREFIX[i] {
+            return .Invalid { why: "malformed PROXY v1 signature" }
+        }
+    }
+    if input.len < PROXY_V1_PREFIX.len { return .NeedMore }
+    let scan_limit = std.num.min(input.len, MAX_PROXY_V1_LEN)
+    let cr_pos: Option<u64> = .None
+    for i in PROXY_V1_PREFIX.len..scan_limit {
+        let b = input[i]
+        if b == 0 { return .Invalid { why: "NUL byte in PROXY v1 header" } }
+        if b == '\n' { return .Invalid { why: "bare LF in PROXY v1 header" } }
+        if b == '\r' {
+            if i + 1 >= input.len {
+                if i + 1 >= MAX_PROXY_V1_LEN { return .Invalid { why: "PROXY v1 header too long" } }
+                return .NeedMore
+            }
+            if input[i + 1] != '\n' { return .Invalid { why: "CR without LF in PROXY v1 header" } }
+            cr_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(cr) = cr_pos else {
+        if input.len >= MAX_PROXY_V1_LEN { return .Invalid { why: "PROXY v1 header too long" } }
+        return .NeedMore
+    }
+    let consumed = cr + 2
+    let body = input[PROXY_V1_PREFIX.len..cr]
+    if body.len == 0 { return .Invalid { why: "empty PROXY v1 header" } }
+    if body.len >= 7 && std.bytes.eq(body[0..7], b"UNKNOWN") {
+        if body.len == 7 || body[7] == ' ' {
+            return .Complete {
+                info: ProxyInfo { version: 1, proxied: false },
+                consumed,
+            }
+        }
+        return .Invalid { why: "malformed PROXY v1 UNKNOWN header" }
+    }
+    // Split into exactly 5 single-space-separated fields: proto src_ip dst_ip src_port dst_port
+    let starts = [0u64; 5]
+    let ends = [0u64; 5]
+    let field_idx: u64 = 0
+    let field_start: u64 = 0
+    for i in 0..body.len {
+        if body[i] == ' ' {
+            if i == field_start || field_idx >= 4 {
+                return .Invalid { why: "invalid field spacing in PROXY v1 header" }
+            }
+            starts[field_idx] = field_start
+            ends[field_idx] = i
+            field_idx += 1
+            field_start = i + 1
+        }
+    }
+    if field_idx != 4 || field_start >= body.len {
+        return .Invalid { why: "wrong number of fields in PROXY v1 header" }
+    }
+    starts[4] = field_start
+    ends[4] = body.len
+
+    let proto = body[starts[0]..ends[0]]
+    let src_raw = body[starts[1]..ends[1]]
+    let dst_raw = body[starts[2]..ends[2]]
+    let .Some(src_port) = parse_strict_port(body[starts[3]..ends[3]]) else {
+        return .Invalid { why: "invalid PROXY v1 source port" }
+    }
+    let .Some(dst_port) = parse_strict_port(body[starts[4]..ends[4]]) else {
+        return .Invalid { why: "invalid PROXY v1 destination port" }
+    }
+    if std.bytes.eq(proto, b"TCP4") {
+        let .Some(src_v4) = parse_strict_ipv4(src_raw) else {
+            return .Invalid { why: "invalid PROXY v1 TCP4 source IP" }
+        }
+        let .Some(dst_v4) = parse_strict_ipv4(dst_raw) else {
+            return .Invalid { why: "invalid PROXY v1 TCP4 destination IP" }
+        }
+        return .Complete {
+            info: ProxyInfo {
+                version: 1, proxied: true,
+                client_ip: format_v4_bits(src_v4), client_port: src_port,
+                dst_ip: format_v4_bits(dst_v4), dst_port: dst_port,
+            },
+            consumed,
+        }
+    }
+    if std.bytes.eq(proto, b"TCP6") {
+        let .Some(src_v6) = parse_strict_ipv6(src_raw) else {
+            return .Invalid { why: "invalid PROXY v1 TCP6 source IP" }
+        }
+        let .Some(dst_v6) = parse_strict_ipv6(dst_raw) else {
+            return .Invalid { why: "invalid PROXY v1 TCP6 destination IP" }
+        }
+        return .Complete {
+            info: ProxyInfo {
+                version: 1, proxied: true,
+                client_ip: format_v6_normalized(src_v6), client_port: src_port,
+                dst_ip: format_v6_normalized(dst_v6), dst_port: dst_port,
+            },
+            consumed,
+        }
+    }
+    .Invalid { why: "unsupported PROXY v1 protocol" }
+}
+
+priv fn parse_proxy_v2(input: [u8]) -> ProxyParse {
+    let check_sig = std.num.min(input.len, PROXY_V2_SIG.len)
+    for i in 0..check_sig {
+        if input[i] != PROXY_V2_SIG[i] {
+            return .Invalid { why: "malformed PROXY v2 signature" }
+        }
+    }
+    if input.len < 16 {
+        if input.len >= 13 {
+            let ver = input[12] >> 4
+            let cmd = input[12] & 0x0F
+            if ver != 2 || cmd > 1 { return .Invalid { why: "invalid PROXY v2 version or command" } }
+        }
+        return .NeedMore
+    }
+    let ver = input[12] >> 4
+    let cmd = input[12] & 0x0F
+    if ver != 2 || cmd > 1 { return .Invalid { why: "invalid PROXY v2 version or command" } }
+    let fam_proto = input[13]
+    let payload_len = (input[14].to_u64() << 8) | input[15].to_u64()
+    if payload_len > MAX_PROXY_V2_PAYLOAD {
+        return .Invalid { why: "PROXY v2 header exceeds maximum length" }
+    }
+    let total = 16 + payload_len
+    if input.len < total { return .NeedMore }
+    // Command 0x0 = LOCAL: preserve real socket peer endpoint and skip payload.
+    if cmd == 0 {
+        return .Complete {
+            info: ProxyInfo { version: 2, proxied: false },
+            consumed: total,
+        }
+    }
+    // Command 0x1 = PROXY
+    if fam_proto == 0x00 {
+        return .Complete {
+            info: ProxyInfo { version: 2, proxied: false },
+            consumed: total,
+        }
+    }
+    if fam_proto == 0x11 {
+        // AF_INET + STREAM (TCP over IPv4): 12 bytes of addresses + optional TLVs.
+        if payload_len < 12 { return .Invalid { why: "truncated PROXY v2 IPv4 address block" } }
+        if !valid_v2_tlvs(input, 28, total) { return .Invalid { why: "malformed PROXY v2 TLV" } }
+        let src_bits = (input[16].to_u32() << 24) | (input[17].to_u32() << 16) | (input[18].to_u32() << 8) | input[19].to_u32()
+        let dst_bits = (input[20].to_u32() << 24) | (input[21].to_u32() << 16) | (input[22].to_u32() << 8) | input[23].to_u32()
+        let src_port = (input[24].to_u16() << 8) | input[25].to_u16()
+        let dst_port = (input[26].to_u16() << 8) | input[27].to_u16()
+        return .Complete {
+            info: ProxyInfo {
+                version: 2, proxied: true,
+                client_ip: format_v4_bits(src_bits), client_port: src_port,
+                dst_ip: format_v4_bits(dst_bits), dst_port: dst_port,
+            },
+            consumed: total,
+        }
+    }
+    if fam_proto == 0x21 {
+        // AF_INET6 + STREAM (TCP over IPv6): 36 bytes of addresses + optional TLVs.
+        if payload_len < 36 { return .Invalid { why: "truncated PROXY v2 IPv6 address block" } }
+        if !valid_v2_tlvs(input, 52, total) { return .Invalid { why: "malformed PROXY v2 TLV" } }
+        let src_hi = load_be_u64(input, 16)
+        let src_lo = load_be_u64(input, 24)
+        let dst_hi = load_be_u64(input, 32)
+        let dst_lo = load_be_u64(input, 40)
+        let src_port = (input[48].to_u16() << 8) | input[49].to_u16()
+        let dst_port = (input[50].to_u16() << 8) | input[51].to_u16()
+        let src_v6 = std.sys.Ipv6Addr { hi: src_hi, lo: src_lo }
+        let dst_v6 = std.sys.Ipv6Addr { hi: dst_hi, lo: dst_lo }
+        return .Complete {
+            info: ProxyInfo {
+                version: 2, proxied: true,
+                client_ip: format_v6_normalized(src_v6), client_port: src_port,
+                dst_ip: format_v6_normalized(dst_v6), dst_port: dst_port,
+            },
+            consumed: total,
+        }
+    }
+    if fam_proto == 0x31 {
+        // AF_UNIX + STREAM: 216 bytes of paths + optional TLVs; preserve transport peer.
+        if payload_len < 216 { return .Invalid { why: "truncated PROXY v2 UNIX address block" } }
+        if !valid_v2_tlvs(input, 232, total) { return .Invalid { why: "malformed PROXY v2 TLV" } }
+        return .Complete {
+            info: ProxyInfo { version: 2, proxied: false },
+            consumed: total,
+        }
+    }
+    .Invalid { why: "unsupported PROXY v2 address family or protocol" }
+}
+
+priv fn load_be_u64(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 56) | (bytes[at + 1].to_u64() << 48) |
+    (bytes[at + 2].to_u64() << 40) | (bytes[at + 3].to_u64() << 32) |
+    (bytes[at + 4].to_u64() << 24) | (bytes[at + 5].to_u64() << 16) |
+    (bytes[at + 6].to_u64() << 8) | bytes[at + 7].to_u64()
+}
+
+/// Returns the PROXY protocol configuration for SMTP listener `listener`, if enabled.
+priv fn listener_proxy_config(config: Config, listener: u64) -> Option<ListenerProxyProtocol> {
+    for entry in config.proxy_protocol {
+        if entry.listener == listener { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn set_proxy_slot(mut s: Server, at: u64, listener: u64, proxy_ip: str, awaiting: bool) {
+    while s.proxy_slots.len() <= at { s.proxy_slots.push(ProxySlot {}) }
+    s.proxy_slots[at] = ProxySlot { awaiting, listener, proxy_ip: proxy_ip.clone(), client_port: 0, buf: std.bytes.Bytes.new() }
+}
+
+priv fn clear_proxy_slot(mut s: Server, at: u64) {
+    if at < s.proxy_slots.len() { s.proxy_slots[at] = ProxySlot {} }
+}
+
+priv fn is_awaiting_proxy(s: Server, at: u64) -> bool {
+    at < s.proxy_slots.len() && s.proxy_slots[at].awaiting
+}
+
+priv fn inbound_proxy_ip(s: Server, at: u64) -> str {
+    if at < s.proxy_slots.len() { s.proxy_slots[at].proxy_ip.clone() } else { "" }
+}
+
+priv fn inbound_client_port(s: Server, at: u64) -> u16 {
+    if at < s.proxy_slots.len() { s.proxy_slots[at].client_port } else { 0 }
+}
+
+/// Handles readable bytes for an inbound SMTP connection awaiting its PROXY header.
+/// Fails closed (closes connection with no 220 greeting) on invalid, oversized, or truncated input.
+priv fn handle_inbound_proxy(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
+    let remaining_cap = (MAX_PROXY_HEADER_BYTES + 1).saturating_sub(s.proxy_slots[i].buf.len())
+    let read_cap = if remaining_cap == 0 { 1u64 } else { std.num.min(remaining_cap, READ_SIZE) }
+    s.buf.clear()
+    match receive_upto(s.inbound[i].link, mut s.buf, read_cap) {
+        .Nothing => return
+        .Closed | .Broken | .Secured => {
+            s.proxy_rejected_invalid += 1
+            close_inbound(mut s, i)
+            return
+        }
+        .Bytes => {}
+    }
+    s.proxy_slots[i].buf.push_bytes(s.buf.view_of())
+    match parse_proxy_header(s.proxy_slots[i].buf.view_of()) {
+        .NeedMore => {
+            if s.proxy_slots[i].buf.len() > MAX_PROXY_HEADER_BYTES {
+                s.proxy_rejected_invalid += 1
+                close_inbound(mut s, i)
+            }
+            return
+        }
+        .Invalid { .. } => {
+            s.proxy_rejected_invalid += 1
+            close_inbound(mut s, i)
+            return
+        }
+        .Complete { info, consumed } => {
+            s.proxy_accepted += 1
+            let leftover = std.bytes.Bytes.new()
+            if consumed < s.proxy_slots[i].buf.len() {
+                leftover.push_bytes(s.proxy_slots[i].buf.view_range(consumed, s.proxy_slots[i].buf.len()))
+            }
+            if !s.config.auth.is_empty() {
+                let pbuf = s.proxy_slots[i].buf.slice_mut(0, s.proxy_slots[i].buf.len())
+                std.mem.volatile_zero(mut pbuf)
+                let sbuf = s.buf.slice_mut(0, s.buf.len())
+                std.mem.volatile_zero(mut sbuf)
+            }
+            s.proxy_slots[i].buf = std.bytes.Bytes.new()
+            s.proxy_slots[i].awaiting = false
+            if info.proxied {
+                s.inbound[i].ip = info.client_ip.clone()
+                s.proxy_slots[i].client_port = info.client_port
+            }
+            s.inbound[i].may_relay = is_allowed(s.config.relay_from, s.inbound[i].ip)
+            s.inbound[i].link.deadline_ms = now + INBOUND_IDLE_MS
+            // Now emit the deferred SMTP 220 greeting (or draining refusal).
+            s.inbound[i].session = smtp.Session.new(
+                smtp.ServerConfig {
+                    hostname: s.config.hostname.clone(),
+                    max_message: s.config.max_message,
+                    starttls: secure.Tls.can_accept(),
+                    auth: !s.config.auth.is_empty(),
+                },
+                false,
+                mut s.inbound[i].link.out,
+            )
+            let refuse_conn = s.xfer_draining || s.stopping
+            if refuse_conn {
+                s.inbound[i].link.out.clear()
+                s.inbound[i].session.shut_down(mut s.inbound[i].link.out, if s.xfer_draining { "Node is draining" } else { "Shutting down" })
+            }
+            if s.trace_in > 0 {
+                let serial = s.inbound[i].link.serial
+                let peer_ip = s.inbound[i].ip.clone()
+                let proxy_peer = s.proxy_slots[i].proxy_ip.clone()
+                emit_inbound_connected(mut s, serial, peer_ip, proxy_peer, now)
+                let greet = s.inbound[i].link.out.clone()
+                trace_inbound_write(mut s, i, greet.view_of(), now)
+            }
+            if !flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i) || refuse_conn {
+                close_inbound(mut s, i)
+                return
+            }
+            if !leftover.is_empty() {
+                grant_capacity(mut s, i)
+                if s.trace_in > 0 { s.inbound[i].session.set_tracing(true, has_inbound_body_tracer(s)) }
+                else { s.inbound[i].session.set_tracing(false, false) }
+                s.inbound[i].session.feed_buffer(mut leftover)
+                if !s.config.auth.is_empty() && !s.inbound[i].session.authenticated() {
+                    let raw = leftover.slice_mut(0, leftover.len())
+                    std.mem.volatile_zero(mut raw)
+                }
+                pump_inbound(mut s, i, now)
+            }
+        }
+    }
+}
+
+priv fn append_proxy_metrics(mut out: std.bytes.Bytes, s: Server) {
+    let has_proxy = !s.config.proxy_protocol.is_empty() ||
+        (s.config.api is .Some(a) && a.proxy_protocol is .Some(_))
+    if !has_proxy { return }
+    out.push_str("# TYPE blodmta_proxy_protocol_accepted_total counter\nblodmta_proxy_protocol_accepted_total ${s.proxy_accepted}\n")
+    out.push_str("# TYPE blodmta_proxy_protocol_rejected_untrusted_total counter\nblodmta_proxy_protocol_rejected_untrusted_total ${s.proxy_rejected_untrusted}\n")
+    out.push_str("# TYPE blodmta_proxy_protocol_rejected_invalid_total counter\nblodmta_proxy_protocol_rejected_invalid_total ${s.proxy_rejected_invalid}\n")
+    out.push_str("# TYPE blodmta_proxy_protocol_rejected_timeout_total counter\nblodmta_proxy_protocol_rejected_timeout_total ${s.proxy_rejected_timeout}\n")
+}

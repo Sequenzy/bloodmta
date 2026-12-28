@@ -145,11 +145,96 @@ priv fn own_ipv6(source: str) -> std.sys.Ipv6Addr fails { ConfigError } {
     ip
 }
 
+/// Parses `trusted_proxies` CIDRs and optional `timeout_ms` for a PROXY protocol section.
+priv fn parse_trusted_proxies(t: toml.Value, prefix: str) -> (Vec<server.ProxyCidr>, u64) fails { ConfigError } {
+    let raw_list = texts(t, "trusted_proxies")?
+    if raw_list.is_empty() { fail bad("`${prefix}trusted_proxies` must list at least one trusted proxy IP or CIDR") }
+    if raw_list.len() > server.MAX_TRUSTED_PROXIES {
+        fail bad("`${prefix}trusted_proxies` supports at most ${server.MAX_TRUSTED_PROXIES} entries")
+    }
+    let cidrs = Vec.with_capacity<server.ProxyCidr>(raw_list.len())
+    for entry in raw_list {
+        let .Some(cidr) = server.parse_proxy_cidr(entry) else {
+            fail bad("`${prefix}trusted_proxies`: \"$entry\" is not a valid IPv4/IPv6 address or CIDR")
+        }
+        cidrs.push(cidr)
+    }
+    let timeout_ms = number(t, "timeout_ms", server.DEFAULT_PROXY_TIMEOUT_MS, server.MIN_PROXY_TIMEOUT_MS, server.MAX_PROXY_TIMEOUT_MS)?
+    (cidrs, timeout_ms)
+}
+
+/// Parses `[[proxy_protocol]]` sections, matching each one to a configured `listen` entry.
+priv fn parse_proxy_protocol(doc: toml.Value, listen: Vec<str>) -> Vec<server.ListenerProxyProtocol> fails { ConfigError } {
+    let entries = Vec.new<server.ListenerProxyProtocol>()
+    for t in sections(doc, "proxy_protocol")? {
+        only(t, "proxy_protocol.", ["listen", "enabled", "trusted_proxies", "timeout_ms"])?
+        let target = text(t, "listen", "")?
+        if target.is_empty() { fail bad("each [[proxy_protocol]] needs `listen` matching an address in `listen`") }
+        let idx: Option<u64> = .None
+        for i in 0..listen.len() { if listen[i] == target { idx = .Some(i); break } }
+        let .Some(listener) = idx else { fail bad("`proxy_protocol.listen`: \"$target\" is not in `listen`") }
+        if entries.any({ e => e.listener == listener }) { fail bad("duplicate [[proxy_protocol]] for listener \"$target\"") }
+        if !opt_bool(t, "enabled", true)? { continue }
+        let (trusted_proxies, timeout_ms) = parse_trusted_proxies(t, "proxy_protocol.")?
+        entries.push(server.ListenerProxyProtocol { listener, trusted_proxies, timeout_ms })
+    }
+    entries
+}
+
+priv fn parse_source_socks5(t: toml.Value, get_env: |str| -> Option<str>) -> Option<server.Socks5Config> needs { std.sys.Fs } fails { ConfigError } {
+    let has_server = t.get("socks5_proxy_server") is .Some(_)
+    let has_any = has_server || t.get("socks5_proxy_source_address") is .Some(_) ||
+        t.get("socks5_proxy_username") is .Some(_) || t.get("socks5_proxy_password_env") is .Some(_) ||
+        t.get("socks5_proxy_password_file") is .Some(_) || t.get("socks5_proxy_resolve") is .Some(_) ||
+        t.get("socks5_proxy_timeout_ms") is .Some(_)
+    if !has_any { return .None }
+    if !has_server { fail bad("`source.socks5_proxy_*` settings require `source.socks5_proxy_server`") }
+    let raw_server = text(t, "socks5_proxy_server", "")?
+    let (addr, resolve_scheme) = match server.parse_socks5_server(raw_server) {
+        .Ok(v) => v
+        .Err(why) => fail bad(why)
+    }
+    let resolve_remote = resolve_scheme
+    if t.get("socks5_proxy_resolve") is .Some(_) {
+        let explicit = t.get_bool("socks5_proxy_resolve") ?? { fail bad("`source.socks5_proxy_resolve` must be true or false") }
+        if resolve_scheme && !explicit {
+            fail bad("`source.socks5_proxy_resolve = false` conflicts with `socks5h://` scheme")
+        }
+        resolve_remote = explicit
+    }
+    let source_address: Option<std.sys.IpAddr> = .None
+    if t.get("socks5_proxy_source_address") is .Some(_) {
+        let raw_src = text(t, "socks5_proxy_source_address", "")?
+        if addr.is_v4() {
+            source_address = .Some(.V4(own_ipv4(raw_src)?))
+        } else {
+            source_address = .Some(.V6(own_ipv6(raw_src)?))
+        }
+    }
+    let username = text(t, "socks5_proxy_username", "")?
+    let password = read_secret_opt(t, "socks5_proxy_password_env", "socks5_proxy_password_file", "source.", get_env)?
+    if !username.is_empty() && password.is_empty() {
+        fail bad("`source.socks5_proxy_username` requires `source.socks5_proxy_password_env` or `source.socks5_proxy_password_file`")
+    }
+    if username.is_empty() && !password.is_empty() {
+        fail bad("`source.socks5_proxy_password_*` requires `source.socks5_proxy_username`")
+    }
+    if username.len() > 255 { fail bad("`source.socks5_proxy_username` must be at most 255 bytes") }
+    if password.len() > 255 { fail bad("`source.socks5_proxy_password` must be at most 255 bytes") }
+    let timeout_ms = number(t, "socks5_proxy_timeout_ms", server.DEFAULT_SOCKS5_TIMEOUT_MS, server.MIN_SOCKS5_TIMEOUT_MS, server.MAX_SOCKS5_TIMEOUT_MS)?
+    .Some(server.Socks5Config { server: addr, source_address, username, password, resolve_remote, timeout_ms })
+}
+
 /// Our addresses, and who sends from which.
-priv fn parse_sources(doc: toml.Value, hostname: str) -> (Vec<server.Source>, Vec<mta.Pool>) fails { ConfigError } {
+priv fn parse_sources(doc: toml.Value, hostname: str, get_env: |str| -> Option<str>) -> (Vec<server.Source>, Vec<mta.Pool>) needs { std.sys.Fs } fails { ConfigError } {
     let sources = Vec.new<server.Source>()
     for t in sections(doc, "source")? {
-        only(t, "source.", ["name", "ipv4", "ipv6", "ehlo"])?
+        only(t, "source.", [
+            "name", "ipv4", "ipv6", "ehlo",
+            "socks5_proxy_server", "socks5_proxy_source_address",
+            "socks5_proxy_username", "socks5_proxy_password_env", "socks5_proxy_password_file",
+            "socks5_proxy_resolve", "socks5_proxy_timeout_ms",
+        ])?
         let source = server.Source { name: text(t, "name", "")?, ehlo: text(t, "ehlo", hostname)? }
         // A dot would make a table inside a table of `pool.sources`.
         if !dns.is_host_name(source.name) || source.name.contains(".") { fail bad("each [[source]] needs a `name` of letters, digits and dashes") }
@@ -158,6 +243,7 @@ priv fn parse_sources(doc: toml.Value, hostname: str) -> (Vec<server.Source>, Ve
         let (four, six) = (text(t, "ipv4", "")?, text(t, "ipv6", "")?)
         if t.get("ipv4") is .Some(_) { source.ipv4 = .Some(own_ipv4(four)?) }
         if t.get("ipv6") is .Some(_) { source.ipv6 = .Some(own_ipv6(six)?) }
+        source.socks5 = parse_source_socks5(t, get_env)?
         sources.push(source)
     }
     let pools = Vec.new<mta.Pool>()
@@ -330,7 +416,7 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
 
 pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
-    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "http_delivery", "shaping_files", "cluster"])?
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "proxy_protocol", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "http_delivery", "shaping_files", "cluster"])?
     let hostname = text(doc, "hostname", "")?
     if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
     let listen = texts(doc, "listen")?
@@ -444,7 +530,7 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
         signing.push(setup)
     }
     check_profiles(signing, retry.max_age)?
-    let (sources, pools) = parse_sources(doc, hostname)?
+    let (sources, pools) = parse_sources(doc, hostname, get_env)?
     let auth = parse_logins(doc, identity is .Some(_))?
     let api = parse_api(doc, auth)?
     let http_delivery = parse_http_delivery(doc, get_env)?
@@ -488,6 +574,7 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
         }
     }
     let (inbound_auth, psl) = parse_inbound_auth(doc, listen, hostname)?
+    let proxy_protocol = parse_proxy_protocol(doc, listen)?
     let workers = number(doc, "workers", 1, 1, 8)?
     let max_message = if doc.get("max_message_size") is .Some(_) {
         if doc.get("max_message") is .Some(_) { fail bad("choose max_message or max_message_size") }
@@ -506,6 +593,7 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
         }
         if api is .Some(_) { fail bad("multiple workers do not support HTTP") }
         if inbound_auth.any({ a => a.mode != .Off }) { fail bad("multiple workers do not support inbound_auth") }
+        if !proxy_protocol.is_empty() { fail bad("multiple workers do not support proxy_protocol") }
         if !report_receivers.is_empty() { fail bad("multiple workers do not support report_receiver") }
         if !http_delivery.is_empty() { fail bad("http_delivery requires a single worker") }
         if !webhooks.is_empty() { fail bad("multiple workers do not support webhooks") }
@@ -525,6 +613,7 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
             smart_host_addr,
             api, auth, smtp_suppressed_recipients: parse_suppressions(doc, "smtp_suppressed_recipients", "")?,
             inbound_auth,
+            proxy_protocol,
             classifier: classifier.clone(),
             verp: verp.clone(),
             tracking: tracking.clone(),

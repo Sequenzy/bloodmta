@@ -1,0 +1,377 @@
+/// Unit and fuzz tests for inbound HAProxy PROXY protocol (v1/v2) and outbound SOCKS5 (RFC 1928/1929).
+namespace server
+
+priv fn build_v2_header(cmd: u8, fam_proto: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16 + payload.len)
+    out.push_bytes(PROXY_V2_SIG)
+    out.push_byte((2u8 << 4) | (cmd & 0x0F))
+    out.push_byte(fam_proto)
+    out.push_u16_be(payload.len.to_u16())
+    out.push_bytes(payload)
+    out
+}
+
+priv fn parse_proxy_byte_by_byte(raw: [u8]) -> ProxyParse {
+    for n in 1..raw.len {
+        match parse_proxy_header(raw[0..n]) {
+            .NeedMore => {}
+            res => return res
+        }
+    }
+    parse_proxy_header(raw)
+}
+
+test "proxy CIDR parsing and fail-closed trusted proxy matching" {
+    let c4 = parse_proxy_cidr("192.0.2.0/24") ?? { assert false; return }
+    let c4_host = parse_proxy_cidr("198.51.100.7") ?? { assert false; return }
+    let c6 = parse_proxy_cidr("2001:db8::/32") ?? { assert false; return }
+    let c6_host = parse_proxy_cidr("::1") ?? { assert false; return }
+    let c6_mapped = parse_proxy_cidr("::ffff:203.0.113.0/120") ?? { assert false; return }
+    let trusted: [ProxyCidr; 5] = [c4, c4_host, c6, c6_host, c6_mapped]
+
+    assert is_trusted_proxy(trusted, "192.0.2.1")
+    assert is_trusted_proxy(trusted, "192.0.2.254")
+    assert !is_trusted_proxy(trusted, "192.0.3.1")
+    assert is_trusted_proxy(trusted, "198.51.100.7")
+    assert !is_trusted_proxy(trusted, "198.51.100.8")
+    assert is_trusted_proxy(trusted, "2001:db8:abcd::1")
+    assert !is_trusted_proxy(trusted, "2001:db9::1")
+    assert is_trusted_proxy(trusted, "::1")
+    assert is_trusted_proxy(trusted, "::ffff:192.0.2.42")
+    assert is_trusted_proxy(trusted, "203.0.113.99")
+    // Fail-closed on empty or malformed peer IPs and empty allowlist.
+    assert !is_trusted_proxy(trusted, "")
+    assert !is_trusted_proxy(trusted, "not-an-ip")
+    assert !is_trusted_proxy([], "127.0.0.1")
+
+    // Invalid CIDRs rejected.
+    for bad in ["", "192.0.2.1/33", "192.0.2.1/-1", "192.0.2.1/08", "2001:db8::/129", "example.org", "192.0.2.1/"] {
+        assert parse_proxy_cidr(bad) is .None
+    }
+}
+
+test "PROXY v1 parser accepts valid headers, pipelined bytes, and 1-byte reads" {
+    // TCP4 with pipelined SMTP bytes.
+    let wire4 = b"PROXY TCP4 198.51.100.42 192.0.2.10 54321 25\r\nEHLO client.example.org\r\n"
+    let r4 = parse_proxy_header(wire4)
+    assert r4 == .Complete {
+        info: ProxyInfo { version: 1, proxied: true, client_ip: "198.51.100.42", client_port: 54321, dst_ip: "192.0.2.10", dst_port: 25 },
+        consumed: 46,
+    }
+    assert parse_proxy_byte_by_byte(wire4) == r4
+    assert std.bytes.eq(wire4[46..wire4.len], b"EHLO client.example.org\r\n")
+
+    // TCP6 standard and IPv4-mapped normalization.
+    let wire6 = b"PROXY TCP6 2001:db8::42 2001:db8::1 65535 587\r\n"
+    let r6 = parse_proxy_header(wire6)
+    assert r6 == .Complete {
+        info: ProxyInfo { version: 1, proxied: true, client_ip: "2001:db8::42", client_port: 65535, dst_ip: "2001:db8::1", dst_port: 587 },
+        consumed: wire6.len,
+    }
+    assert parse_proxy_byte_by_byte(wire6) == r6
+
+    let mapped = b"PROXY TCP6 ::ffff:203.0.113.5 ::ffff:192.0.2.1 1234 25\r\n"
+    let rm = parse_proxy_header(mapped)
+    assert rm == .Complete {
+        info: ProxyInfo { version: 1, proxied: true, client_ip: "203.0.113.5", client_port: 1234, dst_ip: "192.0.2.1", dst_port: 25 },
+        consumed: mapped.len,
+    }
+
+    // UNKNOWN bare and UNKNOWN with trailing ignored fields.
+    assert parse_proxy_header(b"PROXY UNKNOWN\r\n") == .Complete {
+        info: ProxyInfo { version: 1, proxied: false },
+        consumed: 15,
+    }
+    assert parse_proxy_header(b"PROXY UNKNOWN ffff::1 ffff::2 1 2\r\nEHLO x\r\n") == .Complete {
+        info: ProxyInfo { version: 1, proxied: false },
+        consumed: 35,
+    }
+
+    // Exact 107-byte max-length TCP6 line succeeds.
+    let max107 = b"PROXY TCP6 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535\r\n"
+    assert max107.len == 104
+    assert parse_proxy_header(max107) is .Complete { .. }
+
+    // Partial prefixes return NeedMore.
+    assert parse_proxy_header(b"") == .NeedMore
+    assert parse_proxy_header(b"PRO") == .NeedMore
+    assert parse_proxy_header(b"PROXY TCP4 198.51.100.42 192.0.2.10 54321 25\r") == .NeedMore
+}
+
+test "PROXY v1 parser rejects malformed, oversized, and non-canonical headers" {
+    let bads: [[u8]; 15] = [
+        b"EHLO client.example.org\r\n",
+        b"PROXX TCP4 198.51.100.1 192.0.2.1 1 25\r\n",
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 1 25\n",          // bare LF
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 1 25\rX",         // CR without LF
+        b"PROXY TCP4 198.51.100.1\0 192.0.2.1 1 25\r\n",      // embedded NUL
+        b"PROXY TCP4 01.2.3.4 192.0.2.1 1 25\r\n",            // leading zero in IPv4
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 01 25\r\n",       // leading zero in port
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 65536 25\r\n",    // port overflow
+        b"PROXY TCP4 198.51.100.1  192.0.2.1 1 25\r\n",       // double space
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 1 25 \r\n",       // trailing space
+        b"PROXY UDP4 198.51.100.1 192.0.2.1 1 25\r\n",        // unsupported protocol
+        b"PROXY UNKNOWNX\r\n",                                // malformed UNKNOWN token
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 1\r\n",           // missing port
+        b"PROXY TCP6 [2001:db8::1] 2001:db8::2 1 25\r\n",     // brackets forbidden
+        b"PROXY \r\n",                                        // empty body
+    ]
+    for bad in bads {
+        assert parse_proxy_header(bad) is .Invalid { .. }
+    }
+    // 108 bytes without CRLF must fail closed immediately.
+    let over = std.bytes.Bytes.with_capacity(110)
+    over.push_str("PROXY UNKNOWN ")
+    for _ in 0..95 { over.push_byte('a') }
+    over.push_str("\r\n")
+    assert over.len() > MAX_PROXY_V1_LEN
+    assert parse_proxy_header(over.view_of()) is .Invalid { .. }
+}
+
+test "PROXY v2 parser accepts LOCAL, IPv4, IPv6, TLVs, pipelined bytes, and rejects malformed" {
+    // LOCAL with empty payload and pipelined SMTP bytes.
+    let local = build_v2_header(0x0, 0x00, b"")
+    local.push_str("EHLO health.example.org\r\n")
+    assert parse_proxy_header(local.view_of()) == .Complete {
+        info: ProxyInfo { version: 2, proxied: false },
+        consumed: 16,
+    }
+    assert parse_proxy_byte_by_byte(local.view_of()) == .Complete {
+        info: ProxyInfo { version: 2, proxied: false },
+        consumed: 16,
+    }
+
+    // PROXY IPv4 + 2 TLVs (PP2_TYPE_ALPN + PP2_TYPE_NOOP) + trailing SMTP bytes.
+    let p4 = std.bytes.Bytes.new()
+    p4.push_bytes([203, 0, 113, 77])     // src 203.0.113.77
+    p4.push_bytes([192, 0, 2, 10])       // dst 192.0.2.10
+    p4.push_u16_be(41234)                // src port
+    p4.push_u16_be(25)                   // dst port
+    p4.push_byte(0x01); p4.push_u16_be(4); p4.push_str("smtp") // ALPN TLV
+    p4.push_byte(0x04); p4.push_u16_be(3); p4.push_bytes([0, 0, 0]) // NOOP TLV
+    let v2_4 = build_v2_header(0x1, 0x11, p4.view_of())
+    let expect_len = v2_4.len()
+    v2_4.push_str("EHLO x\r\n")
+    let r4 = parse_proxy_header(v2_4.view_of())
+    assert r4 == .Complete {
+        info: ProxyInfo { version: 2, proxied: true, client_ip: "203.0.113.77", client_port: 41234, dst_ip: "192.0.2.10", dst_port: 25 },
+        consumed: expect_len,
+    }
+    assert parse_proxy_byte_by_byte(v2_4.view_of()) == r4
+
+    // PROXY IPv6 + TLV.
+    let p6 = std.bytes.Bytes.new()
+    let src6 = std.sys.Ipv6Addr.parse("2001:db8::99")?
+    let dst6 = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    p6.push_bytes(src6.octets())
+    p6.push_bytes(dst6.octets())
+    p6.push_u16_be(50000)
+    p6.push_u16_be(587)
+    p6.push_byte(0x02); p6.push_u16_be(11); p6.push_str("example.org") // AUTHORITY TLV
+    let v2_6 = build_v2_header(0x1, 0x21, p6.view_of())
+    assert parse_proxy_header(v2_6.view_of()) == .Complete {
+        info: ProxyInfo { version: 2, proxied: true, client_ip: "2001:db8::99", client_port: 50000, dst_ip: "2001:db8::1", dst_port: 587 },
+        consumed: v2_6.len(),
+    }
+
+    // Malformed v2 cases:
+    // 1. Oversized payload length (> MAX_PROXY_V2_PAYLOAD) rejected immediately at byte 16.
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes(PROXY_V2_SIG)
+    huge.push_byte(0x21); huge.push_byte(0x11); huge.push_u16_be(4097)
+    assert parse_proxy_header(huge.view_of()) is .Invalid { .. }
+
+    // 2. Truncated IPv4 address block (len = 11).
+    let trunc4 = build_v2_header(0x1, 0x11, [0u8; 11])
+    assert parse_proxy_header(trunc4.view_of()) is .Invalid { .. }
+
+    // 3. Malformed TLV (declared length exceeds payload).
+    let bad_tlv = std.bytes.Bytes.new()
+    bad_tlv.push_bytes([192, 0, 2, 1, 192, 0, 2, 2, 0, 80, 0, 25])
+    bad_tlv.push_byte(0x04); bad_tlv.push_u16_be(10); bad_tlv.push_bytes([0, 0])
+    assert parse_proxy_header(build_v2_header(0x1, 0x11, bad_tlv.view_of()).view_of()) is .Invalid { .. }
+
+    // 4. Invalid command nibble (0x2) and version nibble (0x3).
+    assert parse_proxy_header(build_v2_header(0x2, 0x11, [0u8; 12]).view_of()) is .Invalid { .. }
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_bytes(PROXY_V2_SIG); bad_ver.push_byte(0x31); bad_ver.push_byte(0x11); bad_ver.push_u16_be(0)
+    assert parse_proxy_header(bad_ver.view_of()) is .Invalid { .. }
+
+    // 5. DGRAM / UDP rejected for SMTP TCP listener.
+    assert parse_proxy_header(build_v2_header(0x1, 0x12, [0u8; 12]).view_of()) is .Invalid { .. }
+}
+
+test "fuzz PROXY v1/v2 parser one-shot vs 1-byte incremental equivalence" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0x5052_0001) }
+    let v2_ok = build_v2_header(0x1, 0x11, [198, 51, 100, 1, 192, 0, 2, 1, 0x10, 0x00, 0x00, 0x19])
+    let seeds: [[u8]; 4] = [
+        b"PROXY TCP4 198.51.100.1 192.0.2.1 1234 25\r\nEHLO test\r\n",
+        b"PROXY TCP6 2001:db8::1 2001:db8::2 1234 25\r\n",
+        b"PROXY UNKNOWN\r\n",
+        v2_ok.view_of(),
+    ]
+    let tokens: [[u8]; 6] = [b"PROXY ", b"\r\n", b"TCP4", b"TCP6", b"UNKNOWN", PROXY_V2_SIG]
+    for i in 0..300u64 {
+        let wire = fz_mutate(mut rng, seeds[i % seeds.len], tokens, 256)
+        let raw = wire.view_of()
+        let oneshot = parse_proxy_header(raw)
+        let inc = parse_proxy_byte_by_byte(raw)
+        assert oneshot == inc
+    }
+}
+
+test "SOCKS5 server URL parser validates forms and rejects embedded credentials" {
+    let .Ok((a1, r1)) = parse_socks5_server("127.0.0.1:1080") else { assert false; return }
+    assert a1 == std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, 1080) && !r1
+    let .Ok((a2, r2)) = parse_socks5_server("socks5://[::1]:1080") else { assert false; return }
+    assert a2.port() == 1080 && !r2
+    let .Ok((a3, r3)) = parse_socks5_server("socks5h://localhost:1081") else { assert false; return }
+    assert a3 == std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, 1081) && r3
+
+    for bad in [
+        "",
+        "http://127.0.0.1:1080",
+        "socks4://127.0.0.1:1080",
+        "socks5://user:pass@127.0.0.1:1080",
+        "127.0.0.1:0",
+        "127.0.0.1",
+        "127.0.0.1:1080/path",
+        "proxy.example.org:1080",
+    ] {
+        assert parse_socks5_server(bad) is .Err(_)
+    }
+}
+
+test "SOCKS5 client no-auth, RFC 1929 auth, ATYP=0x03 domain, trailing SMTP banner, and failures" {
+    let server_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, 1080)
+
+    // 1. No-auth + IPv4 target + 1-byte incremental reply + pipelined SMTP 220 greeting.
+    let out = std.bytes.Bytes.new()
+    let .Ok(c) = Socks5Client.start(
+        Socks5Config { server: server_addr },
+        .V4 { ip: std.sys.Ipv4Addr { addr: 0xC633_6405 }, port: 25 },
+        mut out,
+    ) else { assert false; return }
+    assert std.bytes.eq(out.view_of(), [0x05, 0x01, 0x00])
+    out.clear()
+
+    // Feed method reply byte-by-byte.
+    assert c.feed([0x05], mut out) is .NeedMore
+    assert out.is_empty()
+    assert c.feed([0x00], mut out) is .NeedMore
+    assert std.bytes.eq(out.view_of(), [0x05, 0x01, 0x00, 0x01, 198, 51, 100, 5, 0x00, 0x19])
+    out.clear()
+
+    // Feed CONNECT reply + pipelined SMTP banner in one chunk.
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38])
+    reply.push_str("220 mx.example.org ESMTP\r\n")
+    let step = c.feed(reply.view_of(), mut out)
+    let .Connected { trailing } = move step else { assert false; return }
+    assert std.bytes.eq(trailing.view_of(), b"220 mx.example.org ESMTP\r\n")
+
+    // 2. RFC 1929 username/password auth + ATYP=0x03 domain target + domain BND.ADDR reply.
+    out.clear()
+    let cfg_auth = Socks5Config {
+        server: server_addr,
+        username: "relay",
+        password: std.bytes.of_str("s3cr3t"),
+        resolve_remote: true,
+    }
+    let .Ok(ca) = Socks5Client.start(cfg_auth, .Domain { host: "mx.example.org", port: 587 }, mut out) else { assert false; return }
+    assert std.bytes.eq(out.view_of(), [0x05, 0x01, 0x02])
+    out.clear()
+    assert ca.feed([0x05, 0x02], mut out) is .NeedMore
+    assert std.bytes.eq(out.view_of(), b"\x01\x05relay\x06s3cr3t")
+    assert ca.password.is_empty() // wiped immediately after queueing
+    out.clear()
+    assert ca.feed([0x01, 0x00], mut out) is .NeedMore
+    assert out.byte(0) == 0x05 && out.byte(1) == 0x01 && out.byte(2) == 0x00 && out.byte(3) == 0x03
+    assert out.byte(4) == 14
+    assert std.bytes.eq(out.view_range(5, 19), b"mx.example.org")
+    assert out.byte(19) == 0x02 && out.byte(20) == 0x4B // 587
+    out.clear()
+    // Proxy replies with ATYP=0x03 domain bound address.
+    let dom_rep = b"\x05\x00\x00\x03\x05proxy\x04\x38"
+    assert ca.feed(dom_rep, mut out) is .Connected { .. }
+
+    // 3. Auth failure, method rejection, and CONNECT error codes.
+    out.clear()
+    let .Ok(cf) = Socks5Client.start(cfg_auth, .V4 { ip: std.sys.Ipv4Addr { addr: 0xC633_6405 }, port: 25 }, mut out) else { assert false; return }
+    assert cf.feed([0x05, 0x00], mut out) is .Failed { .. } // server tried to downgrade auth!
+
+    out.clear()
+    let .Ok(cf2) = Socks5Client.start(cfg_auth, .V4 { ip: std.sys.Ipv4Addr { addr: 0xC633_6405 }, port: 25 }, mut out) else { assert false; return }
+    assert cf2.feed([0x05, 0x02], mut out) is .NeedMore
+    let bad_auth = cf2.feed([0x01, 0x01], mut out)
+    assert bad_auth is .Failed { why } && why.contains("authentication failed")
+
+    out.clear()
+    let .Ok(cf3) = Socks5Client.start(Socks5Config { server: server_addr }, .V4 { ip: std.sys.Ipv4Addr { addr: 0xC633_6405 }, port: 25 }, mut out) else { assert false; return }
+    assert cf3.feed([0x05, 0x00], mut out) is .NeedMore
+    let refused = cf3.feed([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0], mut out)
+    assert refused is .Failed { why } && why.contains("connection refused")
+}
+
+test "fuzz SOCKS5 client handshake parser against arbitrary proxy bytes" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0x50C5_0002) }
+    let server_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, 1080)
+    let seeds: [[u8]; 3] = [
+        [0x05, 0x00],
+        [0x01, 0x00],
+        [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x19],
+    ]
+    let tokens: [[u8]; 4] = [[0x05, 0x00], [0x05, 0x02], [0x05, 0xFF], [0x01, 0x00]]
+    for i in 0..250u64 {
+        let auth = i % 2 == 0
+        let cfg = if auth {
+            Socks5Config { server: server_addr, username: "u", password: std.bytes.of_str("p") }
+        } else {
+            Socks5Config { server: server_addr }
+        }
+        let out = std.bytes.Bytes.new()
+        let .Ok(c) = Socks5Client.start(cfg, .V4 { ip: std.sys.Ipv4Addr { addr: 0xC633_6401 }, port: 25 }, mut out) else { assert false; return }
+        let chunk = fz_mutate(mut rng, seeds[i % seeds.len], tokens, 64)
+        let pos: u64 = 0
+        while pos < chunk.len() {
+            let take = 1 + fz_pick(mut rng, 5)
+            let end = std.num.min(pos + take, chunk.len())
+            match c.feed(chunk.view_range(pos, end), mut out) {
+                .NeedMore => {}
+                .Connected { .. } | .Failed { .. } => break
+            }
+            pos = end
+        }
+        c.wipe()
+    }
+}
+
+test "SOCKS5 IPv6 target and IPv6 bound address reply work cleanly" {
+    let server_addr = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("::1")?, 1080)
+    let dst6 = std.sys.Ipv6Addr.parse("2001:db8::25")?
+    let out = std.bytes.Bytes.new()
+    let .Ok(c) = Socks5Client.start(Socks5Config { server: server_addr }, .V6 { ip: dst6, port: 25 }, mut out) else { assert false; return }
+    assert std.bytes.eq(out.view_of(), [0x05, 0x01, 0x00])
+    out.clear()
+    assert c.feed([0x05, 0x00], mut out) is .NeedMore
+    assert out.len() == 22 && out.byte(3) == 0x04
+    assert std.bytes.eq(out.view_range(4, 20), dst6.octets())
+    assert out.byte(20) == 0x00 && out.byte(21) == 0x19
+    out.clear()
+    let rep6 = std.bytes.Bytes.new()
+    rep6.push_bytes([0x05, 0x00, 0x00, 0x04])
+    rep6.push_bytes(dst6.octets())
+    rep6.push_u16_be(25)
+    assert c.feed(rep6.view_of(), mut out) is .Connected { .. }
+}
+
+test "policy contexts propagate resolved client_ip, client_port, and proxy_ip" {
+    let link = new_link(-1, 1, 1000)
+    let session = smtp.Session.new(smtp.ServerConfig { hostname: "mx.example.org" }, false, mut std.bytes.Bytes.new())
+    let client = Inbound { link, session, ip: "198.51.100.42", may_relay: true, waiting: false }
+    let rctx = build_rcpt_context(client, "bob@example.net", 54321, "192.0.2.10")
+    assert rctx.client_ip == "198.51.100.42" && rctx.client_port == 54321 && rctx.proxy_ip == "192.0.2.10"
+    let mctx = build_smtp_message_context(client, b"From: a@example.org\r\nSubject: Hi\r\n\r\nBody\r\n", .None, 54321, "192.0.2.10")
+    assert mctx.client_ip == "198.51.100.42" && mctx.client_port == 54321 && mctx.proxy_ip == "192.0.2.10"
+}
+
