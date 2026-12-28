@@ -7,7 +7,8 @@ First experimental preview. Use only with local test mail.
 - Accept bounded recipient metadata on native Static injection. Expose metadata,
   opt-in MIME bytes and verified inbound authentication to compiled policies.
 - Allow HTTP submission bodies up to 40 MiB with shared inbound reservations.
-- Deliver selected domains over HTTP(S) through the durable queue. Policy
+- Deliver selected domains over HTTP(S) through the durable queue with
+  optional bearer and HMAC-SHA256 authentication. Policy
   routing overrides and opt-in `api.suppress_dsn` use new optional envelope
   flags. Drain those messages before downgrading. Existing envelopes remain readable.
 
