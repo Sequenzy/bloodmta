@@ -82,6 +82,37 @@ By default raw message authors control headers including From and Bcc.
 [Static DKIM profiles](docs/dkim-identities.md) impose additional restrictions.
 Only give the account to a trusted sender. Prefer structured content when headers are untrusted.
 
+## HTTP recipient suppression
+
+Optionally add a list of bare envelope mailboxes inside `[api]` and
+restart the relay. Keep the configuration private.
+
+```toml
+suppressed_recipients = ["blocked@example.test", "other@example.test"]
+```
+
+Omit the setting to disable it. Startup rejects an empty list, more than
+10,000 entries, malformed mailboxes and duplicates after normalization.
+Comparison converts internationalized domain names to ASCII, removes SMTP
+local-part quoting and folds ASCII case on both sides of the @. This can
+block multiple case-sensitive mailboxes. Non-ASCII local bytes, dots and
+plus tags remain distinct. The submitted delivery address stays unchanged.
+
+For a matching envelope recipient, validation and new submissions reject
+the **whole batch** with HTTP 403 and
+`{"code":"recipient_suppressed","field":"recipients","retryable":false}`.
+There is no partial delivery, quota debit, provisional 202 or new receipt.
+The response omits addresses, but an authorized client can test individual
+addresses. Use a trusted account. The policy also applies to the
+[Static adapter](docs/kumo-static.md).
+
+Existing receipts, conflicts and uncertain outcomes take precedence. An
+exact replay after a policy change returns the original receipt. This
+setting does not recall accepted mail or stop its retries. SMTP ingress,
+internally generated bounces and visible headers are outside the check.
+Disable other submission paths if every new request must use this list.
+There is no live reload or automatic complaint processing.
+
 ## Per-account limits
 
 The optional setting `message_rate = "100/min"` inside `[api]` allows a burst of 100 recipients.

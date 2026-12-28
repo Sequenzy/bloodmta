@@ -171,6 +171,16 @@ class TestStatic(unittest.TestCase):
             self.assertEqual(self.send(), (503, {"error": "outcome_unknown"}))
             self.assertEqual(len(self.peer.calls), i)
 
+    def test_only_exact_policy_refusals_are_definitive(self):
+        data = dict(code="recipient_suppressed", field="recipients", retryable=False)
+        self.peer.answer = 403, adapter.encode(data), {}
+        self.assertEqual(self.send(), (403, {"error": "recipient_suppressed"}))
+        for status, patch in [(503, {}), (403, {"code": "sender_not_permitted"}), (403, {"retryable": 0}),
+                              (403, {"retryable": True}), (403, {"field": "request"}), (403, {"extra": CLIENT})]:
+            self.peer.answer = status, adapter.encode(data | patch), {}
+            self.assertEqual(self.send(), (503, {"error": "outcome_unknown"}))
+        self.assertEqual(len(self.peer.calls), 7)
+
     def test_known_key_conflict(self):
         data = dict(code="idempotency_conflict", field="idempotency_key", retryable=False)
         self.peer.answer = 409, adapter.encode(data), {}

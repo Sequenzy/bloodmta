@@ -80,7 +80,8 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Receipt capacity checks](docs/receipt-capacity.md) and offline event recovery for finite batches
 - [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
 - [ ] Global memory accounting including outbound mail, TLS and queues
-- [ ] Suppression list
+- [x] [Static recipient suppression](API.md#http-recipient-suppression) for new HTTP submissions
+- [ ] SMTP suppression, live policy updates and cancellation of already queued mail by recipient
 
 ## M3: KumoMTA parity
 
