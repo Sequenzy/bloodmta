@@ -24,6 +24,10 @@ WIRE = adapter.encode({k: v for k, v in JOB.items() if k != "template_dialect"})
 DIGEST = hashlib.sha256(WIRE).hexdigest()
 RECEIPT = dict(state="queued", request_sha256=DIGEST, message_ids=["7", "8"])
 AUTH = {"Authorization": "Bearer " + CLIENT, "Content-Type": "application/json", "Idempotency-Key": "job_1"}
+TEMPLATE = dict(template_dialect="Jinja", envelope_sender=JOB["envelope_sender"],
+                recipients=[dict(email="a@example.test", name="Alex", substitutions={"city": "R&D"})],
+                content={"from": {"email": JOB["envelope_sender"]}, "subject": "Hello {{ name }}",
+                         "text_body": "{{ city }}", "html_body": "<p>{{ city }}</p>"})
 
 
 class Native(BaseHTTPRequestHandler):
@@ -58,6 +62,13 @@ def serve(server):
 
 
 class TestStatic(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Some interpreters print a host diagnostic even for an empty
+        # program. Still require an exact match for all adapter output.
+        cls.startup = subprocess.run([sys.executable, "-B", "-c", "pass"], env={},
+                                     capture_output=True, timeout=5, check=True).stderr
+
     def setUp(self):
         self.peer = HTTPServer((adapter.HOST, 0), Native)
         self.peer.calls = []
@@ -93,7 +104,7 @@ class TestStatic(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", adapter.__file__, "--digest"], env={}, input=BODY,
                                 capture_output=True, timeout=5, check=True)
         self.assertEqual(result.stdout, DIGEST.encode()+b"\n")
-        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.stderr, self.startup)
         self.assertFalse(self.peer.calls)
 
     def test_invalid_cli_options_never_echo_values(self):
@@ -101,8 +112,34 @@ class TestStatic(unittest.TestCase):
             result = subprocess.run([sys.executable, "-B", adapter.__file__, *args], env={}, capture_output=True,
                                     timeout=5)
             self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stderr, b"invalid options, see --help\n")
+            self.assertEqual(result.stderr, self.startup + b"invalid options, see --help\n")
             self.assertEqual(result.stdout, b"")
+
+    def test_substitutions_are_opt_in_and_use_the_same_digest_offline(self):
+        body = adapter.encode(TEMPLATE)
+        self.assertEqual(self.send(body), (422, {"error": "unsupported_request"}))
+        static = dict(TEMPLATE, template_dialect="Static", recipients=[dict(email="a@example.test", name="Alex")],
+                      content=TEMPLATE["content"] | {"subject": "Hello Alex", "text_body": "R&D",
+                                                     "html_body": "<p>R&amp;D</p>"})
+        expected, count, deferred = adapter.translate(adapter.encode(static))
+        self.assertEqual((count, deferred), (1, False))
+        digest = hashlib.sha256(expected).hexdigest()
+        for flags in ([], ["--simple-substitutions"]):
+            result = subprocess.run([sys.executable, "-B", adapter.__file__, "--digest", *flags],
+                                    input=body, env={}, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0 if flags else 1)
+            self.assertEqual(result.stdout, digest.encode()+b"\n" if flags else b"")
+        self.port = self.enterContext(serve(adapter.Server(0, self.peer.server_port, CLIENT, NATIVE,
+                                                          simple_substitutions=True)))
+        for job in (dict(TEMPLATE, recipients=TEMPLATE["recipients"]*2),
+                    dict(TEMPLATE, content=JOB["content"]), dict(TEMPLATE, deferred_spool=True),
+                    *(dict(TEMPLATE, content=TEMPLATE["content"] | {"subject": expr}) for expr in
+                      ("{{ missing }}", "{{ name|upper }}", "{{ name }}\r\nBcc: other@example.test"))):
+            self.assertEqual(self.send(adapter.encode(job)), (422, {"error": "unsupported_request"}))
+        self.assertFalse(self.peer.calls)
+        self.peer.answer = (201, adapter.encode(dict(RECEIPT, request_sha256=digest, message_ids=["7"])), {})
+        self.assertEqual(self.send(body), (200, dict(success_count=1, fail_count=0, failed_recipients=[], errors=[])))
+        self.assertEqual([raw for _, _, raw in self.peer.calls], [expected])
 
     def test_deny_unsupported_fields_and_body_forms_without_post(self):
         no_dialect = JOB.copy()
@@ -124,6 +161,15 @@ class TestStatic(unittest.TestCase):
         for raw in (adapter.encode(no_dialect), b'{"content":"x",'+BODY[1:], b'[]', b'NaN', b'\xff',
                     BODY.replace(b"Notice", b"\\ud800"), b"["*5000, b""):
             self.assertIn(self.send(raw)[0], (400, 413, 422))
+        self.assertFalse(self.peer.calls)
+
+    def test_mime_and_translated_json_overflow_are_both_413_without_a_post(self):
+        # The first MIME fits on its own but JSON escaping pushes it over.
+        for size in (750_000, 768_000, 800_000):
+            content = {"from": {"email": JOB["envelope_sender"]}, "text_body": "x"*size}
+            body = adapter.encode(dict(JOB, recipients=JOB["recipients"][:1], content=content))
+            self.assertLess(len(body), adapter.LIMIT)
+            self.assertEqual(self.send(body), (413, {"error": "body_size"}))
         self.assertFalse(self.peer.calls)
 
     def test_only_exact_path_and_unambiguous_framing(self):

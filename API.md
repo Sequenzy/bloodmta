@@ -1,18 +1,22 @@
 # Local submission and the KumoMTA API review
 
 Use the [local setup and client guide](tools/README.md) to submit to a test sink.
-The [OpenAPI document](openapi.yaml) covers eight native `/v1` endpoints. This is
+The [OpenAPI document](openapi.yaml) covers eight `/v1` endpoints and
+the optional native `/api/inject/v1` route. This is
 an experimental contract. Use synthetic mail and keep all listeners on loopback.
 
 Optional [queue controls](docs/queue-admin.md) require a separate admin
 credential. See [static DKIM profiles](docs/dkim-identities.md) and
 [retained events](#retained-event-journal) for additional opt-in settings.
 
-For clients migrating from KumoMTA, the optional [Static adapter](docs/kumo-static.md)
-serves `POST /api/inject/v1` separately. It requires its own bearer token
-and a client-supplied idempotency key. Only raw Static content is supported.
-The adapter verifies a durable native receipt even when the caller requests
-deferred generation and receives a zero success count.
+For KumoMTA clients, enable [native Static injection](docs/kumo-native.md)
+to post raw MIME to `/api/inject/v1` with a journal account. The separate
+[Python adapter](docs/kumo-static.md) also supports a single-recipient
+[MIME builder](docs/kumo-builder.md) and opt-in
+[simple substitutions](docs/kumo-substitutions.md). Both paths require
+a bearer token and a stable key. Both confirm a durable receipt before
+returning HTTP 200, even with a zero deferred-generation counter.
+Keep the original path for recovery because the adapter hashes translated JSON.
 
 ## What we learned from KumoMTA
 
@@ -34,7 +38,7 @@ response cannot infer the original result from those counts alone.
 |---|---|---|
 | Discover how to submit | Read limits and supported content through `GET /v1/capabilities` | One account per listener |
 | Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
-| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. No templates, deferred generation or per-recipient substitutions |
+| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. Personalization requires separate requests. No deferred generation queue |
 | Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
 | Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional v8/v9 journals support [live admin reads](docs/live-events.md) and offline export | One reader per relay. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
 | Manage queued mail | An optional admin token permits inspection, suspension, bounce and label changes | Temporary rules persist until removed or expired. Assigned work can still finish. No live trace or routing changes |
@@ -103,8 +107,8 @@ the **whole batch** with HTTP 403 and
 `{"code":"recipient_suppressed","field":"recipients","retryable":false}`.
 There is no partial delivery, quota debit, provisional 202 or new receipt.
 The response omits addresses, but an authorized client can test individual
-addresses. Use a trusted account. The policy also applies to the
-[Static adapter](docs/kumo-static.md).
+addresses. Use a trusted account. The policy also applies to
+[native Static injection](docs/kumo-native.md) and the [adapter](docs/kumo-static.md).
 
 Existing receipts, conflicts and uncertain outcomes take precedence. An
 exact replay after a policy change returns the original receipt. This

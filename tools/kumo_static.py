@@ -52,11 +52,20 @@ def mailbox(address):
     return local + "@" + domain.lower()
 
 
-def translate(raw):
+def translate(raw, *, simple_substitutions=False):
     """The native digest covers these exact bytes, independent of the response counter mode."""
     require(0 < len(raw) <= LIMIT, 413, "body_size")
     try:
         job = decode(raw)
+        if simple_substitutions and isinstance(job, dict) and job.get("template_dialect") == "Jinja":
+            try:
+                if __package__:
+                    from .kumo_substitutions import render
+                else:
+                    from kumo_substitutions import render
+                job = render(job)
+            except (ImportError, ValueError):
+                raise Rejected(422, "unsupported_request") from None
         fields = {"envelope_sender", "recipients", "content"}
         require(isinstance(job, dict) and fields <= job.keys() <= fields | {
             "template_dialect", "deferred_generation", "deferred_spool"})
@@ -66,6 +75,22 @@ def translate(raw):
         mailbox(job["envelope_sender"])
         rows = job["recipients"]
         require(isinstance(rows, list) and 1 <= len(rows) <= 100)
+        if isinstance(job["content"], dict):
+            require(len(rows) == 1)
+            try:
+                if __package__:
+                    from . import kumo_builder
+                else:
+                    import kumo_builder
+            except ImportError:
+                raise Rejected(422, "unsupported_request") from None
+            try:
+                job["content"] = kumo_builder.build(job["content"], rows[0])
+            except kumo_builder.BodyTooLarge:
+                raise Rejected(413, "body_size") from None
+            except ValueError:
+                raise Rejected(422, "unsupported_request") from None
+            job["recipients"] = rows = [{"email": rows[0]["email"]}]
         require(all(isinstance(row, dict) and row.keys() == {"email"} for row in rows))
         require(len({mailbox(row["email"]) for row in rows}) == len(rows))
         content = job["content"]
@@ -167,7 +192,7 @@ class Injection(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             key, raw = self.request_body()
-            wire, count, deferred = translate(raw)
+            wire, count, deferred = translate(raw, simple_substitutions=self.server.simple_substitutions)
             submit(self.server.upstream, self.server.native_token, key, wire, count)
             status = 200
             body = encode(dict(success_count=0 if deferred else count, fail_count=0, failed_recipients=[], errors=[]))
@@ -182,11 +207,12 @@ class Injection(socketserver.StreamRequestHandler):
 
 
 class Server(socketserver.TCPServer):
-    def __init__(self, port, upstream, client_token, native_token):
+    def __init__(self, port, upstream, client_token, native_token, *, simple_substitutions=False):
         require(0 <= port < 65536 and 0 < upstream < 65536 and port != upstream, 500, "invalid_ports")
         require(client_token != native_token and all(re.fullmatch("bm1_[0-9a-f]{64}", token or "")
                 for token in (client_token, native_token)), 500, "invalid_tokens")
         self.upstream, self.client_token, self.native_token = upstream, client_token, native_token
+        self.simple_substitutions = simple_substitutions
         super().__init__((HOST, port), Injection)
 
     def handle_error(self, request, client_address):
@@ -205,13 +231,16 @@ def main():
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--upstream", type=int, default=8000)
     parser.add_argument("--digest", action="store_true", help="print the translated SHA-256 from stdin and exit")
+    parser.add_argument("--simple-substitutions", action="store_true",
+                        help="allow simple Jinja fields in single-recipient builder requests")
     args = parser.parse_args()
     if args.digest:
-        wire, _, _ = translate(sys.stdin.buffer.read(LIMIT + 1))
+        wire, _, _ = translate(sys.stdin.buffer.read(LIMIT + 1), simple_substitutions=args.simple_substitutions)
         print(hashlib.sha256(wire).hexdigest())
         return
     require(args.port != 0, 500, "invalid_ports")
-    with Server(args.port, args.upstream, os.getenv("BLOODMTA_STATIC_TOKEN"), os.getenv("BLOODMTA_TOKEN")) as server:
+    with Server(args.port, args.upstream, os.getenv("BLOODMTA_STATIC_TOKEN"), os.getenv("BLOODMTA_TOKEN"),
+                simple_substitutions=args.simple_substitutions) as server:
         server.serve_forever()
 
 
