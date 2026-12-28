@@ -1,0 +1,207 @@
+/// Compact binary codec for crash-safe deferred template generation (`BLODTPL1`).
+///
+/// Layout splits per-recipient prefix from the shared template suffix so BloodMTA's
+/// spool backward-reference deduplication automatically stores large templates and
+/// attachments once per batch across up to 100 recipients:
+///
+///   Per-recipient prefix:
+///     magic[8]             = "BLODTPL1"
+///     recip_payload_len:u32
+///     recip_email: len_u32 + utf8
+///     recip_name:  len_u32 + utf8
+///     recip_subst: len_u32 + canonical JSON object
+///
+///   Shared template suffix (identical for every recipient in the batch):
+///     shared_magic[4]      = "TPL1"
+///     dialect: u8          (0 = Static, 1 = Jinja)
+///     content_kind: u8     (0 = Raw, 1 = SimpleText, 2 = Structured)
+///     sender: len_u32 + utf8
+///     global_subst: len_u32 + canonical JSON object
+///     kind-specific fields (all u32-length-prefixed)
+namespace template
+
+pub const DEFERRED_MAGIC: [u8; 8] = b"BLODTPL1"
+priv const SHARED_MAGIC: [u8; 4] = b"TPL1"
+
+priv fn push_lstr(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .None => out.push_byte(0u8)
+        .Some(v) => { out.push_byte(1u8); push_lstr(mut out, v) }
+    }
+}
+
+priv fn read_u8(buf: [u8], mut at: u64) -> u8 fails { TemplateError } {
+    if at >= buf.len { fail .BadValue { detail: "truncated deferred template" } }
+    let v = buf[at]
+    at += 1
+    v
+}
+
+priv fn read_u32(buf: [u8], mut at: u64) -> u32 fails { TemplateError } {
+    if buf.len - at < 4 { fail .BadValue { detail: "truncated deferred template" } }
+    let v = std.bytes.load_u32_le(buf, at)
+    at += 4
+    v
+}
+
+priv fn read_lstr(buf: [u8], mut at: u64, limit: u64) -> str fails { TemplateError } {
+    let n = read_u32(buf, mut at)?.to_u64()
+    if n > limit || buf.len - at < n { fail .BadValue { detail: "invalid deferred field length" } }
+    let s = std.text.from_utf8_slice(buf[at..at + n]) catch { _ => fail .BadValue { detail: "invalid UTF-8 in deferred template" } }
+    at += n
+    s
+}
+
+priv fn read_opt_str(buf: [u8], mut at: u64, limit: u64) -> Option<str> fails { TemplateError } {
+    let tag = read_u8(buf, mut at)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail .BadValue { detail: "invalid optional tag in deferred template" } }
+    .Some(read_lstr(buf, mut at, limit)?)
+}
+
+/// Encodes the small per-recipient prefix (magic + recipient email/name/substitutions).
+pub fn encode_deferred_recipient(recipient: RecipientSpec) -> std.bytes.Bytes {
+    let subst_json = std.bytes.Bytes.new()
+    encode_json_object(recipient.substitutions.view_of(), mut subst_json)
+    let payload_len = 4 + recipient.email.len() + 4 + recipient.name.len() + 4 + subst_json.len()
+    let out = std.bytes.Bytes.with_capacity(12 + payload_len)
+    out.push_bytes(DEFERRED_MAGIC)
+    out.push_u32_le(payload_len.to_u32())
+    push_lstr(mut out, recipient.email)
+    push_lstr(mut out, recipient.name)
+    out.push_u32_le(subst_json.len().to_u32())
+    out.push_bytes(subst_json.view_of())
+    out
+}
+
+/// Encodes the shared template suffix (identical for all recipients in one batch).
+pub fn encode_deferred_shared(sender: str, dialect: Dialect, content: ContentSpec, global_subst: [Entry]) -> std.bytes.Bytes {
+    let gjson = std.bytes.Bytes.new()
+    encode_json_object(global_subst, mut gjson)
+    let out = std.bytes.Bytes.with_capacity(256 + gjson.len())
+    out.push_bytes(SHARED_MAGIC)
+    out.push_byte(if dialect == .Jinja { 1u8 } else { 0u8 })
+    let kind_byte: u8 = match content { .Raw { .. } => 0u8, .SimpleText { .. } => 1u8, .Structured { .. } => 2u8 }
+    out.push_byte(kind_byte)
+    push_lstr(mut out, sender)
+    out.push_u32_le(gjson.len().to_u32())
+    out.push_bytes(gjson.view_of())
+    match content {
+        .Raw { raw } => push_lstr(mut out, raw)
+        .SimpleText { subject, text } => {
+            push_lstr(mut out, subject)
+            push_lstr(mut out, text)
+        }
+        .Structured { from, reply_to, subject, text_body, html_body, amp_html_body, headers, attachments } => {
+            push_lstr(mut out, from.email)
+            push_lstr(mut out, from.name)
+            match reply_to {
+                .None => out.push_byte(0u8)
+                .Some(rt) => {
+                    out.push_byte(1u8)
+                    push_lstr(mut out, rt.email)
+                    push_lstr(mut out, rt.name)
+                }
+            }
+            push_opt_str(mut out, subject)
+            push_opt_str(mut out, text_body)
+            push_opt_str(mut out, html_body)
+            push_opt_str(mut out, amp_html_body)
+            out.push_u32_le(headers.len().to_u32())
+            for h in headers {
+                push_lstr(mut out, h.name)
+                push_lstr(mut out, h.value)
+            }
+            out.push_u32_le(attachments.len().to_u32())
+            for a in attachments {
+                push_lstr(mut out, a.content_type)
+                push_lstr(mut out, a.data)
+                out.push_byte(if a.base64 { 1u8 } else { 0u8 })
+                push_lstr(mut out, a.file_name)
+                push_lstr(mut out, a.content_id)
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a combined `BLODTPL1` payload (`recipient_prefix || shared_suffix`)
+/// and materializes the full CRLF MIME message for that recipient.
+pub fn render_deferred_payload(payload: [u8], limits: Limits) -> std.bytes.Bytes fails { TemplateError } {
+    if payload.len < 12 || !std.bytes.eq(payload[0..8], DEFERRED_MAGIC) {
+        fail .BadValue { detail: "invalid deferred template magic" }
+    }
+    let at = 8u64
+    let recip_len = read_u32(payload, mut at)?.to_u64()
+    if payload.len - at < recip_len { fail .BadValue { detail: "truncated deferred recipient" } }
+    let recip_end = at + recip_len
+    let email = read_lstr(payload, mut at, 1024)?
+    let name = read_lstr(payload, mut at, 1024)?
+    let rsubst_str = read_lstr(payload, mut at, DEFAULT_MAX_VALUE_BYTES * 2)?
+    if at != recip_end { fail .BadValue { detail: "trailing bytes in deferred recipient" } }
+    let recip_subst = parse_json_object(rsubst_str, ValueLimits {})?
+
+    if payload.len - at < 6 || !std.bytes.eq(payload[at..at + 4], SHARED_MAGIC) {
+        fail .BadValue { detail: "invalid deferred shared template magic" }
+    }
+    at += 4
+    let dbyte = read_u8(payload, mut at)?
+    let dialect: Dialect = match dbyte { 0u8 => .Static, 1u8 => .Jinja, _ => fail .BadValue { detail: "bad dialect" } }
+    let kbyte = read_u8(payload, mut at)?
+    let sender = read_lstr(payload, mut at, 1024)?
+    let gsubst_str = read_lstr(payload, mut at, DEFAULT_MAX_VALUE_BYTES * 2)?
+    let global_subst = parse_json_object(gsubst_str, ValueLimits {})?
+    let max_src = limits.max_source_bytes
+    let content: ContentSpec = match kbyte {
+        0u8 => .Raw { raw: read_lstr(payload, mut at, max_src)? }
+        1u8 => .SimpleText {
+            subject: read_lstr(payload, mut at, max_src)?,
+            text: read_lstr(payload, mut at, max_src)?,
+        }
+        2u8 => {
+            let from_email = read_lstr(payload, mut at, 1024)?
+            let from_name = read_lstr(payload, mut at, max_src)?
+            let rt_tag = read_u8(payload, mut at)?
+            let reply_to: Option<Address> = if rt_tag == 0u8 { .None } else if rt_tag == 1u8 {
+                .Some(Address { email: read_lstr(payload, mut at, 1024)?, name: read_lstr(payload, mut at, max_src)? })
+            } else { fail .BadValue { detail: "bad reply_to tag" } }
+            let subject = read_opt_str(payload, mut at, max_src)?
+            let text_body = read_opt_str(payload, mut at, max_src)?
+            let html_body = read_opt_str(payload, mut at, max_src)?
+            let amp_html_body = read_opt_str(payload, mut at, max_src)?
+            let hcount = read_u32(payload, mut at)?.to_u64()
+            if hcount > MAX_CUSTOM_HEADERS { fail .BadValue { detail: "too many deferred headers" } }
+            let headers = Vec.with_capacity<HeaderSpec>(hcount)
+            for _ in 0..hcount {
+                let hn = read_lstr(payload, mut at, 256)?
+                let hv = read_lstr(payload, mut at, max_src)?
+                headers.push(HeaderSpec { name: hn, value: hv })
+            }
+            let acount = read_u32(payload, mut at)?.to_u64()
+            if acount > MAX_ATTACHMENTS { fail .BadValue { detail: "too many deferred attachments" } }
+            let attachments = Vec.with_capacity<Attachment>(acount)
+            for _ in 0..acount {
+                let ct = read_lstr(payload, mut at, 256)?
+                let data = read_lstr(payload, mut at, MAX_ATTACHMENT_BYTES * 2)?
+                let b64_tag = read_u8(payload, mut at)?
+                if b64_tag > 1u8 { fail .BadValue { detail: "bad base64 tag" } }
+                let fname = read_lstr(payload, mut at, 512)?
+                let cid = read_lstr(payload, mut at, 512)?
+                attachments.push(Attachment { content_type: ct, data, base64: b64_tag == 1u8, file_name: fname, content_id: cid })
+            }
+            .Structured {
+                from: Address { email: from_email, name: from_name },
+                reply_to, subject, text_body, html_body, amp_html_body, headers, attachments,
+            }
+        }
+        _ => fail .BadValue { detail: "unknown deferred content kind" }
+    }
+    if at != payload.len { fail .BadValue { detail: "trailing bytes in deferred payload" } }
+    let compiled = CompiledMessage.compile(sender, dialect, content, limits)?
+    compiled.render_for(RecipientSpec { email, name, substitutions: recip_subst }, global_subst.view_of(), limits)?
+}

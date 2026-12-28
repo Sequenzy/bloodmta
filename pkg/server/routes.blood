@@ -28,7 +28,8 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             let max_rcpt = recipient_limit(api.login.message_rate.count)
             let lookup = if api.journal_receipts { MAX_LOOKUP_KEYS } else { 0 }
             let kumo = if api.kumo_static && api.journal_receipts { ",\"kumo_static\":true" } else { "" }
-            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo}" }
+            let tpls = if api.templates { ",\"templates\":true" } else { "" }
+            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo$tpls}" }
         }
         if request.path == "/v1/health" { return health(s, api.max_receipts) }
         if request.path == "/v1/metrics" { return metrics_at(s, at_ms) }
@@ -49,18 +50,21 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
     }
     let intent = prepare_request(mut s, request, at_ms) catch { answer => return answer }
     if api.journal_receipts {
-        let ids = stage_journal(mut s, intent, seconds(at_ms)) catch { answer => return answer }
-        if asynchronous && intent.incoming.sign_on_delivery &&
+        let sign_on_deliv = intent.incoming.sign_on_delivery && intent.many.is_empty() && intent.deferred_recipients.is_empty()
+        let hash = intent.hash.clone()
+        let kumo_cnt = intent.kumo_success
+        let ids = stage_journal(mut s, move intent, seconds(at_ms)) catch { answer => return answer }
+        if asynchronous && sign_on_deliv &&
             s.pending_api.len() + 1 < api.async_group && s.engine.staged_bytes() < HTTP_BODY_LIMIT {
-            return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
+            return buffer_submission(mut s, request.key, hash, at_ms, api.async_delay_ms)
         }
         if !commit_journal(mut s, at_ms) { return unknown() }
-        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
-        return queued(201, ids, intent.hash)
+        if kumo_cnt is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, hash)
     }
     let saved = save_receipt(intent.path, intent.name, intent.hash, [])
     s.receipt_error = false
-    let staged = stage_submit(mut s, intent, saved, seconds(at_ms)) catch { answer => return answer }
+    let staged = stage_submit(mut s, move intent, saved, seconds(at_ms)) catch { answer => return answer }
     if !commit_api(mut s, at_ms) { return unknown() }
     let (answer, failed) = complete_receipt(staged)
     s.receipt_error = failed
@@ -143,18 +147,21 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
         s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
     ) catch { answer => return answer }
     if api.journal_receipts {
-        let ids = stage_journal(mut s, intent, seconds(at_ms)) catch { answer => return answer }
-        if asynchronous && intent.incoming.sign_on_delivery &&
+        let sign_on_deliv = intent.incoming.sign_on_delivery && intent.many.is_empty() && intent.deferred_recipients.is_empty()
+        let hash = intent.hash.clone()
+        let kumo_cnt = intent.kumo_success
+        let ids = stage_journal(mut s, move intent, seconds(at_ms)) catch { answer => return answer }
+        if asynchronous && sign_on_deliv &&
             s.pending_api.len() + 1 < api.async_group && s.engine.staged_bytes() < HTTP_BODY_LIMIT {
-            return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
+            return buffer_submission(mut s, request.key, hash, at_ms, api.async_delay_ms)
         }
         if !commit_journal(mut s, at_ms) { return unknown() }
-        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
-        return queued(201, ids, intent.hash)
+        if kumo_cnt is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, hash)
     }
     let saved = save_receipt(intent.path, intent.name, intent.hash, [])
     s.receipt_error = false
-    let staged = stage_submit(mut s, intent, saved, seconds(at_ms)) catch { answer => return answer }
+    let staged = stage_submit(mut s, move intent, saved, seconds(at_ms)) catch { answer => return answer }
     if !commit_api(mut s, at_ms) { return unknown() }
     let (answer, failed) = complete_receipt(staged)
     s.receipt_error = failed
@@ -225,6 +232,22 @@ priv struct Intent {
     priv top: std.bytes.Bytes
     priv body: std.bytes.Bytes
     priv debit: Option<Debit>
+    priv many: Vec<mta.PreparedItem> = []
+    priv deferred_recipients: Vec<mta.DeferredRecipient> = []
+    priv deferred_shared: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv deferred_sign: bool = false
+    priv staged_bytes_est: u64 = 0
+}
+
+priv fn intent_recipient_count(intent: Intent) -> u64 {
+    if !intent.many.is_empty() { intent.many.len() }
+    else if !intent.deferred_recipients.is_empty() { intent.deferred_recipients.len() }
+    else { intent.incoming.recipients.len() }
+}
+
+priv fn intent_fanout_bytes(intent: Intent) -> u64 {
+    if intent.staged_bytes_est > 0 { intent.staged_bytes_est }
+    else { (intent.body.len() + intent.top.len()) * intent.incoming.recipients.len() }
 }
 
 priv struct PendingReceipt {
@@ -276,7 +299,7 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let validate = request.path == "/v1/validate"
-    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
     if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
     if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
     let name = receipt_name(api.login.username, request.key)
@@ -289,12 +312,12 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
                 // The exact request digest has matched. Reproduce the original
                 // counters even if policy or limits have changed since commit.
                 // A native submission can have this key and digest without
-                // satisfying the Static schema. Its outcome is still known.
-                let saved = kumo_request(request.body) catch {
+                // satisfying the Kumo schema. Its outcome is still known.
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body, api.templates, api.queue_labels) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
-                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
-                fail kumo_accepted(kumo_success_count(saved))
+                if rcpt_cnt != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(success_cnt)
             }
             fail result
         }
@@ -306,6 +329,13 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
                 fail Answer { retry_after: receipts.retry_after, ..problem(503, "receipt_limit", "idempotency_key", true) }
             }
             fail problem(503, "receipt_limit", "idempotency_key", false)
+        }
+    }
+    if api.templates {
+        // Keep plain raw/simple-text submissions on the existing zero-overhead fast path.
+        let use_template = kumo || fast_read_submission(request.body, api.login.sender_domains.view_of(), api.queue_labels) is .None
+        if use_template {
+            return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, kumo, round, now, ticks)?
         }
     }
     let kumo_success: Option<u64> = .None
@@ -460,8 +490,10 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
     Intent { path, name, hash, incoming, top, body: move message.body, debit, kumo_success }
 }
 
-priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {
-    let path = intent.path
+priv fn stage_submit(mut s: Server, move intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {
+    let path = intent.path.clone()
+    let name = intent.name.clone()
+    let hash = intent.hash.clone()
     if saved != .Durable { s.receipt_error = true }
     if saved == .Unpublished { fail problem(503, "receipt_unavailable", "idempotency_key", true) }
     s.receipt_count += 1
@@ -469,7 +501,15 @@ priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u3
         if !undo_intent(mut s, path) { fail unknown() }
         fail problem(503, "receipt_unavailable", "idempotency_key", true)
     }
-    let ids = s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now) catch {
+    let ids = try {
+        if !intent.many.is_empty() {
+            s.engine.accept_many_with_ids(intent.incoming.binding, intent.incoming.sender, "localhost", "127.0.0.1", "HTTP", move intent.many, now)?
+        } else if !intent.deferred_recipients.is_empty() {
+            s.engine.accept_deferred_with_ids(intent.incoming.binding, intent.incoming.sender, "localhost", "127.0.0.1", "HTTP", intent.deferred_sign, move intent.deferred_recipients, intent.deferred_shared.view_of(), now)?
+        } else {
+            s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now)?
+        }
+    } catch {
         why => {
             // Rejection staged nothing. Never undo after an ambiguous commit.
             if !undo_intent(mut s, path) { fail unknown() }
@@ -480,8 +520,8 @@ priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u3
     }
     charge_quota(mut s.quotas, intent.debit)
     let slots = s.engine.arrival_slots(ids)
-    let file = ReceiptWrite { name: intent.name.clone(), path: path.clone(), data: encode_positions(intent.name, intent.hash, ids, slots) }
-    PendingReceipt { file, answer: queued(201, ids, intent.hash) }
+    let file = ReceiptWrite { name: name.clone(), path: path.clone(), data: encode_positions(name, hash, ids, slots) }
+    PendingReceipt { file, answer: queued(201, ids, hash) }
 }
 
 priv fn commit_api(mut s: Server, at_ms: u64) -> bool needs { spool.Hardware, std.sys.Fs, policy.Policy } {
