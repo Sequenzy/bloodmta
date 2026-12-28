@@ -93,6 +93,9 @@ def translate(raw):
 
 def confirmation(status, data, wire, count):
     receipt = decode(data)
+    if status == 403 and receipt == {"code": "recipient_suppressed", "field": "recipients",
+                                     "retryable": False} and receipt["retryable"] is False:
+        return 403
     if status == 409 and receipt == {"code": "idempotency_conflict", "field": "idempotency_key",
                                      "retryable": False} and receipt["retryable"] is False:
         return 409
@@ -123,6 +126,7 @@ def submit(port, token, key, wire, count):
         raise Rejected(503, "outcome_unknown") from None
     finally:
         peer.close()
+    require(status != 403, 403, "recipient_suppressed")
     require(status != 409, 409, "idempotency_conflict")
 
 

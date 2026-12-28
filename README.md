@@ -19,6 +19,9 @@ Start with the [loopback walkthrough](#try-it-on-loopback). The test suite
 runs against a disposable spool and local recipients. No application
 repository or external mail account is required.
 
+- [HTTP recipient suppression](API.md#http-recipient-suppression) refuses
+  a new batch if any recipient is listed. Previously accepted keys keep
+  their receipts. Restart after changing the list.
 - [Queue administration](docs/queue-admin.md) uses a separate token for
   inspection, holds, cancellation and relabeling. Keep all rule and label
   files with the spool when restoring a test.

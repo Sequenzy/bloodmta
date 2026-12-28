@@ -81,9 +81,11 @@ The adapter sends at most one native POST per incoming request. It never
 requests provisional 202 and treats one as an uncertain result.
 
 Local input or authentication failures return 4xx before submission.
+A verified native [suppression](../API.md#http-recipient-suppression)
+returns `403 {"error":"recipient_suppressed"}` for the whole batch.
 A verified native key conflict returns 409. Stop and reconcile the
 original key. Every other unconfirmed native result, including unexpected
-responses, native policy errors and rate limits, maps conservatively to
+responses, other native policy errors and rate limits, maps conservatively to
 `503 {"error":"outcome_unknown"}`. Errors never report partial acceptance.
 A disconnect can also leave the outcome unknown.
 
@@ -152,5 +154,5 @@ python3 -B tests/test_kumo_static.py
 python3 -B tests/kumo_static_live.py .blood/bloodmta
 ```
 
-The exercise checks both counters, receipt lookup, exact replays,
+The exercise checks a suppressed batch, both counters, receipt lookup, exact replays,
 changed-content conflicts, two SMTP deliveries and four DKIM signatures.

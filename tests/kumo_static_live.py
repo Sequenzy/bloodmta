@@ -18,7 +18,8 @@ from test_kumo_static import JOB, adapter, serve
 
 def run():
     config = (f'[api]\nport = {api.PORT}\nusername = "demo"\ntoken_sha256 = "{api.DIGEST}"\n'
-              'sender_domains = ["example.org"]\nmax_receipts = 3\n')
+              'sender_domains = ["example.org"]\nmax_receipts = 3\n'
+              'suppressed_recipients = ["excluded@example.test"]\n')
     extra, _, verify = api.delivery_policy(config)
     token = "bm1_" + secrets.token_hex(32)
     with api.Receiver(0) as sink, serve(adapter.Server(0, api.PORT, token, api.TOKEN)) as port:
@@ -32,6 +33,10 @@ def run():
                     assert reply.status == expected, reply.status
                     return json.loads(reply.read())
 
+        mixed = JOB["recipients"] + [{"email": "Excluded@Example.test"}]
+        excluded = adapter.encode(dict(JOB, recipients=mixed, deferred_generation=True))
+        assert post(excluded, "blocked", 403) == {"error": "recipient_suppressed"}
+        assert api.request(api.POST + "/blocked")[0] == 404
         ids = set()
         for i, recipient in enumerate(JOB["recipients"]):
             key = f"static-{i}"
@@ -54,7 +59,7 @@ def run():
         for sender, _, message in sink.mail:
             assert sender == JOB["envelope_sender"] and message.endswith("Héllo {{ literal }}\r\n".encode())
             verify(message)
-    print("ok   two receipts, two replays, two conflicts, two SMTP deliveries, four valid signatures")
+    print("ok   suppressed mixed batch, two receipts, two replays, two conflicts, two SMTP deliveries, four valid signatures")
 
 
 if __name__ == "__main__":
