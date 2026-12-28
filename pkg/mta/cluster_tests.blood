@@ -389,3 +389,75 @@ test "transferred routing_domain survives restart even with queue_admin disabled
         }?
     }
 }
+
+test "http delivery site parks cleanly on shared throttle wait and wakes on lease" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        let now: u32 = 1_700_000_000
+        let settings = Settings { hostname: "node-http.example.org" }
+        let url = cluster.parse_redis_url("redis://127.0.0.1:6379")?
+        let th = cluster.ThrottleHandle.new(cluster.RedisConfig {
+            url,
+            url_raw: "redis://127.0.0.1:6379",
+            shared_site_limits: false,
+            rules: [
+                cluster.ThrottleRule {
+                    name: "http-dom",
+                    scope: .Domain,
+                    domain: "api.example.net",
+                    message_rate: queue.Rate { count: 10, per_ms: 1000 },
+                    lease_batch: 2,
+                },
+            ],
+        })?
+        defer th.release()
+        th.set_health(true, false, 1, false)
+
+        run_eng("/http-thr", move settings, 91, now, now + 1) { mut eng =>
+            try {
+                eng.use_throttle(th.share())
+                for i in 0..3u64 {
+                    let _ = eng.accept_with_ids(Incoming {
+                        sender: "s@example.org",
+                        recipients: ["r$i@api.example.net"],
+                        eight_bit: false,
+                        helo: "c.example.org",
+                        client_ip: "192.0.2.1",
+                        protocol: "ESMTP",
+                    }, b"", b"From: s@example.org\r\nSubject: HTTP\r\n\r\nHi\r\n", now) catch { _ => fail spool.Error.Corrupt }
+                }
+                eng.commit(now)?
+
+                let t_ms = now.to_u64() * 1000
+                eng.advance(now)
+                while eng.unresolved() is .Some((q, dom)) {
+                    eng.route_http(q, 0, dom, 4)
+                }
+
+                // First connect succeeds; take returns Wait (cold Redis cache).
+                let .Some((site, _)) = eng.connect(t_ms) else { assert false; return .Ok(()) }
+                eng.connected(site)
+                match eng.take(site, t_ms) {
+                    .Wait { until_ms } => eng.closed_and_park(site, until_ms)
+                    _ => assert false
+                }
+                // Even with concurrency=4 and 3 ready messages, connect MUST NOT spin at the same timestamp!
+                assert eng.connect(t_ms) is .None
+
+                // Grant Redis lease -> unpark wakes the HTTP delivery site immediately!
+                let reqs = th.drain_refills(8)
+                assert reqs.len() == 1
+                th.apply_lease_reply(reqs[0].key, 2, 0, 5_000, 1, t_ms + 2)
+                assert th.take_wake_ready()
+                eng.unpark_throttled()
+
+                let .Some((site2, _)) = eng.connect(t_ms + 3) else { assert false; return .Ok(()) }
+                eng.connected(site2)
+                match eng.take(site2, t_ms + 3) {
+                    .Send { message } => eng.delivered(message, smtp.Reply { code: 250, enhanced: "", lines: ["OK"] })
+                    _ => assert false
+                }
+                eng.closed(site2)
+            }
+        }?
+    }
+}
