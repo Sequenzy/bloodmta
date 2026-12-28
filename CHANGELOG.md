@@ -54,6 +54,11 @@ First experimental preview. Use only with local test mail.
   journal receipts. Extend the [Python adapter](docs/kumo-static.md)
   with single-recipient MIME building, attachments and optional simple
   substitutions. Add raw and structured loopback comparisons with KumoMTA.
+- Add native [remote webhook delivery](docs/webhooks.md) (`[[webhook]]`) in
+  Blood with verified HTTPS (plain HTTP restricted to loopback), HMAC-SHA256
+  signing over timestamp and exact body, count/size/time batching, durable
+  per-endpoint consumer positions, `Retry-After` and jittered backoff,
+  dead-letter quarantine or halt on permanent errors, and Prometheus metrics.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

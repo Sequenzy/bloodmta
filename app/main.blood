@@ -40,31 +40,38 @@ priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("BloodMT
 
 /// How long connections may take to finish after a stop signal.
 priv const PATIENCE_MS: u64 = 10_000
+/// How long webhook workers get to flush final batches after mail shutdown commits.
+priv const WEBHOOK_FLUSH_MS: u64 = 2_000
 
-/// Runs until a signal arrives at `watcher`.
-priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
-    if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
-        settings.server.reuse_relay = true
+priv linear struct WebhookWork {
+    priv hub: server.WebhookHub
+    priv ep: webhook.EndpointConfig
+    priv idx: u64
+}
+
+priv fn run_webhook_worker(inbox: std.sync.Channel<WebhookWork>, resolver: dns.ResolverConfig,
+    flush: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.NativeTls } {
+    let .Ok(WebhookWork { hub, ep, idx }) = try inbox.recv() else { return }
+    defer hub.release()
+    let ca_pem = ep.ca_pem.clone()
+    let result = try {
+        provide { SocketTransport(stop), ossl.ClientTls(move ca_pem) } {
+            server.run_webhook_endpoint(hub, ep, idx, resolver, flush, stop)
+        }
     }
-    let reserved: u64 = if settings.smart_host is .Some(_) { 0 } else { lookup_width() }
-    let Settings { server: config, engine, spool: dir, .. } = move settings
-    let listen = std.text.join(config.listen, ", ")
-    if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
-    let placed = server.delivery_plan(config, reserved)
-    if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
-        let signers = placed.len() - 1
-        say("CPU ${placed[0]} for the queue, $signers more for delivery signers. Set api.delivery_cpus = [] for ordinary scheduling")
+    if result is .Err(e) {
+        say("webhook \"${ep.name}\" TLS context failed: ${e.why}")
     }
-    let (s, report) = server.Server.start(move config, dir, move engine) catch {
-        why => { say("cannot start: $why"); return 1 }
-    }
-    if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
-    if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
-    for d in report.damage { say("spool damage: $d") }
+}
+
+/// Runs the server loop until a signal arrives at `watcher` and connections drain.
+priv fn run_server_loop(mut s: server.Server, reserved: u64, listen: str, messages: u64,
+    watcher: std.sys.SignalWatcher) -> u8
+    needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
     let stop_at: u64 = 0
     let code: u8 = 0
-    // Check signals at least every 200 ms when the sockets are idle.
-    s.run_ready(200, reserved, { => say("listening on $listen, ${report.messages} messages in the spool") }, { mut server =>
+    s.run_ready(200, reserved, { => say("listening on $listen, $messages messages in the spool") }, { mut server =>
         if stop_at == 0 {
             if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
                 say("stopping")
@@ -82,14 +89,105 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 nee
             code = 1
         }
     }
+    code
+}
+
+priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, messages: u64,
+    watcher: std.sys.SignalWatcher, move hubs: Vec<server.WebhookHub>, move mon: Option<server.WebhookMonitor>,
+    webhook_cfgs: Vec<webhook.EndpointConfig>, resolver_cfg: dns.ResolverConfig) -> u8
+    needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
+    let wh_count = hubs.len()
+    let wh_inbox = std.sync.Channel.new<WebhookWork>(wh_count)
+    let idx = 0u64
+    for hub in move hubs {
+        let ep = webhook_cfgs[idx].clone()
+        match wh_inbox.try_send(WebhookWork { hub: move hub, ep, idx }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let WebhookWork { hub: dropped, .. } = move item
+                dropped.release()
+            }
+        }
+        idx += 1
+    }
+    let wh_flush = std.sync.Atomic.new(false)
+    let wh_stop = std.sync.Atomic.new(false)
+    let left: u64 = 0
+    let finish_failed = false
+    let code: u8 = 0
+    scope {
+        let wh_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..wh_count {
+            wh_tasks.push_linear(fork { run_webhook_worker(wh_inbox, resolver_cfg, wh_flush, wh_stop) })
+        }
+        code = run_server_loop(mut s, reserved, listen, messages, watcher)
+        match try s.finish() {
+            .Ok(n) => left = n
+            .Err(why) => {
+                say("stopped, but the last results could not be saved, some mail may be sent twice: $why")
+                finish_failed = true
+            }
+        }
+        if !wh_tasks.is_empty() {
+            wh_flush.store(true, .Release)
+            if mon is .Some(ref_mon) {
+                let flush_end = std.sys.Clock.now() / 1_000_000 + WEBHOOK_FLUSH_MS
+                while !ref_mon.caught_up() && std.sys.Clock.now() / 1_000_000 < flush_end {
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+            }
+            wh_stop.store(true, .Release)
+            std.sync.Channel.close(wh_inbox)
+        }
+        std.Vec.drain_with(move wh_tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move wh_inbox) { move item =>
+        let WebhookWork { hub: dropped, .. } = move item
+        dropped.release()
+    }
+    match move mon { .Some(m) => m.release(), .None => {} }
+    if finish_failed { return 1 }
+    say("stopped, $left messages stay in the spool")
+    code
+}
+
+/// Runs until a signal arrives at `watcher`.
+priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
+    if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
+        settings.server.reuse_relay = true
+    }
+    let webhook_cfgs = settings.server.webhooks.clone()
+    let resolver_cfg = settings.resolver.clone()
+    let reserved: u64 = (if settings.smart_host is .Some(_) { 0 } else { lookup_width(webhook_cfgs.len()) }) + webhook_cfgs.len()
+    let Settings { server: config, engine, spool: dir, .. } = move settings
+    let listen = std.text.join(config.listen, ", ")
+    if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
+    let placed = server.delivery_plan(config, reserved)
+    if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
+        let signers = placed.len() - 1
+        say("CPU ${placed[0]} for the queue, $signers more for delivery signers. Set api.delivery_cpus = [] for ordinary scheduling")
+    }
+    let (s, report) = server.Server.start(move config, dir, move engine) catch {
+        why => { say("cannot start: $why"); return 1 }
+    }
+    if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
+    if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
+    for d in report.damage { say("spool damage: $d") }
+    let (hubs, mon) = s.take_webhook_hubs()
+    if !hubs.is_empty() {
+        return serve_with_webhooks(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, resolver_cfg)
+    }
+    for hub in move hubs { hub.release() }
+    match move mon { .Some(m) => m.release(), .None => {} }
+    let code = run_server_loop(mut s, reserved, listen, report.messages, watcher)
     let left = s.finish() catch { why => { say("stopped, but the last results could not be saved, some mail may be sent twice: $why"); return 1 } }
     say("stopped, $left messages stay in the spool")
     code
 }
 
 /// Serves with MX lookups on background tasks.
-priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Journal, std.tasks.Tasks } {
-    let width = lookup_width()
+priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal } {
+    let width = lookup_width(settings.server.webhooks.len())
     if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
     // One slot covers the entire request, including time on either channel.
     // Fixed relays bypass this pool and its limit.
@@ -140,7 +238,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             say("${args[1]} is not UTF-8 text"); return 1
         }
     }
-    let settings = parse_config(source) catch {
+    let settings = parse_config_env(source, { name => std.sys.Env.var(name) }) catch {
         ConfigError { why } => {
             if json { return diagnostic(false, "config_invalid", "Invalid configuration") }
             say("${args[1]}: $why"); return 1
@@ -154,11 +252,30 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let stop = std.sync.Atomic.new(false)
     try {
         provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
-            let reserved: u64 = if host is .Some(_) { 0 } else { lookup_width() }
+            let wh_len = settings.server.webhooks.len()
+            let min_carriers: u64 = wh_len + (if host is .Some(_) { 2 } else { 3 })
+            if wh_len > 0 && std.tasks.Tasks.carrier_limit() < min_carriers {
+                let msg = "cannot start $wh_len webhook worker(s) within the system thread limit (need at least $min_carriers carriers)"
+                if json { return diagnostic(false, "config_invalid", msg) }
+                say(msg)
+                return 1
+            }
+            let reserved: u64 = (if host is .Some(_) { 0 } else { lookup_width(wh_len) }) + wh_len
             if server.placement_problem(settings.server.api, reserved) is .Some(problem) {
                 if json { return diagnostic(false, "config_invalid", problem) }
                 say(problem)
                 return 1
+            }
+            for ep in settings.server.webhooks {
+                if ep.ca_pem is .Some(ca) {
+                    ossl.validate_ca_bundle(ca) catch {
+                        secure.Failed { why } => {
+                            if json { return diagnostic(false, "tls_identity", "Cannot load webhook CA bundle") }
+                            say("webhook \"${ep.name}\" ca_file cannot be used: $why")
+                            return 1
+                        }
+                    }
+                }
             }
             if only_check || exporting {
                 provide { ossl.Tls(move identity) } {
