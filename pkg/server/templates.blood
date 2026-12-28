@@ -355,15 +355,51 @@ priv fn parse_template_job(json: str, kumo: bool, labels: bool) -> TemplateJob f
     }
 }
 
-/// Extracts `(recipient_count, success_count)` for an exact `/api/inject/v1` replay.
-priv fn kumo_replay_counts(body: str, templates_on: bool, labels: bool) -> (u64, u64) fails { InvalidSubmission } {
-    if !templates_on {
-        let saved = kumo_request(body)?
-        return (saved.recipients.len(), kumo_success_count(saved))
+/// Configuration-independent replay counter extractor for `/api/inject/v1`.
+/// Called only AFTER the exact SHA-256 request digest has matched a durable receipt,
+/// so toggling `templates` or `queue_labels` never breaks replay of accepted keys.
+priv fn kumo_replay_counts(body: str) -> (u64, u64) fails { InvalidSubmission } {
+    read_kumo_replay_counts(body) catch {
+        std.json.Bad { .. } => fail invalid("request", "invalid_json")
+        InvalidSubmission { field, code } => fail InvalidSubmission { field, code }
     }
-    let job = parse_template_job(body, true, labels)?
-    let count = job.recipients.len()
-    (count, if job.deferred { 0 } else { count })
+}
+
+priv fn read_kumo_replay_counts(body: str) -> (u64, u64) fails { std.json.Bad, InvalidSubmission } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if p.peek_kind()? != .Object { fail invalid("request", "invalid_schema") }
+    p.enter_object()?
+    let has_dialect = false
+    let count = 0u64
+    let has_recipients = false
+    let deferred = false
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if key == "template_dialect" {
+            if p.peek_kind()? != .Str { fail invalid("template_dialect", "invalid_schema") }
+            let d = p.read_str()?
+            if d != "Static" && d != "Jinja" { fail invalid("template_dialect", "invalid_schema") }
+            has_dialect = true
+        } else if key == "recipients" {
+            if p.peek_kind()? != .Array { fail invalid("recipients", "invalid_schema") }
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                count += 1
+                if count > MAX_SUBMISSION_RECIPIENTS { fail invalid("recipients", "invalid_recipient_count") }
+                p.skip_value()?
+            }
+            has_recipients = true
+        } else if key == "deferred_generation" {
+            if p.peek_kind()? != .Bool { fail invalid("deferred_generation", "invalid_schema") }
+            deferred = p.read_bool()?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() { fail invalid("request", "invalid_json") }
+    if !has_dialect { fail invalid("template_dialect", "invalid_schema") }
+    if !has_recipients || count == 0 { fail invalid("recipients", "invalid_recipient_count") }
+    (count, if deferred { 0 } else { count })
 }
 
 /// Validates a rendered MIME message (headers, From, no Bcc/Resent-Bcc, line lengths <= 998).
@@ -466,7 +502,7 @@ priv fn prepare_template_intent(
                 }
             }
         }
-        let shared = template.encode_deferred_shared(job.sender, job.dialect, job.content, job.global_subst.view_of())
+        let shared = template.encode_deferred_shared(job.sender, config.hostname, job.dialect, job.content, job.global_subst.view_of())
         let def_recips = Vec.with_capacity<mta.DeferredRecipient>(count)
         let est_bytes = shared.len()
         for r in job.recipients {
@@ -618,6 +654,241 @@ priv fn prepare_template_intent(
         debit,
         kumo_success: if kumo { .Some(count) } else { .None },
         many: move items,
+        staged_bytes_est: total_fanout,
+    }
+}
+
+/// Pre-rendered recipient entry prepared before offloading `on_message` to an
+/// async policy worker (`async_inbound = true`).
+priv struct RenderedRecipientItem {
+    priv recipient: str
+    priv submission: Submission
+    priv ctx: policy.MessageContext
+    priv meta: Vec<mail.Meta>
+    priv pool: str = ""
+    priv tenant_override: Option<str> = .None
+}
+
+priv struct EagerTemplateBatch {
+    priv sender: str
+    priv base_tenant: str
+    priv campaign: str
+    priv signing_domain: str
+    priv kumo: bool
+    priv items: Vec<RenderedRecipientItem>
+}
+
+/// Parses, checks admission rules, compiles once, and renders all recipients of an
+/// eager template submission so `on_message` can run on a background policy worker.
+priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, body: str, kumo: bool, validate: bool) -> Option<EagerTemplateBatch> fails { Answer } {
+    let limit = config.max_message
+    let job = parse_template_job(body, kumo, api.queue_labels) catch {
+        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+    }
+    let sender_domain = smtp.domain_of(job.sender)
+    if !api.login.sender_domains.any({ allowed => std.text.eq_ignore_ascii_case(allowed, sender_domain) }) {
+        fail problem(403, "sender_not_permitted", "envelope_sender", false)
+    }
+    if api.suppressed_recipients is .Some(supp) {
+        for r in job.recipients {
+            if recipient_blocked(supp, r.email) { fail problem(403, "recipient_suppressed", "recipients", false) }
+        }
+    }
+    if !api.expire_campaign.is_empty() && job.campaign == api.expire_campaign {
+        fail problem(422, "reserved_campaign", "queue_campaign", false)
+    }
+    // Deferred generation runs on_message during delivery materialization; no async admission worker needed.
+    if job.deferred && !validate { return .None }
+    let tpl_limits = template.Limits { max_output_bytes: std.num.min(limit, 1_048_576) }
+    let compiled = template.CompiledMessage.compile(job.sender, job.dialect, job.content.clone(), tpl_limits) catch {
+        err => fail template_error_answer(err)
+    }
+    let base_tenant = if job.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${job.tenant}" }
+    let items = Vec.with_capacity<RenderedRecipientItem>(job.recipients.len())
+    for r in job.recipients {
+        let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
+        let rendered = compiled.render_for(rspec, job.global_subst.view_of(), tpl_limits) catch {
+            err => fail template_error_answer(err)
+        }
+        let (msg_body, headers) = validate_rendered_mime(move rendered, limit, kumo || job.content is .Structured { .. }) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        if headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
+        let sub = Submission {
+            sender: job.sender.clone(),
+            recipients: [r.email.clone()],
+            tenant: job.tenant.clone(),
+            campaign: job.campaign.clone(),
+            signing_domain: job.signing_domain.clone(),
+            body: move msg_body,
+            headers,
+        }
+        let ctx = build_http_message_context(api, sub)
+        items.push(RenderedRecipientItem {
+            recipient: r.email.clone(),
+            submission: move sub,
+            ctx,
+            meta: r.meta.clone(),
+        })
+    }
+    .Some(EagerTemplateBatch {
+        sender: job.sender,
+        base_tenant,
+        campaign: job.campaign,
+        signing_domain: job.signing_domain,
+        kumo,
+        items: move items,
+    })
+}
+
+/// Runs `on_message` for every rendered recipient inside a background policy worker.
+priv fn evaluate_template_batch_policy(move batch: EagerTemplateBatch, max_message: u64) -> EagerTemplateBatch needs { policy.Policy } fails { Answer } {
+    let out = Vec.with_capacity<RenderedRecipientItem>(batch.items.len())
+    for item in move batch.items {
+        let decision = policy.Policy.on_message(item.ctx)
+        let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move item.submission, move decision, max_message)?
+        let merged_meta = item.meta
+        if !pmeta.is_empty() {
+            for m in move pmeta { merged_meta.push(move m) }
+            merged_meta = mail.normalize_meta(merged_meta.view_of()) catch {
+                mail.BadEnvelope {} => fail problem(422, "policy_rejected", "message", false)
+            }
+        }
+        out.push(RenderedRecipientItem {
+            recipient: item.recipient,
+            submission: move updated,
+            ctx: item.ctx,
+            meta: move merged_meta,
+            pool: move ppool,
+            tenant_override: move ptenant,
+        })
+    }
+    EagerTemplateBatch { items: move out, ..batch }
+}
+
+/// Turns a policy-approved eager template batch into a signed `Intent` ready for staging.
+priv fn finish_template_batch_intent(
+    config: Config,
+    counted: u64,
+    quotas: Vec<Quota>,
+    request: HttpRequest,
+    known: Option<Receipt>,
+    events: EventStatus,
+    move name: str,
+    move path: str,
+    move hash: str,
+    move batch: EagerTemplateBatch,
+    round: u64,
+    now: u32,
+    ticks: u64,
+) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+    let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
+    let limit = config.max_message
+    let validate = request.path == "/v1/validate"
+    let kumo = batch.kumo
+    if !validate {
+        let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if rcpt_cnt != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(success_cnt)
+            }
+            fail result
+        }
+        require_events(events)?
+        if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+    }
+    let sender_domain = smtp.domain_of(batch.sender)
+    if !batch.signing_domain.is_empty() {
+        if !config.signing.any({ setup =>
+            std.text.eq_ignore_ascii_case(setup.domain, sender_domain) &&
+            setup.identity is .Some(identity) && !identity.platform &&
+            std.text.eq_ignore_ascii_case(identity.signing_domain, batch.signing_domain)
+        }) { fail problem(422, "invalid_headers", "content", false) }
+    }
+    let count = batch.items.len()
+    let bucket = api.login.message_rate.count
+    let max_rcpt = recipient_limit(bucket)
+    if count > max_rcpt { fail quota_answer(.Split { max: bucket }) }
+    let debit: Option<Debit> = if validate { .None } else {
+        check_quota(quotas, api.login.username, count, ticks) catch { over => fail quota_answer(over) }
+    }
+    let prepared = Vec.with_capacity<mta.PreparedItem>(count)
+    let total_fanout = 0u64
+    let idx = 0u64
+    for item in move batch.items {
+        let msg_body = move item.submission.body
+        let eight_bit = item.submission.headers.eight_bit
+        if !item.submission.headers.have_date {
+            let dated = std.bytes.Bytes.with_capacity(msg_body.len() + 64)
+            dated.push_str("Date: ")
+            mail.push_date(mut dated, now)
+            dated.push_str("\r\n")
+            dated.push_bytes(msg_body.view_of())
+            msg_body = move dated
+        }
+        if msg_body.len() > limit { fail problem(422, "message_too_large", "content", false) }
+        if config.tracking is .Some(tcfg) {
+            if reports.strip_header(msg_body.view_of(), tcfg.header_name) is .Some(cleaned) {
+                msg_body = move cleaned
+            }
+        }
+        let eff_tenant = match item.tenant_override {
+            .Some(t) => if t.is_empty() { api.login.username.clone() }
+                else if t == api.login.username || t.starts_with("${api.login.username}/") { t.clone() }
+                else if t.contains("/") { fail problem(422, "policy_rejected", "tenant", false) }
+                else { "${api.login.username}/$t" }
+            .None => batch.base_tenant.clone()
+        }
+        let (top, tracking_id) = prepare_with_dkim_policy_tracking(
+            config, "$round.api.$idx", batch.sender, [item.recipient.clone()], item.recipient,
+            eff_tenant, item.submission.campaign, item.meta, msg_body.view_of(), now,
+        ) catch {
+            mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
+            _ => fail problem(422, "invalid_headers", "content", false)
+        }
+        total_fanout += msg_body.len() + top.len()
+        if total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        prepared.push(mta.PreparedItem {
+            recipient: item.recipient,
+            eight_bit,
+            utf8: true,
+            tenant: eff_tenant,
+            campaign: move item.submission.campaign,
+            pool: move item.pool,
+            meta: move item.meta,
+            tracking_id,
+            top: move top,
+            body: move msg_body,
+        })
+        idx += 1
+    }
+    if validate { fail Answer { status: 200, body: "{\"state\":\"valid\",\"recipient_count\":$count}" } }
+    let binding: Option<spool.Binding> = if api.journal_receipts {
+        .Some(spool.Binding { name: name.clone(), hash: hash.clone() })
+    } else { .None }
+    let incoming = mta.Incoming {
+        binding,
+        sender: batch.sender,
+        recipients: [],
+        utf8: true,
+        eight_bit: true,
+        helo: "localhost",
+        client_ip: "127.0.0.1",
+        protocol: "HTTP",
+        tenant: batch.base_tenant,
+        campaign: batch.campaign,
+    }
+    Intent {
+        path, name, hash, incoming,
+        top: std.bytes.Bytes.new(),
+        body: std.bytes.Bytes.new(),
+        debit,
+        kumo_success: if kumo { .Some(count) } else { .None },
+        many: move prepared,
         staged_bytes_est: total_fanout,
     }
 }

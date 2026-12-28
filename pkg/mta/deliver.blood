@@ -334,6 +334,7 @@ pub struct Unsigned {
     priv message: Outbound
     priv delivery_buffer: u64
     priv max_stored: u64 = 0
+    priv max_message: u64 = 0
     priv hostname: str = ""
     priv tracking: Option<reports.TrackingConfig> = .None
     priv worker_id: u64 = 0
@@ -382,6 +383,10 @@ priv fn validate_deferred_mime(msg: [u8]) -> bool {
     true
 }
 
+priv fn account_of_tenant(tenant: str) -> str {
+    if (try tenant.find("/")) is .Ok(i) { tenant[0..i].clone() } else { tenant.clone() }
+}
+
 priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
     if job.message.envelope.signing is .Some(s) && s.policy != policy_hash {
         return .Err(move job)
@@ -392,7 +397,8 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
         job.deferred_error = "corrupt deferred template envelope"
         return .Err(move job)
     }
-    let max_out = if job.max_stored > 0 { std.num.min(job.max_stored, 1_048_576) } else { 1_048_576u64 }
+    let msg_limit = if job.max_message > 0 { job.max_message } else if job.max_stored > 0 { job.max_stored } else { 1_048_576u64 }
+    let max_out = std.num.min(msg_limit, 1_048_576)
     let rendered = template.render_deferred_payload(
         job.message.bytes.view_range(start, job.message.bytes.len()),
         template.Limits { max_output_bytes: max_out },
@@ -402,11 +408,12 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
             return .Err(move job)
         }
     }
-    if !validate_deferred_mime(rendered.view_of()) {
+    let msg_hostname = if !rendered.hostname.is_empty() { rendered.hostname } else { job.hostname.clone() }
+    if !validate_deferred_mime(rendered.bytes.view_of()) {
         job.deferred_error = "deferred template produced invalid MIME headers"
         return .Err(move job)
     }
-    let body = move rendered
+    let body = move rendered.bytes
     if mail.count_fields(body.view_of(), "date") == 0 {
         let dated = std.bytes.Bytes.with_capacity(body.len() + 64)
         dated.push_str("Date: ")
@@ -417,10 +424,11 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
     }
     if mail.count_fields(body.view_of(), "message-id") == 0 {
         let prefixed = std.bytes.Bytes.with_capacity(body.len() + 128)
-        mail.push_message_id(mut prefixed, job.message.envelope.received, "${job.message.id}.deferred", job.hostname)
+        mail.push_message_id(mut prefixed, job.message.envelope.received, "${job.message.id}.deferred", msg_hostname)
         prefixed.push_bytes(body.view_of())
         body = move prefixed
     }
+    let eff_meta = job.message.envelope.meta.clone()
     if policy.Policy.active().message {
         let parsed = mail.parse_headers(body.view_of())
         let headers = Vec.with_capacity<policy.Header>(parsed.len())
@@ -433,7 +441,7 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
             client_ip: "127.0.0.1",
             protocol: "HTTP",
             authenticated: true,
-            auth_user: visible_tenant(job.message.envelope.tenant),
+            auth_user: account_of_tenant(job.message.envelope.tenant),
             tenant: job.message.envelope.tenant.clone(),
             campaign: job.message.envelope.campaign.clone(),
             headers,
@@ -447,6 +455,15 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
                 return .Err(move job)
             }
             .Accept { mutation } => {
+                if !mutation.meta.is_empty() {
+                    for m in move mutation.meta { eff_meta.push(move m) }
+                    eff_meta = mail.normalize_meta(eff_meta.view_of()) catch {
+                        mail.BadEnvelope {} => {
+                            job.deferred_error = "invalid metadata from policy"
+                            return .Err(move job)
+                        }
+                    }
+                }
                 if !mutation.headers.is_empty() {
                     let edits = Vec.with_capacity<mail.HeaderEdit>(mutation.headers.len())
                     for op in mutation.headers {
@@ -464,6 +481,10 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
                 }
             }
         }
+    }
+    if job.max_message > 0 && body.len() > job.max_message {
+        job.deferred_error = "materialized message exceeds max_message"
+        return .Err(move job)
     }
     if job.tracking is .Some(tcfg) {
         if reports.strip_header(body.view_of(), tcfg.header_name) is .Some(cleaned) {
@@ -495,19 +516,36 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
             recipients: [job.message.envelope.recipient.clone()],
             tenant: visible_tenant(job.message.envelope.tenant),
             campaign: job.message.envelope.campaign.clone(),
-            meta: job.message.envelope.meta.clone(),
+            meta: eff_meta.clone(),
             headers,
         }, signing.view_of(), matching)
         if !chosen.is_empty() {
-            let content = dkim.body_of(sign_input.view_of()) catch { _ => return .Err(move job) }
+            let content = dkim.body_of(sign_input.view_of()) catch {
+                _ => {
+                    job.deferred_error = "invalid MIME headers for DKIM signing"
+                    return .Err(move job)
+                }
+            }
             let hasher = dkim.BodyHasher.new(.Relaxed)
             hasher.update(content)
             let hash = hasher.finish()
-            let .Ok(signed) = try sign_selected_setups(chosen, sign_input.view_of(), hash, job.message.envelope.received) else { return .Err(move job) }
+            let signed = sign_selected_setups(chosen, sign_input.view_of(), hash, job.message.envelope.received) catch {
+                Rejection.BadHeaders => {
+                    job.deferred_error = "DKIM header or identity policy mismatch"
+                    return .Err(move job)
+                }
+                _ => return .Err(move job)
+            }
             dkim_top = move signed
         }
     } else if signing.any({ setup => dns.to_lower(setup.domain) == domain }) {
-        let .Ok(signed) = try dkim.sign_domain(sign_input.view_of(), domain, signing, job.message.envelope.received) else { return .Err(move job) }
+        let signed = dkim.sign_domain(sign_input.view_of(), domain, signing, job.message.envelope.received) catch {
+            dkim.SignError.BadMessage | dkim.SignError.From => {
+                job.deferred_error = "DKIM header or identity policy mismatch"
+                return .Err(move job)
+            }
+            _ => return .Err(move job)
+        }
         dkim_top = move signed
     }
     let final_len = trace_len + dkim_top.len() + sign_input.len()
@@ -718,7 +756,8 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                 if item.envelope.signing is .Some(_) || item.envelope.deferred_trace_bytes > 0 {
                     return .Sign { job: Unsigned {
                         message: move item, delivery_buffer: e.settings.delivery_buffer,
-                        max_stored: e.settings.max_stored, hostname: e.settings.hostname.clone(),
+                        max_stored: e.settings.max_stored, max_message: e.settings.max_message,
+                        hostname: e.settings.hostname.clone(),
                         tracking: e.settings.tracking.clone(), worker_id: e.settings.worker_id,
                     } }
                 }

@@ -23,9 +23,11 @@ journal_receipts = true
 templates = true
 ```
 
-`GET /v1/capabilities` advertises `"templates": true` when enabled. Plain raw
-MIME strings and simple `{"subject", "text"}` submissions without template
-fields continue to run on the existing zero-overhead fast path.
+`GET /v1/capabilities` advertises `"templates": true` when enabled. Plain ASCII
+raw MIME strings and simple `{"subject", "text"}` submissions without template
+fields stay on the single-pass fast path, and legacy Unicode raw/simple-text
+submissions keep their exact existing single-body behavior (`undisclosed-recipients:;`
+and configured `max_message`).
 
 ## Template engine (`pkg/template`)
 
@@ -80,8 +82,8 @@ cannot hang or OOM the server:
 | Source size | 256 KiB | `template_limit` |
 | AST nodes | 2,048 | `template_limit` |
 | Parse & evaluation nesting depth | 16 | `template_limit` |
-| Evaluation steps per recipient | 10,000 | `template_limit` |
-| Total loop iterations per recipient | 1,000 | `template_limit` |
+| Evaluation steps per template field per recipient | 10,000 | `template_limit` |
+| Total loop iterations per template field per recipient | 1,000 | `template_limit` |
 | Rendered output size | `min(max_message, 1 MiB)` | `template_limit` |
 | Substitution map depth / keys / nodes / bytes | 8 / 128 / 1,024 / 64 KiB | `template_limit` / `invalid_schema` |
 | Attachments / custom headers | 16 / 32 | `invalid_schema` |
@@ -166,8 +168,11 @@ output only; it never alters the SMTP envelope recipient or visible `To` header.
 ## Eager vs deferred body generation
 
 Both modes preserve BloodMTA's durability guarantee: HTTP `200`/`201` is
-returned **only after** the journal receipt and all recipient records have been
-fsynced in one atomic group commit (`deferred_spool` must remain `false`).
+returned **only after** durable storage (`fsync`). On journal spools
+(`journal_receipts = true`), the receipt marker and all recipient records commit
+in one atomic group commit; on file-backed receipt spools (`/v1/submissions`),
+the standard durable pending-intent -> queue-commit -> completed-receipt protocol
+applies (`deferred_spool` must remain `false`).
 
 ### Eager generation (`deferred_generation: false`, default)
 
@@ -194,10 +199,13 @@ records under one atomic durable receipt:
 - Each recipient record stores its own `Envelope` (with `deferred_trace_bytes`
   and optional `Signing` policy fingerprint when `sign_on_delivery = true`),
   `Received` trace header, and small per-recipient substitution prefix.
-- All recipients in the batch share one canonical template suffix. Whenever the
-  shared template payload (including HTML and attachments) is at least 16 KiB,
-  the spool's backward-reference deduplication automatically stores the shared
-  template **once** on disk across all 1–100 recipients.
+- All recipients in the batch share one canonical template suffix (including
+  the acceptance hostname so generated `Message-ID` values stay immutable across
+  restarts). Whenever the shared template payload (including HTML and
+  attachments) is at least 16 KiB and each recipient's encoded envelope and
+  prefix fit in 65,535 bytes, the spool's backward-reference deduplication
+  automatically stores the shared template **once** on disk across all 1–100
+  recipients.
 - On `/api/inject/v1`, `deferred_generation: true` returns KumoMTA's
   `{"success_count": 0, "fail_count": 0, "failed_recipients": [], "errors": []}`
   only after the durable fsync completes. On `/v1/submissions`, it returns
@@ -210,14 +218,15 @@ records under one atomic durable receipt:
   message for delivery, it materializes the MIME body from `BLODTPL1` (on the
   background delivery worker pool when `sign_on_delivery = true`, or inline
   otherwise), adds deterministic `Date` (from `envelope.received`) and
-  `Message-ID`, runs `on_message` header edits/rejections if active, inserts any
-  configured tracking header, computes DKIM signatures over the materialized
-  message, and transmits over SMTP. If a deferred body hits a permanent
-  rendering error at delivery time (for example, exceeding `max_steps` or
-  `max_output_bytes`), the recipient permanently fails with `5.6.0` instead of
-  retrying indefinitely.
+  `Message-ID` (using the persisted acceptance hostname), runs `on_message`
+  header edits, rejections, and metadata updates for `dkim_sign` if active,
+  inserts any configured tracking header, enforces `max_message`, computes DKIM
+  signatures over the materialized message, and transmits over SMTP. Permanent
+  template, policy (`5xx`), size, or DKIM header/identity errors close the
+  recipient permanently (`5.6.0`) instead of retrying indefinitely, while
+  transient signer/key failures defer with `4.3.0`.
 - **Tradeoffs**: lowers HTTP submission latency and dramatically shrinks spool
   writes for large multi-recipient HTML/attachment batches, while deferring
   body rendering, `on_message` header edits, and DKIM signing to delivery time
-  (routing overrides `tenant`/`campaign`/`pool` from `on_message` require eager
-  generation).
+  (queue-routing overrides `tenant`/`campaign`/`pool` and persistent `Accepted`
+  event metadata from `on_message` require eager generation).

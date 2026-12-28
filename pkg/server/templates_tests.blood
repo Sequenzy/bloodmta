@@ -194,3 +194,97 @@ test "templated messages run on_message policy hook with rendered headers on eag
         assert checked == 2
     }
 }
+
+test "ordinary Unicode submissions keep legacy behavior when api.templates is enabled" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(template_config(true, false), "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        let body = r#"{"envelope_sender":"news@example.org","recipients":[{"email":"one@example.test"},{"email":"two@example.test"}],"content":{"subject":"Café","text":"Héllo"}}"#
+        let ans = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", authorized: true, key: "uni-1", body }, 1000)
+        assert ans.status == 201 && s.held() == 2
+
+        s.engine.advance(1)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1)
+        }
+        let .Some((site, _)) = s.engine.connect(1000) else { assert false; return }
+        s.engine.connected(site)
+        let .Send { message } = s.engine.take(site, 1000) else { assert false; return }
+        let wire = std.text.from_utf8_slice(message.bytes.view_range(message.body_from, message.bytes.len())) ?? ""
+        assert wire.contains("To: undisclosed-recipients:;\r\n") && wire.contains("Subject: Café\r\n")
+        s.engine.delivered(move message, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        s.engine.closed(site)
+    }
+}
+
+test "Kumo replay succeeds after config disables queue_labels and deferred Message-ID survives hostname change" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let cfg = template_config(true, false)
+        cfg.hostname = "mx-orig.example.org"
+        if cfg.api is .Some(a) { cfg.api = .Some(ApiConfig { queue_labels: true, kumo_static: true, ..a }) }
+        let (s, _) = Server.start(cfg.clone(), "/q", mta.Settings { hostname: "mx-orig.example.org" })?
+        let body = r#"{"template_dialect":"Jinja","deferred_generation":true,"queue_campaign":"spring","envelope_sender":"news@example.org","recipients":[{"email":"u@example.test","name":"Ada"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"Hello {{ name }}"}}"#
+        let req = HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "cfg-replay", body }
+        let ans = route_api(mut s, req, 1_800_000_000_000)
+        assert ans.status == 200 && ans.body == kumo_accepted(0).body && s.held() == 1
+        s.stop_now()
+
+        // Restart with a different hostname AND queue_labels=false, templates=false (kumo_static=true).
+        let cfg2 = cfg.clone()
+        cfg2.hostname = "mx-new.example.org"
+        if cfg2.api is .Some(a) { cfg2.api = .Some(ApiConfig { queue_labels: false, templates: false, kumo_static: true, ..a }) }
+        let (again, _) = Server.start(cfg2, "/q", mta.Settings { hostname: "mx-new.example.org" })?
+        defer again.stop_now()
+        // Exact replay still returns the original counters even after config changed.
+        let rep = route_api(mut again, req, 1_800_000_001_000)
+        assert rep.status == 200 && rep.body == kumo_accepted(0).body && again.held() == 1
+
+        // Materialized deferred Message-ID preserves original acceptance hostname.
+        again.engine.advance(1_800_000_001)
+        while again.engine.unresolved() is .Some((qid, _)) {
+            again.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        }
+        let .Some((site, _)) = again.engine.connect(1_800_000_001_000) else { assert false; return }
+        again.engine.connected(site)
+        let .Sign { job } = again.engine.take(site, 1_800_000_001_000) else { assert false; return }
+        let .Ok(msg) = job.sign(again.config.signing, again.config.signing_policy) else { assert false; return }
+        let wire = std.text.from_utf8_slice(msg.bytes.view_range(msg.body_from, msg.bytes.len())) ?? ""
+        assert wire.contains("@mx-orig.example.org>\r\n") && !wire.contains("@mx-new.example.org>")
+        again.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        again.engine.closed(site)
+    }
+}
+
+test "async_inbound policy workers handle both ordinary and eager template HTTP submissions" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, true)
+    } {
+        let cfg = template_config(true, false)
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org", limits: queue.Limits { max_connections: 1 } })?
+        defer s.stop_now()
+        s.async_policy = true
+        let jobs = std.sync.Channel.new<PolicyJob>(8)
+        let done = std.sync.Channel.new<PolicyDone>(8)
+        defer {
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move done)
+        }
+        let tpl_req = HttpRequest {
+            method: "POST", path: "/api/inject/v1", authorized: true, key: "async-tpl",
+            body: r#"{"template_dialect":"Jinja","envelope_sender":"a@example.org","recipients":[{"email":"u@example.net","substitutions":{"v":"old"}}],"content":{"from":{"email":"a@example.org"},"subject":"Hi","text_body":"hello","headers":{"X-Track":"{{ v }}"}}}"#,
+        }
+        let .Some(api) = s.config.api else { assert false; return }
+        let pre = precheck_http_for_policy(s, api, tpl_req.clone()) catch { _ => { assert false; return } }
+        let .TemplateEager { batch } = move pre else { assert false; return }
+        let evaluated = evaluate_template_batch_policy(move batch, s.config.max_message) catch { _ => { assert false; return } }
+        let ans = finish_template_after_policy(mut s, tpl_req, move evaluated, 1_800_000_000_000)
+        assert ans.status == 200 && s.held() == 1
+    }
+}

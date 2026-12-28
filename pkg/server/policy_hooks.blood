@@ -304,12 +304,14 @@ priv enum PolicyJob {
     Rcpt { client: Waiting, ctx: policy.RcptContext },
     SmtpMessage { client: Waiting, ctx: policy.MessageContext, body: std.bytes.Bytes, orig_cap: u64, max_message: u64 },
     HttpMessage { client: Waiting, request: HttpRequest, message: Submission, kumo_success: Option<u64>, ctx: policy.MessageContext, max_message: u64 },
+    HttpTemplate { client: Waiting, request: HttpRequest, batch: EagerTemplateBatch, max_message: u64 },
 }
 
 priv enum PolicyDone {
     Rcpt { client: Waiting, decision: policy.RcptDecision },
     SmtpMessage { client: Waiting, body: std.bytes.Bytes, orig_cap: u64, outcome: Result<AppliedMutation, smtp.Refusal> },
     HttpMessage { client: Waiting, request: HttpRequest, kumo_success: Option<u64>, outcome: Result<(Submission, Vec<mail.Meta>, str, Option<str>), Answer> },
+    HttpTemplate { client: Waiting, request: HttpRequest, outcome: Result<EagerTemplateBatch, Answer> },
 }
 
 priv fn policy_worker(jobs: std.sync.Channel<PolicyJob>, done: std.sync.Channel<PolicyDone>, wake: Option<std.sys.Waker>) needs { policy.Policy } {
@@ -334,6 +336,10 @@ priv fn policy_worker(jobs: std.sync.Channel<PolicyJob>, done: std.sync.Channel<
                 let decision = policy.Policy.on_message(ctx)
                 let outcome = try apply_http_policy_decision(move message, move decision, max_message)
                 .HttpMessage { client, request, kumo_success, outcome }
+            }
+            .HttpTemplate { client, request, batch, max_message } => {
+                let outcome = try evaluate_template_batch_policy(move batch, max_message)
+                .HttpTemplate { client, request, outcome }
             }
         }
         if done.try_send(move reply) is .Err(_) { return }
@@ -433,7 +439,7 @@ priv fn release_policy_job(mut s: Server, move job: PolicyJob, now: u64) needs {
                 s.arrived.push(client)
             }
         }
-        .HttpMessage { client, .. } => release_http_policy_client(mut s, client)
+        .HttpMessage { client, .. } | .HttpTemplate { client, .. } => release_http_policy_client(mut s, client)
     }
 }
 
@@ -474,11 +480,11 @@ priv fn release_policy_done(mut s: Server, move answer: PolicyDone, now: u64) ne
                 }
             }
         }
-        .HttpMessage { client, .. } => release_http_policy_client(mut s, client)
+        .HttpMessage { client, .. } | .HttpTemplate { client, .. } => release_http_policy_client(mut s, client)
     }
 }
 
-priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
+priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
     if !s.async_policy { return }
     let limit = max_policy_in_flight(s)
     if !s.rcpt_pending.is_empty() {
@@ -549,7 +555,7 @@ priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, n
                 reply_api(mut s, i, problem(503, "policy_busy", "request", true))
                 continue
             }
-            let (message, kumo_success) = precheck_http_for_policy(s, api, request) catch {
+            let prechecked = precheck_http_for_policy(s, api, request) catch {
                 answer => {
                     s.api_clients[i].working = false
                     s.api_clients[i].request = .None
@@ -558,14 +564,37 @@ priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, n
                     continue
                 }
             }
-            let ctx = build_http_message_context(api, message)
-            if jobs.try_send(.HttpMessage { client: w, request, message, kumo_success, ctx, max_message: s.config.max_message }) is .Ok(_) {
-                s.policy_in_flight += 1
-            } else {
-                s.api_clients[i].working = false
-                s.api_clients[i].request = .None
-                s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
-                reply_api(mut s, i, problem(503, "policy_busy", "request", true))
+            match move prechecked {
+                .Single { message, kumo_success } => {
+                    let ctx = build_http_message_context(api, message)
+                    if jobs.try_send(.HttpMessage { client: w, request, message, kumo_success, ctx, max_message: s.config.max_message }) is .Ok(_) {
+                        s.policy_in_flight += 1
+                    } else {
+                        s.api_clients[i].working = false
+                        s.api_clients[i].request = .None
+                        s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                        reply_api(mut s, i, problem(503, "policy_busy", "request", true))
+                    }
+                }
+                .TemplateEager { batch } => {
+                    if jobs.try_send(.HttpTemplate { client: w, request, batch: move batch, max_message: s.config.max_message }) is .Ok(_) {
+                        s.policy_in_flight += 1
+                    } else {
+                        s.api_clients[i].working = false
+                        s.api_clients[i].request = .None
+                        s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                        reply_api(mut s, i, problem(503, "policy_busy", "request", true))
+                    }
+                }
+                .Deferred => {
+                    // Deferred generation executes on_message during delivery materialization.
+                    s.api_clients[i].working = false
+                    s.api_clients[i].request = .None
+                    let ans = route_api(mut s, request, now)
+                    publish_webhooks(mut s)
+                    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                    reply_api(mut s, i, ans)
+                }
             }
         }
     }
@@ -622,6 +651,26 @@ priv fn drain_policy_done(mut s: Server, done: std.sync.Channel<PolicyDone>, now
                         .Err(err) => err
                         .Ok((message, meta, pool, tenant_override)) => {
                             let ans = finish_http_after_policy(mut s, request, move message, kumo_success, meta, pool, tenant_override, now)
+                            publish_webhooks(mut s)
+                            ans
+                        }
+                    }
+                }
+                s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                reply_api(mut s, i, answer)
+            }
+            .HttpTemplate { client: w, request, outcome } => {
+                let i = w.at
+                if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { continue }
+                s.api_clients[i].working = false
+                s.api_clients[i].request = .None
+                let answer = if s.stopping {
+                    problem(503, "shutting_down", "request", true)
+                } else {
+                    match move outcome {
+                        .Err(err) => err
+                        .Ok(batch) => {
+                            let ans = finish_template_after_policy(mut s, request, move batch, now)
                             publish_webhooks(mut s)
                             ans
                         }
