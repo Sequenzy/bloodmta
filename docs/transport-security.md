@@ -128,3 +128,37 @@ for base, disabled and warm direct-MX routing. The warm trial enables
 STS enforcement and reporting against a cached HTTPS policy. All three
 trials use STARTTLS. This loopback smoke test includes Python receiver
 scheduling and timer noise.
+
+## Alternating STARTTLS benchmark
+
+The release builds compared base `d74854e` with `b739eea`. Both ran in the same Linux arm64 Ubuntu 24.04 container on an Apple M3 Pro with a two-CPU quota and 1.5 GiB RAM. Other workloads shared the host. The builds used Blood 0.0.23 and OpenSSL 3.0.13.
+
+Run `python3 bench/mta/transport_security.py BASE CANDIDATE` with both binary paths. Each trial warms the direct MX route with 512 deliveries and times 4,096 synthetic loopback deliveries submitted by four clients, 64 recipients per message, with an 800-byte body line. The Python receiver offers STARTTLS in all trials. The warm trial enables MTA-STS enforcement and TLS-RPT with a single HTTPS fetch. The harness checks that disabled runs send no policy TXT queries.
+
+| Configuration | Median deliveries/s | Median server CPU µs/delivery |
+| --- | ---: | ---: |
+| Base | 5,482 | 73.24 |
+| Disabled | 6,402 | 65.92 |
+| Warm policy | 5,206 | 85.45 |
+
+There was no measurable disabled-path regression in these trials. Variation was too large to establish a speedup or rule out a small cost. CPU time comes from the server process only. Wall time includes Python scheduling and receiver polling.
+
+Raw samples in execution order give the build, deliveries per second and server CPU microseconds per delivery.
+
+```text
+base 7721 51.27
+off 8163 46.39
+warm 3513 131.84
+off 4432 85.45
+base 5948 73.24
+warm 7068 58.59
+base 4624 92.77
+off 4807 90.33
+warm 5456 80.57
+off 6402 65.92
+base 4256 70.8
+warm 3258 109.86
+base 5482 73.24
+off 7035 61.04
+warm 5206 85.45
+```
