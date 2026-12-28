@@ -1,0 +1,327 @@
+/// Inbound email authentication: SPF, DKIM, DMARC, and Authentication-Results.
+///
+/// Pure protocol code: no sockets, no filesystem, no ambient clock or randomness.
+/// DNS lookups go through `dns.resolve` (reusing `dns.Cache` and `dns.Transport`),
+/// and DKIM cryptographic verification goes through `dkim.Verifier` (OpenSSL).
+namespace mailauth
+
+/// Syntax or structural error while parsing an SPF, DKIM, DMARC, or header value.
+@derive(Eq, Show)
+pub struct ParseError { pub why: str }
+
+priv fn parse_err(why: str) -> ParseError { ParseError { why: why.clone() } }
+
+/// Clear separate authentication outcomes (RFC 7208, RFC 6376, RFC 7489, RFC 8601).
+@derive(Copy, Eq, Show)
+pub enum ResultCode {
+    Pass,
+    Fail,
+    SoftFail,
+    Neutral,
+    None,
+    TempError,
+    PermError,
+}
+
+pub fn ResultCode.label(r: ResultCode) -> str {
+    match r {
+        .Pass => "pass"
+        .Fail => "fail"
+        .SoftFail => "softfail"
+        .Neutral => "neutral"
+        .None => "none"
+        .TempError => "temperror"
+        .PermError => "permerror"
+    }
+}
+
+/// SPF evaluation outcome (RFC 7208).
+@derive(Eq, Show)
+pub struct SpfResult {
+    pub result: ResultCode
+    /// Evaluated domain (lowercased ASCII), or empty when none was usable.
+    pub domain: str
+    /// `"mailfrom"` or `"helo"`.
+    pub identity: str
+    /// Sanitized `exp=` explanation text when `result == .Fail`, if published.
+    pub explanation: str = ""
+    /// Human-readable diagnostic note.
+    pub reason: str = ""
+    /// Number of DNS mechanism lookups consumed.
+    pub lookups: u64 = 0
+}
+
+/// Verification outcome for a single `DKIM-Signature` header (RFC 6376/8301/8463).
+@derive(Eq, Show)
+pub struct DkimSignatureResult {
+    pub result: ResultCode
+    pub domain: str
+    pub selector: str
+    pub algorithm: str
+    pub auid: str = ""
+    /// Leading prefix of the `b=` tag for RFC 8601 `header.b=` disambiguation.
+    pub header_b: str = ""
+    pub body_length: Option<u64> = .None
+    pub testing: bool = false
+    pub reason: str = ""
+}
+
+/// DMARC policy or effective disposition (RFC 7489).
+@derive(Copy, Eq, Show)
+pub enum DmarcPolicy {
+    None,
+    Quarantine,
+    Reject,
+}
+
+pub fn DmarcPolicy.label(p: DmarcPolicy) -> str {
+    match p {
+        .None => "none"
+        .Quarantine => "quarantine"
+        .Reject => "reject"
+    }
+}
+
+/// DMARC identifier alignment mode (RFC 7489 section 3.1).
+@derive(Copy, Eq, Show)
+pub enum DmarcAlignment {
+    Relaxed,
+    Strict,
+}
+
+/// Parsed DMARC policy record (RFC 7489 section 6.3, plus DMARCbis `np=` and RFC 9091 `psd=`).
+@derive(Eq, Show)
+pub struct DmarcRecord {
+    pub policy: DmarcPolicy
+    pub subdomain_policy: Option<DmarcPolicy> = .None
+    pub np_policy: Option<DmarcPolicy> = .None
+    pub adkim: DmarcAlignment = .Relaxed
+    pub aspf: DmarcAlignment = .Relaxed
+    pub pct: u8 = 100
+    pub psd: str = ""
+    pub fo: str = "0"
+    pub rf: str = "afrf"
+    pub ri: u32 = 86_400
+    pub rua: Vec<str> = []
+    pub ruf: Vec<str> = []
+    /// True when discovered at the organizational domain rather than the exact From domain.
+    pub from_org_domain: bool = false
+}
+
+/// DMARC evaluation outcome (RFC 7489).
+@derive(Eq, Show)
+pub struct DmarcResult {
+    /// `.None` means no DMARC record was published (not an error).
+    pub result: ResultCode
+    pub from_domain: str = ""
+    pub org_domain: str = ""
+    /// Effective policy (`p=` or `sp=`), or `.None` when no DMARC record is published.
+    pub policy: Option<DmarcPolicy> = .None
+    /// Published `p=` tag, if a record was found.
+    pub published_policy: Option<DmarcPolicy> = .None
+    /// Published `sp=` tag, if present.
+    pub subdomain_policy: Option<DmarcPolicy> = .None
+    /// Disposition to apply after `sp=` and `pct=` (RFC 7489 section 6.6.4).
+    pub disposition: DmarcPolicy = .None
+    pub spf_aligned: bool = false
+    pub dkim_aligned: bool = false
+    pub reason: str = ""
+}
+
+/// Complete structured inbound authentication result for a message.
+/// Used to build `Authentication-Results`, emit event logs, and feed policy hooks.
+@derive(Eq, Show)
+pub struct MessageAuth {
+    pub authserv_id: str
+    pub client_ip: str
+    pub helo: str
+    pub mail_from: str
+    /// SPF evaluated on MAIL FROM (falling back to HELO per RFC 7208 section 2.4 when MAIL FROM is `<>`).
+    pub spf: SpfResult
+    /// Separate SPF evaluation on HELO when MAIL FROM is non-empty and HELO is a distinct domain.
+    pub spf_helo: Option<SpfResult> = .None
+    /// Per-signature DKIM verification outcomes, in header order (bounded by `max_dkim_signatures`).
+    pub dkim: Vec<DkimSignatureResult>
+    /// Summary DKIM result across checked signatures.
+    pub dkim_overall: ResultCode
+    pub dmarc: DmarcResult
+    pub lookups_used: u64 = 0
+}
+
+/// Bounds and identity settings for checking one message.
+@derive(Eq, Show)
+pub struct CheckConfig {
+    /// Our RFC 8601 `authserv-id` (typically server hostname).
+    pub authserv_id: str
+    /// Maximum number of `DKIM-Signature` headers verified per message.
+    pub max_dkim_signatures: u64 = 10
+    /// Total DNS lookup budget across SPF, DKIM, and DMARC for one message.
+    pub max_lookups: u64 = 30
+    /// Total time budget in milliseconds for all DNS lookups on one message.
+    pub timeout_ms: u32 = 5000
+}
+
+/// Envelope and connection inputs for checking one message.
+@derive(Eq, Show)
+pub struct MessageContext {
+    pub client_ip: str
+    pub helo: str
+    pub mail_from: str
+    /// Current Unix time in seconds.
+    pub now: u32
+    /// Deterministic/caller-provided randomness for DMARC `pct=` sampling.
+    pub random: u64 = 0
+}
+
+/// Shared lookup and wall-time budget across SPF, DKIM and DMARC for one message.
+@derive(Copy)
+priv struct Budget {
+    priv lookups_used: u64
+    priv max_lookups: u64
+    priv started_ms: u64
+    priv timeout_ms: u32
+    priv now: u32
+}
+
+priv fn new_budget(max_lookups: u64, timeout_ms: u32, now: u32) -> Budget needs { dns.Transport } {
+    Budget { lookups_used: 0, max_lookups, started_ms: dns.Transport.now_ms(), timeout_ms, now }
+}
+
+priv fn Budget.remaining_ms(b: Budget) -> u32 needs { dns.Transport } {
+    let spent = dns.Transport.now_ms().saturating_sub(b.started_ms)
+    b.timeout_ms.to_u64().saturating_sub(spent).to_u32()
+}
+
+/// Performs one DNS query through the shared `dns.Cache` and `dns.ResolverConfig`,
+/// respecting both the total lookup count and remaining per-message deadline.
+priv fn resolve_budgeted(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    name: str,
+    kind: dns.Kind,
+) -> Result<dns.Answer, dns.Unavailable> needs { dns.Transport } {
+    let norm = normalize_domain(name)
+    if norm.is_empty() || !dns.is_host_name(norm) { return .Ok(.NoName) }
+    if cache.get(norm, kind, budget.now) is .Some(cached) { return .Ok(cached) }
+    if budget.lookups_used >= budget.max_lookups {
+        return .Err(dns.Unavailable { why: "lookup budget exceeded" })
+    }
+    let left = budget.remaining_ms()
+    if left == 0 {
+        return .Err(dns.Unavailable { why: "authentication timed out" })
+    }
+    budget.lookups_used += 1
+    let bounded = dns.ResolverConfig {
+        servers: resolver.servers.clone(),
+        timeout_ms: std.num.min(resolver.timeout_ms, left),
+        attempts: resolver.attempts,
+        deadline_ms: std.num.min(resolver.deadline_ms, left),
+    }
+    try dns.resolve(mut cache, bounded, norm, kind, budget.now)
+}
+
+/// Runs SPF (HELO and MAIL FROM), DKIM, and DMARC checks for an incoming message.
+pub fn check_message(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    psl: Psl,
+    config: CheckConfig,
+    ctx: MessageContext,
+    message: [u8],
+) -> MessageAuth needs { dns.Transport, dkim.Verifier } {
+    let budget = new_budget(config.max_lookups, config.timeout_ms, ctx.now)
+    let client_ip = parse_client_ip(ctx.client_ip)
+    let helo_domain = normalize_domain(ctx.helo)
+    let mail_domain = if ctx.mail_from.is_empty() { "" } else { normalize_domain(smtp.domain_of(ctx.mail_from)) }
+
+    // RFC 7208 section 2.3 & 2.4:
+    // Evaluate HELO if it is a valid domain distinct from MAIL FROM (or when MAIL FROM is empty).
+    let spf_helo: Option<SpfResult> = .None
+    let spf: SpfResult = if ctx.mail_from.is_empty() {
+        let res = check_spf_with_budget(
+            mut cache, resolver, mut budget, client_ip, ctx.client_ip,
+            helo_domain, "", helo_domain, "helo", config.authserv_id, ctx.now,
+        )
+        res
+    } else {
+        if !helo_domain.is_empty() && helo_domain != mail_domain && !ctx.helo.starts_with("[") {
+            let hres = check_spf_with_budget(
+                mut cache, resolver, mut budget, client_ip, ctx.client_ip,
+                helo_domain, "", helo_domain, "helo", config.authserv_id, ctx.now,
+            )
+            spf_helo = .Some(hres)
+        }
+        check_spf_with_budget(
+            mut cache, resolver, mut budget, client_ip, ctx.client_ip,
+            mail_domain, ctx.mail_from, helo_domain, "mailfrom", config.authserv_id, ctx.now,
+        )
+    }
+
+    let dkim_results = verify_dkim_with_budget(
+        mut cache, resolver, mut budget, message, ctx.now, config.max_dkim_signatures,
+    )
+    let dkim_overall = summarize_dkim(dkim_results)
+
+    let dmarc = evaluate_dmarc_with_budget(
+        mut cache, resolver, mut budget, psl, message, spf, dkim_results, ctx.random,
+    )
+
+    MessageAuth {
+        authserv_id: config.authserv_id.clone(),
+        client_ip: ctx.client_ip.clone(),
+        helo: ctx.helo.clone(),
+        mail_from: ctx.mail_from.clone(),
+        spf,
+        spf_helo,
+        dkim: dkim_results,
+        dkim_overall,
+        dmarc,
+        lookups_used: budget.lookups_used,
+    }
+}
+
+/// Normalizes a domain name: trims ASCII whitespace, removes at most one trailing dot,
+/// lowercases ASCII. Returns empty string on leading/double dot or empty input.
+pub fn normalize_domain(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    if s.ends_with(".") {
+        if s.len() == 1 { return "" }
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || s.contains("..") { return "" }
+    dns.to_lower(s)
+}
+
+/// Parses a client IP string, normalizing IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4.
+priv fn parse_client_ip(text: str) -> Option<dns.Address> {
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(v4) {
+        return .Some(.V4 { bits: v4.addr })
+    }
+    if (try std.sys.Ipv6Addr.parse(text)) is .Ok(v6) {
+        if v6.hi == 0 && (v6.lo >> 32) == 0xFFFF {
+            return .Some(.V4 { bits: (v6.lo & 0xFFFF_FFFF).to_u32() })
+        }
+        return .Some(.V6 { high: v6.hi, low: v6.lo })
+    }
+    .None
+}
+
+/// Summary DKIM result across all checked signatures.
+pub fn summarize_dkim(sigs: Vec<DkimSignatureResult>) -> ResultCode {
+    if sigs.is_empty() { return .None }
+    let has_temp = false
+    let has_fail = false
+    let has_perm = false
+    for s in sigs {
+        if s.result == .Pass { return .Pass }
+        if s.result == .TempError { has_temp = true }
+        else if s.result == .Fail { has_fail = true }
+        else if s.result == .PermError { has_perm = true }
+    }
+    if has_temp { .TempError }
+    else if has_fail { .Fail }
+    else if has_perm { .PermError }
+    else { .Neutral }
+}

@@ -1,0 +1,329 @@
+namespace mailauth
+
+/// Scripted DNS server for pure, deterministic SPF/DKIM/DMARC tests.
+priv struct MockDnsState {
+    priv records: Map<str, Vec<dns.Data>>
+    priv errors: Map<str, str>
+    priv clock_ms: u64
+    priv queries: Vec<str>
+}
+
+priv service MockDns {
+    fn set_txt(name: str, texts: Vec<str>);
+    fn set_a(name: str, ips: Vec<str>);
+    fn set_aaaa(name: str, ips: Vec<str>);
+    fn set_mx(name: str, hosts: Vec<(u16, str)>);
+    fn set_ptr(name: str, hosts: Vec<str>);
+    fn set_error(kind: dns.Kind, name: str, mode: str);
+    fn queries() -> Vec<str>;
+}
+
+priv fn mock_key(kind: dns.Kind, name: str) -> str { "${kind.label()} ${dns.to_lower(name)}" }
+
+priv fn build_dns_reply(q: dns.Question, status_code: u16, data: Vec<dns.Data>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(q.id)
+    b.push_u16_be(0x8180 | status_code)
+    b.push_u16_be(1)
+    b.push_u16_be(data.len().to_u16())
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    push_wire_name(mut b, q.name)
+    let code: u16 = match q.kind { .A => 1, .Aaaa => 28, .Mx => 15, .Txt => 16, .Ptr => 12 }
+    b.push_u16_be(code)
+    b.push_u16_be(1)
+    for item in data {
+        push_wire_name(mut b, q.name)
+        b.push_u16_be(code)
+        b.push_u16_be(1)
+        b.push_u32_be(60)
+        match item {
+            .Address { address } => match address {
+                .V4 { bits } => { b.push_u16_be(4); b.push_u32_be(bits) }
+                .V6 { high, low } => { b.push_u16_be(16); b.push_u64_be(high); b.push_u64_be(low) }
+            }
+            .Mx { preference, host } => {
+                let rd = std.bytes.Bytes.new()
+                rd.push_u16_be(preference)
+                push_wire_name(mut rd, host)
+                b.push_u16_be(rd.len().to_u16())
+                b.push_bytes(rd.view_of())
+            }
+            .Txt { text } => {
+                // Split into <= 255 byte chunks per RFC 1035.
+                let rd = std.bytes.Bytes.new()
+                let at: u64 = 0
+                if text.is_empty() { rd.push_byte(0) }
+                while at < text.len() {
+                    let take = std.num.min(255u64, text.len() - at)
+                    rd.push_byte(take.to_u8())
+                    rd.push_bytes(text.view_of()[at..at + take])
+                    at += take
+                }
+                b.push_u16_be(rd.len().to_u16())
+                b.push_bytes(rd.view_of())
+            }
+            .Ptr { host } => {
+                let rd = std.bytes.Bytes.new()
+                push_wire_name(mut rd, host)
+                b.push_u16_be(rd.len().to_u16())
+                b.push_bytes(rd.view_of())
+            }
+        }
+    }
+    b
+}
+
+priv fn push_wire_name(mut b: std.bytes.Bytes, name: str) {
+    if !name.is_empty() {
+        for label in name.split(".") {
+            b.push_byte(label.len().to_u8())
+            b.push_str(label)
+        }
+    }
+    b.push_byte(0)
+}
+
+priv layer ScriptedDns: dns.Transport, MockDns {
+    let state: std.sync.Shared<std.sync.Mutex<MockDnsState>> = std.sync.Shared.new_mutex(MockDnsState {
+        records: Map.new(), errors: Map.new(), clock_ms: 1000, queries: [],
+    })
+    fn exchange(_server: str, _query: [u8], question: dns.Question, _tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { dns.TransportError } {
+        let out: Result<std.bytes.Bytes, dns.TransportError> = .Err(.Failed)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let key = mock_key(question.kind, question.name)
+            s.queries.push(key.clone())
+            if s.errors.get_view(key) is .Some(err) {
+                if err == "timeout" {
+                    s.clock_ms += timeout_ms.to_u64()
+                    out = .Err(.TimedOut)
+                } else if err == "servfail" {
+                    out = .Ok(build_dns_reply(question, 2, []))
+                } else if err == "nodata" {
+                    out = .Ok(build_dns_reply(question, 0, []))
+                } else {
+                    out = .Ok(build_dns_reply(question, 3, []))
+                }
+            } else if s.records.get_view(key) is .Some(recs) {
+                out = .Ok(build_dns_reply(question, 0, recs.clone()))
+            } else {
+                out = .Ok(build_dns_reply(question, 3, []))
+            }
+        })
+        match move out { .Ok(pkt) => pkt, .Err(e) => fail e }
+    }
+    fn now_ms() -> u64 {
+        let t = 0u64
+        std.sync.Shared.with_mutex(state, { mut s => t = s.clock_ms })
+        t
+    }
+    fn fresh_id() -> u16 { 42 }
+    fn set_txt(name: str, texts: Vec<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let recs = Vec.new<dns.Data>()
+            for t in texts { recs.push(.Txt { text: std.bytes.of_str(t) }) }
+            s.records.insert(mock_key(.Txt, name), recs)
+        })
+    }
+    fn set_a(name: str, ips: Vec<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let recs = Vec.new<dns.Data>()
+            for t in ips {
+                if (try std.sys.Ipv4Addr.parse(t)) is .Ok(v4) {
+                    recs.push(.Address { address: .V4 { bits: v4.addr } })
+                }
+            }
+            s.records.insert(mock_key(.A, name), recs)
+        })
+    }
+    fn set_aaaa(name: str, ips: Vec<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let recs = Vec.new<dns.Data>()
+            for t in ips {
+                if (try std.sys.Ipv6Addr.parse(t)) is .Ok(v6) {
+                    recs.push(.Address { address: .V6 { high: v6.hi, low: v6.lo } })
+                }
+            }
+            s.records.insert(mock_key(.Aaaa, name), recs)
+        })
+    }
+    fn set_mx(name: str, hosts: Vec<(u16, str)>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let recs = Vec.new<dns.Data>()
+            for (pref, h) in hosts { recs.push(.Mx { preference: pref, host: h.clone() }) }
+            s.records.insert(mock_key(.Mx, name), recs)
+        })
+    }
+    fn set_ptr(name: str, hosts: Vec<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let recs = Vec.new<dns.Data>()
+            for h in hosts { recs.push(.Ptr { host: h.clone() }) }
+            s.records.insert(mock_key(.Ptr, name), recs)
+        })
+    }
+    fn set_error(kind: dns.Kind, name: str, mode: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.errors.insert(mock_key(kind, name), mode.clone()) })
+    }
+    fn queries() -> Vec<str> {
+        let q = Vec.new<str>()
+        std.sync.Shared.with_mutex(state, { mut s => q = s.queries.clone() })
+        q
+    }
+}
+
+priv fn test_resolver() -> dns.ResolverConfig {
+    dns.ResolverConfig { servers: ["127.0.0.1"], timeout_ms: 1000, attempts: 1, deadline_ms: 5000 }
+}
+
+test "SPF ip4, ip6, all, qualifiers, and IPv4-mapped IPv6" {
+    provide { std.sys.Random.Fixed, ScriptedDns } {
+        MockDns.set_txt("example.org", ["v=spf1 ip4:192.0.2.0/24 ip6:2001:db8::/32 ~all"])
+        MockDns.set_txt("strict.example.org", ["v=spf1 ip4:198.51.100.7 -all"])
+        MockDns.set_txt("neutral.example.org", ["v=spf1 ip4:198.51.100.7"])
+        MockDns.set_txt("nonspf.example.org", ["google-site-verification=abc", "v=spf10 -all"])
+        let cache = dns.Cache.new(100)?
+        let r = test_resolver()
+
+        assert check_spf(mut cache, r, "192.0.2.42", "example.org", "a@example.org", "mx.example.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "::ffff:192.0.2.42", "example.org", "a@example.org", "mx.example.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "2001:db8::1", "example.org", "a@example.org", "mx.example.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "203.0.113.5", "example.org", "a@example.org", "mx.example.org", "rx.test", 1000).result == .SoftFail
+        assert check_spf(mut cache, r, "203.0.113.5", "strict.example.org", "a@strict.example.org", "mx.example.org", "rx.test", 1000).result == .Fail
+        assert check_spf(mut cache, r, "203.0.113.5", "neutral.example.org", "a@neutral.example.org", "mx.example.org", "rx.test", 1000).result == .Neutral
+        assert check_spf(mut cache, r, "192.0.2.1", "nonspf.example.org", "a@nonspf.example.org", "mx.example.org", "rx.test", 1000).result == .None
+        assert check_spf(mut cache, r, "192.0.2.1", "missing.example.org", "a@missing.example.org", "mx.example.org", "rx.test", 1000).result == .None
+        // Single-label domain returns None (RFC 7208 section 4.3).
+        assert check_spf(mut cache, r, "192.0.2.1", "localhost", "a@localhost", "localhost", "rx.test", 1000).result == .None
+    }
+}
+
+test "SPF a, mx, ptr, exists, include, redirect and exp" {
+    provide { std.sys.Random.Fixed, ScriptedDns } {
+        MockDns.set_txt("a.example.org", ["v=spf1 a/24 a:other.example.org//64 -all"])
+        MockDns.set_a("a.example.org", ["192.0.2.10"])
+        MockDns.set_aaaa("other.example.org", ["2001:db8:1:2::99"])
+
+        MockDns.set_txt("mx.example.org", ["v=spf1 mx -all"])
+        MockDns.set_mx("mx.example.org", [(10, "mail1.example.org"), (20, "")])
+        MockDns.set_a("mail1.example.org", ["198.51.100.20"])
+
+        MockDns.set_txt("ptr.example.org", ["v=spf1 ptr:trusted.example.org -all"])
+        MockDns.set_ptr("5.113.0.203.in-addr.arpa", ["host.trusted.example.org", "forged.trusted.example.org"])
+        MockDns.set_a("host.trusted.example.org", ["203.0.113.5"])
+        MockDns.set_a("forged.trusted.example.org", ["203.0.113.99"])
+        MockDns.set_ptr("6.113.0.203.in-addr.arpa", ["forged.trusted.example.org"])
+        MockDns.set_txt("pmacro.example.org", ["v=spf1 exists:%{p}._p.example.org -all"])
+        MockDns.set_a("host.trusted.example.org._p.example.org", ["127.0.0.2"])
+
+        MockDns.set_txt("exists.example.org", ["v=spf1 exists:%{ir}.%{v}.check.example.org -all"])
+        MockDns.set_a("42.2.0.192.in-addr.check.example.org", ["127.0.0.2"])
+
+        MockDns.set_txt("inc.example.org", ["v=spf1 include:sub.example.org -all exp=exp.example.org"])
+        MockDns.set_txt("sub.example.org", ["v=spf1 ip4:192.0.2.88 -all exp=subexp.example.org"])
+        MockDns.set_txt("exp.example.org", ["Sender %{s} from %{c} rejected by %{r} at %{t}"])
+        MockDns.set_txt("subexp.example.org", ["Should not be used"])
+
+        MockDns.set_txt("redir.example.org", ["v=spf1 redirect=sub.example.org"])
+        MockDns.set_txt("redir-ignored.example.org", ["v=spf1 -all redirect=missing.example.org"])
+        MockDns.set_txt("redir-none.example.org", ["v=spf1 redirect=missing.example.org"])
+
+        let cache = dns.Cache.new(100)?
+        let r = test_resolver()
+        assert check_spf(mut cache, r, "192.0.2.99", "a.example.org", "u@a.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "2001:db8:1:2::1", "a.example.org", "u@a.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "198.51.100.20", "mx.example.org", "u@mx.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "203.0.113.5", "ptr.example.org", "u@ptr.example.org", "h.org", "rx.test", 1000).result == .Pass
+        // Forward-confirmation failure prevents forged PTR match.
+        assert check_spf(mut cache, r, "203.0.113.6", "ptr.example.org", "u@ptr.example.org", "h.org", "rx.test", 1000).result == .Fail
+        assert check_spf(mut cache, r, "203.0.113.5", "pmacro.example.org", "u@pmacro.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "192.0.2.42", "exists.example.org", "u@exists.example.org", "h.org", "rx.test", 1000).result == .Pass
+        // Include pass & fail (exp comes from outer record, not included record).
+        assert check_spf(mut cache, r, "192.0.2.88", "inc.example.org", "u@inc.example.org", "h.org", "rx.test", 12345).result == .Pass
+        let failed = check_spf(mut cache, r, "192.0.2.1", "inc.example.org", "u@inc.example.org", "h.org", "rx.test", 12345)
+        assert failed.result == .Fail
+        assert failed.explanation == "Sender u@inc.example.org from 192.0.2.1 rejected by rx.test at 12345"
+        // Redirect behavior.
+        assert check_spf(mut cache, r, "192.0.2.88", "redir.example.org", "u@redir.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "192.0.2.1", "redir-ignored.example.org", "u@redir-ignored.example.org", "h.org", "rx.test", 1000).result == .Fail
+        assert check_spf(mut cache, r, "192.0.2.1", "redir-none.example.org", "u@redir-none.example.org", "h.org", "rx.test", 1000).result == .PermError
+    }
+}
+
+test "SPF RFC 7208 section 7.4 macro expansion examples" {
+    provide { std.sys.Random.Fixed, ScriptedDns } {
+        // RFC 7208 section 7.4 canonical inputs:
+        // <sender> = strong-bad@email.example.com, <domain> = email.example.com, <ip> = 192.0.2.3
+        MockDns.set_txt("email.example.com", [
+            "v=spf1 exists:%{ir}.%{v}._spf.%{d2} -all exp=exp.email.example.com",
+        ])
+        MockDns.set_a("3.2.0.192.in-addr._spf.example.com", ["127.0.0.2"])
+        MockDns.set_txt("exp.email.example.com", [
+            "s=%{s}|o=%{o}|d=%{d}|d4=%{d4}|d3=%{d3}|d2=%{d2}|d1=%{d1}|dr=%{dr}|d2r=%{d2r}|l=%{l}|l-=%{l-}|lr=%{lr}|lr-=%{lr-}|l1r-=%{l1r-}|pct=%%|sp=%_|url=%-|U=%{S}",
+        ])
+        let cache = dns.Cache.new(100)?
+        let r = test_resolver()
+        assert check_spf(mut cache, r, "192.0.2.3", "email.example.com", "strong-bad@email.example.com", "h.example.com", "rx.test", 1000).result == .Pass
+        let fail_res = check_spf(mut cache, r, "192.0.2.4", "email.example.com", "strong-bad@email.example.com", "h.example.com", "rx.test", 1000)
+        assert fail_res.result == .Fail
+        assert fail_res.explanation == "s=strong-bad@email.example.com|o=email.example.com|d=email.example.com|d4=email.example.com|d3=email.example.com|d2=example.com|d1=com|dr=com.example.email|d2r=example.email|l=strong-bad|l-=strong.bad|lr=strong-bad|lr-=bad.strong|l1r-=strong|pct=%|sp= |url=%20|U=strong-bad%40email.example.com"
+    }
+}
+
+test "SPF enforces 10-lookup limit, 2-void-lookup limit, and syntax rules" {
+    provide { std.sys.Random.Fixed, ScriptedDns } {
+        // Chain of 10 includes passes; 11th triggers PermError.
+        for i in 0..11u64 {
+            MockDns.set_txt("c$i.example.org", ["v=spf1 include:c${i + 1}.example.org -all"])
+        }
+        MockDns.set_txt("c11.example.org", ["v=spf1 +all"])
+        MockDns.set_txt("exact10.example.org", ["v=spf1 include:c1.example.org -all"])
+        // Self-loop hits 10-lookup limit cleanly.
+        MockDns.set_txt("loop.example.org", ["v=spf1 include:loop.example.org -all"])
+        // Void lookups: 2 allowed, 3rd produces PermError.
+        MockDns.set_txt("void2.example.org", ["v=spf1 a:v1.example.org a:v2.example.org ip4:192.0.2.1 -all"])
+        MockDns.set_txt("void3.example.org", ["v=spf1 a:v1.example.org a:v2.example.org a:v3.example.org ip4:192.0.2.1 -all"])
+        // Multiple SPF records -> PermError.
+        MockDns.set_txt("dup.example.org", ["v=spf1 +all", "v=spf1 -all"])
+        // Syntax error AFTER +all must still yield PermError (RFC 7208 section 4.6).
+        MockDns.set_txt("bad-tail.example.org", ["v=spf1 +all bogus:foo"])
+        MockDns.set_txt("bad-cidr.example.org", ["v=spf1 ip4:192.0.2.1/08 -all"])
+        MockDns.set_txt("bad-ip4.example.org", ["v=spf1 ip4:192.0.02.1 -all"])
+        MockDns.set_txt("bad-macro.example.org", ["v=spf1 exists:%{c}.example.org -all"])
+        MockDns.set_txt("bad-zero.example.org", ["v=spf1 exists:%{d0}.example.org -all"])
+        MockDns.set_txt("bad-toplabel.example.org", ["v=spf1 include:1.2.3.4 -all"])
+        MockDns.set_txt("dup-redir.example.org", ["v=spf1 redirect=a.example.org redirect=b.example.org"])
+        // Temporary DNS error -> TempError.
+        MockDns.set_error(.Txt, "temp.example.org", "servfail")
+
+        let cache = dns.Cache.new(100)?
+        let r = test_resolver()
+        assert check_spf(mut cache, r, "192.0.2.1", "c1.example.org", "u@c1.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "192.0.2.1", "c0.example.org", "u@c0.example.org", "h.org", "rx.test", 1000).result == .PermError
+        assert check_spf(mut cache, r, "192.0.2.1", "loop.example.org", "u@loop.example.org", "h.org", "rx.test", 1000).result == .PermError
+        assert check_spf(mut cache, r, "192.0.2.1", "void2.example.org", "u@void2.example.org", "h.org", "rx.test", 1000).result == .Pass
+        assert check_spf(mut cache, r, "192.0.2.1", "void3.example.org", "u@void3.example.org", "h.org", "rx.test", 1000).result == .PermError
+        for dom in ["dup.example.org", "bad-tail.example.org", "bad-cidr.example.org", "bad-ip4.example.org",
+            "bad-macro.example.org", "bad-zero.example.org", "bad-toplabel.example.org", "dup-redir.example.org"] {
+            assert check_spf(mut cache, r, "192.0.2.1", dom, "u@$dom", "h.org", "rx.test", 1000).result == .PermError
+        }
+        assert check_spf(mut cache, r, "192.0.2.1", "temp.example.org", "u@temp.example.org", "h.org", "rx.test", 1000).result == .TempError
+    }
+}
+
+test "SPF parser never traps on random hostile records" (seed: u64) {
+    let r = std.hash.mix64(seed + 409)
+    let alphabet = "v=spf1 +-~?a:mx/ip46.0123456789%{}r-_:,;= \t\r\n"
+    let ran: u64 = 0
+    for _ in 0..500u64 {
+        let len = (r % 90) + 6
+        let b = std.bytes.Bytes.with_capacity(len + 7)
+        b.push_str("v=spf1 ")
+        for _ in 0..len {
+            r = std.hash.mix64(r)
+            b.push_byte(alphabet.byte(r % alphabet.len()))
+        }
+        let _ = try parse_spf_record(b.into_str() ?? "v=spf1")
+        ran += 1
+    }
+    assert ran == 500
+}

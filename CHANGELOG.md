@@ -31,6 +31,10 @@ First experimental preview. Use only with local test mail.
 - Add an optional SMTP suppression list. Reject individual recipients at
   `RCPT TO` and keep the HTTP list independent.
 - Read up to 128 journal receipts with `tools/submit.py lookup`.
+- Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
+  with RFC 8601 `Authentication-Results` headers, forged-header stripping,
+  OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
+  loading, `inbound_auth` JSON events and optional DMARC enforcement.
 - Reject empty scheduled queue lists and null selector fields to prevent
   unintended broad holds, bounces or rebinds. Omit unused selectors.
 
