@@ -184,11 +184,11 @@ in the receipt hash.
    errors before submitting. Use bounded backoff only on retryable failures.
 
 With file-based receipts each key consumes a directory entry in `receipts/` under the spool lock. It stores a digest, IDs or a
-pending marker, and a checksum bound to the account and key. Receipts persist through
-delivery and restart. New keys are refused once `max_receipts` is reached. The configurable
-limit is 1–1,000,000. There is no automatic expiration. Plan space and raise the limit before
-exhaustion. Removing receipts, changing usernames, or restoring the spool separately from its
-receipts can allow duplicates.
+pending marker, and a checksum bound to the account and key. File-based receipts persist through
+delivery and restart without automatic expiration; new keys are refused once `max_receipts`
+(1–1,000,000) is reached with `retryable: false`. For indefinite operation with automatic receipt
+expiry and a 10,000,000 concurrent receipt ceiling, use the [inline receipt journal](#inline-receipt-journal).
+Removing receipts, changing usernames, or restoring the spool separately from its receipts can allow duplicates.
 
 ## Concurrent submissions
 
@@ -226,27 +226,39 @@ keep_alive = true
 ```
 
 Set `workers = 1` or leave the worker setting out. Omit `group_receipts`.
-The journal uses `LOCK/v5` by default, `LOCK/v6` for [signing on delivery](#sign-on-delivery)
-and `LOCK/v7` for the experimental [reserved journal](#reserved-journal).
-Enabling the [retained event journal](#retained-event-journal) instead
-selects `LOCK/v10` for append or `LOCK/v11` for reserved storage on new spools
-(while existing `LOCK/v8` and `LOCK/v9` spools keep their legacy behavior).
-It refuses an existing file-based spool and
-prevents an older writer from opening the new queue. No in-place upgrade or downgrade
-is provided. Switching to an empty directory resets the idempotency history. Keep
-the original spool and keys together for replay and drain any outstanding mail.
+New journal spools support crash-safe receipt expiry and use `LOCK/v12` by default,
+`LOCK/v13` for [signing on delivery](#sign-on-delivery), `LOCK/v14` for the
+[reserved journal](#reserved-journal), `LOCK/v15` for an append
+[retained event journal](#retained-event-journal), and `LOCK/v16` for a reserved
+retained event journal. Pre-existing `LOCK/v5`–`v11` spools keep their original
+permanent-receipt format without silent conversion (and refuse explicit
+`receipt_retention_seconds` or `max_receipts > 1,000,000`). Older binaries refuse
+`LOCK/v12`–`v16` at lock validation without modifying files. No in-place upgrade or
+downgrade is provided. Switching to an empty directory resets the idempotency history.
+Keep the original spool and keys together for replay and drain any outstanding mail.
 Never resubmit an old key to a new queue to resolve an uncertain outcome.
 
-Each submission stores the account/key digest, request digest, first ID and recipient
-count immediately before the recipient records. HTTP 201 follows a successful sync
-of the whole batch. A replay returns the same IDs even after delivery. In v5–v7,
-before deleting an old segment the server writes a checksummed `receipts-*.log`
-archive. V10 and v11 write the same checksummed archives when reclaiming
-acknowledged segments; legacy v8 and v9 retain all original segments. Back up
-the entire directory, including locks, segments, archives and any recovery markers,
-as a single consistent snapshot. The receipt limit still applies. Plan memory for
-an in-process index of all retained keys and recipient slot hints. The 64-entry
-first-attempt message cache holds up to another 4 MiB of payloads.
+Each submission stores the account/key digest, request digest, first ID, recipient
+count, and creation timestamp (`Record.due` in `v12`–`v16`) immediately before the
+recipient records. HTTP 201 follows a successful sync of the whole batch. A replay
+returns the same IDs even after delivery for as long as the receipt is retained.
+Before deleting an old segment, `v12`–`v16` write a compact binary `BLODARC2`
+`receipts-*.log` archive (78 bytes per receipt); legacy `v5`–`v7` and `v10`–`v11`
+write the v1 hex archive while legacy `v8`–`v9` retain all original segments. Once
+an archived segment has zero live recipients (including compacted copies), its
+retained events (if any, including webhook consumers) have all been cleaned up, and
+`api.receipt_retention_seconds` has elapsed (default **604,800 seconds / 7 days**,
+allowed **3,600–31,536,000 seconds**, never less than `event_retention_seconds`),
+the server durably advances `receipt-floor-v1`, unlinks the expired archive, and
+evicts its keys from memory in bounded per-turn steps. **After expiry, a key is
+unknown and will be accepted as a new submission if sent again**; clients must not
+retry past the retention window. On expirable journal spools, `max_receipts` bounds
+concurrently retained receipts (default 100,000, up to **10,000,000**; ~102–116
+bytes/receipt in RAM, ~0.30s restart at 1M and ~3.5s at 10M), and hitting the limit
+returns retryable HTTP 503 `receipt_limit` with `Retry-After`. Back up the entire
+directory, including locks, segments, archives, `receipt-floor-v1`, and any recovery
+markers, as a single consistent snapshot. The 64-entry first-attempt message cache
+holds up to another 4 MiB of payloads.
 
 A failed queue sync returns 409 and blocks new keys until restart. Recovery can still
 find a whole submission whose sender never saw a reply. A surviving receipt marker
@@ -658,7 +670,11 @@ includes message content or credentials. The metric prefix retains its original 
 
 | Gauge | Meaning |
 |---|---|
-| `blodmta_receipts`, `blodmta_receipt_limit` | Persistent HTTP keys in use and their ceiling. Draining mail does not free keys. |
+| `blodmta_receipts`, `blodmta_receipt_limit` | Currently retained HTTP submission keys and their configured concurrent ceiling (`api.max_receipts`, up to 10,000,000 on `v12`–`v16` journals and 1,000,000 on legacy/file-based spools). |
+| `blodmta_receipts_remaining` | Remaining receipt slots before `api.max_receipts` (`limit - retained`). |
+| `blodmta_receipts_expired` | Cumulative count of expired and removed receipts (persisted in `receipt-floor-v1` across restarts; 0 on non-expiring spools). |
+| `blodmta_receipt_oldest_seconds` | Unix timestamp (seconds) of the oldest currently retained receipt, or 0 when none are retained (or on legacy spools without receipt timestamps). |
+| `blodmta_receipt_retention_seconds` | Effective receipt retention time in seconds (0 on legacy non-expiring or file-based spools). |
 | `blodmta_outbound_connection_limit` | Global outbound socket cap for a single worker. A zero reading means the setting was omitted. |
 | `blodmta_outbound_reserved_bytes`, `blodmta_outbound_buffer_limit_bytes` | Reserved outbound message buffers and their configured cap in bytes. A zero limit indicates no cap. These exclude TLS, signing scratch space and other resident memory. |
 | `blodmta_event_log_failed` | Stays at 1 after a detected event write failure until restart. Health then returns HTTP 503. |

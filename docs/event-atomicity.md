@@ -2,18 +2,21 @@
 
 Retained event journals store the evidence needed to reconstruct committed
 local decisions even if the relay dies before writing a single stdout byte.
-New spools use `LOCK/v10` (append) or `LOCK/v11` (reserved) and support
-automatic, crash-safe cleanup once every message in an oldest segment is
-finished (or compacted forward) and its events have been durably acknowledged
-by all consumers (plus an optional minimum retention time). Pre-existing
-`LOCK/v8` and `LOCK/v9` spools keep their original non-reclaimable behavior
-without conversion.
+New spools use `LOCK/v15` (append) or `LOCK/v16` (reserved) and support
+automatic, crash-safe event cleanup and receipt expiry once every message
+in an oldest segment is finished (or compacted forward), its events have
+been durably acknowledged by all consumers (plus optional minimum event
+retention), and its receipts have aged past `api.receipt_retention_seconds`.
+Pre-existing `LOCK/v10`/`v11` spools keep event cleanup with permanent
+receipts, and `LOCK/v8`/`v9` spools keep their original non-reclaimable
+behavior without conversion.
 
 | Layout | Configuration under `[api]` | Storage |
 |---|---|---|
-| `LOCK/v10` | `journal_receipts = true`, `sign_on_delivery = true`, `event_journal_bytes` from 1 MiB through 1 TiB, optional `event_retention_seconds` | Append records (segment target `min(64 MiB, max(256 KiB, event_journal_bytes / 4))`). Reclaimable after consumer acknowledgment. |
-| `LOCK/v11` | Same settings plus `reserved_journal = true`, threshold greater than 8 MiB through 1 TiB | Initialize each 8 MiB segment with checksummed padding and overwrite unused space in whole 4 KiB blocks. Optional `prefill_journal = true` prepares a successor in the background. Reclaimable after consumer acknowledgment. |
-| `LOCK/v8`, `LOCK/v9` | Pre-existing spools opened with `event_journal_bytes > 0` and `event_retention_seconds = 0` | Legacy non-reclaimable retained layouts kept untouched without conversion. |
+| `LOCK/v15` | `journal_receipts = true`, `sign_on_delivery = true`, `event_journal_bytes` from 1 MiB through 1 TiB, optional `event_retention_seconds`, `receipt_retention_seconds` (default 604,800 s / 7 days) | Append records (segment target `min(64 MiB, max(256 KiB, event_journal_bytes / 4))`). Reclaimable events after consumer acknowledgment; crash-safe `BLODARC2` receipt archives and `receipt-floor-v1` expiry. |
+| `LOCK/v16` | Same settings plus `reserved_journal = true`, threshold greater than 8 MiB through 1 TiB | Initialize each 8 MiB segment with checksummed padding and overwrite unused space in whole 4 KiB blocks. Optional `prefill_journal = true` prepares a successor in the background. `resume-v16` clean restarts, reclaimable events, and crash-safe receipt expiry. |
+| `LOCK/v10`, `LOCK/v11` | Pre-existing spools opened without explicit `receipt_retention_seconds` | Reclaimable retained events with permanent v1 receipt archives, kept untouched without conversion. |
+| `LOCK/v8`, `LOCK/v9` | Pre-existing spools opened with `event_journal_bytes > 0`, `event_retention_seconds = 0`, and no explicit `receipt_retention_seconds` | Legacy non-reclaimable retained layouts kept untouched without conversion. |
 
 Use one worker, no grouped receipts, no asynchronous submission or
 pipeline options, and the [signing prerequisites](../API.md#sign-on-delivery).
@@ -27,14 +30,18 @@ There is no in-place conversion between layouts.
 
 - **Existing `LOCK/v8` and `LOCK/v9` spools**: opening an existing v8 or v9
   spool keeps it in legacy non-reclaimable mode. It never writes `event-floor-v1`,
-  `event-ack-v1`, receipt archives or relocated message records, and refuses
-  consumer acknowledgments (`409 layout_not_reclaimable`) and nonzero
-  `event_retention_seconds`. To adopt automatic cleanup, drain and export the
-  old spool and start a fresh spool directory (which initializes `LOCK/v10` or
-  `LOCK/v11`).
-- **Downgrade**: older BloodMTA binaries that only know `LOCK/v8` and `LOCK/v9`
-  refuse to open `LOCK/v10` and `LOCK/v11` spools because the version marker
-  does not match. Never rename or edit files under `LOCK/` by hand.
+  `event-ack-v1`, `receipt-floor-v1`, receipt archives or relocated message
+  records, and refuses consumer acknowledgments (`409 layout_not_reclaimable`),
+  nonzero `event_retention_seconds`, and explicit `receipt_retention_seconds`.
+- **Existing `LOCK/v10` and `LOCK/v11` spools**: keep consumer-acknowledged
+  event cleanup with permanent v1 receipt archives when `receipt_retention_seconds`
+  is omitted, and refuse explicit `receipt_retention_seconds` or
+  `max_receipts > 1,000,000`. To adopt receipt expiry, drain and export the
+  old spool and start a fresh spool directory (which initializes `LOCK/v15` or
+  `LOCK/v16`).
+- **Downgrade**: older BloodMTA binaries refuse to open `LOCK/v15` and
+  `LOCK/v16` spools because the version marker does not match. Never rename
+  or edit files under `LOCK/` by hand.
 
 ## What survives
 
@@ -116,6 +123,24 @@ safety stop.
    or 4) leaves `event-floor-v1` pointing to `K+1` with `seg-<K>.log` still
    present; recovery verifies `receipts-<K>.log` and `seg-<K+1>.log`'s salt
    and completes the unlink + directory sync.
+5. **Crash-safe 3-step receipt expiry (`v15` and `v16`)**: once the oldest
+   archived `receipts-<K>.log` (`BLODARC2`) has zero live recipients (including
+   relocated copies), `K <= event_floor.reclaimed_through`, no retained segment
+   holds any event for an ID `<= archive.max_id`, and the relay clock has
+   reached `newest_created + receipt_retention_seconds`:
+   1. Durably write and sync `receipt-floor-v1` (magic `BLODRFL1`, immutable
+      `stream_salt`, `expired_through = K`, `first_retained = K+1`,
+      `first_retained_salt`, cumulative `expired_receipts`, `expired_max_id`,
+      and `xxh64` checksum).
+   2. Unlink `receipts-<K>.log`.
+   3. `fsync` the spool directory before evicting archive `K` from memory or
+      considering `K+1`.
+
+   In-memory hash-table slots for expired batches are scrubbed in bounded
+   batches per turn so expiry never stalls mail. A crash after step 1 leaves
+   `receipt-floor-v1` pointing to `K+1` with `receipts-<K>.log` still present;
+   recovery verifies `first_retained_salt` and finishes the unlink + directory
+   sync. Missing or tampered `receipt-floor-v1` or retained archives fail closed.
 
 ## Recovery and failure behavior
 
