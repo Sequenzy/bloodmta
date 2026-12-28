@@ -11,30 +11,24 @@ theme.onclick = () => setTheme(theme.getAttribute('aria-pressed') !== 'true');
 
 const hosts = byId('hosts').children;
 const policies = byId('options').children;
-const metricPicker = byId('metric');
-const buildPicker = byId('build');
+const metrics = byId('metrics').children;
 const methods = {
   forced: 'Both servers wait for disk sync before acknowledging mail. KumoMTA uses forced sync and 32 SMTP server threads.',
   default: byId('method').textContent,
   http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
   http201v7tuned: 'Tuned v7 uses the original stream client. BloodMTA waits for disk sync before returning 201.',
-  http201v7tunedframed: 'Tuned v7 uses prebuilt HTTP requests, a blocking connection and an independent SMTP receiver for both MTAs. BloodMTA waits for disk sync before returning 201.',
-  http201v7framed: 'Both MTAs use prebuilt HTTP requests on a blocking connection and a separate SMTP receiver process. The same experimental v7 build syncs before each 201. This tests the client change.',
-  http201v7: 'The experimental v7 journal prepares disk space in advance. BloodMTA still syncs each submission before returning HTTP 201.',
 };
 const reports = byId('raw').href;
 let host = 'server';
 let mode = 'default';
+let metric = 'rate';
 
 function render(data) {
-  const chooseBuild = host === 'server' && mode === 'http201';
-  const policy = chooseBuild ? buildPicker.value : mode;
-  byId('series').hidden = !chooseBuild;
-  const reserved = policy.startsWith('http201v7');
+  const tuned = host === 'server' && mode === 'http201';
+  const policy = tuned ? 'http201v7tuned' : mode;
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
-  const metric = metricPicker.value;
   const unit = {
     rate: http ? 'Confirmed messages per second' : 'Delivered messages per second',
     cpu: 'Average CPU usage · share of ' + data[host].cpus + ' available CPUs',
@@ -47,34 +41,30 @@ function render(data) {
   for (const button of policies) {
     button.setAttribute('aria-pressed', button.dataset.policy === mode);
   }
+  for (const button of metrics) button.setAttribute('aria-pressed', button.dataset.metric === metric);
   byId('conditions').textContent = data[host].conditions;
   byId('method').textContent = methods[policy];
   byId('smtp-setup').hidden = http;
   byId('http-setup').hidden = !http;
-  byId('reserved-setup').hidden = !reserved;
+  byId('reserved-setup').hidden = !tuned;
   byId('confirmation').hidden = !http;
   byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
-  const framed = policy.endsWith('framed');
-  const tuned = policy.startsWith('http201v7tuned');
   const comparison = byId('comparison');
   comparison.hidden = mode !== 'http201';
   if (!comparison.hidden) {
     const hits = rows.reduce((sum, row) => sum + row[policy].hits, 0);
-    const trials = rows.length * (reserved ? 6 : 3);
-    const version = tuned ? 'Latest experimental build.' : reserved ? 'Earlier v7 experiment.' : 'Original v6 baseline.';
-    const setup = framed ? 'The client prepares requests for both MTAs before timing. A separate process receives SMTP mail.'
-      : 'Both MTAs use the original stream client.';
-    comparison.textContent = version + ' ' + setup + ' BloodMTA reached 2× KumoMTA in ' + hits + ' of ' + trials + ' pairs.';
+    const trials = rows.length * (tuned ? 6 : 3);
+    const version = tuned ? 'Tuned v7' : 'Original v6';
+    comparison.textContent = version + ' with the stream client reached 2× KumoMTA in ' + hits + ' of ' + trials + ' pairs.';
   }
   byId('tuned-setup').hidden = !tuned;
-  byId('framed-setup').hidden = !framed;
-  const report = tuned ? 'http-201-tuned-' + (framed ? 'prebuilt' : 'stream') + '.json'
-    : framed ? 'http-201-framed.json' : reserved ? 'http-201-reserved.json' : 'http-' + policy.slice(4) + '-full.json';
+  byId('other-runs').hidden = !tuned;
+  const report = tuned ? 'http-201-tuned-stream.json' : 'http-' + policy.slice(4) + '-full.json';
   byId('raw').href = http
     ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
     : reports + '/' + host;
   byId('unit').textContent = unit;
-  byId('notice').textContent = metric !== 'rate' ? 'Median of ' + (reserved ? 'six' : 'three') + ' trials per workload'
+  byId('notice').textContent = metric !== 'rate' ? 'Median of ' + (tuned ? 'six' : 'three') + ' trials per workload'
     : 'Paired median vs KumoMTA · rounds reaching 2×';
   byId('cpu-note').hidden = metric === 'peak';
   const chart = byId('chart');
@@ -87,7 +77,7 @@ function render(data) {
     caption.append(title);
     if (metric === 'rate') {
       const ratio = document.createElement('span');
-      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + (reserved ? '/6' : '/3');
+      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + (tuned ? '/6' : '/3');
       caption.append(ratio);
     }
     chart.append(caption);
@@ -123,8 +113,7 @@ fetch('./benchmarks.json')
   .then(data => {
     for (const button of hosts) button.onclick = () => { host = button.dataset.host; render(data); };
     for (const button of policies) button.onclick = () => { mode = button.dataset.policy; render(data); };
-    metricPicker.onchange = () => render(data);
-    buildPicker.onchange = () => render(data);
+    for (const button of metrics) button.onclick = () => { metric = button.dataset.metric; render(data); };
     render(data);
     byId('benchmark-controls').hidden = false;
   })
