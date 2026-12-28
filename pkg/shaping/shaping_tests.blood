@@ -375,3 +375,134 @@ duration = "1m"
         assert handle.apply_site_config(ctx, base_site(), 3200).limits.max_connections == 2
     }
 }
+
+test "was_rollup=false, mx_rollup=false isolation, static clamping, reload rule_gen, no-op hits, and parser nits" {
+    // Parser rejects non-string reason even when name is set, and rejects >1_000_000 rate thresholds.
+    assert (try parse_and_merge([NamedToml {
+        name: "bad-reason.toml",
+        content: "[[\"example.org\".automation]]\nname = \"ok\"\nreason = 123\nregex = \"421\"\naction = \"Suspend\"\nduration = \"5m\"\n",
+    }])) is .Err(_)
+    assert (try parse_and_merge([NamedToml {
+        name: "bad-thresh.toml",
+        content: "[[\"example.org\".automation]]\nregex = \"421\"\ntrigger = { Threshold = \"1000001/s\" }\naction = \"Suspend\"\nduration = \"5m\"\n",
+    }])) is .Err(_)
+
+    // File 1 defines ["default"] and ["a.example"] rules; File 2 sets mx_rollup = false on ["iso.example"].
+    let f1 = """
+["default"]
+[["default".automation]]
+name = "default-slow"
+regex = "421 .* slow"
+action = { SetConfig = { name = "connection_limit", value = 4 } }
+duration = "10s"
+
+[["default".automation]]
+name = "default-halt"
+regex = "421 .* halt"
+action = "Suspend"
+duration = "10s"
+
+["a.example"]
+[["a.example".automation]]
+name = "domain-only-suspend"
+regex = "451 .* dom-only"
+was_rollup = false
+action = "Suspend"
+duration = "10s"
+
+["tight.example"]
+connection_limit = 1
+
+["iso.example"]
+[["iso.example".automation]]
+name = "iso-early"
+regex = "451 .* iso-early"
+action = "Suspend"
+duration = "10s"
+
+["tenant.example"]
+[["tenant.example".automation]]
+name = "tenant-only"
+regex = "550 .* tblock"
+trigger = { Threshold = [2, "1m"] }
+action = "SuspendTenant"
+duration = "10s"
+"""
+    let f2 = """
+["iso.example"]
+mx_rollup = false
+"""
+    let rules = parse_and_merge([
+        NamedToml { name: "base.toml", content: f1 },
+        NamedToml { name: "local.toml", content: f2 },
+    ])?
+    provide { std.sys.Random.Fixed } {
+        let eng = Engine.new(move rules)?
+        let qbase = policy.QueueConfig { retry: queue.RetryPolicy {} }
+
+        // 1. was_rollup=false Suspend on a.example holds ONLY (src-a, a.example) via queue_config,
+        //    NOT site_config on mx.shared.test (so b.example on the same MX is never suspended).
+        assert eng.observe(deferred_log(1000, "src-a", "src-a->mx.shared.test@smtp_client", "a.example", "", "", "451 4.7.0 dom-only"))
+        assert !eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "a.example", "", []), base_site(), 1000).suspended
+        assert !eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "b.example", "", []), base_site(), 1000).suspended
+        assert eng.apply_queue_config(policy.QueueContext { domain: "a.example", tenant: "", campaign: "", sender: "", pool: "", source: "src-a" }, qbase, 1000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "a.example", tenant: "", campaign: "", sender: "", pool: "", source: "src-b" }, qbase, 1000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "b.example", tenant: "", campaign: "", sender: "", pool: "", source: "src-a" }, qbase, 1000).suspended
+
+        // 2. Shared-MX suspension on mx.shared.test does NOT leak into iso.example (mx_rollup=false) during routed().
+        assert eng.observe(deferred_log(1000, "src-a", "src-a->mx.shared.test@smtp_client", "b.example", "", "", "421 4.7.0 halt"))
+        assert eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "b.example", "", []), base_site(), 1000).suspended
+        assert !eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "iso.example", "", []), base_site(), 1000).suspended
+
+        // 3. File 1's rule on iso.example (and ["default"] rule) inherit File 2's mx_rollup=false -> key under domain_scope_key!
+        assert eng.observe(deferred_log(1000, "src-a", "src-a->iso.example@smtp_client", "iso.example", "", "", "451 4.7.0 iso-early"))
+        assert eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "iso.example", "", []), base_site(), 1000).suspended
+        assert eng.apply_site_config(site_ctx("src-a", "iso.example", "iso.example", "", []), base_site(), 1000).suspended
+
+        // 4. Dynamic SetConfig clamps against tighter static limits (["default"] value=4 cannot raise tight.example static=1).
+        assert eng.observe(deferred_log(1000, "src-a", "src-a->mx.tight.test@smtp_client", "tight.example", "", "", "421 4.7.0 slow"))
+        assert eng.apply_site_config(site_ctx("src-a", "mx.tight.test", "tight.example", "", []), base_site(), 1000).limits.max_connections == 1
+
+        // 5. No-op SuspendTenant without tenant does NOT increment rule_hits_total or insert trigger entry.
+        let before = eng.metrics(1000)
+        assert !eng.observe(policy.LogRecord { ms: 1000, kind: .Bounced, recipient: "u@tenant.example", domain: "tenant.example", text: "550 5.7.1 tblock", reply_code: 550 })
+        let after = eng.metrics(1000)
+        assert after.rule_hits_total == before.rule_hits_total && after.trigger_entries == before.trigger_entries
+
+        // 6. Overlapping shorter suspension emits the effective extended expires_ms in Activated event.
+        let _ = eng.take_events()
+        assert eng.observe(deferred_log(500, "src-a", "src-a->mx.shared.test@smtp_client", "b.example", "", "", "421 4.7.0 halt"))
+        let evs = eng.take_events()
+        assert evs.any({ ev => match ev { .Activated { expires_ms, .. } => expires_ms == 11_000, _ => false } })
+    }
+
+    // 7. Post-reload rule_gen prevents a new rule with rule_id=1 from overwriting a surviving pre-reload override.
+    let pre = """
+["example.org"]
+[["example.org".automation]]
+name = "strict-pre"
+regex = "421 .* strict"
+action = { SetConfig = { name = "connection_limit", value = 1 } }
+duration = "20s"
+"""
+    let post = """
+["example.org"]
+[["example.org".automation]]
+name = "mild-post"
+regex = "421 .* mild"
+action = { SetConfig = { name = "connection_limit", value = 5 } }
+duration = "5s"
+"""
+    provide { std.sys.Random.Fixed } {
+        let h = Handle.from_ruleset(parse_and_merge([NamedToml { name: "r.toml", content: pre }])?, ["r.toml"])?
+        defer h.release()
+        let ctx = site_ctx("src", "mx.example.org", "example.org", "", [])
+        assert h.observe(deferred_log(1000, "src", "src->mx.example.org@smtp_client", "example.org", "", "", "421 4.7.0 strict"))
+        assert h.apply_site_config(ctx, base_site(), 1000).limits.max_connections == 1
+        let _ = h.reload_memory([NamedToml { name: "r.toml", content: post }], 2000)?
+        assert h.observe(deferred_log(2000, "src", "src->mx.example.org@smtp_client", "example.org", "", "", "421 4.7.0 mild"))
+        // Surviving pre-reload override (1, until 21_000) MUST NOT be overwritten by post-reload rule_id=1 (5)!
+        assert h.apply_site_config(ctx, base_site(), 2500).limits.max_connections == 1
+        assert h.snapshot(2500).active_overrides.len() == 2
+    }
+}

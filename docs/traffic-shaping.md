@@ -72,7 +72,7 @@ by active dynamic `SetConfig` overrides.
 | `max_message_rate` | rate string (`"50/s"`, `"1000/h"`, `"5000/day"`) | `queue.Limits.message_rate` |
 | `max_deliveries_per_connection` | integer `1..=1000000` | `SiteConfig.per_connection` |
 | `enable_tls` | `"Disabled"`, `"Opportunistic"`, `"OpportunisticInsecure"`, `"Required"`, `"RequiredInsecure"`, `"Verified"` | `policy.TlsMode` (`Off`, `Opportunistic`, `Required`, `Verified`) |
-| `idle_timeout` | duration (`"100ms"`..`"600s"`) | Outbound idle/rate-wait timeout (`SiteConfig.idle_timeout_ms`) |
+| `idle_timeout` | duration (`"100ms"`..`"600s"`) | Caps outbound rate-limit connection holds at `min(10s, idle_timeout)` (`SiteConfig.idle_timeout_ms`). |
 | `backoff_seconds` | integer `1..=86400` | `queue.Limits.backoff_ms` |
 
 Unsupported or misspelled settings are rejected at startup and on reload with an
@@ -85,7 +85,7 @@ error naming the file, section, and key.
 connection_limit = 10
 max_deliveries_per_connection = 50
 
-  [[example.net.automation]]
+  [["example.net".automation]]
   name = "rate-limit-slowdown"
   regex = ['421 4\.7\.0 \[TS04\]', '(?i)rate[ -]?limit']
   trigger = { Threshold = [3, "5m"] }
@@ -96,14 +96,14 @@ max_deliveries_per_connection = 50
   ]
   duration = "15m"
 
-  [[example.net.automation]]
+  [["example.net".automation]]
   name = "hard-block-suspend"
   regex = '421 4\.7\.0 temporarily deferred'
   trigger = "Immediate"
   action = "Suspend"
   duration = "30m"
 
-  [[example.net.automation]]
+  [["example.net".automation]]
   name = "spam-tenant-isolate"
   regex = '550 5\.7\.1 blocked due to reputation'
   action = "SuspendTenant"
@@ -151,7 +151,10 @@ max_deliveries_per_connection = 50
   suspensions lift automatically without restart.
 - **`was_rollup`** *(optional)* — overrides whether this rule targets the
   MX-rolled-up site (`true`) or only the recipient domain (`false`). Defaults to
-  the section's `mx_rollup`.
+  the final merged `mx_rollup` of the domain/section. Domain-scoped `Suspend`
+  (`was_rollup = false`) holds only that domain's queues even on a shared MX or
+  `smart-host` site; domain-scoped `SetConfig` slowdowns require `mx_rollup = false`
+  when multiple domains share an MX or `smart-host`.
 - **`match_internal`** *(optional, default `false`)* — when `false`, only remote
   SMTP replies (`reply_code >= 200`) match; when `true`, internal transport
   errors (`reply_code == 0`) can also match.
@@ -169,7 +172,9 @@ max_deliveries_per_connection = 50
 ### Overlapping rule precedence and recovery
 
 When multiple dynamic `SetConfig` overrides are active simultaneously on the same
-scope and parameter, the **more restrictive** setting wins:
+scope and parameter, the **more restrictive** setting wins — and dynamic
+slowdowns clamp against stricter static limits so a broader rule (such as
+`["default"]`) cannot relax a tighter static per-domain or per-source limit:
 
 - Lowest `connection_limit`, `max_deliveries_per_connection`, and `idle_timeout`.
 - Slowest `max_connection_rate` and `max_message_rate`.

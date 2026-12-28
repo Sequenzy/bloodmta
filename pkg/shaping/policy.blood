@@ -17,6 +17,10 @@ pub struct Handle {
     priv state: std.sync.Shared<std.sync.Mutex<Engine>>
     priv has_delivery_rules: std.sync.Shared<std.sync.Atomic<bool>>
     priv has_rules: std.sync.Shared<std.sync.Atomic<bool>>
+    priv has_queue_suspensions: std.sync.Shared<std.sync.Atomic<bool>>
+    priv next_expiry: std.sync.Shared<std.sync.Atomic<u64>>
+    priv version: std.sync.Shared<std.sync.Atomic<u64>>
+    priv inner_dynamic: std.sync.Shared<std.sync.Atomic<bool>>
     priv paths: Vec<str>
 }
 
@@ -28,6 +32,10 @@ pub fn Handle.from_ruleset(move rules: RuleSet, paths: Vec<str>) -> Handle needs
         state: std.sync.Shared.new_mutex(move eng),
         has_delivery_rules: std.sync.Shared.new_atomic(has_deliv),
         has_rules: std.sync.Shared.new_atomic(any_rules),
+        has_queue_suspensions: std.sync.Shared.new_atomic(false),
+        next_expiry: std.sync.Shared.new_atomic(std.u64.MAX),
+        version: std.sync.Shared.new_atomic(0u64),
+        inner_dynamic: std.sync.Shared.new_atomic(false),
         paths: paths.clone(),
     }
 }
@@ -46,18 +54,37 @@ pub fn Handle.share(h: Handle) -> Handle {
         state: h.state.share(),
         has_delivery_rules: h.has_delivery_rules.share(),
         has_rules: h.has_rules.share(),
+        has_queue_suspensions: h.has_queue_suspensions.share(),
+        next_expiry: h.next_expiry.share(),
+        version: h.version.share(),
+        inner_dynamic: h.inner_dynamic.share(),
         paths: h.paths.clone(),
     }
 }
 
 pub fn Handle.release(move h: Handle) {
-    let Handle { state, has_delivery_rules, has_rules, .. } = move h
+    let Handle { state, has_delivery_rules, has_rules, has_queue_suspensions, next_expiry, version, inner_dynamic, .. } = move h
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_atomic(move has_delivery_rules)
     std.sync.Shared.release_atomic(move has_rules)
+    std.sync.Shared.release_atomic(move has_queue_suspensions)
+    std.sync.Shared.release_atomic(move next_expiry)
+    std.sync.Shared.release_atomic(move version)
+    std.sync.Shared.release_atomic(move inner_dynamic)
 }
 
 pub fn Handle.paths(h: Handle) -> Vec<str> { h.paths.clone() }
+pub fn Handle.version(h: Handle) -> u64 { h.version.with({ v => v.load(.Acquire) }) }
+pub fn Handle.inner_dynamic(h: Handle) -> bool { h.inner_dynamic.with({ f => f.load(.Acquire) }) }
+
+priv fn sync_atomics(h: Handle, eng: Engine, bump_version: bool) {
+    h.has_queue_suspensions.with({ f => f.store(eng.has_queue_suspensions(), .Release) })
+    let next = eng.next_expiry_ms() ?? std.u64.MAX
+    h.next_expiry.with({ v => v.store(next, .Release) })
+    if bump_version {
+        h.version.with({ v => v.store(v.load(.Relaxed) + 1, .Release) })
+    }
+}
 
 /// Observes a log record. Skips locking altogether for non-delivery/non-error events
 /// (and for `Delivered` when no rule explicitly opts into delivery events).
@@ -69,7 +96,11 @@ pub fn Handle.observe(h: Handle, record: policy.LogRecord) -> bool {
         _ => false
     }
     if !relevant { return false }
-    std.sync.Shared.with_mutex(h.state, { mut eng => eng.observe(record) })
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.observe(record)
+        if changed { sync_atomics(h, eng, true) }
+        changed
+    })
 }
 
 pub fn Handle.apply_site_config(h: Handle, ctx: policy.SiteContext, base: policy.SiteConfig, now_ms: u64) -> policy.SiteConfig {
@@ -77,15 +108,23 @@ pub fn Handle.apply_site_config(h: Handle, ctx: policy.SiteContext, base: policy
 }
 
 pub fn Handle.apply_queue_config(h: Handle, ctx: policy.QueueContext, base: policy.QueueConfig, now_ms: u64) -> policy.QueueConfig {
+    if base.suspended || !h.has_queue_suspensions.with({ f => f.load(.Acquire) }) {
+        return base.clone()
+    }
     std.sync.Shared.with_mutex(h.state, { mut eng => eng.apply_queue_config(ctx, base, now_ms) })
 }
 
 pub fn Handle.expire(h: Handle, now_ms: u64) -> bool {
-    std.sync.Shared.with_mutex(h.state, { mut eng => eng.expire(now_ms) })
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.expire(now_ms)
+        if changed { sync_atomics(h, eng, true) }
+        changed
+    })
 }
 
 pub fn Handle.next_expiry_ms(h: Handle) -> Option<u64> {
-    std.sync.Shared.with_mutex(h.state, { eng => eng.next_expiry_ms() })
+    let v = h.next_expiry.with({ f => f.load(.Acquire) })
+    if v == std.u64.MAX { .None } else { .Some(v) }
 }
 
 pub fn Handle.take_events(h: Handle) -> Vec<Event> {
@@ -93,11 +132,19 @@ pub fn Handle.take_events(h: Handle) -> Vec<Event> {
 }
 
 pub fn Handle.metrics(h: Handle, now_ms: u64) -> Metrics {
-    std.sync.Shared.with_mutex(h.state, { mut eng => eng.metrics(now_ms) })
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.expire(now_ms)
+        if changed { sync_atomics(h, eng, true) }
+        eng.metrics(now_ms)
+    })
 }
 
 pub fn Handle.snapshot(h: Handle, now_ms: u64) -> Snapshot {
-    std.sync.Shared.with_mutex(h.state, { mut eng => eng.snapshot(now_ms) })
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.expire(now_ms)
+        if changed { sync_atomics(h, eng, true) }
+        eng.snapshot(now_ms)
+    })
 }
 
 /// Re-reads and validates all configured shaping files outside the lock.
@@ -116,10 +163,12 @@ pub fn Handle.reload(h: Handle, now_ms: u64) -> ReloadResult needs { std.sys.Fs 
     let loaded_rules = fresh.total_rules
     let reloads_total = std.sync.Shared.with_mutex(h.state, { mut eng =>
         eng.swap_rules(move fresh, now_ms)
-        eng.metrics(now_ms).reloads_total
+        h.has_delivery_rules.with({ f => f.store(has_deliv, .Release) })
+        h.has_rules.with({ f => f.store(any_rules, .Release) })
+        let m = eng.metrics(now_ms)
+        sync_atomics(h, eng, true)
+        m.reloads_total
     })
-    h.has_delivery_rules.with({ f => f.store(has_deliv, .Release) })
-    h.has_rules.with({ f => f.store(any_rules, .Release) })
     ReloadResult { files, loaded_rules, reloads_total }
 }
 
@@ -137,10 +186,12 @@ pub fn Handle.reload_memory(h: Handle, inputs: Vec<NamedToml>, now_ms: u64) -> R
     let loaded_rules = fresh.total_rules
     let reloads_total = std.sync.Shared.with_mutex(h.state, { mut eng =>
         eng.swap_rules(move fresh, now_ms)
-        eng.metrics(now_ms).reloads_total
+        h.has_delivery_rules.with({ f => f.store(has_deliv, .Release) })
+        h.has_rules.with({ f => f.store(any_rules, .Release) })
+        let m = eng.metrics(now_ms)
+        sync_atomics(h, eng, true)
+        m.reloads_total
     })
-    h.has_delivery_rules.with({ f => f.store(has_deliv, .Release) })
-    h.has_rules.with({ f => f.store(any_rules, .Release) })
     ReloadResult { files, loaded_rules, reloads_total }
 }
 
@@ -152,7 +203,9 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } {
 /// and dynamic automation overrides on top of any underlying [[policy.Policy]] layer.
 pub layer Layer(handle: Handle): policy.Policy needs { policy.Policy, std.sys.Clock } {
     fn active() -> policy.Active {
-        policy.Active.merge(policy.Policy.active(), policy.Active { queue: true, site: true, log: true })
+        let inner = policy.Policy.active()
+        handle.inner_dynamic.with({ f => f.store(inner.site || inner.queue, .Release) })
+        policy.Active.merge(inner, policy.Active { queue: true, site: true, log: true })
     }
     fn on_rcpt(ctx: policy.RcptContext) -> policy.RcptDecision {
         policy.Policy.on_rcpt(ctx)
