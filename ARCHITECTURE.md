@@ -26,6 +26,7 @@ real sockets.
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
 | `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer` and `secure.Tls` | FFI |
+| `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs]` |
 | `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
 
