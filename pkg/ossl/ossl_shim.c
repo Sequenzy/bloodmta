@@ -7,10 +7,12 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "rsa_fast.h"
 
@@ -132,6 +134,23 @@ int64_t blodmta_rsa_load(const uint8_t *pem, size_t len, uint32_t is_private, ui
     EVP_PKEY *key = is_private ? PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL)
                                : PEM_read_bio_PUBKEY(bio, NULL, no_password, NULL);
     BIO_free(bio);
+    if (key && is_private && EVP_PKEY_is_a(key, "RSA")) {
+        EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new(key, NULL);
+        int ok = vctx && EVP_PKEY_private_check(vctx) == 1;
+        EVP_PKEY_CTX_free(vctx);
+        if (!ok) {
+            EVP_PKEY_free(key);
+            ERR_clear_error();
+            return BAD_KEY;
+        }
+        EVP_PKEY_CTX *sctx = context(key, 1);
+        if (!sctx) {
+            EVP_PKEY_free(key);
+            ERR_clear_error();
+            return BAD_KEY;
+        }
+        EVP_PKEY_CTX_free(sctx);
+    }
     int64_t result = keep_rsa(key, out);
 #ifdef RSA_FAST
     if (result > 0 && is_private) choose_signer((rsa_key *)(uintptr_t)*out);
@@ -226,4 +245,295 @@ int64_t blodmta_rsa_verify(uint64_t key, const uint8_t *digest, size_t digest_le
     EVP_PKEY_CTX_free(ctx);
     ERR_clear_error();
     return result;
+}
+
+/* Lock-free reader-side key generation store. Each committed reload installs an
+ * immutable reference-counted table and keeps bounded recent generations alive
+ * so in-flight jobs pinned to an older generation finish cleanly. Worker threads
+ * cache their retained generation table in pthread TLS with automatic cleanup on
+ * thread exit, eliminating mutex contention on the signing hot path. */
+enum { RING_HISTORY = 16, RING_MISSING = -10, TLS_SLOTS = 4 };
+
+typedef struct {
+    char *name;
+    size_t name_len;
+    uint64_t hash;
+    rsa_key *key;
+    uint32_t bits;
+} rsa_entry;
+
+typedef struct {
+    atomic_uint_fast64_t refs;
+    uint64_t epoch;
+    size_t count;
+    rsa_entry *entries;
+} rsa_table;
+
+typedef struct {
+    uint64_t ring_id;
+    pthread_mutex_t mu;
+    atomic_uint_fast64_t current_epoch;
+    rsa_table *current;
+    rsa_table *history[RING_HISTORY];
+    size_t history_pos;
+} rsa_ring;
+
+typedef struct {
+    uint64_t ring_id;
+    rsa_table *table;
+} tls_slot;
+
+typedef struct {
+    tls_slot slots[TLS_SLOTS];
+    unsigned next;
+} tls_cache;
+
+static atomic_uint_fast64_t g_next_ring_id = 1;
+static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_tls_key;
+
+static uint64_t fnv1a_bytes(const uint8_t *p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void table_retain(rsa_table *t) {
+    if (!t) return;
+    atomic_fetch_add_explicit(&t->refs, 1, memory_order_relaxed);
+}
+
+static void table_release(rsa_table *t) {
+    if (!t) return;
+    if (atomic_fetch_sub_explicit(&t->refs, 1, memory_order_acq_rel) != 1) return;
+    for (size_t i = 0; i < t->count; ++i) {
+        free(t->entries[i].name);
+        blodmta_rsa_free((uint64_t)(uintptr_t)t->entries[i].key);
+    }
+    free(t->entries);
+    free(t);
+}
+
+static void tls_cache_destroy(void *raw) {
+    tls_cache *c = (tls_cache *)raw;
+    if (!c) return;
+    for (unsigned i = 0; i < TLS_SLOTS; ++i) {
+        table_release(c->slots[i].table);
+    }
+    free(c);
+}
+
+static void tls_init(void) {
+    pthread_key_create(&g_tls_key, tls_cache_destroy);
+}
+
+static rsa_table *ring_lookup_locked(rsa_ring *ring, uint64_t want_epoch) {
+    if (want_epoch == 0) {
+        return ring->current;
+    }
+    if (ring->current && ring->current->epoch == want_epoch) {
+        return ring->current;
+    }
+    for (size_t i = 0; i < RING_HISTORY; ++i) {
+        if (ring->history[i] && ring->history[i]->epoch == want_epoch) {
+            return ring->history[i];
+        }
+    }
+    return NULL;
+}
+
+uint64_t blodmta_ring_new(void) {
+    pthread_once(&g_tls_once, tls_init);
+    rsa_ring *ring = calloc(1, sizeof(*ring));
+    if (!ring) return 0;
+    if (pthread_mutex_init(&ring->mu, NULL) != 0) {
+        free(ring);
+        return 0;
+    }
+    ring->ring_id = atomic_fetch_add_explicit(&g_next_ring_id, 1, memory_order_relaxed);
+    atomic_init(&ring->current_epoch, 0);
+    return (uint64_t)(uintptr_t)ring;
+}
+
+void blodmta_ring_free(uint64_t ring_handle) {
+    rsa_ring *ring = (rsa_ring *)(uintptr_t)ring_handle;
+    if (!ring) return;
+    pthread_once(&g_tls_once, tls_init);
+    tls_cache *c = (tls_cache *)pthread_getspecific(g_tls_key);
+    if (c) {
+        for (unsigned i = 0; i < TLS_SLOTS; ++i) {
+            if (c->slots[i].ring_id == ring->ring_id) {
+                table_release(c->slots[i].table);
+                c->slots[i].table = NULL;
+                c->slots[i].ring_id = 0;
+            }
+        }
+    }
+    table_release(ring->current);
+    for (size_t i = 0; i < RING_HISTORY; ++i) {
+        table_release(ring->history[i]);
+    }
+    pthread_mutex_destroy(&ring->mu);
+    free(ring);
+}
+
+int64_t blodmta_ring_commit(
+    uint64_t ring_handle,
+    uint64_t epoch,
+    const uint8_t *names_packed,
+    size_t names_len,
+    const uint64_t *raws,
+    size_t raws_len,
+    const uint32_t *bits,
+    size_t bits_len
+) {
+    rsa_ring *ring = (rsa_ring *)(uintptr_t)ring_handle;
+    if (!ring || epoch == 0 || raws_len != bits_len) return FAILED;
+    rsa_table *fresh = calloc(1, sizeof(*fresh));
+    if (!fresh) return FAILED;
+    atomic_init(&fresh->refs, 1);
+    fresh->epoch = epoch;
+    fresh->count = raws_len;
+    if (raws_len > 0) {
+        fresh->entries = calloc(raws_len, sizeof(rsa_entry));
+        if (!fresh->entries) {
+            free(fresh);
+            return FAILED;
+        }
+        size_t pos = 0;
+        for (size_t i = 0; i < raws_len; ++i) {
+            size_t start = pos;
+            while (pos < names_len && names_packed[pos] != 0) ++pos;
+            if (pos >= names_len) {
+                fresh->count = i;
+                table_release(fresh);
+                return FAILED;
+            }
+            size_t nlen = pos - start;
+            char *copy = malloc(nlen + 1);
+            if (!copy) {
+                fresh->count = i;
+                table_release(fresh);
+                return FAILED;
+            }
+            if (nlen > 0) memcpy(copy, names_packed + start, nlen);
+            copy[nlen] = '\0';
+            blodmta_rsa_retain(raws[i]);
+            fresh->entries[i].name = copy;
+            fresh->entries[i].name_len = nlen;
+            fresh->entries[i].hash = fnv1a_bytes((const uint8_t *)copy, nlen);
+            fresh->entries[i].key = (rsa_key *)(uintptr_t)raws[i];
+            fresh->entries[i].bits = bits[i];
+            ++pos;
+        }
+    }
+    pthread_mutex_lock(&ring->mu);
+    rsa_table *evicted = NULL;
+    if (ring->current) {
+        evicted = ring->history[ring->history_pos];
+        ring->history[ring->history_pos] = ring->current;
+        ring->history_pos = (ring->history_pos + 1) % RING_HISTORY;
+    }
+    ring->current = fresh;
+    atomic_store_explicit(&ring->current_epoch, epoch, memory_order_release);
+    pthread_mutex_unlock(&ring->mu);
+    table_release(evicted);
+    return 0;
+}
+
+int64_t blodmta_ring_sign(
+    uint64_t ring_handle,
+    const uint8_t *key_name,
+    size_t key_len,
+    const uint8_t *digest,
+    size_t digest_len,
+    uint8_t *out,
+    size_t cap
+) {
+    rsa_ring *ring = (rsa_ring *)(uintptr_t)ring_handle;
+    if (!ring || !key_name || key_len == 0 || !digest || digest_len != 32 || !out) return FAILED;
+    size_t base_len = key_len;
+    uint64_t want_epoch = 0;
+    for (size_t i = key_len; i > 0; --i) {
+        if (key_name[i - 1] == 0x1f) {
+            uint64_t parsed = 0;
+            int valid = (i < key_len);
+            for (size_t j = i; j < key_len; ++j) {
+                if (key_name[j] < '0' || key_name[j] > '9') { valid = 0; break; }
+                parsed = parsed * 10 + (uint64_t)(key_name[j] - '0');
+            }
+            if (valid && parsed > 0) {
+                base_len = i - 1;
+                want_epoch = parsed;
+            }
+            break;
+        }
+    }
+    if (want_epoch == 0) {
+        want_epoch = atomic_load_explicit(&ring->current_epoch, memory_order_acquire);
+    }
+    if (want_epoch == 0) return RING_MISSING;
+
+    pthread_once(&g_tls_once, tls_init);
+    tls_cache *c = (tls_cache *)pthread_getspecific(g_tls_key);
+    rsa_table *t = NULL;
+    int slot_idx = -1;
+    if (c) {
+        for (int i = 0; i < TLS_SLOTS; ++i) {
+            if (c->slots[i].ring_id == ring->ring_id) {
+                slot_idx = i;
+                if (c->slots[i].table && c->slots[i].table->epoch == want_epoch) {
+                    t = c->slots[i].table;
+                }
+                break;
+            }
+        }
+    }
+    if (!t) {
+        pthread_mutex_lock(&ring->mu);
+        t = ring_lookup_locked(ring, want_epoch);
+        table_retain(t);
+        pthread_mutex_unlock(&ring->mu);
+        if (!t) return RING_MISSING;
+        if (!c) {
+            c = calloc(1, sizeof(*c));
+            if (c) pthread_setspecific(g_tls_key, c);
+        }
+        if (c) {
+            int dst = slot_idx >= 0 ? slot_idx : (int)(c->next++ % TLS_SLOTS);
+            rsa_table *old_cached = c->slots[dst].table;
+            c->slots[dst].ring_id = ring->ring_id;
+            c->slots[dst].table = t;
+            table_release(old_cached);
+        } else {
+            /* Allocation fallback: sign directly and release immediately. */
+            uint64_t h = fnv1a_bytes(key_name, base_len);
+            int64_t res = RING_MISSING;
+            for (size_t i = 0; i < t->count; ++i) {
+                if (t->entries[i].hash == h && t->entries[i].name_len == base_len &&
+                        memcmp(t->entries[i].name, key_name, base_len) == 0) {
+                    size_t need = ((size_t)t->entries[i].bits + 7) / 8;
+                    if (cap < need) { res = FAILED; break; }
+                    res = blodmta_rsa_sign((uint64_t)(uintptr_t)t->entries[i].key, digest, digest_len, out, need);
+                    break;
+                }
+            }
+            table_release(t);
+            return res;
+        }
+    }
+
+    uint64_t h = fnv1a_bytes(key_name, base_len);
+    for (size_t i = 0; i < t->count; ++i) {
+        if (t->entries[i].hash == h && t->entries[i].name_len == base_len &&
+                memcmp(t->entries[i].name, key_name, base_len) == 0) {
+            size_t need = ((size_t)t->entries[i].bits + 7) / 8;
+            if (cap < need) return FAILED;
+            return blodmta_rsa_sign((uint64_t)(uintptr_t)t->entries[i].key, digest, digest_len, out, need);
+        }
+    }
+    return RING_MISSING;
 }

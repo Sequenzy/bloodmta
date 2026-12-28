@@ -51,10 +51,11 @@ pub struct ReloadSummary {
     pub policy_notified: bool
 }
 
-/// Validated shaping + policy phase-1 state ready for infallible commit.
+/// Validated shaping + policy + durable signing-policy phase-1 state ready for infallible commit.
 pub struct StagedReload {
     priv shaping: Option<shaping.RuleSet> = .None
     priv policy_notified: bool = false
+    priv prior_policies: Option<Vec<str>> = .None
 }
 
 priv struct WorkerSnapshot {
@@ -72,10 +73,10 @@ priv struct LiveConfig {
     priv state: std.sync.Shared<std.sync.Mutex<WorkerSnapshot>>
 }
 
-priv fn new_live_config(move config: Config) -> LiveConfig {
+priv fn new_live_config(move config: Config, move prior_policies: Vec<str>) -> LiveConfig {
     LiveConfig {
         version: std.sync.Shared.new_atomic(0u64),
-        state: std.sync.Shared.new_mutex(WorkerSnapshot { version: 0, config, prior_policies: [] }),
+        state: std.sync.Shared.new_mutex(WorkerSnapshot { version: 0, config, prior_policies }),
     }
 }
 
@@ -111,10 +112,10 @@ priv fn live_publish(c: LiveConfig, move config: Config, move prior_policies: Ve
 
 priv fn ensure_live_config(mut s: Server) -> LiveConfig {
     if s.live_config is .None {
-        let old = std.mem.replace(mut s.live_config, .Some(new_live_config(s.config.clone())))
+        let old = std.mem.replace(mut s.live_config, .Some(new_live_config(s.config.clone(), s.prior_policies.clone())))
         release_live_config(move old)
     }
-    let .Some(lc) = s.live_config else { assert false; return new_live_config(s.config.clone()) }
+    let .Some(lc) = s.live_config else { assert false; return new_live_config(s.config.clone(), s.prior_policies.clone()) }
     LiveConfig { version: lc.version.share(), state: lc.state.share() }
 }
 
@@ -206,8 +207,6 @@ priv fn append_reload_metrics(mut out: std.bytes.Bytes, s: Server) {
     out.push_str("# TYPE bloodmta_config_last_reload_timestamp_seconds gauge\nbloodmta_config_last_reload_timestamp_seconds $ts_sec\n")
 }
 
-priv const MAX_PRIOR_POLICIES: u64 = 64
-
 priv fn source_eq(a: Source, b: Source) -> bool {
     a.name == b.name && a.ipv4 == b.ipv4 && a.ipv6 == b.ipv6 && a.ehlo == b.ehlo
 }
@@ -228,17 +227,46 @@ priv fn find_changed_sources(old_sources: Vec<Source>, new_sources: Vec<Source>)
     changed
 }
 
-/// Reconciles per-login rate buckets while preserving accumulated credits for unchanged accounts.
-priv fn reconcile_quotas(mut quotas: Vec<Quota>, config: Config) {
+priv fn outbound_tls_incompatible(conn: Outbound, new_tls: policy.TlsMode) -> bool {
+    match new_tls {
+        .Off => false
+        .Opportunistic => !conn.client.is_encrypted() && conn.tls == .Off
+        .Required => if conn.dialing { conn.tls != .Required && conn.tls != .Verified } else { !conn.client.is_encrypted() }
+        .Verified => conn.tls != .Verified || (!conn.dialing && !conn.client.is_encrypted())
+    }
+}
+
+/// Reconciles per-login rate buckets while accruing old allowances to `now_ms` and
+/// converting remaining credit cleanly when the rate period changes.
+priv fn reconcile_quotas(mut quotas: Vec<Quota>, config: Config, now_ms: u64) {
     let desired = login_quotas(config)
     let next = Vec.with_capacity<Quota>(desired.len())
     for target in move desired {
         let updated = target
         for old in quotas {
             if old.username == updated.username {
-                let cap = updated.rate.count.to_u64() * updated.rate.per_ms.to_u64()
-                updated.credit = std.num.min(old.credit, cap)
-                updated.at_ms = old.at_ms
+                let old_count = old.rate.count.to_u64()
+                let old_period = old.rate.per_ms.to_u64()
+                let new_count = updated.rate.count.to_u64()
+                let new_period = updated.rate.per_ms.to_u64()
+                let new_cap = new_count.saturating_mul(new_period)
+                if old_count > 0 && old_period > 0 && new_period > 0 {
+                    let elapsed = std.num.min(now_ms.saturating_sub(old.at_ms), old_period)
+                    let old_cap = old_count.saturating_mul(old_period)
+                    let old_avail = std.num.min(old.credit.saturating_add(elapsed.saturating_mul(old_count)), old_cap)
+                    let whole = (old_avail / old_period).saturating_mul(new_period)
+                    let rem = old_avail % old_period
+                    let frac = if rem <= std.u64.MAX / new_period {
+                        (rem * new_period) / old_period
+                    } else {
+                        ((rem / 1000) * new_period) / std.num.max(old_period / 1000, 1)
+                    }
+                    updated.credit = std.num.min(whole.saturating_add(frac), new_cap)
+                    updated.at_ms = std.num.max(now_ms, old.at_ms)
+                } else {
+                    updated.credit = new_cap
+                    updated.at_ms = now_ms
+                }
                 break
             }
         }
@@ -248,8 +276,8 @@ priv fn reconcile_quotas(mut quotas: Vec<Quota>, config: Config) {
 }
 
 /// Updates the shared multi-worker login quota table on SIGHUP reload.
-pub fn LoginBudget.update(mut b: LoginBudget, config: Config) {
-    reconcile_quotas(mut b.quotas, config)
+pub fn LoginBudget.update(mut b: LoginBudget, config: Config, now_ms: u64) {
+    reconcile_quotas(mut b.quotas, config, now_ms)
 }
 
 /// Enables host-driven TOML + DKIM key reload handling for `POST /api/admin/reload/v1`.
@@ -275,17 +303,8 @@ pub fn Server.take_reload_request(mut s: Server) -> bool {
 
 /// Atomically installs validated server and engine patches (used both by single-loop reload
 /// and by each worker in multi-worker mode after the coordinator commits `KeyRing`).
-pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch) needs { policy.Policy } {
+pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
     let changed_sources = find_changed_sources(s.config.sources, sp.sources)
-
-    if !s.config.signing_policy.is_empty() && s.config.signing_policy != sp.signing_policy {
-        if !s.prior_policies.contains(s.config.signing_policy) {
-            if s.prior_policies.len() >= MAX_PRIOR_POLICIES {
-                let _ = try s.prior_policies.remove(0)
-            }
-            s.prior_policies.push(s.config.signing_policy.clone())
-        }
-    }
 
     s.config.signing = move sp.signing
     s.config.signing_policy = move sp.signing_policy
@@ -309,21 +328,30 @@ pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, mov
     s.config.verp = move sp.verp
     s.config.tracking = move sp.tracking
 
-    reconcile_quotas(mut s.quotas, s.config)
+    s.parallel_signing_ready = !policy.Policy.active().dkim && signing_keys(s.config) >= 2
+    reconcile_quotas(mut s.quotas, s.config, now_ms())
 
-    // Update live inbound connections' relay permission and per-listener inbound auth mode.
+    // Update live inbound connections' relay permission and per-listener inbound auth mode,
+    // preserving each connection's original listener index even across Off -> Check/Reject transitions.
+    let auth_enabled = s.config.has_inbound_auth()
     for i in 0..s.inbound.len() {
         if !s.inbound[i].link.live { continue }
         s.inbound[i].may_relay = is_allowed(s.config.relay_from, s.inbound[i].ip)
-        if i < s.auth_slots.len() {
-            s.auth_slots[i].mode = listener_auth_mode(s.config, s.auth_slots[i].listener)
+        if auth_enabled {
+            while s.auth_slots.len() <= i { s.auth_slots.push(InboundAuthSlot {}) }
+            s.auth_slots[i].listener = s.inbound[i].listener
+            s.auth_slots[i].mode = listener_auth_mode(s.config, s.inbound[i].listener)
+        } else if i < s.auth_slots.len() {
+            s.auth_slots[i].listener = s.inbound[i].listener
+            s.auth_slots[i].mode = .Off
         }
     }
 
     s.engine.apply_reload(move ep)
 
-    // Update live outbound connections' per-connection limits and gracefully drain connections
-    // bound to sources whose IP/EHLO changed or that were removed.
+    // Update live outbound connections' per-connection limits and persistently mark any
+    // connection whose source changed, whose site was superseded, or whose TLS mode
+    // strengthened as draining so it finishes in-flight mail cleanly and is never reused.
     for i in 0..s.outbound.len() {
         if !s.outbound[i].link.live { continue }
         let site = s.outbound[i].site
@@ -333,8 +361,14 @@ pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, mov
         if s.engine.site_idle_timeout_ms(site) is .Some(idle) {
             s.outbound[i].idle_timeout_ms = idle
         }
+        if !s.engine.site_is_active(site) {
+            s.outbound[i].draining = true
+        }
         if !changed_sources.is_empty() && s.engine.site_source(site) is .Some(src_name) && changed_sources.contains(src_name) {
-            s.outbound[i].most = std.num.min(s.outbound[i].most, s.outbound[i].carried)
+            s.outbound[i].draining = true
+        }
+        if s.engine.site_tls(site) is .Some(new_tls) && outbound_tls_incompatible(s.outbound[i], new_tls) {
+            s.outbound[i].draining = true
         }
     }
 
@@ -397,8 +431,12 @@ priv fn finish_parked_reload(mut s: Server, answer: Answer) needs { std.sys.Net,
     reply_api(mut s, i, answer)
 }
 
-/// Phase 1 (server side): validates shaping files and notifies `policy.Policy.on_reload`
-/// BEFORE the host commits staged DKIM keys or applies server/engine patches.
+priv const MAX_DURABLE_PRIOR_POLICIES: u64 = 1024
+
+/// Phase 1 (server side): validates durable queue compatibility (rebind pool references,
+/// `sign_on_delivery` signing coverage and durable signing-policy history), shaping files,
+/// and notifies `policy.Policy.on_reload` BEFORE the host commits staged DKIM keys or
+/// applies server/engine patches.
 pub fn Server.prepare_reload_commit(
     mut s: Server,
     trigger: policy.ReloadTrigger,
@@ -407,6 +445,47 @@ pub fn Server.prepare_reload_commit(
     ep: mta.ReloadPatch,
     shaping_files: Vec<str>,
 ) -> Result<StagedReload, ReloadError> needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    if s.engine.has_removed_label_pool(ep.pools.view_of()) is .Some(pool_name) {
+        return .Err(ReloadError {
+            code: "pool_in_use",
+            field: "pool",
+            detail: "cannot remove egress pool \"$pool_name\" while queued messages are rebound to it",
+        })
+    }
+
+    let next_prior: Option<Vec<str>> = .None
+    let late_signing = s.config.api is .Some(a) && a.sign_on_delivery
+    if late_signing && !s.config.signing_policy.is_empty() && s.config.signing_policy != sp.signing_policy {
+        let outstanding = s.engine.held() > 0 || s.sealing > 0 || !s.seals.is_empty()
+        if outstanding {
+            for old_setup in s.config.signing {
+                let covered = sp.signing.any({ fresh => std.text.eq_ignore_ascii_case(fresh.domain, old_setup.domain) })
+                if !covered {
+                    return .Err(ReloadError {
+                        code: "dkim_in_use",
+                        field: "dkim",
+                        detail: "cannot remove DKIM signing domain \"${old_setup.domain}\" while sign_on_delivery messages are queued or in flight",
+                    })
+                }
+            }
+            let updated = s.prior_policies.clone()
+            if !updated.contains(s.config.signing_policy) {
+                if updated.len() >= MAX_DURABLE_PRIOR_POLICIES {
+                    return .Err(ReloadError {
+                        code: "dkim_in_use",
+                        field: "dkim",
+                        detail: "too many outstanding sign_on_delivery signing generations; drain queued mail before reloading DKIM again",
+                    })
+                }
+                updated.push(s.config.signing_policy.clone())
+            }
+            next_prior = .Some(move updated)
+        } else if !s.prior_policies.is_empty() {
+            // Queue is empty: prune historical policy hashes cleanly.
+            next_prior = .Some(Vec.new<str>())
+        }
+    }
+
     let at_ms = now_ms()
     let staged_shaping: Option<shaping.RuleSet> = if s.shaping is .Some(sh) {
         let rules = sh.prepare_reload(shaping_files, at_ms) catch {
@@ -431,7 +510,20 @@ pub fn Server.prepare_reload_commit(
             return .Err(ReloadError { code: "policy_rejected", field: "policy", detail })
         }
     }
-    .Ok(StagedReload { shaping: move staged_shaping, policy_notified: has_policy })
+
+    // Persist durable signing-policy compatibility list AFTER all validations & policy checks pass,
+    // and BEFORE committing any in-memory state so a crash can always reopen mixed-generation queues.
+    if next_prior is .Some(pp) {
+        s.engine.persist_prior_policies(pp.clone()) catch {
+            std.sys.IoError { kind, .. } => return .Err(ReloadError {
+                code: "spool_io",
+                field: "dkim",
+                detail: "cannot persist durable signing policy history: ${kind.message()}",
+            })
+        }
+    }
+
+    .Ok(StagedReload { shaping: move staged_shaping, policy_notified: has_policy, prior_policies: move next_prior })
 }
 
 /// Phase 2a (host commit): atomically commits shaping + server/engine patches, bumps metrics,
@@ -442,9 +534,9 @@ pub fn Server.commit_host_reload(
     move sp: ReloadServerPatch,
     move ep: mta.ReloadPatch,
     move staged: StagedReload,
-) -> ReloadSummary needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
+) -> ReloadSummary needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
     let at_ms = now_ms()
-    let StagedReload { shaping: staged_shaping, policy_notified } = move staged
+    let StagedReload { shaping: staged_shaping, policy_notified, prior_policies } = move staged
     let shaping_reloaded = false
     let shaping_rules = 0u64
     if move staged_shaping is .Some(rules) && s.shaping is .Some(sh) {
@@ -452,6 +544,10 @@ pub fn Server.commit_host_reload(
         s.shaping_version = sh.version()
         shaping_reloaded = true
         shaping_rules = res.loaded_rules
+    }
+    if move prior_policies is .Some(pp) {
+        s.engine.set_prior_policies(pp.clone())
+        s.prior_policies = move pp
     }
     s.apply_worker_reload(move sp, move ep)
     s.reload_epoch = s.reload_epoch.saturating_add(1)

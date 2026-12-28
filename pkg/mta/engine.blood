@@ -163,6 +163,8 @@ pub linear struct Engine {
     priv scheduler: queue.Scheduler
     priv admin: Admin = Admin {}
     priv settings: Settings
+    priv spool_dir: str = ""
+    priv prior_policies: Vec<str> = []
     /// Delivery callbacks without a timestamp use the loop's last clock.
     priv now: u32 = 0
     priv observe_log: bool = false
@@ -223,6 +225,8 @@ priv struct Lane {
 pub struct Way {
     priv provider: Option<u64> = .None
     pub route: dns.Route
+    /// Unmodified DNS route (before `mx_rollup = false` overrides `route.site`), used on reload.
+    priv orig_route: dns.Route = dns.Route { site: "", hosts: [] }
     /// The name of the source to send from, or an empty text for any address.
     pub source: str
     /// The name of the pool that selected `source`, or empty if unnamed/none.
@@ -273,9 +277,10 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
     }
     let recent = Vec.filled<Option<Recent>>(std.num.min(settings.recent_slots, 1024), .None)
     let e = Engine {
-        recent, now, observe_log: policy.Policy.active().log, store: move store, scheduler: move scheduler, settings: move settings, lanes: [], routes: Map.new(),
+        recent, now, observe_log: policy.Policy.active().log, store: move store, scheduler: move scheduler, settings: move settings, spool_dir: dir.clone(), lanes: [], routes: Map.new(),
         arriving: [], closing: [], unread: [], events: [], trace: std.bytes.load_u64_le(seed, 0),
     }
+    load_signing_policies(mut e, dir) catch { why => { e.abandon(); fail why } }
     load_labels(mut e, dir) catch { why => { e.abandon(); fail why } }
     load_controls(mut e, dir, now, report) catch { why => { e.abandon(); fail why } }
     for ref in e.store.refs() {
@@ -285,6 +290,69 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
         if !schedule(mut e, ref, due) { e.abandon(); fail .BadOption }
     }
     (move e, move report)
+}
+
+priv const SIGNING_POLICIES_FILE: str = "signing-policies-v1"
+priv const MAX_SIGNING_POLICIES_BYTES: u64 = 131_072
+
+priv fn load_signing_policies(mut e: Engine, dir: str) needs { std.sys.Fs } fails { spool.Error } {
+    let path = std.path.join(dir, SIGNING_POLICIES_FILE)
+    let .Some(raw) = read_control(path)? else { return }
+    let out = Vec.new<str>()
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if !label_digest(trimmed) { fail .Corrupt }
+        if !out.contains(trimmed) { out.push(trimmed.clone()) }
+    }
+    e.prior_policies = move out
+}
+
+/// Durable prior signing policy hashes accepted across live DKIM reloads.
+pub fn Engine.prior_policies(e: Engine) -> Vec<str> { e.prior_policies.clone() }
+
+/// Updates the in-memory list of accepted prior signing policy hashes.
+pub fn Engine.set_prior_policies(mut e: Engine, policies: Vec<str>) {
+    e.prior_policies = policies.clone()
+}
+
+/// Atomically persists prior `sign_on_delivery` policy hashes inside the spool
+/// directory with fsync + rename + dir fsync so crash recovery reopens mixed-generation
+/// queues cleanly.
+pub fn Engine.persist_prior_policies(mut e: Engine, policies: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.spool_dir.is_empty() { return }
+    let path = std.path.join(e.spool_dir, SIGNING_POLICIES_FILE)
+    let buf = std.bytes.Bytes.new()
+    for p in policies {
+        buf.push_str(p)
+        buf.push_byte('\n')
+    }
+    if buf.len() > MAX_SIGNING_POLICIES_BYTES { fail std.sys.io(.Invalid, "too many signing policy generations") }
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(buf.view_of()) catch {
+        err => { file.abort(); fail err }
+    }
+    match try file.commit_durable_staged(.Stable) {
+        .Ok(_) => {}
+        .Err(_) => fail std.sys.io(.Invalid, "cannot sync signing-policies-v1")
+    }
+}
+
+/// Returns the first pool name referenced by a live durable rebind label that does
+/// not exist in `new_pools`, if any.
+pub fn Engine.has_removed_label_pool(e: Engine, new_pools: [Pool]) -> Option<str> {
+    if e.admin.labels.is_empty() { return .None }
+    let missing = ""
+    e.store.visit_live { r =>
+        if e.admin.labels.get_view(r.id) is .Some(row) && !row.egress_pool.is_empty() {
+            if !has_pool(new_pools.to_vec(), row.egress_pool) {
+                missing = row.egress_pool.clone()
+                return false
+            }
+        }
+        true
+    }
+    if missing.is_empty() { .None } else { .Some(missing) }
 }
 
 /// Schedules a held message whose queue is not known.
@@ -304,7 +372,7 @@ priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sy
     }
     if e.settings.delivery_buffer != 0 && envelope.packed is .Some(p) &&
         p.prefix.to_u64() + p.original.to_u64() > e.settings.max_stored { return false }
-    if envelope.signing is .Some(s) && s.policy != e.settings.signing_policy {
+    if envelope.signing is .Some(s) && s.policy != e.settings.signing_policy && !e.prior_policies.contains(s.policy) {
         e.unread.push(ref)
         return false
     }
@@ -453,12 +521,40 @@ pub fn Engine.site_source(e: Engine, site: u32) -> Option<str> {
     .Some(way.source.clone())
 }
 
+/// Effective outbound TLS mode for a bound site, if known.
+pub fn Engine.site_tls(e: Engine, site: u32) -> Option<policy.TlsMode> {
+    let .Some(way) = e.routes.get_view(site) else { return .None }
+    .Some(way.tls)
+}
+
+/// Whether at least one queue is still bound to `site`.
+pub fn Engine.site_is_active(e: Engine, site: u32) -> bool {
+    e.scheduler.site_has_queues(site)
+}
+
+priv fn pools_equal(a: Vec<Pool>, b: Vec<Pool>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].is_default != b[i].is_default ||
+            a[i].sender_domains != b[i].sender_domains || a[i].members.len() != b[i].members.len() {
+            return false
+        }
+        for j in 0..a[i].members.len() {
+            if a[i].members[j].source != b[i].members[j].source || a[i].members[j].weight != b[i].members[j].weight {
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// Atomically applies validated hot-reloadable engine settings (pools, limits,
 /// providers, retry policy, outbound TLS, bounce classifier, VERP, tracking header,
-/// and delivery signing policy), refreshing existing site baselines and policy holds.
-pub fn Engine.apply_reload(mut e: Engine, move patch: ReloadPatch) needs { policy.Policy } {
-    let old_provider_names = Vec.with_capacity<str>(e.settings.providers.len())
-    for p in e.settings.providers { old_provider_names.push(p.name.clone()) }
+/// and delivery signing policy), recomputing queued message routing when pools change
+/// and rebinding active queues to updated providers, groups, and `mx_rollup` settings.
+pub fn Engine.apply_reload(mut e: Engine, move patch: ReloadPatch) needs { std.sys.Fs, policy.Policy } {
+    let pools_changed = !pools_equal(e.settings.pools, patch.pools)
+    let old_lanes_len = e.lanes.len()
 
     e.settings.retry = patch.retry
     e.settings.limits = patch.limits
@@ -471,57 +567,47 @@ pub fn Engine.apply_reload(mut e: Engine, move patch: ReloadPatch) needs { polic
     e.settings.tracking = move patch.tracking
     e.settings.signing_policy = move patch.signing_policy
 
-    let active = policy.Policy.active()
-    if !e.routes.is_empty() {
-        let sites = Vec.with_capacity<u32>(e.routes.len())
-        for site in e.routes.keys_view() { sites.push(site) }
-        for site in sites {
-            let .Some(i) = e.routes.index_of_opt(site) else { continue }
-            let way = e.routes.values_view()[i]
-            let new_prov: Option<u64> = if !way.route.hosts.is_empty() {
-                provider_for(e.settings.providers, way.domain, way.route.hosts)
-            } else if way.provider is .Some(old_idx) && old_idx < old_provider_names.len() {
-                let want = old_provider_names[old_idx]
-                let found: Option<u64> = .None
-                for pi in 0..e.settings.providers.len() {
-                    if e.settings.providers[pi].name == want { found = .Some(pi); break }
-                }
-                found
-            } else { .None }
-            let base_limits = e.settings.limits
-            let per_conn = e.settings.per_connection
-            let prov_name = ""
-            if new_prov is .Some(pi) {
-                let p = e.settings.providers[pi]
-                prov_name = p.name.clone()
-                base_limits = p.limits
-                per_conn = p.per_connection
+    // Recompute lanes for all ready and delayed queued messages when pools changed,
+    // preserving retry deadlines and leaving already-dispatched in-flight deliveries untouched.
+    if pools_changed && old_lanes_len > 0 {
+        let mask = Vec.filled<bool>(old_lanes_len, true)
+        let moved = Vec.new<queue.Scheduled>()
+        loop {
+            let batch = e.scheduler.withdraw(mask.clone(), 1024)
+            if batch.is_empty() { break }
+            for item in batch { moved.push(item) }
+        }
+        for item in moved {
+            let .Some(r) = e.store.by_token(item.token) else { continue }
+            let new_q = match try load_envelope(mut e, r) {
+                .Ok(env) => queue_for(mut e, env, r.id)
+                .Err(_) => item.queue
             }
-            let base_site = policy.SiteConfig { limits: base_limits, per_connection: per_conn, tls: e.settings.outbound_tls }
-            let effective = if active.site {
-                clamp_site_config(policy.Policy.site_config(policy.SiteContext {
-                    source: way.source.clone(), site: way.route.site.clone(), provider: prov_name,
-                    ready_name: ready_label(way),
-                    domain: way.domain.clone(), mx_hosts: way.mx_hosts.clone(),
-                }, base_site))
-            } else { base_site }
-            if new_prov is .Some(_) {
-                e.scheduler.update_group_base(site, base_limits)
-            }
-            let site_limits = if way.mx_rollup && new_prov is .Some(_) && effective.limits == base_limits {
-                queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..base_limits }
-            } else { effective.limits }
-            e.scheduler.update_site_limits(site, site_limits)
-            e.routes.with_value_mut(i) { mut w =>
-                w.provider = new_prov
-                w.base_site = base_site
-                w.per_connection = effective.per_connection
-                w.tls = effective.tls
-                w.idle_timeout_ms = effective.idle_timeout_ms
-                w.suspended = effective.suspended
-            }
+            e.scheduler.add(new_q, item.token, item.due)
         }
     }
+
+    // Rebind every queue whose site has a cached route so provider group attachment,
+    // detachment, migration, domain-based matching, and `mx_rollup` updates all take
+    // effect cleanly while leaving live open-connection counts on old sites accurate.
+    let rebind = Vec.new<(u32, dns.Route)>()
+    for q in 0..e.lanes.len() {
+        let site = e.scheduler.queue_site(q.to_u32())
+        if site == 0 { continue }
+        let .Some(way) = e.routes.get_view(site) else { continue }
+        let route = if !way.orig_route.hosts.is_empty() { way.orig_route.clone() } else { way.route.clone() }
+        if !route.hosts.is_empty() { rebind.push((q.to_u32(), route)) }
+    }
+    for (q, route) in rebind {
+        e.scheduler.expire_binding(q)
+        e.routed(q, route, e.now)
+        let new_site = e.scheduler.queue_site(q)
+        if new_site != 0 && e.routes.get_view(new_site) is .Some(w) && w.provider is .Some(pi) && pi < e.settings.providers.len() {
+            e.scheduler.update_group_base(new_site, e.settings.providers[pi].limits)
+        }
+    }
+
+    let active = policy.Policy.active()
     if active.queue {
         for lane in mut e.lanes {
             let cfg = policy.Policy.queue_config(policy.QueueContext {

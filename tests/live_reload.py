@@ -20,16 +20,19 @@ Proves against synthetic loopback SMTP sinks and independent OpenSSL DKIM checks
    both `POST /api/admin/reload/v1` and `SIGHUP`, including policy-initiated rollback.
 """
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import smtplib
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -69,6 +72,65 @@ def make_rsa_pair(priv_path: Path, pub_path: Path) -> None:
     os.replace(tmp_priv, priv_path)
 
 
+def make_self_signed_tls(cert_path: Path, key_path: Path) -> None:
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key_path), "-out", str(cert_path),
+            "-days", "1", "-subj", "/CN=mx.example.org",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.chmod(key_path, 0o600)
+
+
+def dkim_verify_selector(body: bytes, selector: bytes, public_key: Path) -> bool:
+    """Independently verifies the DKIM-Signature header with s=<selector> using OpenSSL."""
+    head, _, content = body.partition(b"\r\n\r\n")
+    fields = re.split(rb"\r\n(?![ \t])", head)
+    own = None
+    for f in fields:
+        if not f.lower().startswith(b"dkim-signature:"):
+            continue
+        tags = {k.strip(): re.sub(rb"\s", b"", v) for k, v in (t.split(b"=", 1) for t in f.split(b":", 1)[1].split(b";") if t.strip())}
+        if tags.get(b"s") == selector:
+            own = f
+            break
+    if own is None:
+        return False
+    tags = {k.strip(): re.sub(rb"\s", b"", v) for k, v in (t.split(b"=", 1) for t in own.split(b":", 1)[1].split(b";") if t.strip())}
+    lines = [re.sub(rb"[ \t]+", b" ", l).rstrip(b" ") for l in content.split(b"\r\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    canonical = b"".join(l + b"\r\n" for l in lines)
+    if base64.b64encode(hashlib.sha256(canonical).digest()) != tags[b"bh"]:
+        return False
+
+    def relaxed(field: bytes) -> bytes:
+        name, value = field.split(b":", 1)
+        return name.strip().lower() + b":" + re.sub(rb"[ \t]+", b" ", value.replace(b"\r\n", b"")).strip()
+
+    signed = b""
+    left = [f for f in fields if f is not own]
+    for name in tags[b"h"].split(b":"):
+        for f in reversed(left):
+            if f.split(b":", 1)[0].strip().lower() == name.lower():
+                signed += relaxed(f) + b"\r\n"
+                left = [x for x in left if x is not f]
+                break
+    signed += relaxed(re.sub(rb"([;\s]b=)[^;]*", rb"\1", own))
+    with tempfile.NamedTemporaryFile() as s:
+        s.write(base64.b64decode(tags[b"b"]))
+        s.flush()
+        return subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(public_key), "-signature", s.name],
+            input=signed,
+            capture_output=True,
+        ).returncode == 0
+
+
 def atomic_write(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text)
@@ -76,13 +138,16 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 class RecordingSink:
-    """Loopback SMTP sink capturing raw bytes, EHLO, sender, rcpts, and optional slow DATA pause."""
+    """Loopback SMTP sink capturing raw bytes, peer IP, EHLO, sender, rcpts, and optional deferrals/pauses."""
 
     def __init__(self, port: int):
         self.port = port
         self.lock = threading.Lock()
         self.messages = []
+        self.deferred = []
         self.hold_rcpt = None
+        self.defer_all = False
+        self.defer_rcpt_prefix = None
         self.in_data_event = threading.Event()
         self.release_data_event = threading.Event()
         self.stop_flag = False
@@ -107,6 +172,7 @@ class RecordingSink:
     def _handle(self, conn: socket.socket):
         conn.settimeout(10.0)
         try:
+            peer_ip = conn.getpeername()[0]
             conn.sendall(b"220 sink.example.test ESMTP\r\n")
             f = conn.makefile("rwb", buffering=0)
             helo = ""
@@ -141,8 +207,14 @@ class RecordingSink:
                     if self.hold_rcpt and self.hold_rcpt in rcpt_joined:
                         self.in_data_event.set()
                         self.release_data_event.wait(timeout=10.0)
+                    if self.defer_all or (self.defer_rcpt_prefix and self.defer_rcpt_prefix in rcpt_joined):
+                        with self.lock:
+                            self.deferred.append({"peer_ip": peer_ip, "helo": helo, "rcpts": list(rcpts)})
+                        conn.sendall(b"451 4.7.0 Deferred by sink\r\n")
+                        continue
                     with self.lock:
                         self.messages.append({
+                            "peer_ip": peer_ip,
                             "helo": helo,
                             "sender": sender,
                             "rcpts": list(rcpts),
@@ -440,48 +512,66 @@ key_file = "{beta_priv}"
         assert e2e.dkim_is_valid(m_post, alpha_pub_v2) and not e2e.dkim_is_valid(m_post, alpha_pub_v1)
         print(f"ok   concurrent_dkim_key_rotation (total={len(sent_tags)}, v1={v1_hits}, v2={v2_hits})")
 
-        # 4. Egress source/pool add + reweight + EHLO update while in-flight SMTP delivery drains cleanly!
+        # 4. Egress source/pool add + reweight + distinct loopback IP (127.0.0.2) + queued source removal!
+        # Defer a queued message on src-a (127.0.0.1) AND hold an in-flight connection on src-a!
+        sink.defer_rcpt_prefix = "reroute-queued@"
+        send_smtp(smtp_port, "u@alpha.example.org", "reroute-queued@recipient.test", "reroute-queued")
+        wait_for(lambda: any("reroute-queued@" in " ".join(d["rcpts"]) for d in sink.deferred),
+                 timeout=10.0, msg="reroute-queued was not deferred on src-a")
+        assert sink.deferred[-1]["peer_ip"] == "127.0.0.1" and sink.deferred[-1]["helo"] == "a.out.example.org"
+
         sink.hold_rcpt = "inflight-drain@"
         send_smtp(smtp_port, "u@alpha.example.org", "inflight-drain@recipient.test", "inflight")
         assert sink.in_data_event.wait(timeout=10.0), "in-flight delivery did not reach sink DATA"
 
-        src_ab = src_a + """
+        # Remove src-a completely and replace primary pool with src-b bound to 127.0.0.2!
+        src_b_only = """
 [[source]]
 name = "src-b"
-ipv4 = "127.0.0.1"
+ipv4 = "127.0.0.2"
 ehlo = "b.out.example.org"
 """
         pool_b = """
 [[pool]]
 name = "primary"
-sources = { src-a = 0, src-b = 1 }
+sources = { src-b = 1 }
 """
-        atomic_write(conf_path, render_config(src_ab, pool_b))
+        atomic_write(conf_path, render_config(src_b_only, pool_b))
         st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
         assert st == 200, f"pool reload failed: {st} {body}"
         rel = json.loads(body)
-        assert rel["epoch"] == 3 and rel["sources"] == 2 and rel["pools"] == 1
+        assert rel["epoch"] == 3 and rel["sources"] == 1 and rel["pools"] == 1
 
         # Release the in-flight connection -> must finish cleanly on its original src-a connection!
         sink.release_data_event.set()
         wait_for(lambda: len(sink.find_for("inflight-drain@")) == 1)
         assert sink.find_for("inflight-drain@")[0]["helo"] == "a.out.example.org"
+        assert sink.find_for("inflight-drain@")[0]["peer_ip"] == "127.0.0.1"
         sink.hold_rcpt = None
 
-        # New message must immediately use reweighted src-b!
+        # Release deferral on reroute-queued -> previously queued mail on removed src-a MUST reroute to src-b (127.0.0.2)!
+        sink.defer_rcpt_prefix = None
+        wait_for(lambda: len(sink.find_for("reroute-queued@")) == 1, timeout=15.0,
+                 msg="queued message from removed src-a did not reroute to src-b")
+        m_rq = sink.find_for("reroute-queued@")[0]
+        assert m_rq["helo"] == "b.out.example.org" and m_rq["peer_ip"] == "127.0.0.2", f"unexpected reroute: {m_rq}"
+
+        # New message also immediately uses src-b (127.0.0.2)!
         send_smtp(smtp_port, "u@alpha.example.org", "after-pool@recipient.test", "after-pool")
         wait_for(lambda: len(sink.find_for("after-pool@")) == 1)
         assert sink.find_for("after-pool@")[0]["helo"] == "b.out.example.org"
+        assert sink.find_for("after-pool@")[0]["peer_ip"] == "127.0.0.2"
 
         # Update src-b EHLO in place -> existing connection drains and next uses b2.out.example.org!
-        src_ab2 = src_ab.replace("b.out.example.org", "b2.out.example.org")
+        src_ab2 = src_b_only.replace("b.out.example.org", "b2.out.example.org")
         atomic_write(conf_path, render_config(src_ab2, pool_b))
         st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
         assert st == 200 and json.loads(body)["epoch"] == 4
         send_smtp(smtp_port, "u@alpha.example.org", "after-ehlo@recipient.test", "after-ehlo")
         wait_for(lambda: len(sink.find_for("after-ehlo@")) == 1)
         assert sink.find_for("after-ehlo@")[0]["helo"] == "b2.out.example.org"
-        print("ok   egress_pool_reweight_and_source_ehlo_live_without_disrupting_inflight")
+        assert sink.find_for("after-ehlo@")[0]["peer_ip"] == "127.0.0.2"
+        print("ok   egress_pool_reweight_source_ip_and_queued_reroute_live")
 
         # 5. Live reload of static SMTP & HTTP suppression lists + shaping_files + SIGHUP!
         atomic_write(shaping_file, """
@@ -580,6 +670,15 @@ duration = "2s"
             )
             expected_errors += 1
 
+        # 6e. Invalid shaping file fails through shaping.Handle (preserving shaping failure telemetry too!)
+        good_shaping = shaping_file.read_text()
+        atomic_write(conf_path, good_conf)
+        atomic_write(shaping_file, '["smart-host"]\nnot_a_shaping_setting = 99\n')
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 422 and json.loads(body)["code"] == "shaping_reload_failed", f"expected 422 shaping_reload_failed, got {st} {body}"
+        expected_errors += 1
+        atomic_write(shaping_file, good_shaping)
+
         # Restore valid config; verify mail STILL flows with previous snapshot completely intact!
         atomic_write(conf_path, good_conf)
         send_smtp(smtp_port, "u@beta.example.org", "after-rollbacks@recipient.test", "after-rollbacks")
@@ -594,11 +693,304 @@ duration = "2s"
         assert "bloodmta_config_reload_epoch 6\n" in prom, prom
         assert "bloodmta_config_reloads_total 6\n" in prom, prom
         assert f"bloodmta_config_reload_errors_total {expected_errors}\n" in prom, prom
+        assert "bloodmta_shaping_reload_errors_total 1\n" in prom, prom
         with ev_lock:
             failed_evs = [e for e in events if e.get("event") == "config_reload_failed"]
             ok_evs = [e for e in events if e.get("event") == "config_reloaded"]
         assert len(ok_evs) == 6 and len(failed_evs) == expected_errors
         print(f"ok   strict_rollback_and_metrics (reloads=6, rollbacks={expected_errors})")
+    finally:
+        stop_proc(proc, threads)
+        sink.close()
+
+
+def test_sign_on_delivery_parallel_and_crash_recovery(binary: str, work: Path):
+    """Tests sign_on_delivery + parallel_dkim live rotation, dkim_in_use protection,
+    mixed-generation crash/restart recovery, and same-generation split signatures."""
+    sink_port = free_port()
+    smtp_port = free_port()
+    api_port = free_port()
+    api_token = "bm1_" + "e" * 64
+    admin_token = "bm1_" + "f" * 64
+    api_sha = hashlib.sha256(api_token.encode()).hexdigest()
+    admin_sha = hashlib.sha256(admin_token.encode()).hexdigest()
+
+    s1_priv = work / "sod_s1.pem"
+    s2_priv = work / "sod_s2.pem"
+    s1_pub_v1, s1_pub_v2, s1_pub_v3 = work / "sod_s1_v1.pub", work / "sod_s1_v2.pub", work / "sod_s1_v3.pub"
+    s2_pub_v1, s2_pub_v2, s2_pub_v3 = work / "sod_s2_v1.pub", work / "sod_s2_v2.pub", work / "sod_s2_v3.pub"
+    b_priv, b_pub = work / "sod_beta.pem", work / "sod_beta.pub"
+    make_rsa_pair(s1_priv, s1_pub_v1)
+    make_rsa_pair(s2_priv, s2_pub_v1)
+    make_rsa_pair(b_priv, b_pub)
+
+    spool_dir = work / "spool-sod"
+    conf_path = work / "sod.toml"
+
+    def write_sod(include_alpha: bool = True, include_s2: bool = True, include_beta: bool = False):
+        domains = []
+        dkim_blocks = []
+        if include_alpha:
+            domains.append('"alpha.example.org"')
+            dkim_blocks.append(f'[[dkim]]\ndomain = "alpha.example.org"\nselector = "s1"\nkey_file = "{s1_priv}"\n')
+            if include_s2:
+                dkim_blocks.append(f'[[dkim]]\ndomain = "alpha.example.org"\nselector = "s2"\nkey_file = "{s2_priv}"\n')
+        if include_beta:
+            domains.append('"beta.example.org"')
+            dkim_blocks.append(f'[[dkim]]\ndomain = "beta.example.org"\nselector = "b1"\nkey_file = "{b_priv}"\n')
+        atomic_write(conf_path, f"""
+hostname = "sod.example.org"
+listen = ["127.0.0.1:{smtp_port}"]
+relay_from = []
+smart_host = "127.0.0.1"
+remote_port = {sink_port}
+outbound_tls = "off"
+spool = "{spool_dir}"
+
+[retry]
+first_seconds = 1
+longest_seconds = 2
+give_up_seconds = 60
+
+{"".join(dkim_blocks)}
+
+[api]
+port = {api_port}
+username = "api-sod"
+token_sha256 = "{api_sha}"
+admin_token_sha256 = "{admin_sha}"
+sender_domains = [{", ".join(domains)}]
+max_receipts = 500
+journal_receipts = true
+sign_on_delivery = true
+parallel_dkim = true
+""")
+
+    def submit_sod(key: str, sender: str, rcpt: str):
+        st, body = http_req(api_port, "POST", "/v1/submissions", api_token, key=key, body=json.dumps({
+            "envelope_sender": sender,
+            "recipients": [{"email": rcpt}],
+            "content": f"From: {sender}\r\nSubject: {key}\r\n\r\nhello {key}\r\n",
+        }))
+        assert st == 201, f"HTTP submission {key} failed: {st} {body}"
+
+    write_sod(include_alpha=True, include_s2=True, include_beta=False)
+    sink = RecordingSink(sink_port)
+    sink.defer_all = True
+    proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)])
+    try:
+        # 1. Accept M1 under policy A (v1 keys) and confirm it is deferred in spool.
+        submit_sod("sod-m1", "u@alpha.example.org", "sod-m1@recipient.test")
+        wait_for(lambda: any("sod-m1@" in " ".join(d["rcpts"]) for d in sink.deferred),
+                 timeout=10.0, msg="sod-m1 was not deferred")
+
+        # 2. Removing alpha.example.org while M1 is queued under sign_on_delivery MUST be rejected (422 dkim_in_use)!
+        write_sod(include_alpha=False, include_s2=False, include_beta=True)
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 422 and json.loads(body)["code"] == "dkim_in_use", f"expected 422 dkim_in_use, got {st} {body}"
+
+        # 3. Rotate s1 + s2 to v2 and add beta.example.org -> policy B!
+        make_rsa_pair(s1_priv, s1_pub_v2)
+        make_rsa_pair(s2_priv, s2_pub_v2)
+        write_sod(include_alpha=True, include_s2=True, include_beta=True)
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 200 and json.loads(body)["epoch"] == 1, f"policy B reload failed: {st} {body}"
+
+        # Accept M2 under policy B (also deferred in spool -> mixed-generation queue on disk!).
+        submit_sod("sod-m2", "u@beta.example.org", "sod-m2@recipient.test")
+        wait_for(lambda: any("sod-m2@" in " ".join(d["rcpts"]) for d in sink.deferred),
+                 timeout=10.0, msg="sod-m2 was not deferred")
+    finally:
+        stop_proc(proc, threads)
+
+    # 4. Restart BloodMTA with policy B on the mixed-generation spool and release sink!
+    sink.defer_all = False
+    proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)])
+    try:
+        wait_for(lambda: len(sink.find_for("sod-m1@")) == 1 and len(sink.find_for("sod-m2@")) == 1,
+                 timeout=15.0, msg="mixed-generation messages did not reopen and deliver after restart")
+        m1_raw = sink.find_for("sod-m1@")[0]["raw"]
+        m2_raw = sink.find_for("sod-m2@")[0]["raw"]
+        assert dkim_verify_selector(m1_raw, b"s1", s1_pub_v2) and dkim_verify_selector(m1_raw, b"s2", s2_pub_v2)
+        assert dkim_verify_selector(m2_raw, b"b1", b_pub)
+
+        # 5. Concurrent parallel_dkim burst while rotating BOTH s1 and s2 from v2 -> v3!
+        # Every single message MUST have both s1 and s2 from the SAME generation (zero mixed-gen pairs!).
+        s1_v3_staged = work / "sod_s1_v3.tmp.pem"
+        s2_v3_staged = work / "sod_s2_v3.tmp.pem"
+        make_rsa_pair(s1_v3_staged, s1_pub_v3)
+        make_rsa_pair(s2_v3_staged, s2_pub_v3)
+
+        burst_keys = []
+        burst_lock = threading.Lock()
+        burst_errs = []
+        rot_done = threading.Event()
+
+        def sub_worker(wid: int):
+            idx = 0
+            after = 0
+            while idx < 80:
+                k = f"par-w{wid}-{idx}"
+                try:
+                    submit_sod(k, "u@alpha.example.org", f"{k}@recipient.test")
+                    with burst_lock:
+                        burst_keys.append(k)
+                except Exception as exc:
+                    burst_errs.append(exc)
+                    return
+                idx += 1
+                if rot_done.is_set():
+                    after += 1
+                    if after >= 6:
+                        return
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(sub_worker, w) for w in range(2)]
+            wait_for(lambda: len(burst_keys) >= 6, timeout=10.0)
+            os.replace(s1_v3_staged, s1_priv)
+            os.replace(s2_v3_staged, s2_priv)
+            st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+            assert st == 200 and json.loads(body)["epoch"] == 1, f"parallel v3 rotation failed: {st} {body}"
+            rot_done.set()
+            for f in futs:
+                f.result()
+        assert not burst_errs, f"parallel_dkim burst errors: {burst_errs}"
+        wait_for(lambda: all(len(sink.find_for(f"{k}@")) == 1 for k in burst_keys), timeout=20.0,
+                 msg="not all parallel_dkim burst messages delivered")
+        v2_pairs, v3_pairs = 0, 0
+        for k in burst_keys:
+            raw = sink.find_for(f"{k}@")[0]["raw"]
+            s1_v2 = dkim_verify_selector(raw, b"s1", s1_pub_v2)
+            s2_v2 = dkim_verify_selector(raw, b"s2", s2_pub_v2)
+            s1_v3 = dkim_verify_selector(raw, b"s1", s1_pub_v3)
+            s2_v3 = dkim_verify_selector(raw, b"s2", s2_pub_v3)
+            both_v2 = s1_v2 and s2_v2
+            both_v3 = s1_v3 and s2_v3
+            assert both_v2 or both_v3, (
+                f"message {k} had mixed or invalid split-signature generation! "
+                f"s1_v2={s1_v2} s2_v2={s2_v2} s1_v3={s1_v3} s2_v3={s2_v3}"
+            )
+            if both_v2:
+                v2_pairs += 1
+            if both_v3:
+                v3_pairs += 1
+        assert v3_pairs > 0, f"expected v3 pairs after rotation, got v2={v2_pairs} v3={v3_pairs}"
+
+        # 6. Remove selector s2 live (keeping s1) -> subsequent mail signs cleanly with only s1!
+        write_sod(include_alpha=True, include_s2=False, include_beta=True)
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 200 and json.loads(body)["epoch"] == 2, f"selector removal reload failed: {st} {body}"
+        submit_sod("sod-s1-only", "u@alpha.example.org", "sod-s1-only@recipient.test")
+        wait_for(lambda: len(sink.find_for("sod-s1-only@")) == 1, timeout=10.0)
+        raw_s1 = sink.find_for("sod-s1-only@")[0]["raw"]
+        assert dkim_verify_selector(raw_s1, b"s1", s1_pub_v3) and b"s=s2;" not in raw_s1
+        print(f"ok   sign_on_delivery_parallel_and_crash_recovery (v2_pairs={v2_pairs}, v3_pairs={v3_pairs})")
+    finally:
+        stop_proc(proc, threads)
+        sink.close()
+
+
+def test_report_receiver_pinning_and_tls_drain(binary: str, work: Path):
+    """Tests that held SMTP transactions pin report-vs-relay classification at RCPT TO
+    across live report_receiver reloads, and that outbound_tls upgrade drains plaintext sockets."""
+    sink_port = free_port()
+    smtp_port = free_port()
+    api_port = free_port()
+    api_token = "bm1_" + "1" * 64
+    admin_token = "bm1_" + "2" * 64
+    api_sha = hashlib.sha256(api_token.encode()).hexdigest()
+    admin_sha = hashlib.sha256(admin_token.encode()).hexdigest()
+
+    spool_dir = work / "spool-rep"
+    conf_path = work / "rep.toml"
+
+    def write_rep(relay_from: str, report_domains: str, outbound_tls: str = "off"):
+        atomic_write(conf_path, f"""
+hostname = "rep.example.org"
+listen = ["127.0.0.1:{smtp_port}"]
+relay_from = [{relay_from}]
+smart_host = "127.0.0.1"
+remote_port = {sink_port}
+outbound_tls = "{outbound_tls}"
+spool = "{spool_dir}"
+
+[retry]
+first_seconds = 1
+longest_seconds = 2
+give_up_seconds = 60
+
+[[report_receiver]]
+listen = "127.0.0.1:{smtp_port}"
+domains = [{report_domains}]
+on_unparseable = "log_only"
+
+[api]
+port = {api_port}
+username = "api-rep"
+token_sha256 = "{api_sha}"
+admin_token_sha256 = "{admin_sha}"
+sender_domains = ["example.org"]
+max_receipts = 200
+journal_receipts = true
+""")
+
+    write_rep(relay_from='"127.0.0.2"', report_domains='"reports.example.org"')
+    sink = RecordingSink(sink_port)
+    proc, events, ev_lock, _, threads = start_proc([binary, "serve", str(conf_path)])
+    try:
+        # Direction A: unauthorized client (127.0.0.1) starts a report transaction to reports.example.org,
+        # holds before DATA while reload removes reports.example.org -> MUST still process as report and NEVER relay!
+        c1 = smtplib.SMTP("127.0.0.1", smtp_port, timeout=10)
+        c1.ehlo("remote.example.test")
+        code, _ = c1.mail("mailer@remote.example.test")
+        assert code == 250
+        code, _ = c1.rcpt("dmarc@reports.example.org")
+        assert code == 250, f"expected report rcpt 250, got {code}"
+
+        write_rep(relay_from='"127.0.0.1"', report_domains='"other-reports.example.org"')
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 200 and json.loads(body)["epoch"] == 1
+
+        code, _ = c1.data(b"From: mailer@remote.example.test\r\nSubject: report\r\n\r\nnot a full dsn\r\n")
+        assert code == 250
+        c1.quit()
+        wait_for(lambda: any(e.get("event") == "report_unparseable" and e.get("to") == "dmarc@reports.example.org" for e in events),
+                 timeout=10.0, msg="held report transaction was not processed as report after reload")
+        time.sleep(0.3)
+        assert len(sink.find_for("dmarc@reports.example.org")) == 0, "report mail leaked into outbound relay!"
+
+        # Direction B: authorized relay client starts a relay transaction to flip.example.org,
+        # holds before DATA while reload adds flip.example.org to report_receiver -> MUST still relay outbound!
+        c2 = smtplib.SMTP("127.0.0.1", smtp_port, timeout=10)
+        c2.ehlo("client.example.org")
+        assert c2.mail("u@example.org")[0] == 250
+        assert c2.rcpt("user@flip.example.org")[0] == 250
+
+        write_rep(relay_from='"127.0.0.1"', report_domains='"other-reports.example.org", "flip.example.org"')
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 200 and json.loads(body)["epoch"] == 2
+
+        assert c2.data(b"From: u@example.org\r\nSubject: relay-pinned\r\n\r\nkeep relaying\r\n")[0] == 250
+        c2.quit()
+        wait_for(lambda: len(sink.find_for("user@flip.example.org")) == 1,
+                 timeout=10.0, msg="held relay transaction was swallowed as report after reload")
+
+        # Direction C: Outbound TLS upgrade (off -> required) drains plaintext connection (never reuses plaintext)!
+        sink.hold_rcpt = "tls-hold@"
+        send_smtp(smtp_port, "u@example.org", "tls-hold@recipient.test", "tls-hold")
+        assert sink.in_data_event.wait(timeout=10.0)
+        write_rep(relay_from='"127.0.0.1"', report_domains='"other-reports.example.org"', outbound_tls="required")
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 200 and json.loads(body)["epoch"] == 3
+        sink.release_data_event.set()
+        wait_for(lambda: len(sink.find_for("tls-hold@")) == 1)
+        sink.hold_rcpt = None
+        # Next message MUST NOT reuse the old plaintext socket; plaintext sink has no STARTTLS so delivery defers!
+        send_smtp(smtp_port, "u@example.org", "after-tls-req@recipient.test", "after-tls-req")
+        wait_for(lambda: any(e.get("event") == "deferred" and e.get("to") == "after-tls-req@recipient.test" for e in events),
+                 timeout=10.0, msg="expected outbound_tls=required to defer against plaintext sink instead of reusing plaintext socket")
+        assert len(sink.find_for("after-tls-req@")) == 0
+        print("ok   report_receiver_pinning_and_tls_drain")
     finally:
         stop_proc(proc, threads)
         sink.close()
@@ -612,10 +1004,17 @@ def test_multi_worker_sighup(binary: str, work: Path):
     k_pub_v2 = work / "mw_v2.pub"
     make_rsa_pair(k_priv, k_pub_v1)
 
+    tls_cert = work / "mw_cert.pem"
+    tls_key = work / "mw_key.pem"
+    make_self_signed_tls(tls_cert, tls_key)
+
+    auth_token = "bm1_" + "7" * 64
+    auth_sha = hashlib.sha256(auth_token.encode()).hexdigest()
+
     spool_dir = work / "spool-mw"
     conf = work / "mw.toml"
 
-    def write_mw(ehlo: str):
+    def write_mw(ehlo: str, rate_line: str = ""):
         atomic_write(conf, f"""
 workers = 2
 hostname = "mw.example.org"
@@ -625,6 +1024,16 @@ smart_host = "127.0.0.1"
 remote_port = {sink_port}
 outbound_tls = "off"
 spool = "{spool_dir}"
+
+[tls]
+cert_file = "{tls_cert}"
+key_file = "{tls_key}"
+
+[[auth]]
+username = "mwuser"
+token_sha256 = "{auth_sha}"
+sender_domains = ["mw.example.org"]
+{rate_line}
 
 [[dkim]]
 domain = "mw.example.org"
@@ -641,6 +1050,21 @@ name = "default"
 sources = {{ mw-src = 1 }}
 """)
 
+    def send_auth_smtp(rcpt: str, subj: str) -> int:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with smtplib.SMTP("127.0.0.1", smtp_port, timeout=10) as c:
+            c.ehlo("client.example.org")
+            c.starttls(context=ctx)
+            c.ehlo("client.example.org")
+            c.login("mwuser", auth_token)
+            try:
+                c.sendmail("u@mw.example.org", [rcpt], f"From: u@mw.example.org\r\nSubject: {subj}\r\n\r\nbody {subj}\r\n")
+                return 250
+            except smtplib.SMTPDataError as err:
+                return err.smtp_code
+
     write_mw("mw-v1.example.org")
     sink = RecordingSink(sink_port)
     proc, events, _, _, threads = start_proc([binary, "serve", str(conf)])
@@ -650,14 +1074,14 @@ sources = {{ mw-src = 1 }}
         m1 = sink.find_for("mw-before@")[0]
         assert m1["helo"] == "mw-v1.example.org" and e2e.dkim_is_valid(m1["raw"], k_pub_v1)
 
-        # Rotate key and update source EHLO, then send SIGHUP!
+        # Rotate key, update source EHLO, and enable message_rate = "2/min" live on SIGHUP!
         make_rsa_pair(k_priv, k_pub_v2)
-        write_mw("mw-v2.example.org")
+        write_mw("mw-v2.example.org", rate_line='message_rate = "2/min"')
         proc.send_signal(signal.SIGHUP)
         wait_for(lambda: any(e.get("event") == "config_reloaded" and e.get("epoch") == 1 for e in events),
                  timeout=10.0, msg="expected multi-worker SIGHUP config_reloaded")
 
-        # Send multiple messages so both workers exercise the reloaded snapshot.
+        # Send multiple relay messages so both workers exercise the reloaded snapshot.
         for i in range(6):
             send_smtp(smtp_port, "u@mw.example.org", f"mw-after-{i}@recipient.test", f"mw-after-{i}")
         wait_for(lambda: all(len(sink.find_for(f"mw-after-{i}@")) == 1 for i in range(6)), timeout=15.0)
@@ -665,7 +1089,21 @@ sources = {{ mw-src = 1 }}
             m = sink.find_for(f"mw-after-{i}@")[0]
             assert m["helo"] == "mw-v2.example.org", f"expected mw-v2 EHLO, got {m['helo']}"
             assert e2e.dkim_is_valid(m["raw"], k_pub_v2), f"expected v2 key on mw-after-{i}"
-        print("ok   multi_worker_sighup_live_reload")
+
+        # Verify process-wide shared LoginBudget enforces 2/min across BOTH workers even though startup had no quotas!
+        codes = [send_auth_smtp(f"mw-q-{i}@recipient.test", f"mw-q-{i}") for i in range(4)]
+        assert codes.count(250) == 2 and all(c in (451, 452) for c in codes if c != 250), (
+            f"expected exactly 2 accepted and 2 rate-limited across 2 workers, got {codes}"
+        )
+
+        # Modifying TLS cert content in place at the same path MUST fail reload with restart_required!
+        make_self_signed_tls(tls_cert, tls_key)
+        proc.send_signal(signal.SIGHUP)
+        wait_for(lambda: any(
+            e.get("event") == "config_reload_failed" and e.get("code") == "restart_required" and e.get("field") == "tls"
+            for e in events
+        ), timeout=10.0, msg="expected SIGHUP restart_required failure on in-place TLS cert replacement")
+        print("ok   multi_worker_sighup_live_reload_quota_and_tls_baseline")
     finally:
         stop_proc(proc, threads)
         sink.close()
@@ -743,6 +1181,8 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="bloodmta-live-reload-"))
     try:
         test_single_loop_live_reload(binary, work)
+        test_sign_on_delivery_parallel_and_crash_recovery(binary, work)
+        test_report_receiver_pinning_and_tls_drain(binary, work)
         test_multi_worker_sighup(binary, work)
         test_external_policy_on_reload(repo_root, work)
         return 0
