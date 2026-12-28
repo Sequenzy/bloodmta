@@ -379,14 +379,21 @@ key_file = "{beta_priv}"
         print("ok   add_dkim_domain_via_external_file_live")
 
         # 3. Rotate alpha's private key in place under concurrent parallel signing!
+        # Pre-generate the replacement key so the atomic swap happens right in the middle
+        # of the concurrent signing burst (proving both v1 and v2 sign cleanly in parallel).
+        alpha_priv_v2_staged = work / "alpha_v2_staged.pem"
+        make_rsa_pair(alpha_priv_v2_staged, alpha_pub_v2)
+
         stop_load = threading.Event()
+        reload_done = threading.Event()
         load_errors = []
         sent_tags = []
         sent_lock = threading.Lock()
 
         def sender_worker(wid: int):
             idx = 0
-            while not stop_load.is_set() and idx < 25:
+            post_reload = 0
+            while not stop_load.is_set() and idx < 200:
                 tag = f"rot-w{wid}-{idx}"
                 try:
                     send_smtp(smtp_port, "u@alpha.example.org", f"{tag}@recipient.test", tag)
@@ -396,14 +403,19 @@ key_file = "{beta_priv}"
                     load_errors.append(exc)
                     return
                 idx += 1
+                if reload_done.is_set():
+                    post_reload += 1
+                    if post_reload >= 10:
+                        return
 
         with ThreadPoolExecutor(max_workers=4) as ex:
             futs = [ex.submit(sender_worker, w) for w in range(4)]
-            time.sleep(0.15)
-            # Atomically replace alpha.pem with a brand-new RSA-2048 key and reload mid-flight!
-            make_rsa_pair(alpha_priv, alpha_pub_v2)
+            wait_for(lambda: len(sent_tags) >= 8, timeout=10.0, msg="workers did not start sending")
+            # Atomically replace alpha.pem with the brand-new RSA-2048 key and reload mid-flight!
+            os.replace(alpha_priv_v2_staged, alpha_priv)
             st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
             assert st == 200 and json.loads(body)["epoch"] == 2, f"rotation reload failed: {st} {body}"
+            reload_done.set()
             for f in futs:
                 f.result()
         assert not load_errors, f"concurrent sender errors during key rotation: {load_errors}"
@@ -420,6 +432,7 @@ key_file = "{beta_priv}"
                 v1_hits += 1
             if ok2:
                 v2_hits += 1
+        assert v1_hits > 0 and v2_hits > 0, f"expected both v1 and v2 hits during concurrent rotation, got v1={v1_hits} v2={v2_hits}"
         # Verify post-reload mail uses strictly the rotated v2 key (and NOT v1).
         send_smtp(smtp_port, "u@alpha.example.org", "post-rot@recipient.test", "post-rot")
         wait_for(lambda: len(sink.find_for("post-rot@")) == 1)
