@@ -1,5 +1,6 @@
-/// V8 and v9 keep the complete history for a finite batch. No archive or
-/// compaction may replace the envelopes that prove reception.
+/// Retained event journals: legacy v8/v9 keep all history forever, while
+/// v10 (append) and v11 (reserved) allow crash-safe reclaim of acknowledged
+/// segments once all messages in them are finished or relocated forward.
 namespace spool
 
 /// Publish the immutable header before writing any records. The back-links
@@ -11,10 +12,113 @@ priv fn save_event_tip(dir: str, id: u64, header: [u8]) needs { std.sys.Fs } fai
     file.commit_durable(.Stable)?
 }
 
-priv fn event_layout(o: Options) -> str { if o.reserved { "v9" } else { "v8" } }
+/// Choose v10/v11 for new spools and keep existing v8/v9 spools without
+/// reinterpreting or converting them.
+priv fn event_version(lock_dir: str, o: Options) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let legacy = if o.reserved { "v9" } else { "v8" }
+    let modern = if o.reserved { "v11" } else { "v10" }
+    if std.sys.Fs.exists(std.path.join(lock_dir, legacy))? {
+        if o.event_retention_seconds != 0 { fail std.sys.io(.Invalid, lock_dir) }
+        return (legacy, false)
+    }
+    (modern, true)
+}
 
-priv fn verify_event_chain(dir: str, files: Vec<File>, reserved: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    if has_archives(dir)? { fail std.sys.io(.Invalid, dir) }
+/// Verify an archive file's checksum and header before completing an
+/// interrupted segment unlink.
+priv fn verify_archive_checksum(dir: str, id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = file_path(dir, "receipts-", id)
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File || st.nlink > 1 || st.len < 24 || (st.len - 24) % ARCHIVE_ROW != 0 {
+        fail std.sys.io(.Invalid, path)
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 24 + ARCHIVE_ROW * MAX_PROOFS)?
+    let bytes = data.view_of()
+    if bytes.len != st.len || std.bytes.load_u64_le(bytes, 0) != id ||
+        std.bytes.load_u64_le(bytes, 8) >= id ||
+        std.bytes.load_u64_le(bytes, bytes.len - 8) != std.hash.xxh64(bytes[0..bytes.len - 8], 0) {
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, reclaimable: bool) -> (u64, EventFloor, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let floor_path = std.path.join(dir, "event-floor-v1")
+    let ack_path = std.path.join(dir, "event-ack-v1")
+    if !reclaimable {
+        if std.sys.Fs.exists(floor_path)? || std.sys.Fs.exists(ack_path)? { fail std.sys.io(.Invalid, dir) }
+        if has_archives(dir)? { fail std.sys.io(.Invalid, dir) }
+        let tip = verify_tip(dir, files, 1)?
+        verify_segment_sequence(dir, files, reserved, 1, 0)?
+        let salt = if !files.is_empty() && files[0].header is .Some(h) { h.salt } else { 0u64 }
+        return (tip, EventFloor { stream_salt: salt, first_retained: 1, first_retained_salt: salt }, false)
+    }
+    let saved_floor = load_event_floor(dir)?
+    let has_ack = std.sys.Fs.exists(ack_path)?
+    if files.is_empty() {
+        if saved_floor is .Some(_) || has_ack || std.sys.Fs.exists(std.path.join(dir, "event-tip-v1"))? || has_archives(dir)? {
+            fail std.sys.io(.Invalid, dir)
+        }
+        return (0, EventFloor {}, false)
+    }
+    let floor = match saved_floor {
+        .Some(f) => {
+            if f.reclaimed_through == 0 || f.first_retained != f.reclaimed_through + 1 || f.first_retained_cursor == 0 || !has_ack {
+                fail std.sys.io(.Invalid, floor_path)
+            }
+            // A crash between durable floor update and segment unlink leaves
+            // exactly one already-archived predecessor on disk. Finish removal
+            // only after verifying the archive and successor header.
+            if files.len() >= 2 && files[0].id == f.reclaimed_through && files[1].id == f.first_retained {
+                let .Some(nh) = files[1].header else { fail std.sys.io(.Invalid, dir) }
+                if nh.id != f.first_retained || nh.salt != f.first_retained_salt || nh.prev_id != f.reclaimed_through {
+                    fail std.sys.io(.Invalid, dir)
+                }
+                verify_archive_checksum(dir, f.reclaimed_through)?
+                drop_segment(dir, f.reclaimed_through, false)?
+                let _ = files.remove(0) catch { NotFound { .. } => fail std.sys.io(.Invalid, dir) }
+            }
+            if files.is_empty() || files[0].id != f.first_retained { fail std.sys.io(.Invalid, dir) }
+            let .Some(fh) = files[0].header else { fail std.sys.io(.Invalid, dir) }
+            if fh.id != f.first_retained || fh.salt != f.first_retained_salt || fh.prev_id != f.reclaimed_through {
+                fail std.sys.io(.Invalid, dir)
+            }
+            f
+        }
+        .None => {
+            if files[0].id != 1 { fail std.sys.io(.Invalid, dir) }
+            let .Some(fh) = files[0].header else { fail std.sys.io(.Invalid, dir) }
+            if fh.prev_id != 0 || fh.prev_len != 0 { fail std.sys.io(.Invalid, dir) }
+            EventFloor { stream_salt: fh.salt, reclaimed_through: 0, first_retained: 1, first_retained_salt: fh.salt,
+                first_retained_cursor: 0, reclaimed_events: 0 }
+        }
+    }
+    // Check receipt archive files: every reclaimed segment must have its
+    // archive, and at most one orphan archive for first_retained is allowed
+    // after a crash between archiving and updating event-floor-v1.
+    let archived_count = 0u64
+    let removed_orphan = false
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.starts_with("receipts-") || entry.name == "receipts-uncertain" { continue }
+        let .Some(id) = parse_archive_name(entry.name) else { fail std.sys.io(.Invalid, dir) }
+        if id <= floor.reclaimed_through {
+            archived_count += 1
+        } else if id == floor.first_retained && has_ack {
+            let orphan = file_path(dir, "receipts-", id)
+            let st = std.sys.Fs.lstat(orphan)?
+            if st.kind != .File || st.nlink > 1 { fail std.sys.io(.Invalid, orphan) }
+            std.sys.Fs.remove(orphan)?
+            removed_orphan = true
+        } else { fail std.sys.io(.Invalid, dir) }
+    }
+    if removed_orphan { sync_dir(dir)? }
+    if archived_count != floor.reclaimed_through { fail std.sys.io(.Invalid, dir) }
+    let tip = verify_tip(dir, files, floor.first_retained)?
+    if floor.reclaimed_through > 0 && tip == 0 { fail std.sys.io(.Invalid, dir) }
+    verify_segment_sequence(dir, files, reserved, floor.first_retained, floor.reclaimed_through)?
+    (tip, floor, has_ack)
+}
+
+priv fn verify_tip(dir: str, files: Vec<File>, first_retained: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, "event-tip-v1")
     let tip = 0u64
     let stat = try std.sys.Fs.lstat(path)
@@ -22,26 +126,37 @@ priv fn verify_event_chain(dir: str, files: Vec<File>, reserved: bool) -> u64 ne
         if st.kind != .File || st.len != SEGMENT_HEADER || st.nlink > 1 { fail std.sys.io(.Invalid, path) }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SEGMENT_HEADER)?
         let .Some(h) = decode_segment_header(bytes.view_of()) else { fail std.sys.io(.Invalid, path) }
-        if h.id == 0 || h.id > files.len() || files[h.id - 1].header != .Some(h) { fail std.sys.io(.Invalid, path) }
+        if h.id < first_retained || h.id - first_retained >= files.len() || files[h.id - first_retained].header != .Some(h) {
+            fail std.sys.io(.Invalid, path)
+        }
         tip = h.id
     } else if stat is .Err(why) && why.kind != .NotFound { fail why.clone() }
+    tip
+}
+
+priv fn verify_segment_sequence(dir: str, files: Vec<File>, reserved: bool, first_retained: u64, reclaimed_through: u64) fails { std.sys.IoError } {
     let size = 0u64
     let next = 1u64
     for i in 0..files.len() {
         let f = files[i]
         let .Some(h) = f.header else { fail std.sys.io(.Invalid, dir) }
+        let expected_id = first_retained + i
+        let expected_prev = if i == 0 { reclaimed_through } else { expected_id - 1 }
         // A reserved segment's prev_len certifies used bytes, not allocation.
         // replay verifies that every sector past this offset is still padding.
-        let previous = if reserved && i != 0 {
+        let previous = if i == 0 {
+            if reclaimed_through == 0 { h.prev_len == 0 }
+            else if reserved { h.prev_len >= BLOCK_BYTES && h.prev_len % BLOCK_BYTES == 0 && h.prev_len <= std.u32.MAX.to_u64() }
+            else { h.prev_len >= SEGMENT_HEADER && h.prev_len <= std.u32.MAX.to_u64() }
+        } else if reserved {
             h.prev_len >= BLOCK_BYTES && h.prev_len % BLOCK_BYTES == 0 && h.prev_len <= size
         } else { h.prev_len == size }
-        if f.id != i + 1 || h.prev_id != i || !previous || h.prev_torn != NOT_TORN ||
+        if f.id != expected_id || h.prev_id != expected_prev || !previous || h.prev_torn != NOT_TORN ||
             h.prev_sound != 0 || h.next_id < next || h.next_id == std.u64.MAX ||
             f.size < SEGMENT_HEADER || f.size > std.u32.MAX.to_u64() { fail std.sys.io(.Invalid, dir) }
         size = f.size
         next = h.next_id
     }
-    tip
 }
 
 /// The live cursor may pause inside a group. Keep the same framing
@@ -79,6 +194,10 @@ priv fn check_frame(mut f: EventFrames, r: Record, at: u64, allocation: u64) fai
     }
     if f.padded || r.id == 0 || r.id == std.u64.MAX { fail std.sys.io(.Invalid, "event journal frame") }
     if r.kind == .Message || r.kind == .Shared { return }
+    if r.kind == .Relocated {
+        if r.bound { fail std.sys.io(.Invalid, "event journal relocated") }
+        return
+    }
     if r.bound || r.env_len != 0 || r.env_crc != 0 || r.body_len.to_u64() > MAX_EVENT_BYTES ||
         (r.kind == .Finish && r.body_len == 0) ||
         ((r.kind == .Receipt || r.kind == .Quarantine) && r.body_len != 0) {
@@ -95,42 +214,121 @@ priv fn check_event_frames(found: Vec<Found>, allocation: u64) fails { std.sys.I
     }
 }
 
-priv fn check_event_transition(s: Store, slots: Map<u64, u32>, r: Record, mut highest: u64) fails { std.sys.IoError } {
-    if r.kind == .Message || r.kind == .Shared {
-        if r.id <= highest || r.attempts != 0 { fail std.sys.io(.Invalid, "event journal id") }
-        highest = r.id
-        return
-    }
-    let .Some(slot) = slots.lookup(r.id) else { fail std.sys.io(.Invalid, "event journal target") }
-    let old = s.entries[slot.to_u64()]
-    let expected = if r.kind == .Retry && r.body_len > 0 { old.attempts.saturating_add(1) } else { old.attempts }
-    if r.attempts != expected || (r.kind != .Retry && r.due != old.due) { fail std.sys.io(.Invalid, "event journal attempts") }
+@derive(Copy)
+priv struct PriorRetry { priv due: u32, priv attempts: u16 }
+
+priv struct EventReplay {
+    priv first_next_id: u64 = 1
+    priv highest: u64 = 0
+    priv prior_retry: Map<u64, PriorRetry> = Map.new()
+    priv retired_prior: std.Set<u64> = std.Set.new()
 }
 
-/// The callback receives the original envelope or a stored decision.
+priv fn check_event_transition(s: Store, slots: Map<u64, u32>, r: Record, mut state: EventReplay) fails { std.sys.IoError } {
+    if r.kind == .Message || r.kind == .Shared {
+        if r.id <= state.highest || r.attempts != 0 { fail std.sys.io(.Invalid, "event journal id") }
+        state.highest = r.id
+        return
+    }
+    if r.kind == .Relocated {
+        if !s.event_reclaimable || r.bound { fail std.sys.io(.Invalid, "event journal relocated") }
+        if slots.lookup(r.id) is .Some(slot) {
+            let old = s.entries[slot.to_u64()]
+            if r.attempts != old.attempts || r.due != old.due { fail std.sys.io(.Invalid, "event journal relocated state") }
+            return
+        }
+        if s.floor.reclaimed_through == 0 || r.id >= state.first_next_id || state.retired_prior.contains(r.id) {
+            fail std.sys.io(.Invalid, "event journal relocated target")
+        }
+        if state.prior_retry.remove(r.id) is .Some(prev) {
+            if r.attempts != prev.attempts || r.due != prev.due { fail std.sys.io(.Invalid, "event journal relocated prior") }
+        }
+        return
+    }
+    if slots.lookup(r.id) is .Some(slot) {
+        let old = s.entries[slot.to_u64()]
+        let expected = if r.kind == .Retry && r.body_len > 0 { old.attempts.saturating_add(1) } else { old.attempts }
+        if r.attempts != expected || (r.kind != .Retry && r.due != old.due) { fail std.sys.io(.Invalid, "event journal attempts") }
+        if (r.kind == .Finish || r.kind == .Quarantine) && r.id < state.first_next_id {
+            let _ = state.retired_prior.insert(r.id)
+        }
+        return
+    }
+    // Only messages accepted in intentionally reclaimed segments may lack an
+    // earlier Message record in the retained segments.
+    if !s.event_reclaimable || s.floor.reclaimed_through == 0 || r.id >= state.first_next_id || state.retired_prior.contains(r.id) {
+        fail std.sys.io(.Invalid, "event journal target")
+    }
+    if state.prior_retry.lookup(r.id) is .Some(prev) {
+        let expected = if r.kind == .Retry && r.body_len > 0 { prev.attempts.saturating_add(1) } else { prev.attempts }
+        if r.attempts != expected || (r.kind != .Retry && r.due != prev.due) { fail std.sys.io(.Invalid, "event journal prior attempts") }
+    } else if r.kind == .Retry && r.body_len > 0 && r.attempts == 0 {
+        fail std.sys.io(.Invalid, "event journal prior retry")
+    }
+    if r.kind == .Retry {
+        state.prior_retry.insert(r.id, PriorRetry { due: r.due, attempts: r.attempts })
+    } else {
+        let _ = state.prior_retry.remove(r.id)
+        let _ = state.retired_prior.insert(r.id)
+    }
+}
+
+/// The callback receives the original envelope, a relocated envelope, or a stored decision.
 /// A retry without a payload is an administrative reschedule.
 @derive(Copy, Eq, Show)
 pub enum HistoryItem {
     Envelope { id: u64 },
+    Relocated { id: u64 },
     Retry { id: u64, due: u32, attempts: u16 },
     Finish { id: u64 },
+}
+
+/// Metadata describing the retained range exported by [[read_events_summary]].
+@derive(Eq, Show)
+pub struct ExportSummary {
+    pub stream: str = ""
+    pub reclaimed_through: u64 = 0
+    pub first_retained: u64 = 1
+    pub first_retained_cursor: u64 = 0
+    pub reclaimed_events: u64 = 0
+    pub acknowledged_cursor: u64 = 0
+    pub first_next_id: u64 = 1
 }
 
 /// Offline only. Take the normal exclusive lock and run full recovery
 /// before emitting anything. Discard all output on any error.
 pub fn read_events(dir: str, move options: Options, visit: |HistoryItem, [u8]| -> bool) needs { std.sys.Fs } fails { Error } {
+    let _ = read_events_summary(dir, move options, { _first_next, item, bytes => visit(item, bytes) })?
+}
+
+/// Like [[read_events]], passing the verified first new message ID (`first_next_id`)
+/// to each callback and returning the retention boundary summary on completion.
+pub fn read_events_summary(dir: str, move options: Options, visit: |u64, HistoryItem, [u8]| -> bool) -> ExportSummary needs { std.sys.Fs } fails { Error } {
     if options.event_journal_bytes == 0 { fail .BadOption }
     try {
         private_dir(dir, false)?
-        layout_marker(std.path.join(dir, "LOCK"), event_layout(options), false)?
+        let lock_dir = std.path.join(dir, "LOCK")
+        let (version, _) = event_version(lock_dir, options)?
+        layout_marker(lock_dir, version, false)?
     } catch { e => fail io_error(e) }
     let (s, report) = open(dir, move options)?
     defer s.abandon()
     if report.receipts_uncertain || !report.damage.is_empty() { fail .Corrupt }
+    let first_next_id = s.floor.reclaimed_max_id + 1
+    let summary = ExportSummary {
+        stream: s.event_stream() ?? "",
+        reclaimed_through: s.floor.reclaimed_through,
+        first_retained: s.floor.first_retained,
+        first_retained_cursor: s.floor.first_retained_cursor,
+        reclaimed_events: s.floor.reclaimed_events,
+        acknowledged_cursor: s.ack_position(),
+        first_next_id,
+    }
     for seg in s.segments {
         if seg.damaged { fail .Corrupt }
-        read_segment_events(dir, seg, visit) catch { e => fail io_error(e) }
+        read_segment_events(dir, seg, { item, bytes => visit(first_next_id, item, bytes) }) catch { e => fail io_error(e) }
     }
+    summary
 }
 
 priv fn read_segment_events(dir: str, seg: Segment, visit: |HistoryItem, [u8]| -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -157,6 +355,7 @@ priv fn history_record(mut w: Window, fd: std.os.Fd, path: str, r: Record, start
     let (item, len, sum): (HistoryItem, u64, u32) = match r.kind {
         .Message => (.Envelope { id }, r.env_len.to_u64(), r.env_crc)
         .Shared => (.Envelope { id }, r.env_len.to_u64() & 65535, r.env_crc)
+        .Relocated => (.Relocated { id }, r.env_len.to_u64(), r.env_crc)
         .Retry => (.Retry { id, due: r.due, attempts: r.attempts }, r.body_len.to_u64(), r.crc)
         .Finish => (.Finish { id }, r.body_len.to_u64(), r.crc)
         _ => fail std.sys.io(.Invalid, path)

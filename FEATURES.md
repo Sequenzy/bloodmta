@@ -25,7 +25,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Append-only segment log, checksummed records
 - [x] Group commit: one fsync covers many messages, `250 OK` only after it
 - [x] Crash recovery: torn tails truncated, corruption reported and never delivered
-- [x] Segment reclaim for ordinary layouts. [Retained layouts](docs/event-atomicity.md) keep every segment.
+- [x] Segment reclaim for ordinary layouts and consumer-acknowledged cleanup/compaction for retained `v10`/`v11` layouts. Legacy `v8`/`v9` spools keep every segment.
 - [x] Compact in-memory index (target: 32 bytes per queued message)
 - [x] Disk-full handling: refuse new mail with 452, keep delivering
 

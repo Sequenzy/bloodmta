@@ -31,6 +31,16 @@ First experimental preview. Use only with local test mail.
 - Add an optional SMTP suppression list. Reject individual recipients at
   `RCPT TO` and keep the HTTP list independent.
 - Read up to 128 journal receipts with `tools/submit.py lookup`.
+- Add automatic, crash-safe cleanup and live-message compaction for new
+  retained event journals (`LOCK/v10` append and `LOCK/v11` reserved), gated
+  by durable multi-consumer acknowledgments (`GET`/`POST`/`DELETE
+  /api/admin/events/v1/ack`, slowest consumer decides) and optional
+  `api.event_retention_seconds`. Preserve submission receipts in archived
+  chains, distinguish intentional cleanup (`410 Gone` on live feed,
+  `event-floor-v1`, stderr boundary summary on `export-events`) from missing
+  or damaged files, expose journal cleanup Prometheus gauges, add `--ack` to
+  `tools/live_events.py`, and keep existing `LOCK/v8` and `LOCK/v9` spools
+  untouched without conversion.
 - Reject empty scheduled queue lists and null selector fields to prevent
   unintended broad holds, bounces or rebinds. Omit unused selectors.
 

@@ -277,7 +277,7 @@ event_journal_bytes = 17179869184
         try:
             relay = Relay("endurance", sink.server_address[1], relay="[]", extra=extra, top="max_outbound = 1\n")
             try:
-                assert Path(relay.dir, "spool/LOCK/v9").is_file()
+                assert Path(relay.dir, "spool/LOCK/v11").is_file()
                 exercise(args, relay, sink, ids)
                 relay.stop()
             finally:
