@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import signal
 import subprocess
@@ -16,6 +17,7 @@ from journal_cleanup import ACK_PATH, export_raw, parse_metrics, submit_sized
 from live_feed import QuickPeer
 from queue_admin import ADMIN_HASH, admin
 from retained_crash import TEMPORARY, address, serve
+from webhooks import WebhookCollector
 
 SEGMENT = 8 * 1024 * 1024
 CAP_TOOL = Path(__file__).resolve().parents[1] / "tools/receipt_capacity.py"
@@ -298,6 +300,78 @@ def exercise_legacy_refusal():
     print("ok   pre-existing v6/v10/v11 spools refuse explicit receipt_retention_seconds and keep legacy mode by default")
 
 
+def exercise_webhook_pins_receipt_expiry():
+    """Verify an unacknowledged [[webhook]] endpoint blocks receipt expiry until caught up."""
+    root = Path(WORK, "expiry-webhook-v15")
+    root.mkdir()
+    spool = root / "spool"
+    secret = secrets.token_hex(32)
+    secret_file = root / "wh.secret"
+    secret_file.write_text(secret)
+    dead_port = free_port()
+    rx_fast = WebhookCollector(secret.encode())
+    rx_slow = WebhookCollector(secret.encode())
+    receipts = {}
+
+    with QuickPeer(0) as sink:
+        base_cfg, verify = configure_expiry(root, sink.server_address[1], reserved=False,
+                                            retain_events=True, max_receipts=6, retention=1)
+        base_text = base_cfg.read_text()
+
+        def write_wh_cfg(slow_port):
+            cfg = root / "relay-wh.toml"
+            cfg.write_text(
+                base_text
+                + f'\n[[webhook]]\nname = "fast_hook"\nurl = "http://127.0.0.1:{rx_fast.port}/fast"\n'
+                f'secret_file = "{secret_file}"\nbatch_size = 10\nbatch_timeout_ms = 50\nretry_first_ms = 100\n'
+                + f'\n[[webhook]]\nname = "slow_hook"\nurl = "http://127.0.0.1:{slow_port}/slow"\n'
+                f'secret_file = "{secret_file}"\nbatch_size = 10\nbatch_timeout_ms = 50\nretry_first_ms = 100\n'
+            )
+            return cfg
+
+        sink.release.set()
+        try:
+            with serve(write_wh_cfg(dead_port)) as proc:
+                assert (spool / "LOCK" / "v15").is_file()
+                for i in range(4):
+                    key = f"wh-pin-{i}"
+                    st, body, rec = submit_sized(key, 4096)
+                    assert st == 201, (st, rec)
+                    receipts[key] = (body, rec)
+                eventually(lambda: parse_metrics()["blodmta_queued_messages"] == 0, timeout=10)
+                rx_fast.wait_events(lambda evs: sum(1 for e in evs if e["type"] == "delivered") == 4, timeout=15.0)
+                ack_state = admin(ACK_PATH)
+                admin(ACK_PATH, {"stream": ack_state["stream"], "cursor": ack_state["head"], "consumer": "live"})
+                # Wait past receipt_retention_seconds (1s): slow_hook at cursor 0 MUST block expiry!
+                time.sleep(2.5)
+                m = parse_metrics()
+                assert m["blodmta_receipts"] == 4 and m["blodmta_receipts_expired"] == 0, m
+                for key, (body, rec) in receipts.items():
+                    assert request(POST, body, key) == (200, rec)
+                proc.terminate()
+                assert proc.wait(15) == 0
+
+            # Bring slow_hook online: once it catches up and acks, all 4 aged receipts expire!
+            with serve(write_wh_cfg(rx_slow.port)) as proc:
+                rx_slow.wait_events(lambda evs: sum(1 for e in evs if e["type"] == "delivered") == 4, timeout=15.0)
+                eventually(lambda: parse_metrics()["blodmta_receipts_expired"] >= 4
+                           and parse_metrics()["blodmta_receipts"] == 0, timeout=20)
+                for key in receipts:
+                    assert request(POST + "/" + key)[0] == 404
+                proc.terminate()
+                assert proc.wait(15) == 0
+
+            assert len(sink.mail) == 4
+            for _, _, raw in sink.mail:
+                verify(raw)
+        finally:
+            rx_fast.close()
+            rx_slow.close()
+            sink.release.set()
+            sink.shutdown()
+    print("ok   v15 unacknowledged [[webhook]] blocks receipt expiry past retention until caught up")
+
+
 if __name__ == "__main__":
     try:
         if not __debug__:
@@ -306,6 +380,7 @@ if __name__ == "__main__":
         exercise_retained_expiry_and_sigkill(False)
         exercise_retained_expiry_and_sigkill(True)
         exercise_non_retained_expiry()
+        exercise_webhook_pins_receipt_expiry()
         exercise_legacy_refusal()
     finally:
         shutil.rmtree(WORK)

@@ -15,12 +15,17 @@ priv fn take_clients(mut s: Server, listener: u64) needs { std.sys.Net, std.sys.
             true
         }
         if raw < 0 { return }
-        add_client(mut s, raw)
+        add_client_on(mut s, raw, listener)
     }
 }
 
 priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
+    add_client_on(mut s, raw, 0)
+}
+
+priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     let count = s.connections().0
+    s.total_in_connections += 1
     let place = s.free_inbound.pop() ?? s.inbound.len()
     s.serial = s.serial.wrapping_add(1)
     let link = new_link(raw, s.serial, now_ms() + INBOUND_IDLE_MS)
@@ -33,16 +38,30 @@ priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, s
     let may_relay = is_allowed(s.config.relay_from, ip)
     let fresh = Inbound { link, session, ip, may_relay, waiting: false }
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
+    if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
         close_inbound(mut s, place)
         return
+    }
+    if s.trace_in > 0 {
+        let now = now_ms()
+        let serial = s.inbound[place].link.serial
+        let peer_ip = s.inbound[place].ip.clone()
+        emit_inbound_event(mut s, serial, peer_ip, "Connected", "", false, 0, now)
+        let greet = s.inbound[place].link.out.clone()
+        trace_inbound_write(mut s, place, greet.view_of(), now)
     }
     if !flush_link(mut s.inbound[place].link, mut s.poller, INBOUND, place) || count >= s.config.max_inbound { close_inbound(mut s, place) }
 }
 
 /// Closes a client's connection and lets go of all it held: a half-sent message can be large.
-priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if !s.inbound[i].link.live { return }
+    if s.trace_in > 0 {
+        let serial = s.inbound[i].link.serial
+        let peer_ip = s.inbound[i].ip.clone()
+        emit_inbound_event(mut s, serial, peer_ip, "Closed", "", false, 0, now_ms())
+    }
     close_link(mut s.inbound[i].link, mut s.poller)
     s.inbound_bytes -= s.inbound[i].held_bytes
     s.inbound[i].held_bytes = 0
@@ -50,6 +69,7 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
+    if !s.auth_slots.is_empty() { clear_auth_slot(mut s, i) }
     s.free_inbound.push(i)
 }
 
@@ -81,12 +101,21 @@ priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.
             close_inbound(mut s, i)
             return
         }
-        .Secured => s.inbound[i].session.tls_started()
+        .Secured => {
+            s.inbound[i].session.tls_started()
+            if s.trace_in > 0 {
+                let serial = s.inbound[i].link.serial
+                let peer_ip = s.inbound[i].ip.clone()
+                emit_inbound_event(mut s, serial, peer_ip, "TlsStarted", "", false, 0, now)
+            }
+        }
         .Closed => { close_inbound(mut s, i); return }
         .Bytes => {}
     }
     s.inbound[i].link.deadline_ms = now + INBOUND_IDLE_MS
     grant_capacity(mut s, i)
+    if s.trace_in > 0 { s.inbound[i].session.set_tracing(true, has_inbound_body_tracer(s)) }
+    else { s.inbound[i].session.set_tracing(false, false) }
     // Keep the worker's hot receive buffer mapped. Moving it to every
     // large DATA session forces the next recv to fault new pages in.
     if s.config.worker != 0 { s.inbound[i].session.feed(s.buf.view_of()) }
@@ -107,9 +136,12 @@ priv fn grant_capacity(mut s: Server, i: u64) {
 
 /// Lets the session work until it needs more bytes or a commit. Once we are stopping, it
 /// has nothing more to say.
-priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     // Also called after a commit with the remainder of an earlier read.
     grant_capacity(mut s, i)
+    if s.trace_in > 0 { s.inbound[i].session.set_tracing(true, has_inbound_body_tracer(s)) }
+    else { s.inbound[i].session.set_tracing(false, false) }
+    let trace_from = if s.trace_in > 0 { s.inbound[i].link.out.len() } else { 0 }
     if s.stopping { s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Shutting down") }
     loop {
         let accounts = s.config.auth.view_of()
@@ -117,17 +149,40 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
             .NeedInput => break
             .Close => { s.inbound[i].link.closing = true; break }
             .StartTls => {
+                if s.trace_in > 0 {
+                    let items = s.inbound[i].session.take_trace()
+                    if !items.is_empty() { emit_inbound_trace_items(mut s, i, move items, now) }
+                    if s.inbound[i].link.out.len() > trace_from {
+                        let sent = std.bytes.Bytes.new()
+                        sent.push_bytes(s.inbound[i].link.out.view_range(trace_from, s.inbound[i].link.out.len()))
+                        trace_inbound_write(mut s, i, sent.view_of(), now)
+                    }
+                }
                 if !secure_link(mut s.inbound[i].link, false, "", false) { close_inbound(mut s, i); return }
                 break
             }
             .Mail => judge_sender(mut s, i)
             .Rcpt { to } => judge_recipient(mut s, i, to)
             .Message => {
+                if !s.auth_slots.is_empty() && has_auth_slot(s, i) {
+                    start_inbound_auth(mut s, i, now)
+                    if s.inbound[i].waiting { break }
+                    continue
+                }
                 // Signed and stored together with the others of this turn: see `settle`.
                 s.arrived.push(Waiting { at: i, serial: s.inbound[i].link.serial })
                 s.inbound[i].waiting = true
                 break
             }
+        }
+    }
+    if s.trace_in > 0 {
+        let items = s.inbound[i].session.take_trace()
+        if !items.is_empty() { emit_inbound_trace_items(mut s, i, move items, now) }
+        if s.inbound[i].link.out.len() > trace_from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[i].link.out.view_range(trace_from, s.inbound[i].link.out.len()))
+            trace_inbound_write(mut s, i, sent.view_of(), now)
         }
     }
     let held = s.inbound[i].session.buffer_bytes()
@@ -184,14 +239,29 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     // when the next successfully prepared message must wait for a new batch.
     if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
     let result: Result<(), smtp.Refusal> = match top {
-        .Ok(bytes) => store_for_login(mut s, w.at, bytes.view_of(), now)
-        .Err(why) => .Err(refusal_for(why))
+        .Ok(bytes) => {
+            if s.auth_slots.is_empty() {
+                store_for_login(mut s, w.at, bytes.view_of(), now)
+            } else {
+                store_with_auth_header(mut s, w.at, bytes.view_of(), now)
+            }
+        }
+        .Err(why) => {
+            if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+            .Err(refusal_for(why))
+        }
     }
     match result {
         .Ok(_) => s.waiting.push(w)
         .Err(why) => {
             s.inbound[w.at].waiting = false
+            let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
             s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, why)
+            if s.trace_in > 0 && s.inbound[w.at].link.out.len() > from {
+                let sent = std.bytes.Bytes.new()
+                sent.push_bytes(s.inbound[w.at].link.out.view_range(from, s.inbound[w.at].link.out.len()))
+                trace_inbound_write(mut s, w.at, sent.view_of(), now)
+            }
             pump_inbound(mut s, w.at, now)
         }
     }

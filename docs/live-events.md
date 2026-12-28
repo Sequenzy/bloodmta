@@ -8,8 +8,9 @@ batches to [the signed inbox](../tools/event_receiver.py). A separate
 shutdown. Keep relay stdout separate. Its timestamps can differ, decisions
 can appear before sync, and a crash can lose lines.
 
-Use a finite, single-worker [v8 or v9 journal](event-atomicity.md) with
-`api.event_journal_bytes` enabled from creation. Configure a separate
+Use a single-worker [retained event journal](event-atomicity.md) (`v10`/`v11`
+for automatic cleanup, or legacy `v8`/`v9`) with `api.event_journal_bytes`
+enabled from creation. Configure a separate
 [administrator credential](queue-admin.md#enable-the-api) under
 `[api]`. This credential grants broad queue access across tenants.
 Run on a trusted Linux host with Python 3.11+, local storage that honors
@@ -105,9 +106,11 @@ python3 -B tools/live_events.py --status --state "$RUN/outbox"
 python3 -B tools/event_receiver.py --status --state "$RUN/inbox"
 ```
 
-- Exit 0 from `--once` means the last page reported no more events and
-  the inbox signed receipts for all events through that point.
-- Exit 1 indicates an unavailable feed, a pending retry or more pages.
+- Exit 0 from `--once` means the last page reported no more events,
+  the inbox signed receipts for all events through that point, and (with
+  `--ack`) the relay acknowledged the cursor.
+- Exit 1 indicates an unavailable feed, a pending retry, an unrecorded
+  `--ack` (`ack_pending: true`), or more pages.
   Inspect `caught_up`, `pending` and `retry_at` (Unix seconds). Each pass
   includes full prefix verification and up to 64 pages from the checkpoint
   onward. Prefer continuous polling for larger histories.
@@ -120,6 +123,10 @@ Pause admissions, drain if final verdicts are needed, let the sender
 catch up and stop it. Stop the relay and disable automatic restarts.
 Using the original configuration, run a checked offline sync and require
 exit 0 before comparing. Keep the audit file separate from relay stdout.
+Note that `tools/sync_events.py` and `--verify-export` expect an
+un-reclaimed export starting at cursor `0`; once `v10`/`v11` cleanup has
+reclaimed earlier segments, `export-events` starts at `first_retained_cursor`
+and writes the cleanup boundary summary to stderr.
 
 ```sh
 TMPDIR="$RUN/audit" SQLITE_TMPDIR="$RUN/audit" \

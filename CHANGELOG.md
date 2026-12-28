@@ -12,6 +12,14 @@ First experimental preview. Use only with local test mail.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
+- Add opt-in [parallel signing](API.md#optional-parallel-dkim-signing)
+  for two RSA selectors and a [paired delivery benchmark](bench/mta/signing_delivery.md).
+- Prepare concurrent journal submissions for rate-limited accounts when
+  enough credit is available. Preserve ordered quota checks and durable
+  acknowledgments. Add sustained delivery and restart checks to the benchmark.
+- Reduce redundant worker wakeups and overlap small v5 journal commits
+  with socket work. Size batches by connection count and prefer fast
+  cores on supported hybrid systems. See [CPU per delivery](bench/mta/results/delivery-cpu/README.md).
 - Add optional queue inspection, holds, cancellation and label changes with
   a dedicated admin token. Preserve holds and labels across restart.
 - Support static customer and platform DKIM profiles. Verified TLS to a
@@ -63,6 +71,32 @@ First experimental preview. Use only with local test mail.
   journal receipts. Extend the [Python adapter](docs/kumo-static.md)
   with single-recipient MIME building, attachments and optional simple
   substitutions. Add raw and structured loopback comparisons with KumoMTA.
+- Add native [remote webhook delivery](docs/webhooks.md) (`[[webhook]]`) in
+  Blood with verified HTTPS (plain HTTP restricted to loopback), HMAC-SHA256
+  signing over timestamp and exact body, count/size/time batching, durable
+  per-endpoint consumer positions, `Retry-After` and jittered backoff,
+  dead-letter quarantine or halt on permanent errors, and Prometheus metrics.
+- Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
+  with RFC 8601 `Authentication-Results` headers, forged-header stripping,
+  OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
+  loading, `inbound_auth` JSON events and optional DMARC enforcement.
+- Expand [KumoMTA 2026.12.14 admin API compatibility](docs/queue-admin.md):
+  add `/api/check-liveness/v1`, `last_changed` and `queue_config` on
+  `inspect-sched-q`, pool/constraints/MX/dispatcher details on
+  `inspect-ready-q`, repeated `queues=` filters, case-insensitive UUID
+  cancellation, and explicit field-level errors for unsupported fields.
+- Bound dynamic Prometheus label cardinality on `/metrics` (256 distinct
+  values per family, folding overflow into `__other__`) and export
+  `total_connection_count` and `blodmta_metrics_label_limit`.
+- Support routing changes for already queued mail via
+  `POST /api/admin/rebind/v1` (`data.egress_pool` with named/standby
+  `[[pool]]` sections and `data.routing_domain`) and `routing_domain`
+  selection on bounces and rebinds.
+- Support `suppress_logging` on `POST /api/admin/bounce/v1` and
+  `POST /api/admin/rebind/v1`.
+- Add bounded, filtered WebSocket live SMTP tracing on
+  `/api/admin/trace-smtp-server/v1` and `/api/admin/trace-smtp-client/v1`
+  with credentials always redacted and message bodies hidden by default.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

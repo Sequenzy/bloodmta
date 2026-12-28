@@ -35,22 +35,27 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
 }
 
 priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement } {
-    let pinned = false
+    let pinned = pin_fast_worker(ready, fast_only)
+    sign_forever(jobs, done, signing, host, stopping, threshold, wake)
+    if pinned && !Placement.unpin() { failed.store(true, .Release) }
+}
+
+priv fn pin_fast_worker(ready: std.sync.Barrier, fast_only: bool) -> bool needs { Placement } {
     if fast_only {
         // Wait until every signer has its carrier before narrowing any mask,
         // so newly spawned carriers never inherit a narrowed affinity mask.
         let _ = ready.wait()
-        pinned = Placement.pin_fast()
+        let pinned = Placement.pin_fast()
         let _ = ready.wait()
+        return pinned
     }
-    sign_forever(jobs, done, signing, host, stopping, threshold, wake)
-    if pinned && !Placement.unpin() { failed.store(true, .Release) }
+    false
 }
 
 priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { Placement } {
     // On hybrid CPUs, an RSA signature or socket loop costs more CPU time on a slow core.
     // Let Linux schedule the SMTP loop and workers across the fast cores.
-    // HTTP has its own delivery placement, including when it signs inline.
+    // The HTTP pools handle their own placement.
     let fast: u64 = if config.api is .None { Placement.fast_cores() } else { 0 }
     if fast >= 3 { (std.num.min(budget, fast), true) } else { (budget, false) }
 }
@@ -73,34 +78,38 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
     if !cpus.is_empty() { budget = cpus.len() - 1 }
     let late = s.config.api is .Some(a) && a.sign_on_delivery
     let sealers: u64 = if late { std.num.min(budget, MAX_SEALS) } else { 0 }
-    let http: u64 = if !late && s.config.api is .Some(api) && api.journal_receipts && api.login.message_rate.count == 0 &&
-        s.quotas.is_empty() && s.config.relay_from.is_empty() && s.config.auth.is_empty() { std.num.min(budget, API_CONNECTIONS) } else { 0 }
+    let (http_workers, fast_http) = http_plan(s.config, budget)
     let armed = std.sync.Atomic.new(false)
     let sign_threshold = std.sync.Atomic.new(0u64)
     let to_sign = new_crew(sealers)
+    to_sign.parallel = sealers >= 2 && s.config.api is .Some(a) && a.parallel_dkim && signing_keys(s.config) >= 2
     defer release_crew(move to_sign)
     let warmer = new_warmer(spare)
     defer release_warmer(move warmer)
     let extra: u64 = if spare is .Some(_) { 1 } else { 0 }
-    let (signer_budget, fast_only) = hybrid_signer_plan(s.config, budget - http - sealers)
-    let available = std.tasks.Tasks.carrier_limit().saturating_sub(reserved + http + sealers + extra + signer_budget)
+    // An HTTP-only relay cannot admit SMTP mail. Avoid spawning idle
+    // SMTP signers even when the CPU budget exceeds the connection cap.
+    let smtp_budget = if http_workers > 0 { 0u64 } else { budget - sealers }
+    let (signer_budget, fast_only) = hybrid_signer_plan(s.config, smtp_budget)
+    let available = std.tasks.Tasks.carrier_limit().saturating_sub(reserved + http_workers + sealers + extra + signer_budget)
     let ahead = use_prefill(s, sealers, available)
-    let reserved_total = reserved + http + sealers + extra + if ahead { 1u64 } else { 0u64 }
+    let reserved_total = reserved + http_workers + sealers + extra + if ahead { 1u64 } else { 0u64 }
     with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, ahead, { mut outer, sealed, disk_wake, prefill =>
-        try with_http(mut outer, http, { mut current, submits, results, wake =>
+        try with_http(mut outer, http_workers, fast_http, armed, { mut current, submits, results, wake =>
             try with_signers(mut current, signer_budget, reserved_total, fast_only, sign_threshold, { mut server, jobs, done =>
                 let burst = Burst {}
                 started()
                 loop {
                     let wait = signing_wait(server, done, sign_threshold, longest_ms)
-                    if server.async_seals && server.sealing > 0 { wait = seal_wait(sealed, armed, wait) }
-                    if server.api_active { wait = if results.len() > 0 { 0 } else { std.num.min(wait, 8) } }
+                    if server.async_seals && server.sealing > 0 { wait = worker_wait(sealed, armed, wait) }
+                    // Only one of the HTTP and delivery worker pools can be active.
+                    if server.api_active { wait = worker_wait(results, armed, wait) }
                     let before = server.receipt_count
                     let result = try turn_body(mut server, wait, { mut state, now =>
                         try {
                             disarm_sign(sign_threshold)
+                            if state.async_seals || state.api_active { armed.store(false, .Release) }
                             if state.async_seals {
-                                armed.store(false, .Release)
                                 while sealed.try_recv() is .Ok(answer) { finish_seal(mut state, move answer, now, true) }
                                 // A delivery or greeting can claim already committed mail
                                 // during poll. Start signing before the next API write or sync.
@@ -109,7 +118,7 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
                             }
                             prepare_arrivals(mut state, jobs, done, now)
                             settle(mut state, now)?
-                            if http > 0 && !state.stopping { drive_http(mut state, submits, results, wake, now)? }
+                            if http_workers > 0 && !state.stopping { drive_http(mut state, submits, results, wake, now_ms())? }
                         }
                     })
                     if result is .Ok(_) && server.async_seals { result = try dispatch_seals(mut server, to_sign) }

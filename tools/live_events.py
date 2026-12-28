@@ -352,20 +352,21 @@ def forward(db, args, token, secret):
     def maybe_ack():
         nonlocal acked
         if not args.ack:
-            return
+            return True
         pending_count = db.execute("SELECT count(*) FROM pending").fetchone()[0]
         outgoing_count = db.execute("SELECT count(*) FROM outgoing").fetchone()[0]
         if pending_count or outgoing_count:
-            return
+            return False
         source, mark = db.execute("SELECT source,cursor FROM feed,progress").fetchone()
         mark = int(mark)
         if source is None or mark <= acked:
-            return
+            return True
         try:
             acknowledge(args.api_port, token, source, mark, args.ack_consumer)
         except Unavailable:
-            return
+            return False
         acked = mark
+        return True
 
     while True:
         try:
@@ -397,13 +398,16 @@ def forward(db, args, token, secret):
         enqueue(db, page, int(time.time()))
         while deliver():
             pass
-        maybe_ack()
+        ack_ok = maybe_ack()
         pages += 1
         if page["more"] and (not args.once or pages < ONCE_PAGES):
             continue
-        result = show(caught_up=not page["more"])
+        extra = {"caught_up": not page["more"]}
+        if args.ack and not ack_ok:
+            extra["ack_pending"] = True
+        result = show(**extra)
         if args.once:
-            return int(bool(result["pending"] or page["more"]))
+            return int(bool(result["pending"] or page["more"] or (args.ack and not ack_ok)))
         time.sleep(.25)
 
 
