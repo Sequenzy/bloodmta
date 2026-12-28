@@ -375,7 +375,9 @@ def exercise_kumo_native_and_monitor(reserved):
     with QuickPeer(0) as sink:
         config, verify = configure_cleanup(root, sink.server_address[1], reserved, budget, kumo_static=True)
         stuck_rcpt = address("kumo-stuck")
-        sink.rules = {stuck_rcpt: [TEMPORARY] * 20}
+        multi_rcpts = [address("kumo-m1"), address("kumo-m2")]
+        # Defer both kumo-stuck (Kind.Message) and kumo-m2 (second recipient of >=16 KiB Kind.Shared).
+        sink.rules = {stuck_rcpt: [TEMPORARY] * 20, multi_rcpts[1]: [TEMPORARY] * 20}
         sink.release.set()
         try:
             with serve(config) as proc:
@@ -386,15 +388,15 @@ def exercise_kumo_native_and_monitor(reserved):
                 assert info["online_since"].endswith("Z") and info["hostname"] == ""
 
                 # Submit live Static message in Segment 1 (deferred -> must relocate forward),
-                # a 2-recipient Static batch (Kind.Shared), and a deferred_generation Static request.
+                # a 20 KiB 2-recipient Static batch (Kind.Shared; m1 finishes while m2 relocates),
+                # and a deferred_generation Static request.
                 st, body, ans = kumo_inject("kumo-stuck", [stuck_rcpt], 4096)
                 assert st == 200 and ans["success_count"] == 1, (st, ans)
                 submitted["kumo-stuck"] = (body, 1, request(POST + "/kumo-stuck")[1])
                 expected_rcpts.add(stuck_rcpt)
                 total_rcpts += 1
 
-                multi_rcpts = [address("kumo-m1"), address("kumo-m2")]
-                st, body, ans = kumo_inject("kumo-multi", multi_rcpts, 4096)
+                st, body, ans = kumo_inject("kumo-multi", multi_rcpts, 20_000)
                 assert st == 200 and ans["success_count"] == 2, (st, ans)
                 submitted["kumo-multi"] = (body, 2, request(POST + "/kumo-multi")[1])
                 expected_rcpts.update(multi_rcpts)
@@ -422,16 +424,16 @@ def exercise_kumo_native_and_monitor(reserved):
                     idx += 1
                     assert idx < 40, "did not reach event_journal_full"
 
-                eventually(lambda: parse_metrics()["blodmta_queued_messages"] == 1)
-                eventually(lambda: parse_admin_metrics()["total_messages_transfail"]["smtp_client"] >= 1)
+                eventually(lambda: parse_metrics()["blodmta_queued_messages"] == 2)
+                eventually(lambda: parse_admin_metrics()["total_messages_transfail"]["smtp_client"] >= 2)
                 before = parse_admin_metrics()
                 assert before["blodmta_event_journal_full"][None] == 1
                 assert before["blodmta_event_journal_floor_cursor"][None] == 0
                 assert before["total_messages_received"]["http_listener"] == total_rcpts
-                assert before["total_messages_delivered"]["smtp_client"] == total_rcpts - 1
-                assert before["scheduled_count_total"][None] == 1
+                assert before["total_messages_delivered"]["smtp_client"] == total_rcpts - 2
+                assert before["scheduled_count_total"][None] == 2
 
-                # Acknowledge all committed events -> relocate kumo-stuck and reclaim Segment 1.
+                # Acknowledge all committed events -> relocate kumo-stuck + kumo-m2 (Kind.Shared) and reclaim Segment 1.
                 ack_state = admin(ACK_PATH)
                 admin(ACK_PATH, {"stream": ack_state["stream"], "cursor": ack_state["head"], "consumer": "kumo"})
                 eventually(lambda: parse_admin_metrics()["blodmta_event_journal_floor_cursor"][None] > 0)
@@ -441,10 +443,10 @@ def exercise_kumo_native_and_monitor(reserved):
                 floor = after["blodmta_event_journal_floor_cursor"][None]
                 assert floor > 0 and after["blodmta_event_journal_full"][None] == 0
                 assert after["blodmta_event_journal_bytes"][None] < budget
-                # Relocating kumo-stuck forward must NOT double-count received or delivered traffic.
+                # Relocating live messages forward must NOT double-count received or delivered traffic.
                 assert after["total_messages_received"]["http_listener"] == total_rcpts
-                assert after["total_messages_delivered"]["smtp_client"] == total_rcpts - 1
-                assert after["scheduled_count_total"][None] == 1
+                assert after["total_messages_delivered"]["smtp_client"] == total_rcpts - 2
+                assert after["scheduled_count_total"][None] == 2
                 assert admin("/api/machine-info") == info
                 assert not (spool / "seg-0000000000000001.log").exists()
 

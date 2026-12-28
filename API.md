@@ -40,7 +40,7 @@ response cannot infer the original result from those counts alone.
 | Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
 | Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. Personalization requires separate requests. No deferred generation queue |
 | Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
-| Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional v8/v9 journals support [live admin reads](docs/live-events.md) and offline export | One reader per relay. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
+| Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional retained journals (`v10`/`v11`, and legacy `v8`/`v9`) support [live admin reads](docs/live-events.md) and offline export | One reader per relay. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
 | Manage queued mail | An optional admin token permits inspection, suspension, bounce and label changes | Temporary rules persist until removed or expired. Assigned work can still finish. No live trace or routing changes |
 | Operate from an agent | The client validates by default, submits explicitly, returns JSON, and never resends automatically | No privilege separation between validation, read access and submission |
 
@@ -229,7 +229,8 @@ Set `workers = 1` or leave the worker setting out. Omit `group_receipts`.
 The journal uses `LOCK/v5` by default, `LOCK/v6` for [signing on delivery](#sign-on-delivery)
 and `LOCK/v7` for the experimental [reserved journal](#reserved-journal).
 Enabling the [retained event journal](#retained-event-journal) instead
-selects `LOCK/v8` for append or `LOCK/v9` for reserved storage.
+selects `LOCK/v10` for append or `LOCK/v11` for reserved storage on new spools
+(while existing `LOCK/v8` and `LOCK/v9` spools keep their legacy behavior).
 It refuses an existing file-based spool and
 prevents an older writer from opening the new queue. No in-place upgrade or downgrade
 is provided. Switching to an empty directory resets the idempotency history. Keep
@@ -240,7 +241,8 @@ Each submission stores the account/key digest, request digest, first ID and reci
 count immediately before the recipient records. HTTP 201 follows a successful sync
 of the whole batch. A replay returns the same IDs even after delivery. In v5–v7,
 before deleting an old segment the server writes a checksummed `receipts-*.log`
-archive. V8 and v9 retain all original segments. Back up
+archive. V10 and v11 write the same checksummed archives when reclaiming
+acknowledged segments; legacy v8 and v9 retain all original segments. Back up
 the entire directory, including locks, segments, archives and any recovery markers,
 as a single consistent snapshot. The receipt limit still applies. Plan memory for
 an in-process index of all retained keys and recipient slot hints. The 64-entry
@@ -248,8 +250,8 @@ first-attempt message cache holds up to another 4 MiB of payloads.
 
 A failed queue sync returns 409 and blocks new keys until restart. Recovery can still
 find a whole submission whose sender never saw a reply. A surviving receipt marker
-with missing recipients reserves that key as unknown in v5–v7. V8 and v9
-refuse recovery on incomplete submissions. Only complete groups can enter
+with missing recipients reserves that key as unknown in v5–v7. Retained layouts
+(v8–v11) refuse recovery on incomplete submissions. Only complete groups can enter
 delivery. A damaged marker with identifiable recipients, a broken archive chain or
 detected permanent segment corruption can prevent startup. If an unreadable gap
 could conceal an entire key, the server persists `receipts-uncertain`, reports itself
@@ -316,7 +318,7 @@ and padding increase bytes written and can delay segment rollover. The
 receipt limit and recovery rules still apply. Physical power loss has not
 been tested.
 
-In v7 and v9, `prefill_journal = true` optionally prepares the next
+In v7, v9 and v11, `prefill_journal = true` optionally prepares the next
 segment in the background once the active segment is three fifths full.
 It defaults to false and requires `reserved_journal = true`. Budget for an
 additional 8 MiB of temporary disk space. The helper uses a spare runtime
@@ -325,7 +327,7 @@ the header, syncs and publishes the segment. If no worker is available or
 the new segment is not ready at rollover, the writer prepares it inline.
 An I/O error can still prevent a commit.
 
-Keep the `LOCK/v7` or `LOCK/v9` marker in the spool. Preserve the matching configuration
+Keep the `LOCK/v7`, `LOCK/v9` or `LOCK/v11` marker in the spool. Preserve the matching configuration
 and signing keys separately. There is no in-place conversion or downgrade
 to v6. Never delete the marker or switch spools to retry a submission whose
 outcome is unknown.
@@ -620,5 +622,5 @@ replays, conflict detection and validation remain available. SMTP can
 return 451 after DATA or the final BDAT chunk. Already staged requests
 can still commit and already accepted mail can still leave.
 The spool and live log have separate writes. A restart clears the alarm
-without replaying lost stdout lines. On v8 and v9, recover committed
-decisions by offline export. Reconcile all affected IDs before resuming.
+without replaying lost stdout lines. On retained journals (`v8`–`v11`), recover
+committed decisions by offline export. Reconcile all affected IDs before resuming.
