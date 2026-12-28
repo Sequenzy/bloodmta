@@ -1,24 +1,17 @@
 # Durable HTTP 201 with recoverable events
 
-A supervised test of three Sequenzy export notices completed with three
-verified TLS deliveries, six valid DKIM signatures and six authenticated
-events. The test used the application renderer and node handler with a
-private loopback relay. It recovered a lost reply and a 503 after
-acceptance without resubmitting either notice. The worker held each
-claim when a lookup returned no result. After the relay was killed, the
-test recovered the delivery records without relying on process logs.
+These Linux measurements cover a single relay, a persistent HTTP
+client and a loopback SMTP sink. Each request carries one unique
+synthetic message. The client verifies a durable 201 from BloodMTA or
+a generator handoff from KumoMTA before sending the next request.
+The tests exclude TLS, adapters and notification delivery.
 
-This is evidence for **isolated QA with synthetic notices**. The test
-supplies policy and fleet data and uses a local test event inbox. It
-does not exercise the production worker, distributed ownership, external
-receivers or a real power failure. The private application integration is
-outside the public patch. Keep customer mail on KumoMTA.
+The [reproduction steps](#reproduce) pin the experimental builds used
+for these numbers. For a separate correctness check on current source,
+run the [crash and replay drill](../../../../../docs/retained-drill.md).
+It covers process crashes. Device power loss remains untested.
 
 ## Linux server measurements
-
-The native tests below exclude that application, its guard, the bridge,
-TLS and the notification receiver. These are separate opt-in candidates.
-The public default executable is unchanged.
 
 Each cell with two values shows **BloodMTA / KumoMTA**. Speed is the
 median of the paired confirmed-rate ratios. Counts use unrounded values.
