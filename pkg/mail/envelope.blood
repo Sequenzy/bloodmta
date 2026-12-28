@@ -22,6 +22,17 @@ pub struct Envelope {
     pub packed: Option<PackedBody> = .None
     /// v6 only. The generated Received field precedes the bytes to sign.
     pub signing: Option<Signing> = .None
+    /// Optional egress pool chosen by a policy hook. Empty uses default pool matching.
+    pub pool: str = ""
+    /// Optional durable metadata attached by a policy hook, sorted by unique key.
+    pub meta: Vec<Meta> = []
+}
+
+/// One durable key/value pair attached to a message by a policy hook.
+@derive(Eq, Show)
+pub struct Meta {
+    pub key: str
+    pub value: str
 }
 
 @derive(Eq, Show)
@@ -55,7 +66,50 @@ priv const PARTS_VERSION: u8 = 3
 pub const PACKING_BYTES: u64 = 12
 /// Longer than any legal address, name or label.
 priv const MAX_FIELD: u64 = 1024
-pub const MAX_ENVELOPE: u64 = 6 + 4 * (2 + MAX_FIELD) + PACKING_BYTES + 70
+pub const MAX_META_ENTRIES: u64 = 32
+pub const MAX_META_KEY: u64 = 128
+pub const MAX_META_BYTES: u64 = 8192
+/// Kept well below u16::MAX so shared spool records can always pack `env_len`.
+pub const MAX_ENVELOPE: u64 = 6 + 5 * (2 + MAX_FIELD) + PACKING_BYTES + 70 + 2 + MAX_META_BYTES
+
+priv fn valid_meta_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_META_KEY { return false }
+    let bytes: [u8] = key
+    for c in bytes {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// Validates, deduplicates (last entry wins) and sorts metadata by key.
+pub fn normalize_meta(entries: [Meta]) -> Vec<Meta> fails { BadEnvelope } {
+    let out = Vec.with_capacity<Meta>(entries.len)
+    for entry in entries {
+        if !valid_meta_key(entry.key) || entry.value.len() > MAX_FIELD { fail BadEnvelope {} }
+        let replaced = false
+        for i in 0..out.len() {
+            if out[i].key == entry.key {
+                out[i].value = entry.value.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { out.push(entry.clone()) }
+    }
+    if out.len() > MAX_META_ENTRIES { fail BadEnvelope {} }
+    // Insertion sort on <= 32 entries keeps key order deterministic for disk and JSON.
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j - 1].key > out[j].key {
+            out.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    let total: u64 = 0
+    for item in out { total += 4 + item.key.len() + item.value.len() }
+    if total > MAX_META_BYTES { fail BadEnvelope {} }
+    out
+}
 
 priv fn push_field(mut out: std.bytes.Bytes, text: str) fails { BadEnvelope } {
     if text.len() > MAX_FIELD { fail BadEnvelope {} }
@@ -72,14 +126,35 @@ priv fn read_field(bytes: [u8], mut at: u64) -> str fails { BadEnvelope } {
     text
 }
 
-/// The stored form. Fails when a field is longer than 1024 bytes.
+/// The stored form. Fails when a field is longer than 1024 bytes or metadata exceeds bounds.
+/// Produces byte-for-byte identical output to earlier releases when `pool` and `meta` are empty.
 pub fn Envelope.encode(e: Envelope) -> std.bytes.Bytes fails { BadEnvelope } {
+    let has_pool = !e.pool.is_empty()
+    let has_meta = !e.meta.is_empty()
     let size = 14 + e.sender.len() + e.recipient.len() + e.tenant.len() + e.campaign.len()
     if e.signing is .Some(_) { size += 70 }
+    if has_pool { size += 2 + e.pool.len() }
+    let meta_bytes: u64 = 0
+    if has_meta {
+        if e.meta.len() > MAX_META_ENTRIES { fail BadEnvelope {} }
+        for i in 0..e.meta.len() {
+            let item = e.meta[i]
+            if !valid_meta_key(item.key) || item.value.len() > MAX_FIELD { fail BadEnvelope {} }
+            if i > 0 && e.meta[i - 1].key >= item.key { fail BadEnvelope {} }
+            meta_bytes += 4 + item.key.len() + item.value.len()
+        }
+        if meta_bytes > MAX_META_BYTES { fail BadEnvelope {} }
+        size += 2 + meta_bytes
+    }
     if e.packed is .Some(_) { size += PACKING_BYTES }
     let out = std.bytes.Bytes.with_capacity(std.num.min(size, MAX_ENVELOPE))
     out.push_byte(if e.packed is .Some(meta) { if meta.parts > 0 { PARTS_VERSION } else { PACKED_VERSION } } else { VERSION })
-    out.push_byte((if e.eight_bit { 1u8 } else { 0 }) | (if e.utf8 { 2u8 } else { 0 }) | (if e.signing is .Some(_) { 4u8 } else { 0 }))
+    let flags = (if e.eight_bit { 1u8 } else { 0 })
+        | (if e.utf8 { 2u8 } else { 0 })
+        | (if e.signing is .Some(_) { 4u8 } else { 0 })
+        | (if has_pool { 8u8 } else { 0 })
+        | (if has_meta { 16u8 } else { 0 })
+    out.push_byte(flags)
     out.push_u32_le(e.received)
     push_field(mut out, e.sender)?
     push_field(mut out, e.recipient)?
@@ -89,6 +164,14 @@ pub fn Envelope.encode(e: Envelope) -> std.bytes.Bytes fails { BadEnvelope } {
         if s.policy.len() != 64 || s.trace_bytes == 0 { fail BadEnvelope {} }
         push_field(mut out, s.policy)?
         out.push_u32_le(s.trace_bytes)
+    }
+    if has_pool { push_field(mut out, e.pool)? }
+    if has_meta {
+        out.push_u16_le(e.meta.len().to_u16())
+        for item in e.meta {
+            push_field(mut out, item.key)?
+            push_field(mut out, item.value)?
+        }
     }
     if e.packed is .Some(p) {
         if !valid_packing(p) { fail BadEnvelope {} }
@@ -101,7 +184,7 @@ pub fn Envelope.encode(e: Envelope) -> std.bytes.Bytes fails { BadEnvelope } {
 
 /// Reads [[Envelope.encode]]'s output. Never traps, whatever the bytes are.
 pub fn Envelope.decode(bytes: [u8]) -> Envelope fails { BadEnvelope } {
-    if bytes.len < 6 || (bytes[0] != VERSION && bytes[0] != PACKED_VERSION && bytes[0] != PARTS_VERSION) || bytes[1] > 7 { fail BadEnvelope {} }
+    if bytes.len < 6 || (bytes[0] != VERSION && bytes[0] != PACKED_VERSION && bytes[0] != PARTS_VERSION) || bytes[1] > 31 { fail BadEnvelope {} }
     let at: u64 = 6
     let sender = read_field(bytes, mut at)?
     let recipient = read_field(bytes, mut at)?
@@ -115,6 +198,27 @@ pub fn Envelope.decode(bytes: [u8]) -> Envelope fails { BadEnvelope } {
         if trace_bytes == 0 { fail BadEnvelope {} }
         signing = .Some(Signing { policy, trace_bytes })
         at += 4
+    }
+    let pool = ""
+    if bytes[1] & 8 != 0 {
+        pool = read_field(bytes, mut at)?
+        if pool.is_empty() { fail BadEnvelope {} }
+    }
+    let meta = Vec.new<Meta>()
+    if bytes[1] & 16 != 0 {
+        if bytes.len - at < 2 { fail BadEnvelope {} }
+        let count = std.bytes.load_u16_le(bytes, at).to_u64()
+        at += 2
+        if count == 0 || count > MAX_META_ENTRIES { fail BadEnvelope {} }
+        let start = at
+        for i in 0..count {
+            let key = read_field(bytes, mut at)?
+            let value = read_field(bytes, mut at)?
+            if !valid_meta_key(key) { fail BadEnvelope {} }
+            if i > 0 && meta[i - 1].key >= key { fail BadEnvelope {} }
+            meta.push(Meta { key, value })
+        }
+        if at - start > MAX_META_BYTES { fail BadEnvelope {} }
     }
     let packed: Option<PackedBody> = .None
     if bytes[0] != VERSION {
@@ -132,7 +236,7 @@ pub fn Envelope.decode(bytes: [u8]) -> Envelope fails { BadEnvelope } {
     }
     if at != bytes.len { fail BadEnvelope {} }
     Envelope {
-        sender, recipient, tenant, campaign, packed, signing,
+        sender, recipient, tenant, campaign, packed, signing, pool, meta,
         received: std.bytes.load_u32_le(bytes, 2),
         eight_bit: bytes[1] & 1 != 0,
         utf8: bytes[1] & 2 != 0,

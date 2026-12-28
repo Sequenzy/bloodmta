@@ -17,16 +17,17 @@ real sockets.
 | Package | Does | `caps` |
 |---|---|---|
 | `pkg/smtp` | SMTP parser, server session, client session | `[]` |
-| `pkg/mail` | stored envelope, trace headers, bounce messages | `[]` |
-| `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[]` |
+| `pkg/mail` | stored envelope, durable metadata, header edits, trace headers, bounce messages | `[]` |
+| `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[.Random]` |
 | `pkg/dkim` | canonicalization and signing, behind a `Signer` service | `[]` |
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
-| `pkg/queue` | scheduling, retry, throttles; time is an argument | `[]` |
-| `pkg/server` | SMTP and loopback HTTP, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random]` |
+| `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
+| `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
+| `pkg/server` | SMTP and loopback HTTP, policy workers, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random, .Scheduler]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
 | `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer` and `secure.Tls` | FFI |
-| `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
+| `pkg/mta` | engine and scheduling without sockets | `[.Fs, .Random]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
 
 ## Rules

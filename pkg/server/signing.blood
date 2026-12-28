@@ -8,6 +8,10 @@ priv struct Work {
     priv round: u64
     priv now: u32
     priv sender: str
+    priv recipients: Vec<str> = []
+    priv tenant: str = ""
+    priv campaign: str = ""
+    priv meta: Vec<mail.Meta> = []
     priv body: std.bytes.Bytes
 }
 
@@ -17,12 +21,12 @@ priv struct Prepared {
     priv body: std.bytes.Bytes
 }
 
-priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer } {
+priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, config: Config, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer, policy.Policy } {
     while !stopping.load(.Acquire) {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let Work { client, worker, round, now, sender, body } = move job
+        let Work { client, worker, round, now, sender, recipients, tenant, campaign, meta, body } = move job
         let at = client.at
-        let top = try mta.prepare(signing, host, message_tag(worker, round, at), sender, body.view_of(), now)
+        let top = prepare_with_dkim_policy(config, message_tag(worker, round, at), sender, recipients, tenant, campaign, meta, body.view_of(), now)
         // The channel is unbounded, with at most max_inbound jobs charged
         // across both channels. The receiver stays open until workers join.
         if done.send(Prepared { client, top, body }) is .Err(_) { return }
@@ -34,7 +38,7 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
     }
 }
 
-priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement } {
+priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, config: Config, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement, policy.Policy } {
     let pinned = false
     if fast_only {
         // Wait until every signer has its carrier before narrowing any mask,
@@ -43,7 +47,7 @@ priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared
         pinned = Placement.pin_fast()
         let _ = ready.wait()
     }
-    sign_forever(jobs, done, signing, host, stopping, threshold, wake)
+    sign_forever(jobs, done, config, stopping, threshold, wake)
     if pinned && !Placement.unpin() { failed.store(true, .Release) }
 }
 
@@ -57,7 +61,7 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
 
 /// Run turns until the caller requests a stop. Reserve a hardware
 /// thread for the socket loop and disk writes. No signing pool is needed without a key.
-@inline pub fn Server.run(mut s: Server, longest_ms: u64, reserved: u64, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+@inline pub fn Server.run(mut s: Server, longest_ms: u64, reserved: u64, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
     provide { Unpinned } {
         s.run_ready(longest_ms, reserved, { => }, { mut state => finished(mut state) })?
     }
@@ -65,7 +69,7 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
 
 /// Announce readiness after the delivery workers and socket loop have
 /// successfully started, even when individual CPUs were requested.
-@inline pub fn Server.run_ready(mut s: Server, longest_ms: u64, reserved: u64, started: () -> (), finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } fails { std.sys.IoError } {
+@inline pub fn Server.run_ready(mut s: Server, longest_ms: u64, reserved: u64, started: () -> (), finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
     if placement_problem(s.config.api, reserved) is .Some(problem) { fail std.sys.io(.Invalid, problem) }
     s.engine.reserve_first()?
     let budget = signing_budget(reserved)
@@ -73,7 +77,7 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
     if !cpus.is_empty() { budget = cpus.len() - 1 }
     let late = s.config.api is .Some(a) && a.sign_on_delivery
     let sealers: u64 = if late { std.num.min(budget, MAX_SEALS) } else { 0 }
-    let http: u64 = if !late && s.config.api is .Some(api) && api.journal_receipts && api.login.message_rate.count == 0 &&
+    let http: u64 = if !late && !use_async_policy() && s.config.api is .Some(api) && api.journal_receipts && api.login.message_rate.count == 0 &&
         s.quotas.is_empty() && s.config.relay_from.is_empty() && s.config.auth.is_empty() { std.num.min(budget, API_CONNECTIONS) } else { 0 }
     let armed = std.sync.Atomic.new(false)
     let sign_threshold = std.sync.Atomic.new(0u64)
@@ -86,8 +90,9 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
     let available = std.tasks.Tasks.carrier_limit().saturating_sub(reserved + http + sealers + extra + signer_budget)
     let ahead = use_prefill(s, sealers, available)
     let reserved_total = reserved + http + sealers + extra + if ahead { 1u64 } else { 0u64 }
+    let policy_width = policy_worker_width(reserved_total)
     with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, ahead, { mut outer, sealed, disk_wake, prefill =>
-        try with_http(mut outer, http, { mut current, submits, results, wake =>
+        try with_http(mut outer, http, policy_width, { mut current, submits, results, wake, policy_jobs, policy_done =>
             try with_signers(mut current, signer_budget, reserved_total, fast_only, sign_threshold, { mut server, jobs, done =>
                 let burst = Burst {}
                 started()
@@ -95,10 +100,15 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
                     let wait = signing_wait(server, done, sign_threshold, longest_ms)
                     if server.async_seals && server.sealing > 0 { wait = seal_wait(sealed, armed, wait) }
                     if server.api_active { wait = if results.len() > 0 { 0 } else { std.num.min(wait, 8) } }
+                    if server.async_policy && policy_done.len() > 0 { wait = 0 }
                     let before = server.receipt_count
                     let result = try turn_body(mut server, wait, { mut state, now =>
                         try {
                             disarm_sign(sign_threshold)
+                            if state.async_policy {
+                                drain_policy_done(mut state, policy_done, now)
+                                dispatch_policy_jobs(mut state, policy_jobs, now)
+                            }
                             if state.async_seals {
                                 armed.store(false, .Release)
                                 while sealed.try_recv() is .Ok(answer) { finish_seal(mut state, move answer, now, true) }
@@ -112,6 +122,11 @@ priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { P
                             if http > 0 && !state.stopping { drive_http(mut state, submits, results, wake, now)? }
                         }
                     })
+                    if result is .Ok(_) && server.async_policy {
+                        let now = now_ms()
+                        dispatch_policy_jobs(mut server, policy_jobs, now)
+                        drain_policy_done(mut server, policy_done, now)
+                    }
                     if result is .Ok(_) && server.async_seals { result = try dispatch_seals(mut server, to_sign) }
                     if result is .Ok(_) && !server.pending_api.is_empty() && disk_wake is .Some(signal) {
                         result = try pipeline(mut server, to_sign, sealed, armed, signal)
@@ -153,7 +168,7 @@ priv fn disarm_sign(threshold: std.sync.Atomic<u64>) {
     if threshold.load(.Relaxed) != 0 { threshold.store(0, .Release) }
 }
 
-priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
+priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
     if s.signers == 0 { store_arrived(mut s, now) } else { sign_arrivals(mut s, jobs, done, now) }
 }
 
@@ -186,13 +201,12 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
 
 /// The owner allocates the process-wide carrier budget across loops. All
 /// signing jobs stay charged to the submitting loop, including during sync.
-@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, fast_only: bool, threshold: std.sync.Atomic<u64>, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks, Placement } fails { std.sys.IoError } {
+@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, fast_only: bool, threshold: std.sync.Atomic<u64>, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks, Placement, policy.Policy } fails { std.sys.IoError } {
     let width: u64 = if s.config.signing.is_empty() { 0 } else { std.num.min(budget, s.config.max_inbound) }
     let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
     s.reserved = reserved + width
     s.signers = width
-    let signing = s.config.signing.clone()
-    let host = s.config.hostname.clone()
+    let config = s.config.clone()
     let jobs = std.sync.Channel.new<Work>(0)
     let done = std.sync.Channel.new<Prepared>(0)
     let stopping = std.sync.Atomic.new(false)
@@ -201,7 +215,7 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, signing, host, stopping, threshold, wake, fast_only, ready, failed) }) }
+        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, config, stopping, threshold, wake, fast_only, ready, failed) }) }
         let bound = wait_fast_loop(ready, fast_only, width)
         result = run(mut s, jobs, done)
         if bound && !Placement.unpin() { failed.store(true, .Release) }
@@ -213,17 +227,23 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     finish_signers(mut s, move wake, move jobs, move done, failed.load(.Acquire), result)?
 }
 
-priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dkim.Signer } {
+priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dkim.Signer, policy.Policy } {
     let ticks = std.sys.Clock.now() / 1_000_000
     if s.preparing == 0 { s.sign_by = ticks + 8 }
+    let active = policy.Policy.active()
     if !s.arrived.is_empty() {
         let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
         s.rounds = s.rounds.wrapping_add(1)
         for w in arrived {
             if !is_there(s, w) { continue }
+            if active.message && !evaluate_smtp_message_sync(mut s, w, now) { continue }
             let sender = s.inbound[w.at].session.sender().address
             let domain = smtp.domain_of(sender)
-            if !s.config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, domain) }) {
+            let tenant = match s.inbound[w.at].policy_tenant { .Some(t) => t.clone(), .None => s.inbound[w.at].session.identity() }
+            let campaign = match s.inbound[w.at].policy_campaign { .Some(c) => c.clone(), .None => "" }
+            let meta = s.inbound[w.at].policy_meta.clone()
+            let recipients = s.inbound[w.at].session.recipients().to_vec()
+            if !active.dkim && !s.config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, domain) }) {
                 let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at), sender, s.inbound[w.at].session.body(), seconds(now))
                 store_prepared(mut s, w, top, now)
                 continue
@@ -235,7 +255,7 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
             // Move the charge to the job. A disconnect releases only the rest.
             let bytes = body.cap()
             s.inbound[w.at].held_bytes -= bytes
-            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, body }
+            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, recipients, tenant, campaign, meta, body }
             if jobs.try_send(move work) is .Ok(_) {
                 s.preparing += 1
             } else {
