@@ -44,3 +44,45 @@ uses process CPU time across threads. Divide by two for CPU per signature.
 The benchmark emits a row only after the existing verifier accepts every
 timed signature with a separately loaded public key. Discard partial CSV on
 a nonzero exit. These measurements exclude the rest of DKIM and mail delivery.
+
+See the [CPU-only RSA measurements](results/raw-signing/README.md) for
+paired results on EPYC and M1 Pro.
+
+## Compare two builds on identical keys
+
+Use the linked comparison for compiler flags or a change to the signing
+shim. Both versions use the same libcrypto, two keys, input digests, worker
+count and inherited CPU mask. Each version loads its own copy of the keys
+and keeps its own context pool. Neither receives the other version's
+signatures. After each trial the probe reconstructs every original digest
+and verifies the output using the baseline verifier and public keys.
+Discard the entire file if either implementation fails a check.
+
+From the baseline checkout, set `candidate` to the root of the other
+checkout. This example compares the usual build with native optimization.
+Use identical flags on both sides to isolate a code change.
+
+```bash
+candidate=${candidate:-.}
+mkdir -p "$HOME/.cache"
+out=$(mktemp -d "$HOME/.cache/dkim.XXXXXXXX")
+flags=(-std=gnu11 -Wall -Wextra -Werror -pthread)
+clang "${flags[@]}" -O2 -c pkg/ossl/ossl_shim.c -o "$out/base.o"
+clang "${flags[@]}" -O3 -march=native \
+  -Dblodmta_rsa_load=candidate_load -Dblodmta_rsa_free=candidate_free \
+  -Dblodmta_rsa_sign=candidate_sign -Dblodmta_rsa_verify=candidate_verify \
+  -c "$candidate/pkg/ossl/ossl_shim.c" -o "$out/other.o"
+clang "${flags[@]}" -O2 -DSIGNING_CANDIDATE bench/mta/signing_provider.c \
+  "$out/base.o" "$out/other.o" -lcrypto -o "$out/paired"
+# Choose CPUs in the process's allowed set.
+taskset -c 4-7 "$out/paired" --threads 4 --pairs 8192 --rounds 6 > "$out/paired.csv"
+```
+
+This build rejects `--provider`. It alternates `production` and `candidate`
+first in successive rounds. Divide candidate signatures/s by production
+signatures/s within each round and worker count, then take the median
+of those ratios. Check process CPU time per signature too. A busy host
+can change elapsed time without changing how much CPU a signature costs.
+Repeat with fresh keys to check close results. This measures the whole
+signing call, including the implementation selected at key load and any
+fallback. It cannot prove which path ran inside a candidate.

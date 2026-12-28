@@ -1,6 +1,6 @@
 /* Linux / OpenSSL 3. See signing_provider.md for build and usage.
  * The server shim always signs the baseline and verifies both sets of results.
- * An optional provider runs in its own library context, outside the shim. */
+ * Compare either a provider in its own library context or a second linked shim. */
 #define _POSIX_C_SOURCE 200809L
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -19,6 +19,12 @@ void blodmta_rsa_free(uint64_t);
 int64_t blodmta_rsa_sign(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
 int64_t blodmta_rsa_verify(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t);
 
+#ifdef SIGNING_CANDIDATE
+int64_t candidate_load(const uint8_t *, size_t, uint32_t, uint64_t *);
+void candidate_free(uint64_t);
+int64_t candidate_sign(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
+#endif
+
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failure at %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 enum { MAX_THREADS = 64, MAX_PAIRS = 262144, KEYS = 2 };
 typedef struct {
@@ -27,18 +33,28 @@ typedef struct {
 
 static unsigned widths[MAX_THREADS] = {1, 4, 8, 16, 24, 32};
 static unsigned nwidths = 6, rounds = 4, pairs = 2048;
+static uint64_t production[KEYS], verifier[KEYS];
+#ifdef SIGNING_CANDIDATE
+static uint64_t other[KEYS];
+static const char comparison[] = "candidate";
+#else
 static const char *provider_name;
 static OSSL_LIB_CTX *libctx;
 static OSSL_PROVIDER *support, *provider;
-static char properties[144];
+static char properties[144], comparison[144];
 static EVP_PKEY_CTX *candidate[MAX_THREADS][KEYS];
-static uint64_t production[KEYS], verifier[KEYS];
+#endif
 
 static void usage(int status) {
     fprintf(status ? stderr : stdout,
-            "Usage: signing_provider [--provider NAME] [--threads 1,4,8,16,24,32]\n"
-            "                        [--pairs 2048] [--rounds 4]\n"
+#ifdef SIGNING_CANDIDATE
+            "Compare two linked shims. This build rejects --provider.\n"
+            "Usage: signing_provider [--threads 1,4,8,16,24,32]\n"
+#else
             "Omit --provider for production only. Use default for a software control.\n"
+            "Usage: signing_provider [--provider NAME] [--threads 1,4,8,16,24,32]\n"
+#endif
+            "                        [--pairs 2048] [--rounds 4]\n"
             "Threads 1..64, pairs >= max threads and <= %u, rounds 1..1000.\n", MAX_PAIRS);
     exit(status);
 }
@@ -61,10 +77,14 @@ static unsigned options(int argc, char **argv) {
             if (!strcmp(flag, argv[j])) usage(2);
         const char *arg = argv[i + 1];
         if (!strcmp(flag, "--provider")) {
+#ifdef SIGNING_CANDIDATE
+            usage(2);
+#else
             const char *valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
             if (!*arg || strlen(arg) > 128 || strspn(arg, valid) != strlen(arg) ||
                 strchr("_.-", *arg)) usage(2);
             provider_name = arg;
+#endif
         } else if (!strcmp(flag, "--pairs")) {
             pairs = number(arg, MAX_PAIRS, NULL);
         } else if (!strcmp(flag, "--rounds")) {
@@ -90,6 +110,7 @@ static unsigned options(int argc, char **argv) {
     return max;
 }
 
+#ifndef SIGNING_CANDIDATE
 static void load_provider(void) {
     libctx = OSSL_LIB_CTX_new();
     CHECK(libctx);
@@ -103,6 +124,7 @@ static void load_provider(void) {
     }
     /* An RSA-only provider may need the default provider for SHA-256.
      * Enforce the selected signing implementation on the operation itself. */
+    snprintf(comparison, sizeof comparison, "provider/%s", provider_name);
     snprintf(properties, sizeof properties, "?provider='%s'", provider_name);
 }
 
@@ -121,44 +143,59 @@ static EVP_PKEY_CTX *new_candidate(EVP_PKEY *key) {
     }
     return ctx;
 }
+#endif
 
-static uint64_t load_shim(EVP_PKEY *key, int private) {
+typedef int64_t (*load_fn)(const uint8_t *, size_t, uint32_t, uint64_t *);
+
+static uint64_t load_shim(EVP_PKEY *key, int private, load_fn load) {
     BIO *pem = BIO_new(BIO_s_mem());
     CHECK(pem);
     if (private) CHECK(PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1);
     else CHECK(PEM_write_bio_PUBKEY(pem, key) == 1);
     char *data = NULL;
     long len = BIO_get_mem_data(pem, &data);
-    uint64_t handle;
-    CHECK(len > 0 && blodmta_rsa_load((uint8_t *)data, len, private, &handle) == 2048);
+    uint64_t handle = 0;
+    CHECK(len > 0 && load((uint8_t *)data, len, private, &handle) == 2048 && handle != 0);
     OPENSSL_cleanse(data, len);
     BIO_free(pem);
     return handle;
 }
 
 static void load_keys(unsigned threads) {
+#ifdef SIGNING_CANDIDATE
+    (void)threads;
+#endif
     for (unsigned k = 0; k < KEYS; k++) {
         EVP_PKEY *key = EVP_RSA_gen(2048);
         CHECK(key);
-        production[k] = load_shim(key, 1);
-        verifier[k] = load_shim(key, 0);
+        production[k] = load_shim(key, 1, blodmta_rsa_load);
+        verifier[k] = load_shim(key, 0, blodmta_rsa_load);
+#ifdef SIGNING_CANDIDATE
+        other[k] = load_shim(key, 1, candidate_load);
+#else
         if (provider)
             for (unsigned i = 0; i < threads; i++) candidate[i][k] = new_candidate(key);
+#endif
         EVP_PKEY_free(key);
     }
 }
 
 static pair *jobs;
-static int use_provider;
+static int use_alternate;
 static atomic_uint next;
 static pthread_barrier_t ready, start, finish;
 
 static void sign_pair(unsigned lane, pair *job) {
     for (unsigned k = 0; k < KEYS; k++) {
-        if (use_provider) {
+        if (use_alternate) {
+#ifdef SIGNING_CANDIDATE
+            (void)lane;
+            CHECK(candidate_sign(other[k], job->digest[k], 32, job->signature[k], 256) == 256);
+#else
             size_t len = 256;
             CHECK(EVP_PKEY_sign(candidate[lane][k], job->signature[k], &len,
                                 job->digest[k], 32) == 1 && len == 256);
+#endif
         } else {
             CHECK(blodmta_rsa_sign(production[k], job->digest[k], 32, job->signature[k], 256) == 256);
         }
@@ -185,19 +222,21 @@ static double seconds(clockid_t clock) {
     return t.tv_sec + 1e-9 * t.tv_nsec;
 }
 
+static void make_digest(unsigned round, unsigned threads, unsigned j, unsigned k, uint8_t out[32]) {
+    unsigned id[] = {round, threads, j, k};
+    CHECK(EVP_Digest(id, sizeof id, out, NULL, EVP_sha256(), NULL) == 1);
+}
+
 static void trial(unsigned round, unsigned threads, int alternate) {
     pthread_t workers[MAX_THREADS];
     unsigned lanes[MAX_THREADS];
-    use_provider = alternate;
+    use_alternate = alternate;
     atomic_store(&next, threads);
     /* A fresh output buffer prevents a previous valid signature masking a skipped job. */
     memset(jobs, 0, pairs * sizeof *jobs);
-    for (unsigned j = 0; j < pairs; j++) {
-        for (unsigned k = 0; k < KEYS; k++) {
-            unsigned id[] = {round, threads, j, k};
-            CHECK(EVP_Digest(id, sizeof id, jobs[j].digest[k], NULL, EVP_sha256(), NULL) == 1);
-        }
-    }
+    for (unsigned j = 0; j < pairs; j++)
+        for (unsigned k = 0; k < KEYS; k++)
+            make_digest(round, threads, j, k, jobs[j].digest[k]);
     CHECK(pthread_barrier_init(&ready, NULL, threads + 1) == 0);
     CHECK(pthread_barrier_init(&start, NULL, threads + 1) == 0);
     CHECK(pthread_barrier_init(&finish, NULL, threads + 1) == 0);
@@ -217,18 +256,28 @@ static void trial(unsigned round, unsigned threads, int alternate) {
     CHECK(pthread_barrier_destroy(&start) == 0);
     CHECK(pthread_barrier_destroy(&finish) == 0);
     for (unsigned j = 0; j < pairs; j++)
-        for (unsigned k = 0; k < KEYS; k++)
-            CHECK(blodmta_rsa_verify(verifier[k], jobs[j].digest[k], 32, jobs[j].signature[k], 256) == 1);
+        for (unsigned k = 0; k < KEYS; k++) {
+            /* The implementation under test had access to the input buffer. */
+            uint8_t expected[32];
+            make_digest(round, threads, j, k, expected);
+            CHECK(blodmta_rsa_verify(verifier[k], expected, 32, jobs[j].signature[k], 256) == 1);
+            CHECK(memcmp(jobs[j].digest[k], expected, sizeof expected) == 0);
+        }
     CHECK(wall > 0);
-    CHECK(printf("%u,%u,%s%s,%u,%.9f,%.9f,%.2f,%.2f,%u\n", round, threads,
-                 alternate ? "provider/" : "production", alternate ? provider_name : "",
+    CHECK(printf("%u,%u,%s,%u,%.9f,%.9f,%.2f,%.2f,%u\n", round, threads,
+                 alternate ? comparison : "production",
                  pairs, wall, cpu, pairs * KEYS / wall, 1e6 * cpu / pairs, pairs * KEYS) > 0);
     CHECK(fflush(stdout) == 0);
 }
 
 int main(int argc, char **argv) {
     unsigned threads = options(argc, argv);
+#ifdef SIGNING_CANDIDATE
+    int paired = 1;
+#else
+    int paired = provider_name != NULL;
     if (provider_name) load_provider();
+#endif
     load_keys(threads);
     jobs = malloc(pairs * sizeof *jobs);
     CHECK(jobs);
@@ -236,21 +285,27 @@ int main(int argc, char **argv) {
     for (unsigned r = 0; r < rounds; r++) {
         for (unsigned i = 0; i < nwidths; i++) {
             unsigned n = widths[(i + r) % nwidths];
-            trial(r + 1, n, provider && r % 2);
-            if (provider) trial(r + 1, n, !(r % 2));
+            trial(r + 1, n, paired && r % 2);
+            if (paired) trial(r + 1, n, !(r % 2));
         }
     }
     free(jobs);
     for (unsigned k = 0; k < KEYS; k++) {
+#ifdef SIGNING_CANDIDATE
+        candidate_free(other[k]);
+#else
         if (provider)
             for (unsigned i = 0; i < threads; i++) EVP_PKEY_CTX_free(candidate[i][k]);
+#endif
         blodmta_rsa_free(verifier[k]);
         blodmta_rsa_free(production[k]);
     }
+#ifndef SIGNING_CANDIDATE
     if (provider) {
         OSSL_PROVIDER_unload(provider);
         OSSL_PROVIDER_unload(support);
         OSSL_LIB_CTX_free(libctx);
     }
+#endif
     return 0;
 }
