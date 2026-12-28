@@ -17,6 +17,9 @@ First experimental preview. Use only with local test mail.
 - Recover a disk-backed queue after restart, retry temporary failures and
   generate bounces. Deliver through MX records or a smart host.
 - Support STARTTLS, SMTP AUTH, DKIM, source pools and provider limits.
+- Add opt-in [MTA-STS and DANE](docs/transport-security.md) for direct MX
+  delivery, with a persistent policy cache, trusted loopback DNSSEC
+  validation, TLS session events and daily TLS-RPT export.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
