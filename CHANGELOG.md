@@ -90,6 +90,14 @@ First experimental preview. Use only with local test mail.
   before DKIM signing, durable fsynced `oob_bounce`, `feedback` and
   `report_unparseable` events with inbound SPF/DKIM/DMARC outcomes, and bounded
   quarantine for unparseable mail.
+- Add [compiled policy hooks](docs/policy-hooks.md) (`pkg/policy`) covering
+  SMTP recipient checks, SMTP and HTTP (including Static `/api/inject/v1`)
+  message inspection/header edits/durable metadata/labels/pools/rejections,
+  queue retry and pool overrides, source selection, runtime-updatable per-site
+  limits and TLS mode, per-message DKIM selection, and a log record observer.
+  Add optional background policy workers for slow inbound lookups, optional
+  `pool.name` in TOML, and an
+  [outside-consumer example](examples/custom-policy/README.md).
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

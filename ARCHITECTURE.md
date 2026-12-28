@@ -17,19 +17,20 @@ real sockets.
 | Package | Does | `caps` |
 |---|---|---|
 | `pkg/smtp` | SMTP parser, server session, client session | `[]` |
-| `pkg/mail` | stored envelope, trace headers, bounce messages | `[]` |
-| `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[]` |
+| `pkg/mail` | stored envelope, durable metadata, header edits, trace headers, bounce messages | `[]` |
+| `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[.Random]` |
 | `pkg/dkim` | canonicalization, signing and verification service, behind `Signer` and `Verifier` | `[]` |
-| `pkg/mailauth` | inbound SPF, DKIM, DMARC, PSL and `Authentication-Results`, no sockets | `[]` |
-| `pkg/reports` | bounce classifier (linear-time NFA), VERP, AEAD tracking headers, RFC 3464/5965 parsers | `[]` |
+| `pkg/mailauth` | inbound SPF, DKIM, DMARC, PSL and `Authentication-Results`, no sockets | `[.Random]` |
+| `pkg/reports` | bounce classifier (linear-time NFA), VERP, AEAD tracking headers, RFC 3464/5965 parsers | `[.Random]` |
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
-| `pkg/queue` | scheduling, retry, throttles; time is an argument | `[]` |
-| `pkg/server` | SMTP and loopback HTTP, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random]` |
+| `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
+| `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
+| `pkg/server` | SMTP and loopback HTTP, policy workers, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random, .Scheduler, .Stdio]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
 | `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer`, `dkim.Verifier` and `secure.Tls` | FFI |
-| `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs]` |
-| `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
+| `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs, .Random]` |
+| `pkg/mta` | engine and scheduling without sockets | `[.Fs, .Random]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
 
 ## Rules

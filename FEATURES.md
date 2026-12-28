@@ -94,7 +94,8 @@ reviewed on `main`. Nothing else counts as done.
 
 ## M3: KumoMTA parity
 
-- [ ] Policy hooks: compiled rules first, Lua second
+- [x] [Compiled policy hooks](docs/policy-hooks.md) in Blood (external consumer build, durable metadata, async slow hooks, runtime per-site settings)
+- [ ] Lua policy scripting
 - [ ] Automatic shaping from provider responses
 - [ ] Shared throttles (Redis), moving queues between nodes
 - [ ] MTA-STS, TLS-RPT, DANE with DNSSEC

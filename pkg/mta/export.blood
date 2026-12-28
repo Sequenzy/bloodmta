@@ -14,28 +14,36 @@ priv struct SavedDecision {
     priv until: u32 = 0
     priv source: str = ""
     priv site: str = ""
+    priv meta: Map<str, str> = Map.new<str, str>()
     priv bounce_classification: str = ""
 }
 
-/// Check IDs, addresses, transition type and retry fields against the
+priv struct LiveMessage {
+    priv recipient: str
+    priv meta: Vec<mail.Meta>
+}
+
+/// Check IDs, addresses, transition type, metadata and retry fields against the
 /// binary history. Re-encoding also rejects ambiguous or extra fields.
-priv fn decision_matches(item: spool.HistoryItem, bytes: [u8], recipient: str) -> bool {
+priv fn decision_matches(item: spool.HistoryItem, bytes: [u8], info: LiveMessage) -> bool {
     let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return false }
     let .Ok(d) = try std.json.decode<SavedDecision>(text) else { return false }
     if d.ms % 1000 != 0 || d.ms / 1000 > std.u32.MAX.to_u64() { return false }
     let why = d.why.clone()
     let source = d.source.clone()
     let site = d.site.clone()
+    let recipient = info.recipient.clone()
+    let meta = info.meta.clone()
     let category = d.bounce_classification.clone()
     let event: Event = match item {
         .Envelope { .. } | .Relocated { .. } => return false
-        .Retry { id, due, attempts } => .Deferred { id, recipient: recipient.clone(), attempts, until: due, why, source, site, category }
+        .Retry { id, due, attempts } => .Deferred { id, recipient, attempts, until: due, why, source, site, category, meta }
         .Finish { id } => match d.event {
-            "delivered" => .Delivered { id, recipient: recipient.clone(), reply: d.reply.clone(), source, site }
-            "bounced" => .Bounced { id, recipient: recipient.clone(), why, source, site, category }
-            "expired" => .Expired { id, recipient: recipient.clone(), why, category }
-            "admin_bounce" => .AdminBounce { id, recipient: recipient.clone(), why }
-            "dropped" => .Dropped { id, recipient: recipient.clone(), why, category }
+            "delivered" => .Delivered { id, recipient, reply: d.reply.clone(), source, site, meta }
+            "bounced" => .Bounced { id, recipient, why, source, site, category, meta }
+            "expired" => .Expired { id, recipient, why, category, meta }
+            "admin_bounce" => .AdminBounce { id, recipient, why, meta }
+            "dropped" => .Dropped { id, recipient, why, category, meta }
             _ => return false
         }
     }
@@ -44,15 +52,23 @@ priv fn decision_matches(item: spool.HistoryItem, bytes: [u8], recipient: str) -
     std.bytes.eq(bytes, canonical.view_of())
 }
 
-priv fn decision_recipient(bytes: [u8]) -> Option<str> {
+priv fn decision_live(bytes: [u8]) -> Option<LiveMessage> {
     let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .None }
     let .Ok(d) = try std.json.decode<SavedDecision>(text) else { return .None }
     if d.to.is_empty() { return .None }
-    .Some(d.to.clone())
+    let meta = if d.meta.is_empty() { Vec.new<mail.Meta>() } else {
+        let raw = Vec.with_capacity<mail.Meta>(d.meta.len())
+        for k in d.meta.keys_view() {
+            let .Some(v) = d.meta.get_view(k) else { return .None }
+            raw.push(mail.Meta { key: k.clone(), value: v.to_owned() })
+        }
+        mail.normalize_meta(raw.view_of()) catch { mail.BadEnvelope {} => return .None }
+    }
+    .Some(LiveMessage { recipient: d.to.clone(), meta })
 }
 
 priv struct Projection {
-    priv live: Map<u64, str> = Map.new()
+    priv live: Map<u64, LiveMessage> = Map.new()
     priv retired_prior: std.Set<u64> = std.Set.new()
     priv floor_next_id: u64 = 1
 }
@@ -78,39 +94,39 @@ priv fn project_event(mut p: Projection, item: spool.HistoryItem, bytes: [u8], e
             if id < p.floor_next_id || p.live.contains(id) { return false }
             let .Ok(env) = try mail.Envelope.decode(bytes) else { return false }
             let line = std.bytes.Bytes.new()
-            let event = Event.Accepted { id, sender: env.sender.clone(), recipient: env.recipient.clone() }
+            let event = Event.Accepted { id, sender: env.sender.clone(), recipient: env.recipient.clone(), meta: env.meta.clone() }
             append_event(mut line, event, env.received.to_u64() * 1000)
-            p.live.insert(id, env.recipient.clone())
+            p.live.insert(id, LiveMessage { recipient: env.recipient.clone(), meta: env.meta })
             emit(line.view_of())
         }
         .Relocated { id } => {
             let .Ok(env) = try mail.Envelope.decode(bytes) else { return false }
             if p.live.get_view(id) is .Some(existing) {
-                return existing == env.recipient
+                return existing.recipient == env.recipient && existing.meta == env.meta
             }
             if id >= p.floor_next_id || p.retired_prior.contains(id) { return false }
-            p.live.insert(id, env.recipient.clone())
+            p.live.insert(id, LiveMessage { recipient: env.recipient.clone(), meta: env.meta })
             true
         }
         .Finish { id } => {
-            if p.live.remove(id) is .Some(recipient) {
+            if p.live.remove(id) is .Some(info) {
                 if id < p.floor_next_id { let _ = p.retired_prior.insert(id) }
-                return decision_matches(item, bytes, recipient) && emit(bytes)
+                return decision_matches(item, bytes, info) && emit(bytes)
             }
             if id >= p.floor_next_id || p.retired_prior.contains(id) { return false }
-            let .Some(recipient) = decision_recipient(bytes) else { return false }
-            if !decision_matches(item, bytes, recipient) { return false }
+            let .Some(info) = decision_live(bytes) else { return false }
+            if !decision_matches(item, bytes, info) { return false }
             let _ = p.retired_prior.insert(id)
             emit(bytes)
         }
         .Retry { id, .. } => {
-            if p.live.get_view(id) is .Some(recipient) {
-                return decision_matches(item, bytes, recipient) && emit(bytes)
+            if p.live.get_view(id) is .Some(info) {
+                return decision_matches(item, bytes, info.to_owned()) && emit(bytes)
             }
             if id >= p.floor_next_id || p.retired_prior.contains(id) { return false }
-            let .Some(recipient) = decision_recipient(bytes) else { return false }
-            if !decision_matches(item, bytes, recipient) { return false }
-            p.live.insert(id, recipient)
+            let .Some(info) = decision_live(bytes) else { return false }
+            if !decision_matches(item, bytes, info.clone()) { return false }
+            p.live.insert(id, info)
             emit(bytes)
         }
     }

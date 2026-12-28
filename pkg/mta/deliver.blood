@@ -93,29 +93,96 @@ pub fn Engine.unresolved(mut e: Engine) -> Option<(u32, str)> {
     .Some((id, lookup_domain(e.lanes[id.to_u64()])))
 }
 
-pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) {
+priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
+    let limits = cfg.limits
+    if limits.max_connections == 0 { limits.max_connections = 1 }
+    policy.SiteConfig {
+        limits,
+        per_connection: std.num.max(cfg.per_connection, 1),
+        tls: cfg.tls,
+    }
+}
+
+priv fn ready_label_parts(source: str, site: str) -> str {
+    if source.is_empty() { "unspecified->$site@smtp_client" } else { "$source->$site@smtp_client" }
+}
+
+pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) needs { policy.Policy } {
     // Servers judge each address by itself, so each source has its own limits and pauses.
     let source = e.lanes[queue.to_u64()].source.clone()
     let pool = e.lanes[queue.to_u64()].pool.clone()
     let target_domain = lookup_domain(e.lanes[queue.to_u64()])
     let until = now.saturating_add(e.settings.route_ttl)
     let per_connection = e.settings.per_connection
+    let base_limits = e.settings.limits
     let provider = provider_for(e.settings.providers, target_domain, route.hosts)
-    let site: u32 = if provider is .Some(i) {
+    let provider_name = ""
+    if provider is .Some(i) {
         let p = e.settings.providers[i]
+        provider_name = p.name.clone()
+        base_limits = p.limits
         per_connection = p.per_connection
+    }
+    let base_site = policy.SiteConfig { limits: base_limits, per_connection, tls: e.settings.outbound_tls }
+    let effective = if policy.Policy.active().site {
+        clamp_site_config(policy.Policy.site_config(policy.SiteContext {
+            source: source.clone(), site: route.site.clone(), provider: provider_name.clone(),
+            ready_name: ready_label_parts(source, route.site),
+        }, base_site))
+    } else { base_site }
+    let site: u32 = if !provider_name.is_empty() {
         // The provider's name keeps this site apart from the same servers outside the provider.
-        let own = queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..p.limits }
-        let id = e.scheduler.bind(queue, "$source\n${p.name}\n${route.site}", own, until)
-        e.scheduler.share(id, "$source\n${p.name}", p.limits)
+        let own = if effective.limits == base_limits {
+            queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..base_limits }
+        } else { effective.limits }
+        let id = e.scheduler.bind(queue, "$source\n$provider_name\n${route.site}", own, until)
+        e.scheduler.share(id, "$source\n$provider_name", base_limits)
+        if effective.limits != base_limits { e.scheduler.update_site_limits(id, own) }
         id
-    } else { e.scheduler.bind(queue, "$source\n\n${route.site}", e.settings.limits, until) }
-    let at = e.routes.put(site, Way { route: route.clone(), source, pool, per_connection, provider })
+    } else { e.scheduler.bind(queue, "$source\n\n${route.site}", effective.limits, until) }
+    let at = e.routes.put(site, Way {
+        provider, route: route.clone(), source, pool, per_connection: effective.per_connection,
+        tls: effective.tls, base_site,
+    })
     // A DNS answer can rebind a queue already visited in this pass.
     // New entries are appended outside the pass's snapshot.
     if at == e.route_sweep.keep.len() { e.route_sweep.keep.push(false) }
     if at < e.route_sweep.sites { e.route_sweep.keep[at] = true }
     if !e.admin.rules.is_empty() { refresh_hold(mut e, queue) }
+}
+
+/// Re-evaluates Hook 5 (`site_config`) for one bound site at runtime without restart.
+pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
+    if !policy.Policy.active().site { return }
+    let .Some(i) = e.routes.index_of_opt(site) else { return }
+    let way = e.routes.values_view()[i]
+    let provider_name = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
+    let cfg = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
+        source: way.source.clone(), site: way.route.site.clone(), provider: provider_name,
+        ready_name: ready_label(way),
+    }, way.base_site))
+    let site_limits = if way.provider is .Some(_) && cfg.limits == way.base_site.limits {
+        queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..way.base_site.limits }
+    } else { cfg.limits }
+    e.scheduler.update_site_limits(site, site_limits)
+    e.routes.with_value_mut(i) { mut w =>
+        w.per_connection = cfg.per_connection
+        w.tls = cfg.tls
+    }
+}
+
+/// Re-evaluates Hook 5 (`site_config`) for every known site at runtime.
+pub fn Engine.refresh_sites(mut e: Engine) needs { policy.Policy } {
+    if !policy.Policy.active().site || e.routes.is_empty() { return }
+    let sites = Vec.with_capacity<u32>(e.routes.len())
+    for site in e.routes.keys_view() { sites.push(site) }
+    for site in sites { e.refresh_site(site) }
+}
+
+/// Current live `per_connection` limit for a bound site, used to update open connections.
+pub fn Engine.site_per_connection(e: Engine, site: u32) -> Option<u32> {
+    let .Some(way) = e.routes.get_view(site) else { return .None }
+    .Some(way.per_connection)
 }
 
 priv const ROUTE_TIDY_STEPS: u64 = 4096
@@ -158,7 +225,7 @@ priv fn tidy_routes(mut e: Engine, steps: u64) {
     }
 }
 
-pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) needs { spool.Hardware, std.sys.Fs } {
+pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
     let domain = lookup_domain(e.lanes[queue.to_u64()])
     for token in e.scheduler.drain(queue) {
         let .Some(ref) = e.store.by_token(token) else { continue }
@@ -185,7 +252,7 @@ pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
 pub fn Engine.connected(mut e: Engine, site: u32) { e.scheduler.connected(site) }
 
 /// None of the site's servers could be reached. All its ready mail waits for another try.
-pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) needs { spool.Hardware, std.sys.Fs } {
+pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
     e.scheduler.connect_failed(site, now_ms)
     for d in e.scheduler.drain_site(site) {
         if e.store.by_token(d.token) is .Some(ref) { defer_unread(mut e, ref, d.queue, .Some(site), "4.4.1", why, (now_ms / 1000).to_u32()) }
@@ -202,10 +269,10 @@ pub struct Unsigned {
     priv worker_id: u64 = 0
 }
 
-priv fn Unsigned.signing_start(job: Unsigned, policy: str) -> Option<u64> {
+priv fn Unsigned.signing_start(job: Unsigned, policy_hash: str) -> Option<u64> {
     let .Some(s) = job.message.envelope.signing else { return .None }
     let start = job.message.body_from + s.trace_bytes.to_u64()
-    if s.policy != policy || start >= job.message.bytes.len() { return .None }
+    if s.policy != policy_hash || start >= job.message.bytes.len() { return .None }
     .Some(start)
 }
 
@@ -224,10 +291,50 @@ priv fn build_tracking_bytes(job: Unsigned) -> std.bytes.Bytes {
     track
 }
 
-pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) -> Result<Outbound, Unsigned> needs { dkim.Signer } {
-    let .Some(start) = job.signing_start(policy) else { return .Err(move job) }
+pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
+    let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
-    let domain = smtp.domain_of(job.message.envelope.sender)
+    let domain = dns.to_lower(smtp.domain_of(job.message.envelope.sender))
+    if policy.Policy.active().dkim {
+        let matching = Vec.new<dkim.Setup>()
+        for setup in signing {
+            if dns.to_lower(setup.domain) == domain { matching.push(setup.clone()) }
+        }
+        let parsed = mail.parse_headers(body)
+        let headers = Vec.with_capacity<policy.Header>(parsed.len())
+        for h in parsed { headers.push(policy.Header { name: h.name, value: h.value }) }
+        let chosen = policy.Policy.dkim_sign(policy.DkimContext {
+            sender: job.message.envelope.sender.clone(),
+            sender_domain: domain,
+            recipients: [job.message.envelope.recipient.clone()],
+            tenant: visible_tenant(job.message.envelope.tenant),
+            campaign: job.message.envelope.campaign.clone(),
+            meta: job.message.envelope.meta.clone(),
+            headers,
+        }, signing.view_of(), matching)
+        let track = build_tracking_bytes(job)
+        if chosen.is_empty() {
+            if !track.is_empty() { return job.install_signatures(start, track) }
+            return .Ok(move job.message)
+        }
+        if !track.is_empty() {
+            let combined = std.bytes.Bytes.with_capacity(track.len() + body.len)
+            combined.push_bytes(track.view_of())
+            combined.push_bytes(body)
+            let content = dkim.body_of(combined.view_of()) catch { _ => return .Err(move job) }
+            let hasher = dkim.BodyHasher.new(.Relaxed)
+            hasher.update(content)
+            let hash = hasher.finish()
+            let .Ok(signed) = try sign_selected_setups(chosen, combined.view_of(), hash, job.message.envelope.received) else { return .Err(move job) }
+            return job.install_prefix(start, signed, track)
+        }
+        let content = dkim.body_of(body) catch { _ => return .Err(move job) }
+        let hasher = dkim.BodyHasher.new(.Relaxed)
+        hasher.update(content)
+        let hash = hasher.finish()
+        let .Ok(signed) = try sign_selected_setups(chosen, body, hash, job.message.envelope.received) else { return .Err(move job) }
+        return job.install_signatures(start, signed)
+    }
     if job.tracking is .Some(_) {
         let track = build_tracking_bytes(job)
         let combined = std.bytes.Bytes.with_capacity(track.len() + body.len)
@@ -250,8 +357,9 @@ pub struct SignPair {
 }
 
 /// If the job cannot be split, return it unchanged for ordinary signing.
-pub fn Unsigned.prepare_pair(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) -> Result<(SignPair, dkim.SignInput, dkim.SignInput), Unsigned> needs { dkim.Signer } {
-    let .Some(start) = job.signing_start(policy) else { return .Err(move job) }
+pub fn Unsigned.prepare_pair(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<(SignPair, dkim.SignInput, dkim.SignInput), Unsigned> needs { dkim.Signer, policy.Policy } {
+    if policy.Policy.active().dkim { return .Err(move job) }
+    let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
     let domain = smtp.domain_of(job.message.envelope.sender)
     if job.tracking is .Some(_) {
@@ -316,7 +424,7 @@ priv fn Unsigned.install_signatures(move job: Unsigned, start: u64, top: std.byt
     .Ok(move job.message)
 }
 
-pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) {
+pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) needs { policy.Policy } {
     let m = job.message
     let .Some(ref) = held_ref(e, m) else { return }
     retry_later(mut e, ref, m.queue, .None, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", "", 0, "4.3.0", "DKIM signing failed", "DKIM signing failed", now)
@@ -417,18 +525,18 @@ pub fn Engine.delivered_buffer_from(mut e: Engine, move m: Outbound, server: str
         .Some(detailed_for(e, "delivered", m.id, m.envelope, now, src_name, raw_site, server, peer_addr,
             reply.code, reply.enhanced, reply_body_text(reply), summary, attempt, 0))
     } else { .None }
-    record_verdict_detailed(mut e, ref, m.queue, .Delivered { id: m.id, recipient: move m.message.recipient, reply: summary, source, site }, move detail, now)
+    record_verdict_detailed(mut e, ref, m.queue, .Delivered { id: m.id, recipient: move m.message.recipient, reply: summary, source, site, meta: move m.envelope.meta }, move detail, now)
     if m.bytes.cap() > 65_536 { return std.bytes.Bytes.new() }
     m.bytes.clear()
     move m.bytes
 }
 
 /// The remote server refused it, for now or for good. `server` is its name.
-pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.Reply, now: u32) {
+pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.Reply, now: u32) needs { policy.Policy } {
     e.refused_from(move m, server, "", reply, now)
 }
 
-pub fn Engine.refused_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, reply: smtp.Reply, now: u32) {
+pub fn Engine.refused_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, reply: smtp.Reply, now: u32) needs { policy.Policy } {
     let .Some(ref) = held_ref(e, m) else { return }
     let status = if !reply.enhanced.is_empty() { reply.enhanced.clone() } else if reply.is_temporary() { "4.0.0" } else { "5.0.0" }
     let content = m.bytes.view_range(m.body_from, m.bytes.len())
@@ -444,11 +552,11 @@ pub fn Engine.refused_from(mut e: Engine, move m: Outbound, server: str, peer_ad
 
 /// The connection broke before the server answered. It may have the message, but nobody knows,
 /// so it is sent again.
-pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str, now: u32) {
+pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str, now: u32) needs { policy.Policy } {
     e.interrupted_from(move m, server, "", why, now)
 }
 
-pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, why: str, now: u32) {
+pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, why: str, now: u32) needs { policy.Policy } {
     let .Some(ref) = held_ref(e, m) else { return }
     if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
     retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, peer_addr, 0, "4.4.2", why, why, now)
@@ -456,7 +564,7 @@ pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, pee
 
 /// [[retry_later]] for a message that is still on disk. Most of these only wait for a server to
 /// come back, so the content is read only when the message has expired and must bounce.
-priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
+priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
     if !e.recent.is_empty() { let _ = forget(mut e, ref) }
     let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
     if next_try(e, ref, envelope, now) is .Some(_) || event_only(e, ref) {
@@ -467,7 +575,7 @@ priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Optio
     retry_later(mut e, ref, queue, attempted, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", "", 0, status, why, why, now)
 }
 
-priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
+priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
     if event_only(e, ref) {
         if !e.recent.is_empty() { let _ = forget(mut e, ref) }
         let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
@@ -500,14 +608,26 @@ priv fn attempts_after(e: Engine, ref: spool.Ref) -> u16 {
 }
 
 /// When to try again after one more failure, or `.None` when the message is too old.
-priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -> Option<u32> {
+priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -> Option<u32> needs { policy.Policy } {
     let attempts = attempts_after(e, ref)
     let random = std.hash.mix64(ref.id.wrapping_mul(31).wrapping_add(attempts.to_u64()))
-    e.settings.retry.next(attempts, envelope.received, now, random)
+    let retry = if policy.Policy.active().queue {
+        let domain = dns.to_lower(smtp.domain_of(envelope.recipient))
+        let base = policy.QueueConfig { retry: e.settings.retry, pool: envelope.pool.clone() }
+        let cfg = policy.Policy.queue_config(policy.QueueContext {
+            domain, tenant: visible_tenant(envelope.tenant), campaign: envelope.campaign.clone(),
+            sender: envelope.sender.clone(), pool: envelope.pool.clone(),
+        }, base)
+        let r = cfg.retry
+        if r.first == 0 { r.first = 1 }
+        if r.longest < r.first { r.longest = r.first }
+        r
+    } else { e.settings.retry }
+    retry.next(attempts, envelope.received, now, random)
 }
 
 /// Schedules another try, or expires the message.
-priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, now: u32) {
+priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, now: u32) needs { policy.Policy } {
     let .Some(due) = next_try(e, ref, envelope, now) else {
         close_message(mut e, ref, queue, attempted, envelope, content, server, peer_addr, reply_code, "4.4.7", reply_text, "Too old to try again. The last problem was: $why", true, now)
         return
@@ -522,7 +642,7 @@ priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option
             reply_code, status, reply_text, why, attempts, due)
         .Some(with_category(move d, category))
     } else { .None }
-    record_verdict_detailed(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site, category }, move detail, now)
+    record_verdict_detailed(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site, category, meta: envelope.meta.clone() }, move detail, now)
 }
 
 /// The committed HTTP receipt covers every recipient, including eager
@@ -533,12 +653,12 @@ priv fn event_only(e: Engine, ref: spool.Ref) -> bool {
 
 /// HTTP with an event journal reports failures through the retained event. Avoid sending
 /// headers to the return path or making retirement wait for a separate DSN.
-priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, expired: bool, now: u32) {
+priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, expired: bool, now: u32) needs { policy.Policy } {
     if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
     let category = classify_failure(e, if expired { 0u16 } else { reply_code }, status, why)
-    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category: category.clone() } } else {
+    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category: category.clone(), meta: envelope.meta.clone() } } else {
         let (source, site) = attempt_labels(e, attempted)
-        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site, category: category.clone() }
+        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site, category: category.clone(), meta: envelope.meta.clone() }
     }
     let (src_name, raw_site) = if e.settings.record_details { raw_attempt_site(e, attempted) } else { ("", "") }
     let attempt = if e.settings.record_details {
@@ -564,7 +684,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
                 src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0)
             .Some(with_category(move d, category))
         } else { .None }
-        record_verdict_detailed(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category }, move detail, now)
+        record_verdict_detailed(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category, meta: envelope.meta.clone() }, move detail, now)
         return
     }
     let detail: Option<DetailedEvent> = if e.settings.record_details {
@@ -579,7 +699,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
 
 /// Keep an unstaged bounce off the delivery scheduler in event journals. When the current
 /// batch fills, retry only this staging step using the original decision.
-priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Event, move detail: Option<DetailedEvent>, move bounce: PendingBounce, decided: u32) {
+priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Event, move detail: Option<DetailedEvent>, move bounce: PendingBounce, decided: u32) needs { policy.Policy } {
     stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None, "") catch {
         problem => {
             if e.settings.event_journal_bytes == 0 {

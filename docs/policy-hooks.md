@@ -1,0 +1,173 @@
+# Compiled Policy Hooks
+
+BloodMTA exposes a small, compiled policy interface in `pkg/policy`
+(`namespace policy`). Operators write their own rules in Blood inside a
+separate private repository, depend on BloodMTA's packages by Git URL and
+pinned ref, and compile everything into a single binary.
+
+The built-in `policy.Default` layer preserves stock BloodMTA behavior and adds
+no measurable runtime cost: each hook point is guarded by a boolean flag in
+`policy.Active`, so unused hooks skip building their context structs and stay
+on the stock fast path.
+
+## The `policy.Policy` service
+
+```blood
+pub shareable service Policy default Default {
+    fn active() -> Active;
+    fn on_rcpt(ctx: RcptContext) -> RcptDecision;
+    fn on_message(ctx: MessageContext) -> MessageDecision;
+    fn queue_config(ctx: QueueContext, base: QueueConfig) -> QueueConfig;
+    fn select_source(ctx: SourceContext, default_source: str) -> str;
+    fn site_config(ctx: SiteContext, base: SiteConfig) -> SiteConfig;
+    fn dkim_sign(ctx: DkimContext, available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup>;
+    fn observe_log(record: LogRecord);
+}
+```
+
+Because `Policy` is a `shareable` Blood service, one layer runs across the
+socket loop, background policy workers, DKIM signing workers, and multi-worker
+SMTP loops. Keep mutable runtime state inside `std.sync.Shared<std.sync.Mutex<T>>`
+or `std.sync.Shared<std.sync.Atomic<T>>`.
+
+Layers compose with Blood's wrapping layers:
+
+```blood
+pub layer AutoSlowdown(state: ...): policy.Policy needs { policy.Policy } {
+    fn active() -> policy.Active {
+        policy.Active.merge(policy.Policy.active(), policy.Active { site: true, log: true })
+    }
+    ...
+}
+
+provide { policy.Default, OperatorPolicy(...), AutoSlowdown(...) } { ... }
+```
+
+## Hook points
+
+### 1. SMTP recipient (`on_rcpt`)
+
+Runs on SMTP `RCPT TO` after relay authorization, non-empty domain checks, and
+static `smtp_suppressed_recipients`.
+
+- **Input:** `RcptContext { recipient, sender, helo, client_ip, protocol, authenticated, auth_user, tls, recipient_count }`
+- **Output:** `RcptDecision.Accept` or `RcptDecision.Reject { code, enhanced, text }`
+- Reply codes are clamped to `400..=599`, enhanced codes match the `4.x.y` or
+  `5.x.y` class, and control characters are stripped so a rule cannot inject
+  extra SMTP lines.
+
+### 2. Message received (`on_message`)
+
+Runs on both SMTP (`DATA` / `BDAT`) and HTTP (`POST /v1/submissions`,
+`POST /v1/validate`, and Static `POST /api/inject/v1`), before DKIM signing and
+durable spooling.
+
+- **Input:** `MessageContext { channel (.Smtp | .Http), sender, recipients, helo, client_ip, protocol, authenticated, auth_user, tenant, campaign, headers, size, eight_bit, utf8 }`
+  with helpers `ctx.header(name)` and `ctx.headers_named(name)` (case-insensitive).
+- **Output:** `MessageDecision.Accept { mutation }` or `MessageDecision.Reject { code, enhanced, text }`.
+- **Mutations (`MessageMutation`):**
+  - `headers`: `HeaderOp.Add`, `HeaderOp.Replace`, `HeaderOp.Remove` (applied
+    before DKIM signing; body bytes after the header blank line stay untouched;
+    invalid header names or CR/LF/NUL values are rejected safely).
+  - `meta`: durable key/value pairs (`Vec<mail.Meta>`).
+  - `tenant`, `campaign`: optional scheduled queue label overrides.
+  - `pool`: optional named egress pool (stored durably with the message).
+- On HTTP, a 4yz policy rejection maps to HTTP `503` (`retryable: true`) and a
+  5yz rejection maps to HTTP `422` (`retryable: false`) with `"code": "policy_rejected"`.
+
+### 3. Queue settings (`queue_config`)
+
+Runs when scheduling a message (pool lookup) and when computing its next retry
+or expiry time (`next_try`).
+
+- **Input:** `QueueContext { domain, tenant, campaign, sender, pool }` and
+  `base: QueueConfig { retry: queue.RetryPolicy, pool: str }`.
+- **Output:** `QueueConfig` overriding `retry.first`, `retry.longest`,
+  `retry.max_age`, and/or `pool`.
+
+### 4. Source selection (`select_source`)
+
+Runs when choosing a configured sending source within the selected egress pool.
+
+- **Input:** `SourceContext { pool, members, message_id, sender, recipient, domain, tenant, campaign }`
+  and `default_source: str`.
+- **Output:** Source name (matching a configured `[[source]]`) or `""` for system-picked.
+
+### 5. Per-site settings (`site_config`) — runtime updatable
+
+Controls delivery behavior per `(source, destination site)` pair:
+
+- **Input:** `SiteContext { source, site, provider, ready_name }` and
+  `base: SiteConfig { limits: queue.Limits, per_connection: u32, tls: policy.TlsMode }`.
+- **Output:** `SiteConfig` setting `limits.max_connections`, `limits.connect_rate`,
+  `limits.message_rate`, `per_connection`, and `tls` (`Off`, `Opportunistic`,
+  `Required`, `Verified`).
+- **Runtime changes without restart:** Whenever `active().site` is `true`,
+  BloodMTA re-evaluates `site_config` immediately after `observe_log` emits
+  events and every second thereafter (or explicitly via
+  `Server.refresh_site_policies`). Updated connection limits and rates take
+  effect in the scheduler immediately, active outbound connections pick up the
+  new `per_connection` cap, and new connections use the new `tls` mode.
+
+### 6. DKIM signing choice (`dkim_sign`)
+
+Runs before signing each message (both eager SMTP/HTTP signing and v6
+sign-on-delivery).
+
+- **Input:** `DkimContext { sender, sender_domain, recipients, tenant, campaign, meta, headers }`,
+  `available: [dkim.Setup]`, and `default_setups: Vec<dkim.Setup>`.
+- **Output:** Ordered `Vec<dkim.Setup>` to sign with; return `[]` to skip signing.
+
+### 7. Log record observer (`observe_log`)
+
+Invoked for every emitted event: `Accepted`, `Delivered`, `Deferred`, `Bounced`,
+`Expired`, `Dropped`, `AdminBounce`, `AdminRebind`, `Damaged`, and `DiskTrouble`.
+
+- **Input:** `LogRecord { ms, kind, id, sender, recipient, text, reply_code, attempts, until, source, site, worker, meta }`.
+- `reply_code` parses any leading 3-digit SMTP reply code (such as `421`, `451`,
+  `550`, `250`) so shaping layers built on hooks 5 and 7 can react directly to
+  provider responses.
+
+## Slow work without stalling other connections
+
+Set `async_inbound: true` in `Active` if `on_rcpt` or `on_message` performs
+blocking work such as a DNS lookup or a local HTTP call. When enabled,
+`Server.run` / `Server.run_ready` / `Server.run_dispatch` run a bounded pool of
+background policy workers with a poller waker:
+
+- The socket loop offloads `on_rcpt` and SMTP/HTTP `on_message` jobs to those
+  workers and keeps serving all other connections while they run.
+- SMTP body buffers stay charged against `max_inbound_bytes` while in flight and
+  are released cleanly if a client disconnects before the hook finishes.
+- When `async_inbound` is `false` (the default), no policy worker threads or
+  channels are created.
+
+## Durable metadata and spool compatibility
+
+Metadata set in `on_message` is normalized (sorted by unique key, at most 32
+entries, key ≤ 128 bytes, value ≤ 1024 bytes, total encoded ≤ 8192 bytes) and
+stored inside the spool `Envelope` alongside optional `pool`:
+
+- It survives restarts, retries, and segment compaction (including `v10`/`v11`
+  retained-journal compaction).
+- It appears as `"meta": { ... }` in the live JSON-lines event log, retained
+  `v8`–`v11` event records, remote webhook payloads, live
+  `/api/admin/events/v1/<cursor>` pages, offline `export-events`, and
+  `observe_log`.
+- **Effect on existing spools:** Existing spools (`LOCK/v1`–`LOCK/v11`) remain
+  fully readable with no migration. Messages without policy `pool` or `meta`
+  keep the exact same on-disk envelope encoding as earlier releases, and emit
+  no `"meta"` field in JSON logs. Messages that carry policy `pool` or `meta`
+  set previously unused envelope flag bits (`8` and `16`); downgrading to an
+  older BloodMTA binary cannot decode those records (`BadEnvelope`), so drain
+  or stay on a compatible build when using policy metadata or pools.
+- **Core promise:** Mail answered with `250` or `201` is still staged and synced
+  before acknowledgement; policy mutations and rejections happen strictly before
+  acceptance.
+
+## Building from a separate repository
+
+See [examples/custom-policy](../examples/custom-policy/README.md) for a minimal
+standalone package that depends on BloodMTA's packages by Git URL and commit
+SHA and compiles its own binary. Run `python3 tests/external_policy.py` to
+verify the full external-consumer build and all seven hooks on loopback.
