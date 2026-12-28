@@ -121,7 +121,9 @@ Every transferred message follows a strict confirm-before-retire handoff:
 A crash (`SIGKILL`) on either source or destination at any point never silently
 loses an acknowledged message. If a crash occurs after destination `fsync` and
 before source commits its finish record, the message may be attempted again
-(deduplicated by `xfer_id` when retried against a running destination).
+(deduplicated by `xfer_id` while the destination remains running; `XferDedup` is
+a bounded 16,384-entry in-memory ring that resets across destination restarts,
+so a post-restart replay can produce at-least-once delivery rather than loss).
 
 ### Peer transfer configuration example
 
@@ -146,7 +148,13 @@ xfer_concurrency = 4
 
 `POST /api/xfer/inject/v1` is accepted on `cluster.xfer_listen` (HTTPS using
 `[tls]`, accepting only `/api/xfer/inject/v1`) and on the loopback `api.port`
-when `cluster.xfer_token_sha256` is configured.
+when `cluster.xfer_token_sha256` is configured. Set `allowed_peers` in
+production to restrict which `https://` targets may receive `cluster.xfer_token`
+(when `allowed_peers` is omitted or empty, any valid `https://` or loopback
+`http://` target supplied to `/api/admin/xfer/v1` is permitted). Note that when
+`mx_rollup = true` rolls multiple distinct recipient domains onto one shared MX
+site, connection-level `domain`-scoped `connect_rate` throttles only apply to
+single-domain sites (use `site` or `provider` scope for rolled-up MX pools).
 
 ### Admin API for queue transfer and node drain
 
@@ -195,8 +203,11 @@ When `stop_intake: true` is set:
   balancers stop routing fresh traffic to the draining node.
 - New SMTP connections/transactions receive `421 4.3.2 Node is draining` and new
   HTTP submissions receive HTTP `503` (`node_draining`).
-- Cancelling the drain job via `POST /api/admin/xfer/cancel/v1` clears drain mode
-  and restores intake readiness.
+- Drain mode stays active even if the transfer job finishes (`completed`) or
+  stops on peer errors (`failed`), preventing intake from reopening unexpectedly
+  during maintenance. Cancelling the drain job via
+  `POST /api/admin/xfer/cancel/v1` clears drain mode and restores intake
+  readiness.
 
 ## Observability and metrics
 

@@ -238,14 +238,49 @@ priv fn redis_ping_conn(mut conn: RedisConn, deadline_ns: u64, stop: std.sync.At
     }
 }
 
+priv fn redis_load_script(mut conn: RedisConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let cmd = std.bytes.Bytes.with_capacity(cluster.REDIS_LEASE_SCRIPT.len() + 64)
+    cluster.encode_script_load(mut cmd)
+    redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+    let rep = redis_read_resp(mut conn, deadline_ns, stop)?
+    match rep {
+        .Bulk(.Some(sha_bytes)) => {
+            let sha = std.text.from_utf8_slice(sha_bytes.view_of()) catch { _ => return false }
+            if sha.is_empty() { return false }
+            conn.script_sha = sha
+            true
+        }
+        .Simple(s) => {
+            if s.is_empty() { return false }
+            conn.script_sha = s
+            true
+        }
+        .Error(_) => false
+        _ => false
+    }
+}
+
 priv fn redis_exec_lease(mut conn: RedisConn, req: cluster.LeaseRequest, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> (u32, u64, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
     let cmd = std.bytes.Bytes.with_capacity(256)
+    if conn.script_sha.is_empty() {
+        let _ = redis_load_script(mut conn, deadline_ns, stop)?
+    }
     if !conn.script_sha.is_empty() {
         cluster.encode_evalsha_lease(mut cmd, conn.script_sha, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
         redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
         let rep = redis_read_resp(mut conn, deadline_ns, stop)?
         if rep is .Error(msg) && msg.starts_with("NOSCRIPT") {
             conn.script_sha = ""
+            if redis_load_script(mut conn, deadline_ns, stop)? {
+                cmd.clear()
+                cluster.encode_evalsha_lease(mut cmd, conn.script_sha, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
+                redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
+                let retry_rep = redis_read_resp(mut conn, deadline_ns, stop)?
+                if retry_rep is .Error(rmsg) { fail net_err("Redis EVALSHA error: $rmsg") }
+                let .Some(parsed) = cluster.parse_lease_reply(retry_rep) else { fail net_err("unexpected Redis lease reply") }
+                conn.last_ok_ms = now_ms()
+                return parsed
+            }
         } else if rep is .Error(msg) {
             fail net_err("Redis EVALSHA error: $msg")
         } else {
@@ -254,7 +289,7 @@ priv fn redis_exec_lease(mut conn: RedisConn, req: cluster.LeaseRequest, deadlin
             return parsed
         }
     }
-    // Fallback to EVAL (and reload script SHA on next opportunity).
+    // Fallback to EVAL if SCRIPT LOAD is unavailable.
     cmd.clear()
     cluster.encode_eval_lease(mut cmd, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
     redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
@@ -267,6 +302,9 @@ priv fn redis_exec_lease(mut conn: RedisConn, req: cluster.LeaseRequest, deadlin
 
 priv fn redis_exec_pipeline(mut conn: RedisConn, batch: [cluster.LeaseRequest], deadline_ns: u64, stop: std.sync.Atomic<bool>) -> Vec<(u32, u64, u32)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
     let out = Vec.with_capacity<(u32, u64, u32)>(batch.len)
+    if conn.script_sha.is_empty() {
+        let _ = redis_load_script(mut conn, deadline_ns, stop)?
+    }
     if batch.len == 1 || conn.script_sha.is_empty() {
         for req in batch {
             out.push(redis_exec_lease(mut conn, req, deadline_ns, stop)?)
@@ -278,11 +316,11 @@ priv fn redis_exec_pipeline(mut conn: RedisConn, batch: [cluster.LeaseRequest], 
         cluster.encode_evalsha_lease(mut cmd, conn.script_sha, req.redis_key, req.rate.count, req.rate.per_ms, req.burst, req.batch)
     }
     redis_send_bytes(mut conn, cmd.view_of(), deadline_ns, stop)?
-    let noscript = false
-    for _ in 0..batch.len {
+    let retry_indices = Vec.new<u64>()
+    for idx in 0..batch.len {
         let rep = redis_read_resp(mut conn, deadline_ns, stop)?
         if rep is .Error(msg) && msg.starts_with("NOSCRIPT") {
-            noscript = true
+            retry_indices.push(idx)
             out.push((0u32, 0u64, 0u32))
         } else if rep is .Error(msg) {
             fail net_err("Redis pipeline error: $msg")
@@ -291,11 +329,13 @@ priv fn redis_exec_pipeline(mut conn: RedisConn, batch: [cluster.LeaseRequest], 
             out.push(parsed)
         }
     }
-    if noscript {
+    if !retry_indices.is_empty() {
         conn.script_sha = ""
-        out.clear()
-        for req in batch {
-            out.push(redis_exec_lease(mut conn, req, deadline_ns, stop)?)
+        // Reload script and re-execute ONLY the indices that failed with NOSCRIPT,
+        // preserving already-granted leases so Redis is never double-charged.
+        let _ = redis_load_script(mut conn, deadline_ns, stop)?
+        for idx in retry_indices {
+            out[idx] = redis_exec_lease(mut conn, batch[idx], deadline_ns, stop)?
         }
     }
     conn.last_ok_ms = now_ms()
