@@ -864,7 +864,7 @@ def test_journal_batch_bytes_split_filter_and_rebind():
             f'smart_host = "127.0.0.1"\nremote_port = {smtp_sink.server_address[1]}\n'
             + extra
             + f'\n[[webhook]]\nname = "small_bytes"\nurl = "http://127.0.0.1:{rx_small.port}/small"\n'
-            f'secret_env = "WH_SECRET"\nbatch_size = 100\nbatch_bytes = 4096\nbatch_timeout_ms = 60\n'
+            f'secret_env = "WH_SECRET"\nbatch_size = 100\nbatch_bytes = 4096\nbatch_timeout_ms = 5000\n'
             f'[[webhook]]\nname = "filtered_only"\nurl = "http://127.0.0.1:{rx_filt.port}/filt"\n'
             f'secret_env = "WH_SECRET"\nevents = ["admin_bounce", "admin_rebind"]\nbatch_size = 10\nbatch_timeout_ms = 60\n'
         )
@@ -908,6 +908,10 @@ def test_journal_batch_bytes_split_filter_and_rebind():
             smtp_sink.wait_for(24)
 
             # 24*2 (accepted+delivered) + 2 (accepted held) + 1 (admin_bounce) = 51 journal events + 1 admin_rebind = 52 total.
+            # Full byte-capped batches must flush immediately (not wait 5s batch_timeout_ms per batch).
+            t_flush0 = time.monotonic()
+            rx_small.wait_requests(5, timeout=3.0)
+            assert time.monotonic() - t_flush0 < 3.0
             evs_small = rx_small.wait_events(lambda e: len(e) >= 52, timeout=15.0)
             assert len(evs_small) == 52, len(evs_small)
             # Every batch to small_bytes must obey batch_bytes=4096 (NOT clamped up to 128 KiB!).
