@@ -1,0 +1,207 @@
+namespace mta
+
+@derive(Copy)
+priv struct SiteOverride {
+    priv max_connections: u32
+    priv per_connection: u32
+    priv tls: policy.TlsMode
+    priv message_rate: queue.Rate
+}
+
+priv layer DynamicPolicy(state: std.sync.Shared<std.sync.Mutex<SiteOverride>>, force_source: str, force_pool: str, short_retry: bool): policy.Policy {
+    fn active() -> policy.Active {
+        policy.Active { queue: true, source: !force_source.is_empty(), site: true }
+    }
+    fn on_rcpt(_ctx: policy.RcptContext) -> policy.RcptDecision { .Accept }
+    fn on_message(_ctx: policy.MessageContext) -> policy.MessageDecision { .Accept {} }
+    fn queue_config(ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig {
+        let retry = if short_retry && ctx.tenant == "vip" && ctx.campaign == "flash" {
+            queue.RetryPolicy { first: 10, longest: 20, max_age: 25 }
+        } else { base.retry }
+        let pool = if !force_pool.is_empty() && ctx.pool.is_empty() { force_pool.clone() } else { base.pool.clone() }
+        policy.QueueConfig { retry, pool }
+    }
+    fn select_source(ctx: policy.SourceContext, default_source: str) -> str {
+        if !force_source.is_empty() && ctx.members.any({ m => m.source == force_source }) {
+            return force_source.clone()
+        }
+        default_source.clone()
+    }
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig {
+        let ov = std.sync.Shared.with_mutex(state, { s => s })
+        policy.SiteConfig {
+            limits: queue.Limits { max_connections: ov.max_connections, message_rate: ov.message_rate, ..base.limits },
+            per_connection: ov.per_connection,
+            tls: ov.tls,
+        }
+    }
+    fn dkim_sign(_ctx: policy.DkimContext, _available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        default_setups.clone()
+    }
+    fn observe_log(_record: policy.LogRecord) {}
+}
+
+test "queue_config and select_source choose pool, source, retry interval and max age" {
+    let ov = std.sync.Shared.new_mutex(SiteOverride {
+        max_connections: 3, per_connection: 50, tls: .Opportunistic, message_rate: queue.Rate {},
+    })
+    defer std.sync.Shared.release_mutex(move ov)
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, DynamicPolicy(ov, "s2", "vip-pool", true) } {
+        let opts = Settings {
+            pools: [
+                Pool { name: "default-pool", members: [Member { source: "s0", weight: 1 }] },
+                Pool { name: "vip-pool", members: [Member { source: "s1", weight: 10 }, Member { source: "s2", weight: 1 }] },
+            ],
+            ..settings()
+        }
+        let (e, _) = Engine.open("/q", opts, 7, START)?
+        let msg = Incoming {
+            tenant: "vip", campaign: "flash",
+            meta: [mail.Meta { key: "trace", value: "abc-123" }, mail.Meta { key: "region", value: "eu" }],
+            ..incoming("sender@example.org", ["user@example.net"])
+        }
+        assert (try e.accept(msg, b"", b"Subject: hi\r\n\r\nbody\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let accepted = e.take_events()
+        assert accepted.len() == 1
+        let .Accepted { meta, .. } = accepted[0] else { e.abandon(); assert false; return }
+        assert meta == [mail.Meta { key: "region", value: "eu" }, mail.Meta { key: "trace", value: "abc-123" }]
+
+        // Source comes from vip-pool via select_source ("s2"), not default-pool ("s0").
+        let .Some((site, out)) = next_out(mut e, START) else { e.abandon(); assert false; return }
+        assert e.routes.get_view(site) is .Some(w) && w.source == "s2"
+
+        // First temporary failure uses Hook 3's short retry interval (<= 10s).
+        e.refused(move out, "mx.example.net", reply(451, "try later"), START)
+        e.closed(site)
+        assert (try e.commit(START)) is .Ok(_)
+        let deferred = e.take_events()
+        assert deferred.len() == 1
+        let .Deferred { until, source, meta: dmeta, .. } = deferred[0] else { e.abandon(); assert false; return }
+        assert source == "s2" && until <= START + 10 && until > START
+        assert dmeta == [mail.Meta { key: "region", value: "eu" }, mail.Meta { key: "trace", value: "abc-123" }]
+
+        // Restart the engine: metadata, pool, and retry state survive on disk.
+        e.close(START)?
+        let opts2 = Settings {
+            pools: [
+                Pool { name: "default-pool", members: [Member { source: "s0", weight: 1 }] },
+                Pool { name: "vip-pool", members: [Member { source: "s1", weight: 10 }, Member { source: "s2", weight: 1 }] },
+            ],
+            ..settings()
+        }
+        let (e2, _) = Engine.open("/q", opts2, 9, START + 20)?
+        let .Some((site2, out2)) = next_out(mut e2, START + 20) else { e2.abandon(); assert false; return }
+        assert e2.routes.get_view(site2) is .Some(w2) && w2.source == "s2"
+        // At START + 26, Hook 3's max_age (25s) has elapsed, so deferral expires with metadata.
+        e2.refused(move out2, "mx.example.net", reply(451, "still busy"), START + 26)
+        e2.closed(site2)
+        assert (try e2.commit(START + 26)) is .Ok(_)
+        assert (try e2.commit(START + 26)) is .Ok(_)
+        let ended = e2.take_events()
+        assert ended.any { ev =>
+            ev is .Expired { meta: em, .. } &&
+            em == [mail.Meta { key: "region", value: "eu" }, mail.Meta { key: "trace", value: "abc-123" }]
+        }
+        e2.close(START + 26)?
+    }
+}
+
+test "site_config updates connections, rate, per_connection and TLS mode at runtime without restart" {
+    let ov = std.sync.Shared.new_mutex(SiteOverride {
+        max_connections: 3, per_connection: 50, tls: .Opportunistic, message_rate: queue.Rate {},
+    })
+    defer std.sync.Shared.release_mutex(move ov)
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, DynamicPolicy(ov, "", "", false) } {
+        let (e, _) = Engine.open("/q", settings(), 7, START)?
+        assert (try e.accept(incoming("a@example.org", ["u1@example.net", "u2@example.net", "u3@example.net"]), b"", b"Subject: s\r\n\r\nhi\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        e.advance(START)
+        let .Some((q, domain)) = e.unresolved() else { e.abandon(); assert false; return }
+        e.routed(q, route_to(domain), START)
+        let now_ms = START.to_u64() * 1000
+        let .Some((site, way1)) = e.connect(now_ms) else { e.abandon(); assert false; return }
+        assert way1.per_connection == 50 && way1.tls == .Opportunistic
+        e.connected(site)
+
+        // Update site policy at runtime (simulating automatic slowdown from Hook 7).
+        std.sync.Shared.with_mutex(ov, { mut s =>
+            s.max_connections = 1
+            s.per_connection = 2
+            s.tls = .Required
+            s.message_rate = queue.Rate { count: 1, per_ms: 5000 }
+        })
+        e.refresh_sites()
+        assert e.site_per_connection(site) == .Some(2)
+        // New connection blocked immediately because 1 is already open.
+        assert e.connect(now_ms) is .None
+        // First message goes; second hits the new message_rate immediately.
+        let .Send { message } = e.take(site, now_ms) else { e.abandon(); assert false; return }
+        e.delivered(move message, reply(250, "ok"))
+        assert e.take(site, now_ms) is .Wait { .. }
+        e.closed(site)
+
+        // Next connection gets the new TLS mode and per_connection immediately.
+        let .Some((_, way2)) = e.connect(now_ms + 6000) else { e.abandon(); assert false; return }
+        assert way2.per_connection == 2 && way2.tls == .Required
+        e.close(START + 10)?
+    }
+}
+
+test "durable metadata appears in retained v8 events, offline export and live event feed" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let opts = Settings {
+            journal: true,
+            signing_policy: "a".repeat(64),
+            event_journal_bytes: 2 * 1024 * 1024,
+            queue_admin: true,
+            ..settings()
+        }
+        let (e, _) = Engine.open("/q", opts, 11, START)?
+        let msg = Incoming {
+            protocol: "HTTP",
+            binding: .Some(spool.Binding { name: "a".repeat(64), hash: "b".repeat(64) }),
+            meta: [mail.Meta { key: "tenant_ref", value: "acct-9" }, mail.Meta { key: "tag", value: "welcome" }],
+            ..incoming("a@example.org", ["u@example.net"])
+        }
+        assert (try e.accept(msg, b"", b"Subject: hi\r\n\r\nbody\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let .Some((site, out)) = next_out(mut e, START) else { e.abandon(); assert false; return }
+        e.delivered(move out, reply(250, "OK"))
+        e.closed(site)
+        assert (try e.commit(START + 1)) is .Ok(_)
+        let live_events = e.take_events()
+        assert live_events.len() == 2
+        let json_buf = std.bytes.Bytes.new()
+        append_event(mut json_buf, live_events[1], (START + 1).to_u64() * 1000)
+        let line = json_buf.to_str() ?? ""
+        assert line.contains("\"meta\":{\"tag\":\"welcome\",\"tenant_ref\":\"acct-9\"}")
+
+        let feed = event_feed()
+        let page = (try e.event_page(mut feed)).ok() ?? ""
+        assert page.contains("\"event\":\"accepted\"") && page.contains("\"event\":\"delivered\"")
+        assert page.contains("\"meta\":{\"tag\":\"welcome\",\"tenant_ref\":\"acct-9\"}")
+        e.close(START + 2)?
+
+        let exported = Vec.new<str>()
+        export_events("/q", spool.Options { salt: 0, journal: true, sign_on_delivery: true, share_bodies: true, event_journal_bytes: 2 * 1024 * 1024 }) { bytes =>
+            exported.push(std.text.from_utf8_slice(bytes) ?? "")
+            true
+        }?
+        assert exported.len() == 2
+        assert exported[0].contains("\"event\":\"accepted\"") && exported[0].contains("\"meta\":{\"tag\":\"welcome\",\"tenant_ref\":\"acct-9\"}")
+        assert exported[1].contains("\"event\":\"delivered\"") && exported[1].contains("\"meta\":{\"tag\":\"welcome\",\"tenant_ref\":\"acct-9\"}")
+    }
+}
+
+test "log_record parses SMTP reply codes and preserves durable metadata" {
+    let ev = Event.Deferred {
+        id: 42, recipient: "u@example.net", attempts: 2, until: START + 60,
+        why: "421 4.7.0 Rate limited", source: "ip1", site: "ip1->mx.example.net@smtp_client",
+        meta: [mail.Meta { key: "env", value: "prod" }],
+    }
+    let rec = log_record(ev, 123_000, 2)
+    assert rec.kind == .Deferred && rec.id == 42 && rec.reply_code == 421
+    assert rec.source == "ip1" && rec.site == "ip1->mx.example.net@smtp_client"
+    assert rec.worker == .Some(1) && rec.meta == [mail.Meta { key: "env", value: "prod" }]
+}

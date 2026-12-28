@@ -1,0 +1,503 @@
+/// Compiled policy hook adapters and optional background worker pool for slow
+/// inbound hooks (DNS lookups, local HTTP calls). When the active policy leaves
+/// `async_inbound: false`, no background tasks, channels or wakers are created.
+namespace server
+
+priv fn to_policy_tls(mode: OutboundTls) -> policy.TlsMode {
+    match mode {
+        .Off => .Off
+        .Opportunistic => .Opportunistic
+        .Required => .Required
+        .Verified => .Verified
+    }
+}
+
+priv fn policy_headers(bytes: [u8]) -> Vec<policy.Header> {
+    let raw = mail.parse_headers(bytes)
+    let out = Vec.with_capacity<policy.Header>(raw.len())
+    for h in raw { out.push(policy.Header { name: h.name, value: h.value }) }
+    out
+}
+
+priv fn to_header_edits(ops: Vec<policy.HeaderOp>) -> Vec<mail.HeaderEdit> {
+    let out = Vec.with_capacity<mail.HeaderEdit>(ops.len())
+    for op in ops {
+        match op {
+            .Add { name, value } => out.push(.Add { name: name.clone(), value: value.clone() })
+            .Replace { name, value } => out.push(.Replace { name: name.clone(), value: value.clone() })
+            .Remove { name } => out.push(.Remove { name: name.clone() })
+        }
+    }
+    out
+}
+
+priv fn policy_smtp_refusal(code: u16, enhanced: str, text: str) -> smtp.Refusal {
+    let clean_code = policy.sanitize_reply_code(code)
+    smtp.Refusal {
+        code: clean_code,
+        enhanced: policy.sanitize_enhanced(clean_code, enhanced),
+        text: policy.sanitize_reply_text(text, "Rejected by policy"),
+    }
+}
+
+priv fn policy_http_rejection(code: u16, enhanced: str, text: str) -> Answer {
+    let clean_code = policy.sanitize_reply_code(code)
+    let _ = policy.sanitize_enhanced(clean_code, enhanced)
+    let retryable = clean_code < 500
+    let status: i32 = if retryable { 503 } else { 422 }
+    let detail = policy.sanitize_reply_text(text, "Rejected by policy")
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"code\":\"policy_rejected\",\"field\":\"message\",\"retryable\":$retryable,\"smtp_code\":$clean_code,\"detail\":")
+    std.json.push_str(mut json, detail)
+    json.push_byte('}')
+    Answer { status, body: json.to_str() ?? "{}" }
+}
+
+priv fn valid_policy_tenant(t: str) -> bool {
+    if t.is_empty() { return true }
+    if t.len() > 255 { return false }
+    let parts = t.split("/")
+    if parts.len() > 2 { return false }
+    for part in parts {
+        if !mta.valid_label(part) { return false }
+    }
+    true
+}
+
+priv fn valid_policy_label(label: str) -> bool {
+    label.is_empty() || mta.valid_label(label)
+}
+
+priv struct AppliedMutation {
+    priv meta: Vec<mail.Meta>
+    priv tenant: Option<str>
+    priv campaign: Option<str>
+    priv pool: str
+    priv eight_bit_added: bool
+}
+
+priv fn apply_mutation(move body: std.bytes.Bytes, move m: policy.MessageMutation, max_message: u64) -> Result<(std.bytes.Bytes, AppliedMutation), smtp.Refusal> {
+    if m.tenant is .Some(t) && !valid_policy_tenant(t) {
+        return .Err(smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid tenant label from policy" })
+    }
+    if m.campaign is .Some(c) && !valid_policy_label(c) {
+        return .Err(smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid campaign label from policy" })
+    }
+    if m.pool is .Some(p) && !valid_policy_label(p) {
+        return .Err(smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid pool name from policy" })
+    }
+    let meta = if m.meta.is_empty() { Vec.new<mail.Meta>() } else {
+        mail.normalize_meta(m.meta.view_of()) catch {
+            mail.BadEnvelope {} => return .Err(smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid message metadata from policy" })
+        }
+    }
+    let eight_bit_added = false
+    if !m.headers.is_empty() {
+        for op in m.headers {
+            match op {
+                .Add { value, .. } | .Replace { value, .. } => if !std.text.is_ascii(value) { eight_bit_added = true }
+                .Remove { .. } => {}
+            }
+        }
+        let edited = mail.apply_header_edits(body.view_of(), to_header_edits(m.headers).view_of()) catch {
+            mail.BadHeader {} => return .Err(smtp.Refusal { code: 550, enhanced: "5.6.0", text: "Invalid header edit from policy" })
+        }
+        if edited.len() > max_message {
+            return .Err(smtp.Refusal { code: 552, enhanced: "5.3.4", text: "Message too big" })
+        }
+        body = move edited
+    }
+    let pool = match m.pool { .Some(p) => p, .None => "" }
+    .Ok((move body, AppliedMutation { meta, tenant: m.tenant, campaign: m.campaign, pool, eight_bit_added }))
+}
+
+/// Evaluates Hook 6 (`dkim_sign`) when active, or runs the stock fast path otherwise.
+priv fn prepare_with_dkim_policy(config: Config, tag: str, sender: str, recipients: Vec<str>, tenant: str, campaign: str, meta: Vec<mail.Meta>, body: [u8], now: u32) -> Result<std.bytes.Bytes, mta.Rejection> needs { dkim.Signer, policy.Policy } {
+    if !policy.Policy.active().dkim {
+        return try mta.prepare(config.signing, config.hostname, tag, sender, body, now)
+    }
+    let chosen = choose_dkim_setups(config.signing, sender, recipients, tenant, campaign, meta, body)
+    try mta.prepare_selected(chosen, config.hostname, tag, body, now)
+}
+
+priv fn choose_dkim_setups(available: Vec<dkim.Setup>, sender: str, recipients: Vec<str>, tenant: str, campaign: str, meta: Vec<mail.Meta>, body: [u8]) -> Vec<dkim.Setup> needs { policy.Policy } {
+    let domain = dns.to_lower(smtp.domain_of(sender))
+    let matching = Vec.new<dkim.Setup>()
+    for setup in available {
+        if dns.to_lower(setup.domain) == domain { matching.push(setup.clone()) }
+    }
+    let visible = if (try tenant.find("/")) is .Ok(i) { tenant[i + 1..tenant.len()].clone() } else { tenant.clone() }
+    policy.Policy.dkim_sign(policy.DkimContext {
+        sender: sender.clone(),
+        sender_domain: domain,
+        recipients: recipients.clone(),
+        tenant: visible,
+        campaign: campaign.clone(),
+        meta: meta.clone(),
+        headers: policy_headers(body),
+    }, available.view_of(), matching)
+}
+
+priv fn build_rcpt_context(client: Inbound, to: str) -> policy.RcptContext {
+    let c = client.session
+    let proto = c.protocol()
+    let tls = proto.contains("SMTPS")
+    policy.RcptContext {
+        recipient: to.clone(),
+        sender: c.sender().address,
+        helo: c.helo_name(),
+        client_ip: client.ip.clone(),
+        protocol: proto,
+        authenticated: c.authenticated(),
+        auth_user: c.identity(),
+        tls,
+        recipient_count: c.recipients().len,
+    }
+}
+
+priv fn build_smtp_message_context(client: Inbound, body: [u8]) -> policy.MessageContext {
+    let c = client.session
+    policy.MessageContext {
+        channel: .Smtp,
+        sender: c.sender().address,
+        recipients: c.recipients().to_vec(),
+        helo: c.helo_name(),
+        client_ip: client.ip.clone(),
+        protocol: c.protocol(),
+        authenticated: c.authenticated(),
+        auth_user: c.identity(),
+        tenant: c.identity(),
+        campaign: "",
+        headers: policy_headers(body),
+        size: body.len,
+        eight_bit: c.body_is_eight_bit(),
+        utf8: c.sender().utf8,
+    }
+}
+
+priv fn build_http_message_context(api: ApiConfig, message: Submission) -> policy.MessageContext {
+    let tenant = if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
+    policy.MessageContext {
+        channel: .Http,
+        sender: message.sender.clone(),
+        recipients: message.recipients.clone(),
+        helo: "localhost",
+        client_ip: "127.0.0.1",
+        protocol: "HTTP",
+        authenticated: true,
+        auth_user: api.login.username.clone(),
+        tenant,
+        campaign: message.campaign.clone(),
+        headers: policy_headers(message.body.view_of()),
+        size: message.body.len(),
+        eight_bit: message.headers.eight_bit,
+        utf8: true,
+    }
+}
+
+priv fn summarize_headers(body: [u8]) -> HeaderSummary {
+    let end = mail.header_end(body)
+    let received = mail.count_fields(body, "received")
+    let have_date = mail.count_fields(body, "date") > 0
+    let have_id = mail.count_fields(body, "message-id") > 0
+    let eight_bit = std.bytes.find_non_ascii(body, 0, body.len) < body.len
+    HeaderSummary { end, received, have_date, have_id, eight_bit }
+}
+
+priv fn apply_http_policy_decision(move message: Submission, move decision: policy.MessageDecision, max_message: u64) -> (Submission, Vec<mail.Meta>, str, Option<str>) fails { Answer } {
+    match move decision {
+        .Reject { code, enhanced, text } => fail policy_http_rejection(code, enhanced, text)
+        .Accept { mutation } => {
+            let had_headers = !mutation.headers.is_empty()
+            let (body, applied) = apply_mutation(move message.body, move mutation, max_message) catch {
+                refusal => fail policy_http_rejection(refusal.code, refusal.enhanced, refusal.text)
+            }
+            message.body = move body
+            if had_headers {
+                message.headers = summarize_headers(message.body.view_of())
+            } else if applied.eight_bit_added {
+                message.headers.eight_bit = true
+            }
+            if applied.campaign is .Some(c) { message.campaign = c }
+            (move message, applied.meta, applied.pool, applied.tenant)
+        }
+    }
+}
+
+/// Evaluates Hook 2 (`on_message`) synchronously for SMTP when `async_inbound` is false.
+priv fn evaluate_smtp_message_sync(mut s: Server, w: Waiting, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
+    if !policy.Policy.active().message || s.inbound[w.at].policy_checked { return true }
+    let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body())
+    let decision = policy.Policy.on_message(ctx)
+    match move decision {
+        .Reject { code, enhanced, text } => {
+            let refusal = policy_smtp_refusal(code, enhanced, text)
+            s.inbound[w.at].waiting = false
+            s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, refusal)
+            pump_inbound(mut s, w.at, now)
+            false
+        }
+        .Accept { mutation } => {
+            let had_headers = !mutation.headers.is_empty()
+            let raw = if had_headers { s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+            let old_cap = raw.cap()
+            let (body, applied) = apply_mutation(move raw, move mutation, s.config.max_message) catch {
+                refusal => {
+                    if had_headers {
+                        s.inbound_bytes -= old_cap
+                        s.inbound[w.at].held_bytes -= old_cap
+                    }
+                    s.inbound[w.at].waiting = false
+                    s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, refusal)
+                    pump_inbound(mut s, w.at, now)
+                    return false
+                }
+            }
+            if had_headers {
+                let new_cap = body.cap()
+                s.inbound_bytes = s.inbound_bytes - old_cap + new_cap
+                s.inbound[w.at].held_bytes = s.inbound[w.at].held_bytes - old_cap + new_cap
+                let _ = s.inbound[w.at].session.exchange_body(move body)
+            }
+            s.inbound[w.at].policy_meta = applied.meta
+            s.inbound[w.at].policy_tenant = applied.tenant
+            s.inbound[w.at].policy_campaign = applied.campaign
+            s.inbound[w.at].policy_pool = applied.pool
+            s.inbound[w.at].policy_eight_bit = applied.eight_bit_added
+            s.inbound[w.at].policy_checked = true
+            true
+        }
+    }
+}
+
+/// Re-evaluates Hook 5 (`site_config`) for every bound site and updates active
+/// outbound connections' `messages_per_connection` limits without a restart.
+pub fn Server.refresh_site_policies(mut s: Server) needs { policy.Policy } {
+    if !policy.Policy.active().site { return }
+    s.engine.refresh_sites()
+    for i in 0..s.outbound.len() {
+        if !s.outbound[i].link.live { continue }
+        if s.engine.site_per_connection(s.outbound[i].site) is .Some(most) {
+            s.outbound[i].most = most
+        }
+    }
+}
+
+/// Background work items for `async_inbound` policies (DNS lookups, HTTP calls).
+priv enum PolicyJob {
+    Rcpt { client: Waiting, ctx: policy.RcptContext },
+    SmtpMessage { client: Waiting, ctx: policy.MessageContext, body: std.bytes.Bytes, orig_cap: u64, max_message: u64 },
+    HttpMessage { client: Waiting, request: HttpRequest, message: Submission, ctx: policy.MessageContext, max_message: u64 },
+}
+
+priv enum PolicyDone {
+    Rcpt { client: Waiting, decision: policy.RcptDecision },
+    SmtpMessage { client: Waiting, body: std.bytes.Bytes, orig_cap: u64, outcome: Result<AppliedMutation, smtp.Refusal> },
+    HttpMessage { client: Waiting, request: HttpRequest, outcome: Result<(Submission, Vec<mail.Meta>, str, Option<str>), Answer> },
+}
+
+priv fn policy_worker(jobs: std.sync.Channel<PolicyJob>, done: std.sync.Channel<PolicyDone>, wake: Option<std.sys.Waker>) needs { policy.Policy } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let reply: PolicyDone = match move job {
+            .Rcpt { client, ctx } => .Rcpt { client, decision: policy.Policy.on_rcpt(ctx) }
+            .SmtpMessage { client, ctx, body, orig_cap, max_message } => {
+                match policy.Policy.on_message(ctx) {
+                    .Reject { code, enhanced, text } => .SmtpMessage {
+                        client, body, orig_cap, outcome: .Err(policy_smtp_refusal(code, enhanced, text)),
+                    }
+                    .Accept { mutation } => {
+                        match apply_mutation(move body, move mutation, max_message) {
+                            .Ok((updated, applied)) => .SmtpMessage { client, body: move updated, orig_cap, outcome: .Ok(applied) }
+                            .Err(refusal) => .SmtpMessage { client, body: std.bytes.Bytes.new(), orig_cap, outcome: .Err(refusal) }
+                        }
+                    }
+                }
+            }
+            .HttpMessage { client, request, message, ctx, max_message } => {
+                let decision = policy.Policy.on_message(ctx)
+                let outcome = try apply_http_policy_decision(move message, move decision, max_message)
+                .HttpMessage { client, request, outcome }
+            }
+        }
+        if done.try_send(move reply) is .Err(_) { return }
+        if wake is .Some(signal) { signal.wake() }
+    }
+}
+
+priv fn use_async_policy() -> bool needs { policy.Policy } {
+    let a = policy.Policy.active()
+    a.async_inbound && (a.rcpt || a.message)
+}
+
+priv fn policy_worker_width(reserved: u64) -> u64 needs { std.tasks.Tasks, policy.Policy } {
+    if !use_async_policy() { return 0 }
+    std.num.clamp(std.tasks.Tasks.carrier_limit().saturating_sub(reserved + 2), 1, 8)
+}
+
+priv fn finish_policy_workers(mut s: Server, move wake: Option<std.sys.Waker>, move jobs: std.sync.Channel<PolicyJob>, move done: std.sync.Channel<PolicyDone>) {
+    s.async_policy = false
+    match move wake { .Some(w) => w.release(), .None => {} }
+    for job in move std.sync.Channel.into_vec(move jobs) {
+        release_policy_job(mut s, move job)
+    }
+    for answer in move std.sync.Channel.into_vec(move done) {
+        release_policy_done(mut s, move answer)
+    }
+}
+
+priv fn release_policy_job(mut s: Server, move job: PolicyJob) {
+    s.policy_in_flight = s.policy_in_flight.saturating_sub(1)
+    match move job {
+        .Rcpt { client, .. } => if is_there(s, client) { s.inbound[client.at].waiting = false }
+        .SmtpMessage { client, body, orig_cap, .. } => {
+            s.inbound_bytes = s.inbound_bytes.saturating_sub(orig_cap)
+            if is_there(s, client) {
+                let cap = body.cap()
+                s.inbound_bytes += cap
+                s.inbound[client.at].held_bytes += cap
+                let _ = s.inbound[client.at].session.exchange_body(move body)
+                s.inbound[client.at].waiting = false
+            }
+        }
+        .HttpMessage { client, .. } => {
+            if client.at < s.api_clients.len() && s.api_clients[client.at].link.live && s.api_clients[client.at].link.serial == client.serial {
+                s.api_clients[client.at].working = false
+            }
+        }
+    }
+}
+
+priv fn release_policy_done(mut s: Server, move answer: PolicyDone) {
+    s.policy_in_flight = s.policy_in_flight.saturating_sub(1)
+    match move answer {
+        .Rcpt { client, .. } => if is_there(s, client) { s.inbound[client.at].waiting = false }
+        .SmtpMessage { client, body, orig_cap, .. } => {
+            s.inbound_bytes = s.inbound_bytes.saturating_sub(orig_cap)
+            if is_there(s, client) {
+                let cap = body.cap()
+                s.inbound_bytes += cap
+                s.inbound[client.at].held_bytes += cap
+                let _ = s.inbound[client.at].session.exchange_body(move body)
+                s.inbound[client.at].waiting = false
+            }
+        }
+        .HttpMessage { client, .. } => {
+            if client.at < s.api_clients.len() && s.api_clients[client.at].link.live && s.api_clients[client.at].link.serial == client.serial {
+                s.api_clients[client.at].working = false
+            }
+        }
+    }
+}
+
+priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
+    if !s.async_policy { return }
+    if !s.rcpt_pending.is_empty() {
+        for w in move std.mem.replace(mut s.rcpt_pending, Vec.new<Waiting>()) {
+            if !is_there(s, w) { continue }
+            let to = s.inbound[w.at].pending_rcpt.clone()
+            let ctx = build_rcpt_context(s.inbound[w.at], to)
+            if jobs.try_send(.Rcpt { client: w, ctx }) is .Ok(_) {
+                s.policy_in_flight += 1
+            } else {
+                s.inbound[w.at].waiting = false
+                s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Policy worker busy, try again later" })
+                pump_inbound(mut s, w.at, now)
+            }
+        }
+    }
+    if !s.msg_pending.is_empty() {
+        for w in move std.mem.replace(mut s.msg_pending, Vec.new<Waiting>()) {
+            if !is_there(s, w) { continue }
+            let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body())
+            let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
+            let bytes = body.cap()
+            s.inbound[w.at].held_bytes -= bytes
+            if jobs.try_send(.SmtpMessage { client: w, ctx, body, orig_cap: bytes, max_message: s.config.max_message }) is .Ok(_) {
+                s.policy_in_flight += 1
+            } else {
+                s.inbound_bytes -= bytes
+                s.inbound[w.at].waiting = false
+                s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Policy worker busy, try again later" })
+                pump_inbound(mut s, w.at, now)
+            }
+        }
+    }
+    if !s.api_policy_pending.is_empty() {
+        for w in move std.mem.replace(mut s.api_policy_pending, Vec.new<Waiting>()) {
+            let i = w.at
+            if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { continue }
+            let .Some(request) = std.mem.replace(mut s.api_clients[i].request, .None) else { continue }
+            let .Some(api) = s.config.api else { reply_api(mut s, i, problem(404, "not_found", "path", false)); continue }
+            let message = precheck_http_for_policy(s, api, request) catch {
+                answer => {
+                    s.api_clients[i].working = false
+                    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                    reply_api(mut s, i, answer)
+                    continue
+                }
+            }
+            let ctx = build_http_message_context(api, message)
+            if jobs.try_send(.HttpMessage { client: w, request, message, ctx, max_message: s.config.max_message }) is .Ok(_) {
+                s.policy_in_flight += 1
+            } else {
+                s.api_clients[i].working = false
+                s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                reply_api(mut s, i, problem(503, "policy_busy", "request", true))
+            }
+        }
+    }
+}
+
+priv fn drain_policy_done(mut s: Server, done: std.sync.Channel<PolicyDone>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
+    if !s.async_policy { return }
+    while done.try_recv() is .Ok(answer) {
+        s.policy_in_flight = s.policy_in_flight.saturating_sub(1)
+        match move answer {
+            .Rcpt { client: w, decision } => {
+                if !is_there(s, w) { continue }
+                s.inbound[w.at].waiting = false
+                match move decision {
+                    .Accept => s.inbound[w.at].session.accept(mut s.inbound[w.at].link.out, "")
+                    .Reject { code, enhanced, text } => s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, policy_smtp_refusal(code, enhanced, text))
+                }
+                pump_inbound(mut s, w.at, now)
+            }
+            .SmtpMessage { client: w, body, orig_cap, outcome } => {
+                s.inbound_bytes = s.inbound_bytes.saturating_sub(orig_cap)
+                if !is_there(s, w) { continue }
+                let cap = body.cap()
+                s.inbound_bytes += cap
+                s.inbound[w.at].held_bytes += cap
+                let _ = s.inbound[w.at].session.exchange_body(move body)
+                match move outcome {
+                    .Err(refusal) => {
+                        s.inbound[w.at].waiting = false
+                        s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, refusal)
+                        pump_inbound(mut s, w.at, now)
+                    }
+                    .Ok(applied) => {
+                        s.inbound[w.at].policy_meta = applied.meta
+                        s.inbound[w.at].policy_tenant = applied.tenant
+                        s.inbound[w.at].policy_campaign = applied.campaign
+                        s.inbound[w.at].policy_pool = applied.pool
+                        s.inbound[w.at].policy_eight_bit = applied.eight_bit_added
+                        s.inbound[w.at].policy_checked = true
+                        s.arrived.push(w)
+                    }
+                }
+            }
+            .HttpMessage { client: w, request, outcome } => {
+                let i = w.at
+                if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { continue }
+                s.api_clients[i].working = false
+                let answer = match move outcome {
+                    .Err(err) => err
+                    .Ok((message, meta, pool, tenant_override)) => finish_http_after_policy(mut s, request, move message, meta, pool, tenant_override, now)
+                }
+                s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                reply_api(mut s, i, answer)
+            }
+        }
+    }
+}

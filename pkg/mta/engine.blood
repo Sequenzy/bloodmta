@@ -41,6 +41,8 @@ pub struct Settings {
     pub worker_id: u64 = 0
     /// Retain at most this many small messages for their first attempt.
     pub recent_slots: u64 = 0
+    /// Default outbound TLS mode passed as the base to Hook 5 (`site_config`).
+    pub outbound_tls: policy.TlsMode = .Opportunistic
 }
 
 /// A message as it arrived.
@@ -54,6 +56,10 @@ pub struct Incoming {
     pub utf8: bool = false
     pub tenant: str = ""
     pub campaign: str = ""
+    /// Optional egress pool chosen by Hook 2 (`on_message`).
+    pub pool: str = ""
+    /// Optional durable metadata attached by Hook 2 (`on_message`).
+    pub meta: Vec<mail.Meta> = []
     /// For the `Received` field.
     pub helo: str
     pub client_ip: str
@@ -64,18 +70,18 @@ pub struct Incoming {
 /// `Bounced`, `Expired`, `Dropped` or `Damaged`, unless a crash repeats it.
 @derive(Eq, Show)
 pub enum Event {
-    Accepted { id: u64, sender: str, recipient: str },
+    Accepted { id: u64, sender: str, recipient: str, meta: Vec<mail.Meta> = [] },
     /// `source` names the configured address, `site` the ready queue used
     /// by this attempt. Empty values mean no such label was available.
-    Delivered { id: u64, recipient: str, reply: str, source: str, site: str },
-    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str, source: str, site: str },
-    AdminBounce { id: u64, recipient: str, why: str },
-    AdminRebind { id: u64, recipient: str, why: str },
-    Bounced { id: u64, recipient: str, why: str, source: str, site: str },
+    Delivered { id: u64, recipient: str, reply: str, source: str, site: str, meta: Vec<mail.Meta> = [] },
+    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str, source: str, site: str, meta: Vec<mail.Meta> = [] },
+    AdminBounce { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
+    AdminRebind { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
+    Bounced { id: u64, recipient: str, why: str, source: str, site: str, meta: Vec<mail.Meta> = [] },
     /// Too old. HTTP submissions with retained events use this in place of a DSN.
-    Expired { id: u64, recipient: str, why: str },
+    Expired { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
     /// A bounce that could not be delivered. There is nobody left to tell.
-    Dropped { id: u64, recipient: str, why: str },
+    Dropped { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
     /// The disk lost the content. The file is kept aside for a person to look at.
     Damaged { id: u64 },
     DiskTrouble { why: str },
@@ -150,10 +156,14 @@ pub struct Way {
     pub source: str
     /// Messages to send over one connection.
     pub per_connection: u32
+    /// Outbound TLS policy for this `(source, site)` pair.
+    pub tls: policy.TlsMode = .Opportunistic
+    priv provider: str = ""
+    priv base_site: policy.SiteConfig = policy.SiteConfig { limits: queue.Limits {}, per_connection: 100, tls: .Opportunistic }
 }
 
 /// Opens the spool in `dir` and schedules everything in it.
-pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (Engine, spool.Report) needs { std.sys.Fs, std.sys.Random } fails { spool.Error } {
+pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (Engine, spool.Report) needs { std.sys.Fs, std.sys.Random, policy.Policy } fails { spool.Error } {
     if settings.delivery_buffer != 0 && settings.delivery_buffer.saturating_sub(settings.max_stored) < DELIVERY_HEADROOM {
         fail .BadOption
     }
@@ -190,7 +200,7 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
 }
 
 /// Schedules a held message whose queue is not known.
-priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sys.Fs } {
+priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sys.Fs, policy.Policy } {
     // A restart may lower max_message. Refuse an incompatible configuration
     // before scheduling any work. The original queue remains recoverable.
     if e.settings.delivery_buffer != 0 {
@@ -234,11 +244,18 @@ pub fn Engine.has_pending(e: Engine) -> bool { e.store.syncing() || e.store.stag
 /// Takes what happened since the last call, oldest first.
 pub fn Engine.take_events(mut e: Engine) -> Vec<Event> { std.mem.replace(mut e.events, Vec.new<Event>()) }
 
-priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane {
-    // Local IDs can be identical in different worker queues. Keep pool
-    // selection stable on retry without correlating those independent IDs.
-    let key = if settings.worker_id == 0 || settings.pools.is_empty() { id } else { id ^ std.hash.mix64(settings.worker_id) }
-    Lane { source: source_for(settings.pools, m.sender, key), domain: dns.to_lower(smtp.domain_of(m.recipient)) }
+priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane needs { policy.Policy } {
+    let domain = dns.to_lower(smtp.domain_of(m.recipient))
+    let chosen_pool = m.pool.clone()
+    if policy.Policy.active().queue {
+        let base = policy.QueueConfig { retry: settings.retry, pool: chosen_pool.clone() }
+        let cfg = policy.Policy.queue_config(policy.QueueContext {
+            domain: domain.clone(), tenant: visible_tenant(m.tenant), campaign: m.campaign.clone(),
+            sender: m.sender.clone(), pool: chosen_pool.clone(),
+        }, base)
+        chosen_pool = cfg.pool
+    }
+    Lane { source: pick_source(settings, m, domain, id, chosen_pool), domain }
 }
 
 priv fn queue_name(m: mail.Envelope, lane: Lane) -> str {
@@ -246,7 +263,7 @@ priv fn queue_name(m: mail.Envelope, lane: Lane) -> str {
     "${m.campaign}\n${m.tenant}\n${lane.source}\n${lane.domain}"
 }
 
-priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 {
+priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 needs { policy.Policy } {
     let lane = lane_of(e.settings, envelope, id)
     if e.admin.labels.len() > 0 && e.admin.labels.lookup(id) is .Some(labels) { return label_queue(mut e, labels, lane) }
     lane_queue(mut e, queue_name(envelope, lane), lane)
@@ -278,12 +295,15 @@ pub enum Rejection {
 /// Stages a message, once for each recipient. It is NOT safe until [[Engine.commit]] returns:
 /// only then may the sender hear `250`. On a rejection nothing is staged. `top` goes on top of
 /// the message: see [[prepare]].
-pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) needs { spool.Hardware } fails { Rejection } {
+pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) needs { spool.Hardware, policy.Policy } fails { Rejection } {
     if e.settings.event_journal_bytes != 0 {
         if e.pipeline_failed() || !e.event_budget_available() { fail .Busy }
         // Without a receipt the recovered message would look like SMTP
         // mail and could send a DSN to the HTTP caller's envelope sender.
         if m.protocol == "HTTP" && m.binding is .None { fail .BadEnvelope }
+    }
+    let meta = if m.meta.is_empty() { Vec.new<mail.Meta>() } else {
+        mail.normalize_meta(m.meta.view_of()) catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
     }
     let (hops, head) = mail.count_and_end(body, "received")
     if hops > mail.MAX_HOPS { fail .Loop }
@@ -304,6 +324,7 @@ pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32
         envelopes.push(mail.Envelope {
             signing: std.mem.replace(mut signing, .None), sender: m.sender.clone(), recipient: recipient.clone(), received: now, eight_bit: m.eight_bit,
             utf8: wide || !std.text.is_ascii(recipient), tenant: m.tenant.clone(), campaign: m.campaign.clone(),
+            pool: m.pool.clone(), meta: meta.clone(),
         })
     }
     // Never link independent relay senders, peers, or bounces. The same
@@ -336,7 +357,7 @@ pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32
 
 /// Same staging as SMTP, returning the assigned IDs in recipient order.
 /// They become valid receipts only after a successful commit.
-pub fn Engine.accept_with_ids(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) -> Vec<u64> needs { spool.Hardware } fails { Rejection } {
+pub fn Engine.accept_with_ids(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) -> Vec<u64> needs { spool.Hardware, policy.Policy } fails { Rejection } {
     let first = e.arriving.len()
     e.accept(m, top, body, now)?
     let ids = Vec.with_capacity<u64>(e.arriving.len() - first)
@@ -387,8 +408,41 @@ priv fn sign_message(signing: Vec<dkim.Setup>, domain: str, headers: [u8], hash:
     out
 }
 
+/// Like [[prepare]], signing with the exact `chosen` DKIM setups returned by Hook 6
+/// without re-filtering by sender domain.
+pub fn prepare_selected(chosen: Vec<dkim.Setup>, hostname: str, id: str, body: [u8], now: u32) -> std.bytes.Bytes needs { dkim.Signer } fails { Rejection } {
+    if body.len > 0 && (body[0] == ' ' || body[0] == '\t') { fail .BadHeaders }
+    let field = std.bytes.Bytes.new()
+    if mail.count_fields(body, "message-id") == 0 { mail.push_message_id(mut field, now, id, hostname) }
+    if chosen.is_empty() { return field }
+    let content = dkim.body_of(body) catch { dkim.BadMessage.Header | dkim.BadMessage.TooManyFields => fail .BadHeaders }
+    let hasher = dkim.BodyHasher.new(.Relaxed)
+    hasher.update(content)
+    let hash = hasher.finish()
+    if field.is_empty() { return sign_selected_setups(chosen, body, hash, now)? }
+    let end = body.len - content.len
+    let headers = std.bytes.Bytes.with_capacity(field.len() + end)
+    headers.push_bytes(field.view_of())
+    headers.push_bytes(body[0..end])
+    let top = sign_selected_setups(chosen, headers.view_of(), hash, now)?
+    top.push_bytes(field.view_of())
+    top
+}
+
+priv fn sign_selected_setups(chosen: Vec<dkim.Setup>, headers: [u8], hash: [u8; 32], now: u32) -> std.bytes.Bytes needs { dkim.Signer } fails { Rejection } {
+    let out = std.bytes.Bytes.new()
+    for setup in chosen {
+        dkim.sign(headers, hash, setup, now, mut out) catch {
+            dkim.SignError.BadMessage | dkim.SignError.From => fail .BadHeaders
+            dkim.SignError.BadSetup => fail .Busy
+            dkim.SignError.Key { .. } => fail .Busy
+        }
+    }
+    out
+}
+
 /// Stages one content for all envelopes, or for none.
-priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>) fails { Rejection } {
+priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>) needs { policy.Policy } fails { Rejection } {
     let heads = Vec.with_capacity<std.bytes.Bytes>(envelopes.len())
     for envelope in envelopes {
         let head = envelope.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
@@ -413,14 +467,14 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
         let lane = lane_of(e.settings, envelope, refs[i].id)
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane,
-            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone() },
+            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), meta: envelope.meta.clone() },
         })
     }
 }
 
 /// Submit journal bytes to the filesystem without scheduling deliveries.
 /// An I/O failure withdraws the whole group exactly as in commit.
-pub fn Engine.write_pending(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+pub fn Engine.write_pending(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     e.store.write_pending() catch {
         why => {
             if why is .BadOption { fail why }
@@ -435,7 +489,7 @@ pub fn Engine.write_pending(mut e: Engine, now: u32) needs { spool.Hardware, std
 ///
 /// On failure no staged message was accepted: tell every waiting sender to try later. Results of
 /// deliveries are kept and written with the next commit.
-pub fn Engine.commit(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+pub fn Engine.commit(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     if e.store.syncing() { fail .BatchFull }
     let result = try e.store.commit()
     let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
@@ -451,7 +505,7 @@ pub linear struct Pending {
 }
 
 /// Begin a commit with new arrivals. Do not start a second one or tidy until completion.
-pub fn Engine.begin_sync(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+pub fn Engine.begin_sync(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     start_sync(mut e, now, false)?
 }
 
@@ -461,12 +515,12 @@ pub fn Engine.can_pipeline(e: Engine) -> bool { e.store.can_pipeline() }
 /// Until replay, no new delivery verdict could be durably recorded.
 pub fn Engine.pipeline_failed(e: Engine) -> bool { e.event_fault || e.admin.rule_fault || e.store.pipeline_failed() }
 
-pub fn Engine.begin_pipeline(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+pub fn Engine.begin_pipeline(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     if !e.can_pipeline() { fail .BatchFull }
     start_sync(mut e, now, true)?
 }
 
-priv fn start_sync(mut e: Engine, now: u32, pipeline: bool) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+priv fn start_sync(mut e: Engine, now: u32, pipeline: bool) -> Pending needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     if e.store.syncing() || e.store.staged_bytes() == 0 { fail .BatchFull }
     e.now = now
     let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
@@ -487,7 +541,7 @@ pub fn Engine.write_tail(mut e: Engine, p: Pending) needs { spool.Hardware, std.
     e.store.write_tail(p.sync)?
 }
 
-pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) needs { std.sys.Fs } fails { spool.Error } {
+pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) needs { std.sys.Fs, policy.Policy } fails { spool.Error } {
     let Pending { sync, arriving, closing } = move pending
     let result = try e.store.complete_sync(move sync)
     if result is .Err(.BadRef) { fail .BadRef }
@@ -500,7 +554,7 @@ pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) need
     publish(mut e, move arriving, move closing, result, now)?
 }
 
-priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Closing>, result: Result<(), spool.Error>, now: u32) fails { spool.Error } {
+priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Closing>, result: Result<(), spool.Error>, now: u32) needs { policy.Policy } fails { spool.Error } {
     e.now = now
     if result is .Err(why) {
         e.events.push(.DiskTrouble { why: "$why" })
@@ -551,7 +605,7 @@ pub fn Engine.trim(mut e: Engine) needs { std.sys.Fs } fails { spool.Error } {
 
 /// Frees disk space. Cheap when there is nothing to do: call it every few seconds, right after a
 /// commit. Does nothing while messages wait for theirs.
-pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     if e.store.syncing() { return }
     let unread = std.mem.replace(mut e.unread, Vec.new<spool.Ref>())
     for ref in unread { let _ = schedule(mut e, ref, now) }
@@ -568,7 +622,7 @@ pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs }
 }
 
 /// Commits and closes.
-pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
+pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { spool.Error } {
     let first = try e.commit(now)
     // A formerly full batch can leave both a bounce and its dependent
     // finish to write. Store.close alone cannot publish that dependency.

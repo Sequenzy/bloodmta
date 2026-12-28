@@ -13,6 +13,7 @@
     && defined(__ARM_NEON) && defined(__GNUC__)
 #define RSA_LANES 1
 #include <arm_neon.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -330,148 +331,46 @@ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n
 
 /* ======================== Scalar 64-bit 11-limb Montgomery (3-prime p3) ======================== */
 
-/* These multi-instruction blocks update the accumulators before the last input
- * use. Keep the early-clobbers even if a caller passes identical input values.
- * GCC counts read/write operands twice, giving 29 operands for MULADD and 30 for REDUCE. */
+/* Constant-time 11-limb multiply-accumulate using portable 128-bit arithmetic
+ * (avoids GNU inline asm so external Blood consumers compile with -fno-gnu-inline-asm). */
 #define SCALAR_MULADD11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11, mult, ptr) do { \
-    uint64_t _u0, _u1; \
-    __asm__( \
-        "ldp  %12, %13, [%15, #0]\n\t" \
-        "mul  %12, %14, %12\n\t" \
-        "mul  %13, %14, %13\n\t" \
-        "adds %0,  %0,  %12\n\t" \
-        "adcs %1,  %1,  %13\n\t" \
-        "ldp  %12, %13, [%15, #16]\n\t" \
-        "mul  %12, %14, %12\n\t" \
-        "mul  %13, %14, %13\n\t" \
-        "adcs %2,  %2,  %12\n\t" \
-        "adcs %3,  %3,  %13\n\t" \
-        "ldp  %12, %13, [%15, #32]\n\t" \
-        "mul  %12, %14, %12\n\t" \
-        "mul  %13, %14, %13\n\t" \
-        "adcs %4,  %4,  %12\n\t" \
-        "adcs %5,  %5,  %13\n\t" \
-        "ldp  %12, %13, [%15, #48]\n\t" \
-        "mul  %12, %14, %12\n\t" \
-        "mul  %13, %14, %13\n\t" \
-        "adcs %6,  %6,  %12\n\t" \
-        "adcs %7,  %7,  %13\n\t" \
-        "ldp  %12, %13, [%15, #64]\n\t" \
-        "mul  %12, %14, %12\n\t" \
-        "mul  %13, %14, %13\n\t" \
-        "adcs %8,  %8,  %12\n\t" \
-        "adcs %9,  %9,  %13\n\t" \
-        "ldr  %12, [%15, #80]\n\t" \
-        "mul  %12, %14, %12\n\t" \
-        "adcs %10, %10, %12\n\t" \
-        "adc  %11, xzr, xzr\n\t" \
-        "ldp  %12, %13, [%15, #0]\n\t" \
-        "umulh %12, %14, %12\n\t" \
-        "umulh %13, %14, %13\n\t" \
-        "adds %1,  %1,  %12\n\t" \
-        "adcs %2,  %2,  %13\n\t" \
-        "ldp  %12, %13, [%15, #16]\n\t" \
-        "umulh %12, %14, %12\n\t" \
-        "umulh %13, %14, %13\n\t" \
-        "adcs %3,  %3,  %12\n\t" \
-        "adcs %4,  %4,  %13\n\t" \
-        "ldp  %12, %13, [%15, #32]\n\t" \
-        "umulh %12, %14, %12\n\t" \
-        "umulh %13, %14, %13\n\t" \
-        "adcs %5,  %5,  %12\n\t" \
-        "adcs %6,  %6,  %13\n\t" \
-        "ldp  %12, %13, [%15, #48]\n\t" \
-        "umulh %12, %14, %12\n\t" \
-        "umulh %13, %14, %13\n\t" \
-        "adcs %7,  %7,  %12\n\t" \
-        "adcs %8,  %8,  %13\n\t" \
-        "ldp  %12, %13, [%15, #64]\n\t" \
-        "umulh %12, %14, %12\n\t" \
-        "umulh %13, %14, %13\n\t" \
-        "adcs %9,  %9,  %12\n\t" \
-        "adcs %10, %10, %13\n\t" \
-        "ldr  %12, [%15, #80]\n\t" \
-        "umulh %12, %14, %12\n\t" \
-        "adc  %11, %11, %12\n\t" \
-        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4), "+&r"(t5), \
-          "+&r"(t6), "+&r"(t7), "+&r"(t8), "+&r"(t9), "+&r"(t10), "+&r"(t11), \
-          "=&r"(_u0), "=&r"(_u1) \
-        : "r"(mult), "r"(ptr), "m"(*(const uint64_t (*)[11])(ptr)) \
-        : "cc" \
-    ); \
+    const uint64_t _m = (mult); \
+    const uint64_t *_p = (ptr); \
+    unsigned __int128 _c = (unsigned __int128)(t0) + (unsigned __int128)_m * _p[0]; (t0) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t1) + (unsigned __int128)_m * _p[1] + (uint64_t)(_c >> 64); (t1) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t2) + (unsigned __int128)_m * _p[2] + (uint64_t)(_c >> 64); (t2) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t3) + (unsigned __int128)_m * _p[3] + (uint64_t)(_c >> 64); (t3) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t4) + (unsigned __int128)_m * _p[4] + (uint64_t)(_c >> 64); (t4) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t5) + (unsigned __int128)_m * _p[5] + (uint64_t)(_c >> 64); (t5) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t6) + (unsigned __int128)_m * _p[6] + (uint64_t)(_c >> 64); (t6) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t7) + (unsigned __int128)_m * _p[7] + (uint64_t)(_c >> 64); (t7) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t8) + (unsigned __int128)_m * _p[8] + (uint64_t)(_c >> 64); (t8) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t9) + (unsigned __int128)_m * _p[9] + (uint64_t)(_c >> 64); (t9) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t10) + (unsigned __int128)_m * _p[10] + (uint64_t)(_c >> 64); (t10) = (uint64_t)_c; \
+    (t11) = (uint64_t)(_c >> 64); \
 } while (0)
 
 /* Montgomery reduction step: (c_hi, t0..t10) = (t0..t10 + t11*2^704 + q*n[0..10]) >> 64,
  * adding carries out of t10 into c_hi (t11 is read-only). */
 #define SCALAR_REDUCE11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10, c_hi, t11_in, q, nptr) do { \
-    uint64_t _u0, _u1; \
-    __asm__( \
-        "ldp  %12, %13, [%16, #0]\n\t" \
-        "mul  %12, %15, %12\n\t" \
-        "mul  %13, %15, %13\n\t" \
-        "adds xzr, %0,  %12\n\t" \
-        "adcs %0,  %1,  %13\n\t" \
-        "ldp  %12, %13, [%16, #16]\n\t" \
-        "mul  %12, %15, %12\n\t" \
-        "mul  %13, %15, %13\n\t" \
-        "adcs %1,  %2,  %12\n\t" \
-        "adcs %2,  %3,  %13\n\t" \
-        "ldp  %12, %13, [%16, #32]\n\t" \
-        "mul  %12, %15, %12\n\t" \
-        "mul  %13, %15, %13\n\t" \
-        "adcs %3,  %4,  %12\n\t" \
-        "adcs %4,  %5,  %13\n\t" \
-        "ldp  %12, %13, [%16, #48]\n\t" \
-        "mul  %12, %15, %12\n\t" \
-        "mul  %13, %15, %13\n\t" \
-        "adcs %5,  %6,  %12\n\t" \
-        "adcs %6,  %7,  %13\n\t" \
-        "ldp  %12, %13, [%16, #64]\n\t" \
-        "mul  %12, %15, %12\n\t" \
-        "mul  %13, %15, %13\n\t" \
-        "adcs %7,  %8,  %12\n\t" \
-        "adcs %8,  %9,  %13\n\t" \
-        "ldr  %12, [%16, #80]\n\t" \
-        "mul  %12, %15, %12\n\t" \
-        "adcs %9,  %10, %12\n\t" \
-        "adcs %10, %14, xzr\n\t" \
-        "adc  %11, %11, xzr\n\t" \
-        "ldp  %12, %13, [%16, #0]\n\t" \
-        "umulh %12, %15, %12\n\t" \
-        "umulh %13, %15, %13\n\t" \
-        "adds %0,  %0,  %12\n\t" \
-        "adcs %1,  %1,  %13\n\t" \
-        "ldp  %12, %13, [%16, #16]\n\t" \
-        "umulh %12, %15, %12\n\t" \
-        "umulh %13, %15, %13\n\t" \
-        "adcs %2,  %2,  %12\n\t" \
-        "adcs %3,  %3,  %13\n\t" \
-        "ldp  %12, %13, [%16, #32]\n\t" \
-        "umulh %12, %15, %12\n\t" \
-        "umulh %13, %15, %13\n\t" \
-        "adcs %4,  %4,  %12\n\t" \
-        "adcs %5,  %5,  %13\n\t" \
-        "ldp  %12, %13, [%16, #48]\n\t" \
-        "umulh %12, %15, %12\n\t" \
-        "umulh %13, %15, %13\n\t" \
-        "adcs %6,  %6,  %12\n\t" \
-        "adcs %7,  %7,  %13\n\t" \
-        "ldp  %12, %13, [%16, #64]\n\t" \
-        "umulh %12, %15, %12\n\t" \
-        "umulh %13, %15, %13\n\t" \
-        "adcs %8,  %8,  %12\n\t" \
-        "adcs %9,  %9,  %13\n\t" \
-        "ldr  %12, [%16, #80]\n\t" \
-        "umulh %12, %15, %12\n\t" \
-        "adcs %10, %10, %12\n\t" \
-        "adc  %11, %11, xzr\n\t" \
-        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4), "+&r"(t5), \
-          "+&r"(t6), "+&r"(t7), "+&r"(t8), "+&r"(t9), "+&r"(t10), "+&r"(c_hi), \
-          "=&r"(_u0), "=&r"(_u1) \
-        : "r"(t11_in), "r"(q), "r"(nptr), "m"(*(const uint64_t (*)[11])(nptr)) \
-        : "cc" \
-    ); \
+    const uint64_t _q = (q); \
+    const uint64_t *_n = (nptr); \
+    unsigned __int128 _c = (unsigned __int128)(t0) + (unsigned __int128)_q * _n[0]; \
+    _c = (unsigned __int128)(t1) + (unsigned __int128)_q * _n[1] + (uint64_t)(_c >> 64); (t0) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t2) + (unsigned __int128)_q * _n[2] + (uint64_t)(_c >> 64); (t1) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t3) + (unsigned __int128)_q * _n[3] + (uint64_t)(_c >> 64); (t2) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t4) + (unsigned __int128)_q * _n[4] + (uint64_t)(_c >> 64); (t3) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t5) + (unsigned __int128)_q * _n[5] + (uint64_t)(_c >> 64); (t4) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t6) + (unsigned __int128)_q * _n[6] + (uint64_t)(_c >> 64); (t5) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t7) + (unsigned __int128)_q * _n[7] + (uint64_t)(_c >> 64); (t6) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t8) + (unsigned __int128)_q * _n[8] + (uint64_t)(_c >> 64); (t7) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t9) + (unsigned __int128)_q * _n[9] + (uint64_t)(_c >> 64); (t8) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t10) + (unsigned __int128)_q * _n[10] + (uint64_t)(_c >> 64); (t9) = (uint64_t)_c; \
+    _c = (unsigned __int128)(t11_in) + (uint64_t)(_c >> 64); (t10) = (uint64_t)_c; \
+    (c_hi) += (uint64_t)(_c >> 64); \
 } while (0)
+
+#define LANES_BARRIER() atomic_signal_fence(memory_order_relaxed)
 
 /* Constant-time CIOS 11-limb Montgomery multiplication: r = a * b * 2^-704 mod p->modulus. */
 LANES_NOINLINE void scalar_mul_683(uint64_t r[SCALAR_LIMBS], const uint64_t a[SCALAR_LIMBS], const uint64_t b[SCALAR_LIMBS], const scalar_prime *p) {
@@ -546,7 +445,7 @@ LANES_NOINLINE void lanes_sqr_683_p3(lanes_num r, const lanes_num a, const lanes
                 }
                 sw[i + SCALAR_LIMBS] = scarry;
             }
-            __asm__ volatile("" : "+w"(c.first), "+r"(sw[1]));
+            LANES_BARRIER();
         } else if (g == 1) {
             LANES_UNROLL for (int i = 2; i < 5; ++i) {
                 uint64_t ai = sa[i], scarry = 0;
@@ -556,7 +455,7 @@ LANES_NOINLINE void lanes_sqr_683_p3(lanes_num r, const lanes_num a, const lanes
                 }
                 sw[i + SCALAR_LIMBS] = scarry;
             }
-            __asm__ volatile("" : "+w"(c.first), "+r"(sw[5]));
+            LANES_BARRIER();
         } else if (g == 2) {
             LANES_UNROLL for (int i = 5; i < 10; ++i) {
                 uint64_t ai = sa[i], scarry = 0;
@@ -577,13 +476,13 @@ LANES_NOINLINE void lanes_sqr_683_p3(lanes_num r, const lanes_num a, const lanes
                 sw[2 * i + 1] = (uint64_t)s1; acarry = (uint64_t)(s1 >> 64);
             }
             t0=sw[0]; t1=sw[1]; t2=sw[2]; t3=sw[3]; t4=sw[4]; t5=sw[5]; t6=sw[6]; t7=sw[7]; t8=sw[8]; t9=sw[9]; t10=sw[10];
-            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
+            LANES_BARRIER();
         } else if (g == 3) {
             SCALAR_SQR_RED_STEP(0);
-            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
+            LANES_BARRIER();
         } else if (g == 4) {
             SCALAR_SQR_RED_STEP(1);
-            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
+            LANES_BARRIER();
         }
     }
     /* Step 2: 3 NEON groups (umlal weights: 36, 100, 164) interleaved with scalar red steps 2..6 */
@@ -601,7 +500,7 @@ LANES_NOINLINE void lanes_sqr_683_p3(lanes_num r, const lanes_num a, const lanes
             SCALAR_SQR_RED_STEP(5);
             SCALAR_SQR_RED_STEP(6);
         }
-        __asm__ volatile("" : "+w"(c.first), "+r"(t0));
+        LANES_BARRIER();
     }
     /* Step 3: 4 NEON groups (umlal weights: 176, 116, 52, 2) interleaved with scalar red steps 7..10 */
     uint64x2_t carry = zero;
@@ -624,11 +523,11 @@ LANES_NOINLINE void lanes_sqr_683_p3(lanes_num r, const lanes_num a, const lanes
         if (g == 0) {
             SCALAR_SQR_RED_STEP(7);
             SCALAR_SQR_RED_STEP(8);
-            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
+            LANES_BARRIER();
         } else if (g == 1) {
             SCALAR_SQR_RED_STEP(9);
             SCALAR_SQR_RED_STEP(10);
-            __asm__ volatile("" : "+w"(c.first), "+r"(t0));
+            LANES_BARRIER();
         }
     }
     sr[0]=t0; sr[1]=t1; sr[2]=t2; sr[3]=t3; sr[4]=t4; sr[5]=t5; sr[6]=t6; sr[7]=t7; sr[8]=t8; sr[9]=t9; sr[10]=t10;
@@ -661,10 +560,10 @@ LANES_NOINLINE void lanes_mul_683_p3_rev(lanes_num r, const lanes_num a, const l
                 high[k - LIMBS_683] = h;
             }
         }
-        if (g == 1) { SCALAR_CIOS_STEP(0); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
-        else if (g == 2) { SCALAR_CIOS_STEP(1); SCALAR_CIOS_STEP(2); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
-        else if (g == 3) { SCALAR_CIOS_STEP(3); SCALAR_CIOS_STEP(4); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
-        else if (g == 4) { SCALAR_CIOS_STEP(5); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
+        if (g == 1) { SCALAR_CIOS_STEP(0); LANES_BARRIER(); }
+        else if (g == 2) { SCALAR_CIOS_STEP(1); SCALAR_CIOS_STEP(2); LANES_BARRIER(); }
+        else if (g == 3) { SCALAR_CIOS_STEP(3); SCALAR_CIOS_STEP(4); LANES_BARRIER(); }
+        else if (g == 4) { SCALAR_CIOS_STEP(5); LANES_BARRIER(); }
     }
     /* Step 2: 3 NEON groups (weights: 36, 100, 164) interleaved with CIOS steps 6..7 */
     c.first = c.second = zero;
@@ -672,8 +571,8 @@ LANES_NOINLINE void lanes_mul_683_p3_rev(lanes_num r, const lanes_num a, const l
         int k0 = g * TOGETHER;
         lanes_columns(t, k0, LIMBS_683, low, p->inverse_rev, 0);
         LANES_UNROLL for (int i = 0; i < TOGETHER; ++i) lanes_store(q, k0 + i, &c, lanes_carry(&c, t[i]));
-        if (g == 1) { SCALAR_CIOS_STEP(6); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
-        else if (g == 2) { SCALAR_CIOS_STEP(7); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
+        if (g == 1) { SCALAR_CIOS_STEP(6); LANES_BARRIER(); }
+        else if (g == 2) { SCALAR_CIOS_STEP(7); LANES_BARRIER(); }
     }
     /* Step 3: 4 NEON groups (weights: 176, 116, 52, 2) interleaved with CIOS steps 8..10 */
     uint64x2_t carry = zero;
@@ -693,8 +592,8 @@ LANES_NOINLINE void lanes_mul_683_p3_rev(lanes_num r, const lanes_num a, const l
                 lanes_store(r, k - LIMBS_683, &c, lanes_carry(&c, sum));
             }
         }
-        if (g == 0) { SCALAR_CIOS_STEP(8); SCALAR_CIOS_STEP(9); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
-        else if (g == 1) { SCALAR_CIOS_STEP(10); __asm__ volatile("" : "+w"(c.first), "+r"(t0)); }
+        if (g == 0) { SCALAR_CIOS_STEP(8); SCALAR_CIOS_STEP(9); LANES_BARRIER(); }
+        else if (g == 1) { SCALAR_CIOS_STEP(10); LANES_BARRIER(); }
     }
     sr[0]=t0; sr[1]=t1; sr[2]=t2; sr[3]=t3; sr[4]=t4; sr[5]=t5; sr[6]=t6; sr[7]=t7; sr[8]=t8; sr[9]=t9; sr[10]=t10;
 }

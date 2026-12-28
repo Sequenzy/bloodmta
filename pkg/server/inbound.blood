@@ -50,10 +50,21 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
+    clear_inbound_policy(mut s.inbound[i])
     s.free_inbound.push(i)
 }
 
-priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn clear_inbound_policy(mut c: Inbound) {
+    c.pending_rcpt = ""
+    c.policy_meta.clear()
+    c.policy_tenant = .None
+    c.policy_campaign = .None
+    c.policy_pool = ""
+    c.policy_eight_bit = false
+    c.policy_checked = false
+}
+
+priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     // A terminal event also fires when the poller has suspended reads for
     // backpressure. Drain queued input while possible, otherwise retire it.
     if (ev.error || ev.hangup) && (!ev.readable || !s.inbound[i].link.reading || s.inbound[i].link.closing) {
@@ -107,7 +118,7 @@ priv fn grant_capacity(mut s: Server, i: u64) {
 
 /// Lets the session work until it needs more bytes or a commit. Once we are stopping, it
 /// has nothing more to say.
-priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
     // Also called after a commit with the remainder of an earlier read.
     grant_capacity(mut s, i)
     if s.stopping { s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Shutting down") }
@@ -121,10 +132,18 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
                 break
             }
             .Mail => judge_sender(mut s, i)
-            .Rcpt { to } => judge_recipient(mut s, i, to)
+            .Rcpt { to } => {
+                judge_recipient(mut s, i, to)
+                if s.inbound[i].waiting { break }
+            }
             .Message => {
-                // Signed and stored together with the others of this turn: see `settle`.
-                s.arrived.push(Waiting { at: i, serial: s.inbound[i].link.serial })
+                clear_inbound_policy(mut s.inbound[i])
+                if s.async_policy && policy.Policy.active().message {
+                    s.msg_pending.push(Waiting { at: i, serial: s.inbound[i].link.serial })
+                } else {
+                    // Signed and stored together with the others of this turn: see `settle`.
+                    s.arrived.push(Waiting { at: i, serial: s.inbound[i].link.serial })
+                }
                 s.inbound[i].waiting = true
                 break
             }
@@ -137,15 +156,25 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
     if !healthy || (s.inbound[i].link.closing && is_flushed(s.inbound[i].link)) { close_inbound(mut s, i) }
 }
 
-priv fn judge_recipient(mut s: Server, i: u64, to: str) {
+priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } {
     if !s.inbound[i].may_relay && !s.inbound[i].session.authenticated() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Relaying denied" })
     } else if smtp.domain_of(to).is_empty() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.1.1", text: "No local mailboxes here" })
-    } else if s.config.smtp_suppressed_recipients is .Some(policy) && recipient_blocked(policy, to) {
+    } else if s.config.smtp_suppressed_recipients is .Some(policy_list) && recipient_blocked(policy_list, to) {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Recipient suppressed" })
-    } else {
+    } else if !policy.Policy.active().rcpt {
         s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+    } else if s.async_policy {
+        s.inbound[i].pending_rcpt = to.clone()
+        s.inbound[i].waiting = true
+        s.rcpt_pending.push(Waiting { at: i, serial: s.inbound[i].link.serial })
+    } else {
+        let ctx = build_rcpt_context(s.inbound[i], to)
+        match policy.Policy.on_rcpt(ctx) {
+            .Accept => s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            .Reject { code, enhanced, text } => s.inbound[i].session.refuse(mut s.inbound[i].link.out, policy_smtp_refusal(code, enhanced, text))
+        }
     }
 }
 
@@ -153,18 +182,32 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) {
 priv fn is_there(s: Server, w: Waiting) -> bool { s.inbound[w.at].link.live && s.inbound[w.at].link.serial == w.serial }
 
 /// Inline preparation for the unsigned server or a single turn without workers.
-priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
+priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
     let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
     if arrived.is_empty() { return }
+    let active = policy.Policy.active()
+    if active.message {
+        let kept = Vec.with_capacity<Waiting>(arrived.len())
+        for w in arrived {
+            if !is_there(s, w) { continue }
+            if evaluate_smtp_message_sync(mut s, w, now) { kept.push(w) }
+        }
+        arrived = move kept
+        if arrived.is_empty() { return }
+    }
     s.rounds = s.rounds.wrapping_add(1)
     let round = s.rounds
-    if !s.config.signing.is_empty() && arrived.len() > 1 && parallel_width(s) > 1 && parallel_width(s) == std.tasks.Tasks.width() {
+    if (!s.config.signing.is_empty() || active.dkim) && arrived.len() > 1 && parallel_width(s) > 1 && parallel_width(s) == std.tasks.Tasks.width() {
         let config = s.config
         let clients = s.inbound.view_of()
         let tops: Vec<Result<std.bytes.Bytes, mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
             let client = clients[w.at]
             if !client.link.live || client.link.serial != w.serial { Result.Err(mta.Rejection.Busy) }
-            else { try mta.prepare(config.signing, config.hostname, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.body(), seconds(now)) }
+            else {
+                let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => client.session.identity() }
+                let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
+                prepare_with_dkim_policy(config, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.recipients().to_vec(), tenant, campaign, client.policy_meta.clone(), client.session.body(), seconds(now))
+            }
         }
         for i in 0..arrived.len() {
             if is_there(s, arrived[i]) { store_prepared(mut s, arrived[i], tops[i], now) }
@@ -173,13 +216,16 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
     }
     for w in arrived {
         if !is_there(s, w) { continue }
-        let session = s.inbound[w.at].session
-        let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at), session.sender().address, session.body(), seconds(now))
+        let client = s.inbound[w.at]
+        let session = client.session
+        let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => session.identity() }
+        let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
+        let top = prepare_with_dkim_policy(s.config, message_tag(s.config.worker, round, w.at), session.sender().address, session.recipients().to_vec(), tenant, campaign, client.policy_meta.clone(), session.body(), seconds(now))
         store_prepared(mut s, w, top, now)
     }
 }
 
-priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     // A failed job may no longer own a body. Refuse it immediately, even
     // when the next successfully prepared message must wait for a new batch.
     if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
@@ -187,6 +233,7 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
         .Ok(bytes) => store_for_login(mut s, w.at, bytes.view_of(), now)
         .Err(why) => .Err(refusal_for(why))
     }
+    clear_inbound_policy(mut s.inbound[w.at])
     match result {
         .Ok(_) => s.waiting.push(w)
         .Err(why) => {
@@ -197,15 +244,20 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     }
 }
 
-priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
+priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     stage_client(mut s.engine, s.inbound[i], top, now)
 }
 
-priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let c = client.session
+    let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => c.identity() }
+    let campaign = match client.policy_campaign { .Some(v) => v.clone(), .None => "" }
     let m = mta.Incoming {
-        sender: c.sender().address, recipients: c.recipients().to_vec(), eight_bit: c.body_is_eight_bit(), utf8: c.sender().utf8,
-        tenant: c.identity(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
+        sender: c.sender().address, recipients: c.recipients().to_vec(),
+        eight_bit: c.body_is_eight_bit() || client.policy_eight_bit,
+        utf8: c.sender().utf8,
+        tenant, campaign, pool: client.policy_pool.clone(), meta: client.policy_meta.clone(),
+        helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
     }
     try engine.accept(m, top, c.body(), seconds(now))
 }

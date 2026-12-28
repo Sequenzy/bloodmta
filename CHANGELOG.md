@@ -33,6 +33,13 @@ First experimental preview. Use only with local test mail.
 - Read up to 128 journal receipts with `tools/submit.py lookup`.
 - Reject empty scheduled queue lists and null selector fields to prevent
   unintended broad holds, bounces or rebinds. Omit unused selectors.
+- Add [compiled policy hooks](docs/policy-hooks.md) (`pkg/policy`) covering
+  SMTP recipient checks, SMTP and HTTP message inspection/header edits/durable
+  metadata/labels/pools/rejections, queue retry and pool overrides, source
+  selection, runtime-updatable per-site limits and TLS mode, per-message DKIM
+  selection, and a log record observer. Add optional background policy workers
+  for slow inbound lookups, optional `pool.name` in TOML, and an
+  [outside-consumer example](examples/custom-policy/README.md).
 
 The optional [Static adapter](docs/kumo-static.md) supports a small
 subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)

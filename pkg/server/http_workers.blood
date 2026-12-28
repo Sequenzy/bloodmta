@@ -14,7 +14,7 @@ priv struct HttpJob {
 
 priv struct HttpResult { priv client: Waiting, priv result: Result<Intent, Answer> }
 
-priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer } {
+priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
         // Only an unmetered journal account can reach this pool. Its
@@ -25,28 +25,49 @@ priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.s
     }
 }
 
-@inline priv fn with_http(mut s: Server, width: u64, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, dkim.Signer } fails { std.sys.IoError } {
-    let wake: Option<std.sys.Waker> = if width > 0 { .Some(s.waker()?) } else { .None }
+priv struct InboundChannels {
+    priv jobs: std.sync.Channel<HttpJob>
+    priv done: std.sync.Channel<HttpResult>
+    priv policy_jobs: std.sync.Channel<PolicyJob>
+    priv policy_done: std.sync.Channel<PolicyDone>
+}
+
+priv fn inbound_worker(policy_mode: bool, config: Config, ch: InboundChannels, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
+    if policy_mode { policy_worker(ch.policy_jobs, ch.policy_done, wake) }
+    else { http_worker(config, ch.jobs, ch.done, wake) }
+}
+
+@inline priv fn with_http(mut s: Server, width: u64, policy_width: u64, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>, std.sync.Channel<PolicyJob>, std.sync.Channel<PolicyDone>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, dkim.Signer, policy.Policy } fails { std.sys.IoError } {
+    let policy_mode = policy_width > 0
+    let workers_n = if policy_mode { policy_width } else { width }
+    let wake: Option<std.sys.Waker> = if workers_n > 0 { .Some(s.waker()?) } else { .None }
     let config = s.config.clone()
-    let jobs = std.sync.Channel.new<HttpJob>(0)
-    let done = std.sync.Channel.new<HttpResult>(0)
+    let ch = InboundChannels {
+        jobs: std.sync.Channel.new<HttpJob>(0),
+        done: std.sync.Channel.new<HttpResult>(0),
+        policy_jobs: std.sync.Channel.new<PolicyJob>(0),
+        policy_done: std.sync.Channel.new<PolicyDone>(0),
+    }
+    s.async_policy = policy_mode
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        if width > 0 {
-            for _ in 0..width { workers.push_linear(fork { http_worker(config, jobs, done, wake) }) }
+        if workers_n > 0 {
+            for _ in 0..workers_n { workers.push_linear(fork { inbound_worker(policy_mode, config, ch, wake) }) }
         }
-        result = run(mut s, jobs, done, wake)
-        std.sync.Channel.close(jobs)
+        result = run(mut s, ch.jobs, ch.done, wake, ch.policy_jobs, ch.policy_done)
+        std.sync.Channel.close(ch.jobs)
+        std.sync.Channel.close(ch.policy_jobs)
         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
     }
-    match move wake { .Some(w) => w.release(), .None => {} }
+    let InboundChannels { jobs, done, policy_jobs, policy_done } = move ch
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move done)
     // An early return can resume with Server.turn. No job in either
     // channel has staged anything, so the original requests remain valid.
     s.api_active = false
     for c in mut s.api_clients { c.working = false; c.prepared = .None }
+    finish_policy_workers(mut s, move wake, move policy_jobs, move policy_done)
     result?
 }
 
@@ -69,7 +90,7 @@ priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) fai
     }
 }
 
-priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, now: u64) needs { spool.Hardware, peer.Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, secure.Tls } fails { std.sys.IoError } {
+priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, now: u64) needs { spool.Hardware, peer.Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, secure.Tls, policy.Policy } fails { std.sys.IoError } {
     if s.api_ready.is_empty() { s.api_active = false; return }
     start_http(mut s, jobs, now)?
     while done.try_recv() is .Ok(answer) {
@@ -131,7 +152,7 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
 /// Keep the queue writer on one carrier until completion. Only complete
 /// earlier deliveries and prepare requests while it runs. The caller
 /// publishes this batch's exact replies even on a concurrent poll error.
-priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks } {
+priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks, policy.Policy } {
     if count < 3 || wake is .None || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
         return (commit_journal(mut s, now), .None)
     }
