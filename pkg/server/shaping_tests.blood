@@ -186,3 +186,145 @@ test "admin shaping endpoints report disabled state cleanly when shaping is not 
         assert prom.status == 200 && !prom.body.contains("bloodmta_shaping_")
     }
 }
+
+test "was_rollup=false holds only affected domain on shared MX, queue_admin holds new/rebound queues, and /v1/metrics expires with request clock" {
+    let shaping_toml = """
+["a.example"]
+[["a.example".automation]]
+name = "a-dom-only"
+regex = '451 4\\.7\\.0 dom-only'
+was_rollup = false
+action = "Suspend"
+duration = "5s"
+
+["t.example"]
+[["t.example".automation]]
+name = "t-suspend"
+regex = '550 5\\.7\\.1 block-t'
+action = "SuspendTenant"
+duration = "5s"
+"""
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups,
+        DiscardJournal
+    } {
+        std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml))?
+        let handle = shaping.Handle.from_files(["/shaping.toml"]) catch { _ => { assert false; return } }
+        defer handle.release()
+
+        provide { policy.Default, shaping.Layer(handle) } {
+            let cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+                api: .Some(ApiConfig {
+                    port: 8000,
+                    login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+                    admin_token_sha256: .Some([2u8; 32]),
+                    max_receipts: 32, journal_receipts: true, queue_labels: true,
+                }),
+            }
+            let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+            defer s.stop_now()
+            s.use_shaping(handle.share())
+
+            let t0 = now_ms()
+            // 1. Submit mail for a.example and b.example sharing mx.shared.test.
+            let r_a = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "ka",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@a.example\"}],\"content\":\"From: s@example.org\\r\\n\\r\\na\"}",
+            }, t0)
+            let r_b = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kb",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@b.example\"}],\"content\":\"From: s@example.org\\r\\n\\r\\nb\"}",
+            }, t0)
+            assert r_a.status == 201 && r_b.status == 201
+
+            // Route a.example first, then b.example onto the SAME rolled-up site mx.shared.test.
+            let .Some((qa, _)) = s.engine.unresolved() else { assert false; return }
+            let .Some((qb, _)) = s.engine.unresolved() else { assert false; return }
+            let shared_route = dns.Route { site: "mx.shared.test", hosts: [dns.Host { name: "mx.shared.test", addresses: [.V4 { bits: 1 }] }] }
+            s.engine.routed(qa, shared_route.clone(), seconds(t0))
+            s.engine.routed(qb, shared_route, seconds(t0))
+
+            // Trigger was_rollup=false Suspend on a.example!
+            let _ = handle.observe(policy.LogRecord {
+                ms: t0, kind: .Deferred, recipient: "u@a.example", domain: "a.example",
+                site: "unspecified->mx.shared.test@smtp_client", text: "451 4.7.0 dom-only", reply_code: 451,
+            })
+            s.refresh_site_policies()
+            // b.example MUST still be deliverable on the shared site, while a.example is held!
+            let .Some((site, _)) = s.engine.connect(t0) else { assert false; return }
+            s.engine.connected(site)
+            let .Send { message: delivered_b } = s.engine.take(site, t0) else { assert false; return }
+            assert delivered_b.queue == qb
+            assert !(s.engine.take(site, t0) is .Send { .. })
+            s.engine.delivered(move delivered_b, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+            s.engine.closed(site)
+
+            // 2. With queue_admin == true and e.admin.rules empty, trigger SuspendTenant for ("bad-t", "t.example"),
+            //    then create a NEW queue for ("bad-t", "t.example") -> MUST be held immediately before refresh_site_policies!
+            let _ = handle.observe(policy.LogRecord {
+                ms: t0, kind: .Bounced, recipient: "u@t.example", domain: "t.example",
+                tenant: "bad-t", campaign: "c1", text: "550 5.7.1 block-t", reply_code: 550,
+            })
+            let r_t = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kt1",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@t.example\"}],\"queue_tenant\":\"bad-t\",\"queue_campaign\":\"c2\",\"content\":\"From: s@example.org\\r\\n\\r\\nt\"}",
+            }, t0)
+            assert r_t.status == 201
+            // Must be held immediately -> unresolved() returns None!
+            assert s.engine.unresolved() is .None
+
+            // 3. Submit mail under an unaffected tenant ("good-t"), then admin_rebind into suspended "bad-t" -> MUST be held immediately!
+            let r_good = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kt2",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@t.example\"}],\"queue_tenant\":\"good-t\",\"queue_campaign\":\"c2\",\"content\":\"From: s@example.org\\r\\n\\r\\ng\"}",
+            }, t0)
+            assert r_good.status == 201
+            let rebind = route_api(mut s, HttpRequest {
+                method: "POST", path: "/api/admin/rebind/v1", authorized: true,
+                body: "{\"tenant\":\"good-t\",\"domain\":\"t.example\",\"data\":{\"tenant\":\"bad-t\"},\"reason\":\"test\"}",
+            }, t0)
+            assert rebind.status == 200 && rebind.body.contains("\"rebound\":1")
+            // Rebound message is held immediately without needing an extra refresh_site_policies pass!
+            assert s.engine.unresolved() is .None
+        }
+    }
+
+    // 4. GET /v1/metrics without admin_token_sha256 expires stale suspensions using request at_ms.
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups,
+        DiscardJournal
+    } {
+        std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml))?
+        let handle = shaping.Handle.from_files(["/shaping.toml"]) catch { _ => { assert false; return } }
+        defer handle.release()
+        provide { policy.Default, shaping.Layer(handle) } {
+            let cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+                api: .Some(ApiConfig {
+                    port: 8000,
+                    login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+                    admin_token_sha256: .None,
+                    max_receipts: 32, journal_receipts: true,
+                }),
+            }
+            let (s, _) = Server.start(move cfg, "/q2", mta.Settings { hostname: "mx.example.org" })?
+            defer s.stop_now()
+            s.use_shaping(handle.share())
+
+            let t0 = now_ms()
+            let _ = handle.observe(policy.LogRecord {
+                ms: t0, kind: .Bounced, recipient: "u@t.example", domain: "t.example",
+                tenant: "bad-t", campaign: "c1", text: "550 5.7.1 block-t", reply_code: 550,
+            })
+            let m1 = route_api(mut s, HttpRequest { method: "GET", path: "/v1/metrics", authorized: true }, t0 + 100)
+            assert m1.status == 200 && m1.body.contains("bloodmta_shaping_active_suspensions 1\n")
+            let m2 = route_api(mut s, HttpRequest { method: "GET", path: "/v1/metrics", authorized: true }, t0 + 6000)
+            assert m2.status == 200 && m2.body.contains("bloodmta_shaping_active_suspensions 0\n")
+        }
+    }
+}
