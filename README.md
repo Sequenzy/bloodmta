@@ -29,6 +29,8 @@ repository or external mail account is required.
   can inspect counts and manage temporary holds on individual queues.
 - [Signing profiles](docs/dkim-identities.md) bind each envelope domain
   to a visible From domain and up to two DKIM identities.
+  With delivery signing, [parallel DKIM](API.md#optional-parallel-dkim-signing)
+  can use a second idle worker for two RSA signatures on one message.
 - [Delivery limits](docs/configuration.md) bound outbound connections,
   message buffers and outstanding MX lookups. A fixed relay with
   `outbound_tls = "verified"` now requires `smart_host_name`.
