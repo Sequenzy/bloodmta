@@ -72,7 +72,9 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
 - [x] [Built-in ARF feedback collection and tracking headers](docs/bounces-feedback.md)
 - [ ] Automated complaint handling and suppression
-- [x] [Native Static injection](docs/kumo-native.md) with a journal receipt and required idempotency key
+- [x] [Native Static injection](docs/kumo-native.md) with durable per-recipient metadata, a journal receipt and required idempotency key
+- [x] [Large HTTP submissions](docs/configuration.md#large-http-submissions) with shared upload backpressure
+- [x] [HTTP queue delivery](docs/configuration.md#http-queue-delivery) with per-domain workers, retry, bounce and expiry
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
