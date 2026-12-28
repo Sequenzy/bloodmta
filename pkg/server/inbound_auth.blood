@@ -69,6 +69,26 @@ priv fn has_auth_slot(s: Server, at: u64) -> bool {
     at < s.auth_slots.len() && s.auth_slots[at].mode != .Off
 }
 
+/// Returns the structured inbound authentication result for the message currently staged on
+/// inbound connection `at`, if any. Intended for in-process policy hooks without header reparsing.
+pub fn Server.inbound_auth_result(s: Server, at: u64) -> Option<mailauth.MessageAuth> {
+    if at < s.auth_slots.len() { s.auth_slots[at].result.clone() } else { .None }
+}
+
+/// Evaluates one `AuthRequest` off the event loop and strips any forged `Authentication-Results`
+/// headers carrying our `authserv_id` in place (zero extra allocation).
+pub fn run_auth_request(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    psl: mailauth.Psl,
+    move req: AuthRequest,
+) -> AuthDone needs { dns.Transport, dkim.Verifier } {
+    let AuthRequest { at, serial, listener, config, ctx, body } = move req
+    let result = mailauth.check_message(mut cache, resolver, psl, config, ctx, body.view_of())
+    let _ = mailauth.strip_forged_auth_results_in_place(mut body, result.authserv_id)
+    AuthDone { at, serial, listener, body, result }
+}
+
 priv fn store_with_auth_header(mut s: Server, at: u64, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock } {
     if at >= s.auth_slots.len() || s.auth_slots[at].header.is_empty() {
         return store_for_login(mut s, at, top, now)
@@ -122,7 +142,11 @@ priv fn listener_auth_mode(config: Config, listener: u64) -> InboundAuthMode {
 
 priv fn listener_auth_config(config: Config, listener: u64) -> mailauth.CheckConfig {
     for entry in config.inbound_auth {
-        if entry.listener == listener { return entry.config.clone() }
+        if entry.listener == listener {
+            let cfg = entry.config.clone()
+            if cfg.authserv_id.is_empty() { cfg.authserv_id = config.hostname.clone() }
+            return cfg
+        }
     }
     mailauth.CheckConfig { authserv_id: config.hostname.clone() }
 }
@@ -195,6 +219,15 @@ priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys
             continue
         }
         let mode = if at < s.auth_slots.len() { s.auth_slots[at].mode } else { InboundAuthMode.Off }
+        if mode == .Reject && result.dmarc.malformed_message {
+            write_auth_event(result, "reject", now, s.config.worker, mut s.event_log_failed)
+            s.inbound[at].held_bytes += body.cap()
+            let _ = s.inbound[at].session.exchange_body(move body)
+            s.inbound[at].waiting = false
+            s.inbound[at].session.refuse(mut s.inbound[at].link.out, refusal_for(.BadHeaders))
+            pump_inbound(mut s, at, now)
+            continue
+        }
         if mode == .Reject && result.dmarc.result == .Fail && result.dmarc.disposition == .Reject {
             write_auth_event(result, "reject", now, s.config.worker, mut s.event_log_failed)
             s.inbound[at].held_bytes += body.cap()
@@ -206,7 +239,10 @@ priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys
             pump_inbound(mut s, at, now)
             continue
         }
-        if mode == .Reject && result.dmarc.result == .TempError {
+        // Defer only when the unknown or effective DMARC policy could actually reject the message.
+        // Domains publishing `p=none` or `p=quarantine` are not deferred on aligned SPF/DKIM temp errors.
+        if mode == .Reject && result.dmarc.result == .TempError &&
+            (result.dmarc.policy is .None || result.dmarc.policy == .Some(.Reject)) {
             write_auth_event(result, "defer", now, s.config.worker, mut s.event_log_failed)
             s.inbound[at].held_bytes += body.cap()
             let _ = s.inbound[at].session.exchange_body(move body)
@@ -218,16 +254,9 @@ priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys
             continue
         }
         write_auth_event(result, "accept", now, s.config.worker, mut s.event_log_failed)
-        // Remove forged Authentication-Results headers carrying our own authserv-id (RFC 8601 section 5).
-        let final_body = match mailauth.strip_forged_auth_results(body.view_of(), result.authserv_id) {
-            .Some(cleaned) => {
-                s.inbound_bytes = s.inbound_bytes - body.cap() + cleaned.cap()
-                move cleaned
-            }
-            .None => move body
-        }
-        s.inbound[at].held_bytes += final_body.cap()
-        let _ = s.inbound[at].session.exchange_body(move final_body)
+        // Forged Authentication-Results headers were already stripped in place on the worker thread.
+        s.inbound[at].held_bytes += body.cap()
+        let _ = s.inbound[at].session.exchange_body(move body)
         if at < s.auth_slots.len() {
             s.auth_slots[at].header.clear()
             mailauth.push_auth_results(mut s.auth_slots[at].header, result)
@@ -252,7 +281,7 @@ priv fn write_auth_event(auth: mailauth.MessageAuth, action: str, now: u64, work
     out.push_str(",\"dkim_domains\":[")
     let first = true
     for sig in auth.dkim {
-        if sig.result != .Pass || sig.domain.is_empty() { continue }
+        if sig.testing || sig.result != .Pass || sig.domain.is_empty() { continue }
         if !first { out.push_byte(',') }
         first = false
         std.json.push_str(mut out, sig.domain)

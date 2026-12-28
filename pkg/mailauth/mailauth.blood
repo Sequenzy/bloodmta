@@ -125,6 +125,10 @@ pub struct DmarcResult {
     pub disposition: DmarcPolicy = .None
     pub spf_aligned: bool = false
     pub dkim_aligned: bool = false
+    /// True when evaluation failed due to attacker-controlled malformed message headers
+    /// (unreadable headers, too many headers, missing/multiple/malformed From), as opposed
+    /// to a domain-owner DNS DMARC record error.
+    pub malformed_message: bool = false
     pub reason: str = ""
 }
 
@@ -140,7 +144,8 @@ pub struct MessageAuth {
     pub spf: SpfResult
     /// Separate SPF evaluation on HELO when MAIL FROM is non-empty and HELO is a distinct domain.
     pub spf_helo: Option<SpfResult> = .None
-    /// Per-signature DKIM verification outcomes, in header order (bounded by `max_dkim_signatures`).
+    /// Per-signature DKIM verification outcomes (prioritizing From-aligned signatures when
+    /// DMARC is evaluated, bounded by `max_dkim_signatures`).
     pub dkim: Vec<DkimSignatureResult>
     /// Summary DKIM result across checked signatures.
     pub dkim_overall: ResultCode
@@ -202,7 +207,7 @@ priv fn resolve_budgeted(
     kind: dns.Kind,
 ) -> Result<dns.Answer, dns.Unavailable> needs { dns.Transport } {
     let norm = normalize_domain(name)
-    if norm.is_empty() || !dns.is_host_name(norm) { return .Ok(.NoName) }
+    if norm.is_empty() || !dns.is_qname(norm) { return .Ok(.NoName) }
     if cache.get(norm, kind, budget.now) is .Some(cached) { return .Ok(cached) }
     if budget.lookups_used >= budget.max_lookups {
         return .Err(dns.Unavailable { why: "lookup budget exceeded" })
@@ -235,37 +240,43 @@ pub fn check_message(
     let helo_domain = normalize_domain(ctx.helo)
     let mail_domain = if ctx.mail_from.is_empty() { "" } else { normalize_domain(smtp.domain_of(ctx.mail_from)) }
 
-    // RFC 7208 section 2.3 & 2.4:
-    // Evaluate HELO if it is a valid domain distinct from MAIL FROM (or when MAIL FROM is empty).
-    let spf_helo: Option<SpfResult> = .None
+    // Run DMARC-critical checks first so informational HELO SPF or unaligned DKIM signatures
+    // cannot exhaust `max_lookups` before MAIL FROM SPF, DMARC policy discovery, or aligned DKIM.
     let spf: SpfResult = if ctx.mail_from.is_empty() {
-        let res = check_spf_with_budget(
+        check_spf_with_budget(
             mut cache, resolver, mut budget, client_ip, ctx.client_ip,
             helo_domain, "", helo_domain, "helo", config.authserv_id, ctx.now,
         )
-        res
     } else {
-        if !helo_domain.is_empty() && helo_domain != mail_domain && !ctx.helo.starts_with("[") {
-            let hres = check_spf_with_budget(
-                mut cache, resolver, mut budget, client_ip, ctx.client_ip,
-                helo_domain, "", helo_domain, "helo", config.authserv_id, ctx.now,
-            )
-            spf_helo = .Some(hres)
-        }
         check_spf_with_budget(
             mut cache, resolver, mut budget, client_ip, ctx.client_ip,
             mail_domain, ctx.mail_from, helo_domain, "mailfrom", config.authserv_id, ctx.now,
         )
     }
 
-    let dkim_results = verify_dkim_with_budget(
+    let dmarc_state = discover_dmarc_policy(mut cache, resolver, mut budget, psl, message)
+    let (prefer_from, prefer_org): (str, str) = match dmarc_state {
+        .Ready { from_domain, org_domain, .. } => (from_domain.clone(), org_domain.clone())
+        .Done { .. } => ("", "")
+    }
+
+    let dkim_results = verify_dkim_prioritized(
         mut cache, resolver, mut budget, message, ctx.now, config.max_dkim_signatures,
+        prefer_from, prefer_org, psl,
     )
     let dkim_overall = summarize_dkim(dkim_results)
 
-    let dmarc = evaluate_dmarc_with_budget(
-        mut cache, resolver, mut budget, psl, message, spf, dkim_results, ctx.random,
-    )
+    let dmarc = finish_dmarc_evaluation(move dmarc_state, psl, spf, dkim_results, ctx.random)
+
+    // Informational HELO SPF (RFC 7208 section 2.3) when MAIL FROM is non-empty and distinct.
+    let spf_helo: Option<SpfResult> = if !ctx.mail_from.is_empty() && !helo_domain.is_empty() && helo_domain != mail_domain && !ctx.helo.starts_with("[") {
+        .Some(check_spf_with_budget(
+            mut cache, resolver, mut budget, client_ip, ctx.client_ip,
+            helo_domain, "", helo_domain, "helo", config.authserv_id, ctx.now,
+        ))
+    } else {
+        .None
+    }
 
     MessageAuth {
         authserv_id: config.authserv_id.clone(),
@@ -309,17 +320,21 @@ priv fn parse_client_ip(text: str) -> Option<dns.Address> {
 }
 
 /// Summary DKIM result across all checked signatures.
+/// Per RFC 6376 section 3.6.1, testing-mode keys (`t=y`) are treated identically to unsigned mail.
 pub fn summarize_dkim(sigs: Vec<DkimSignatureResult>) -> ResultCode {
-    if sigs.is_empty() { return .None }
+    let any_active = false
     let has_temp = false
     let has_fail = false
     let has_perm = false
     for s in sigs {
+        if s.testing { continue }
+        any_active = true
         if s.result == .Pass { return .Pass }
         if s.result == .TempError { has_temp = true }
         else if s.result == .Fail { has_fail = true }
         else if s.result == .PermError { has_perm = true }
     }
+    if !any_active { return .None }
     if has_temp { .TempError }
     else if has_fail { .Fail }
     else if has_perm { .PermError }

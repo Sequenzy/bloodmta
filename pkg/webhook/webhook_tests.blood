@@ -1,0 +1,262 @@
+namespace webhook
+
+test "URL parser enforces HTTPS remotely and allows HTTP only on loopback" {
+    let u = parse_url("https://Hooks.Example.ORG/v1/events?env=prod")?
+    assert u.https && u.host == "hooks.example.org" && u.port == 443 && u.host_header == "hooks.example.org"
+    assert u.target == "/v1/events?env=prod" && !u.is_ip && !u.is_loopback
+
+    let u2 = parse_url("https://hooks.example.org:8443")?
+    assert u2.port == 8443 && u2.host_header == "hooks.example.org:8443" && u2.target == "/"
+
+    let u3 = parse_url("http://127.0.0.1:9000/hook")?
+    assert !u3.https && u3.host == "127.0.0.1" && u3.port == 9000 && u3.is_ip && u3.is_loopback
+
+    let u4 = parse_url("http://[::1]:9000/hook")?
+    assert !u4.https && u4.host == "::1" && u4.host_header == "[::1]:9000" && u4.is_ip && u4.is_loopback
+
+    let u5 = parse_url("http://LOCALHOST:8080/events")?
+    assert !u5.https && u5.host == "localhost" && u5.is_loopback
+
+    // Non-loopback HTTP must be rejected.
+    for bad in [
+        "http://hooks.example.org/events",
+        "http://192.0.2.10/events",
+        "http://[2001:db8::1]/events",
+        "ftp://hooks.example.org/events",
+        "https://user:pass@hooks.example.org/events",
+        "https://hooks.example.org/events#frag",
+        "https://hooks.example.org/bad path",
+        "https://hooks.example.org:0/events",
+        "https://hooks.example.org:70000/events",
+        "https://",
+        "",
+    ] {
+        assert (try parse_url(bad)) is .Err(_)
+    }
+}
+
+test "HMAC-SHA256 signing and verification cover timestamp and exact body" {
+    let secret = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let body = b"{\"schema\":\"bloodmta.webhook.v1\",\"events\":[]}"
+    let (idem, sig) = sign_body(secret, 1_735_390_000, body)
+    assert idem.len() == 64 && sig.starts_with("sha256=") && sig.len() == 71
+    assert verify_signature(secret, 1_735_390_000, body, sig)
+    assert !verify_signature(secret, 1_735_390_001, body, sig)
+    assert !verify_signature(secret, 1_735_390_000, b"{}", sig)
+    assert !verify_signature(std.bytes.of_str("fedcba9876543210fedcba9876543210"), 1_735_390_000, body, sig)
+    assert !verify_signature(secret, 1_735_390_000, body, "sha256=bad")
+}
+
+test "event encoding includes all required fields and meta object" {
+    let ev = Event {
+        event_id: stable_event_id("a".repeat(64), 2, 128, "delivered"),
+        seq: 7,
+        kind: "delivered",
+        timestamp_ms: 1_735_390_005_000,
+        created_ms: 1_735_390_000_000,
+        message_id: "42",
+        sender: "alice@example.org",
+        recipient: "bob@recipient.example",
+        queue_name: "welcome:acme@recipient.example",
+        tenant: "acme",
+        campaign: "welcome",
+        domain: "recipient.example",
+        source_name: "pool-a",
+        source_address: "192.0.2.10",
+        destination_site: "mx.recipient.example",
+        destination_server: "mx1.recipient.example",
+        destination_address: "198.51.100.25:25",
+        reply_code: 250,
+        enhanced_code: "2.0.0",
+        reply_text: "OK queued",
+        reason: "250 2.0.0 OK queued",
+        attempt: 1,
+        meta: [MetaField { key: "x-tag", value: "demo" }],
+    }
+    assert ev.event_id == stable_event_id("a".repeat(64), 2, 128, "delivered")
+    assert ev.event_id != stable_event_id("a".repeat(64), 2, 129, "delivered")
+    let batch = encode_batch("a".repeat(64), "primary", [ev])
+    let text = batch.to_str()?
+    assert text.contains("\"schema\":\"bloodmta.webhook.v1\"")
+    assert text.contains("\"event_id\":\"evt_")
+    assert text.contains("\"message_id\":\"42\"")
+    assert text.contains("\"tenant\":\"acme\"")
+    assert text.contains("\"campaign\":\"welcome\"")
+    assert text.contains("\"source\":{\"name\":\"pool-a\",\"address\":\"192.0.2.10\"}")
+    assert text.contains("\"destination\":{\"site\":\"mx.recipient.example\",\"server\":\"mx1.recipient.example\",\"address\":\"198.51.100.25:25\"}")
+    assert text.contains("\"response\":{\"code\":250,\"enhanced_code\":\"2.0.0\",\"text\":\"OK queued\"}")
+    assert text.contains("\"meta\":{\"x-tag\":\"demo\"}")
+
+    let (code, enh, txt) = parse_smtp_summary("550 5.1.1 User unknown")
+    assert code == 550 && enh == "5.1.1" && txt == "User unknown"
+    let (c2, e2, t2) = parse_smtp_summary("250 OK")
+    assert c2 == 250 && e2 == "" && t2 == "OK"
+    let (c3, e3, t3) = parse_smtp_summary("mx.test: connection refused")
+    assert c3 == 0 && e3 == "" && t3 == "mx.test: connection refused"
+}
+
+test "HTTP response parser handles fixed, chunked, 204, 100-continue, HTTP/1.0 and Retry-After" {
+    let p = ResponseParser.new()
+    let s1 = p.feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 1000)
+    assert s1 is .Done { response } && response.status == 200 && response.keep_alive
+
+    let p2 = ResponseParser.new()
+    assert p2.feed(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nslow", 1000) is .NeedMore
+    let s2 = p2.feed(b"\r\n0\r\n\r\n", 1000)
+    assert s2 is .Done { response } && response.status == 429 && response.retry_after_ms == .Some(12_000) && response.keep_alive
+
+    let p3 = ResponseParser.new()
+    let s3 = p3.feed(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", 1000)
+    assert s3 is .Done { response } && response.status == 204 && !response.keep_alive
+
+    let p4 = ResponseParser.new()
+    assert p4.feed(b"HTTP/1.0 503 Unavailable\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\nwait", 1_445_412_450) is .NeedMore
+    let s4 = p4.eof()
+    assert s4 is .Done { response } && response.status == 503 && !response.keep_alive && response.retry_after_ms == .Some(30_000)
+
+    let p5 = ResponseParser.new()
+    assert p5.feed(b"NOT HTTP\r\n\r\n", 1000) is .Error { .. }
+
+    // Trailing unexpected bytes disable keep-alive; malformed chunk CRLF fails; Connection: close wins.
+    let p6 = ResponseParser.new()
+    let s6 = p6.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", 1000)
+    assert s6 is .Done { response } && response.status == 200 && !response.keep_alive
+
+    let p7 = ResponseParser.new()
+    assert p7.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nokXX0\r\n\r\n", 1000) is .Error { .. }
+
+    let p8 = ResponseParser.new()
+    let s8 = p8.feed(b"HTTP/1.1 200 OK\r\nConnection: close\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n", 1000)
+    assert s8 is .Done { response } && !response.keep_alive
+}
+
+test "retry classification, backoff with jitter, and Retry-After clamping" {
+    assert classify_status(200, .None, "ok") is .Success
+    assert classify_status(204, .None, "no content") is .Success
+    assert classify_status(429, .Some(5000), "rate") is .Temporary { retry_after_ms: .Some(5000), .. }
+    assert classify_status(503, .None, "down") is .Temporary { .. }
+    assert classify_status(408, .None, "timeout") is .Temporary { .. }
+    assert classify_status(400, .None, "bad") is .Permanent { status: 400, .. }
+    assert classify_status(404, .None, "missing") is .Permanent { status: 404, .. }
+    assert classify_status(302, .None, "redirect") is .Permanent { status: 302, .. }
+
+    // Honors Retry-After and clamps huge values to 1 hour.
+    assert next_backoff_ms(1, 1000, 60_000, .Some(7000), 99) == 7000
+    assert next_backoff_ms(1, 1000, 60_000, .Some(99_000_000), 99) == MAX_RETRY_AFTER_MS
+
+    // Exponential backoff stays within [base/2, base] and caps at max_ms.
+    let d1 = next_backoff_ms(1, 1000, 30_000, .None, 0)
+    let d1_hi = next_backoff_ms(1, 1000, 30_000, .None, 500)
+    assert d1 >= 500 && d1 <= 1000 && d1_hi >= 500 && d1_hi <= 1000
+    let d6 = next_backoff_ms(6, 1000, 30_000, .None, 12345)
+    assert d6 >= 15_000 && d6 <= 30_000
+}
+
+test "durable consumer positions, journal_ack_floor, dead-letter, and WAL recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/spool")?
+
+        // Consumer positions + journal_ack_floor + journal_ack_cursor_floor
+        assert consumer_name("a") == "webhook.a"
+        assert valid_endpoint_name("a".repeat(MAX_ENDPOINT_NAME_LEN))
+        assert !valid_endpoint_name("a".repeat(MAX_ENDPOINT_NAME_LEN + 1))
+        assert journal_ack_floor("/spool", ["a", "b"])? == .Some(0)
+        assert journal_ack_cursor_floor("/spool", ["a", "b"])? == .Some(0)
+        save_consumer_position("/spool", ConsumerPosition {
+            endpoint: "a", source: SOURCE_JOURNAL, stream: "1".repeat(64),
+            acknowledged_segment: 4, acknowledged_offset: 512, acknowledged_cursor: 20, acknowledged_event_seq: 10, updated_ms: 100,
+        })?
+        assert journal_ack_floor("/spool", ["a", "b"])? == .Some(0)
+        assert journal_ack_cursor_floor("/spool", ["a", "b"])? == .Some(0)
+        save_consumer_position("/spool", ConsumerPosition {
+            endpoint: "b", source: SOURCE_JOURNAL, stream: "1".repeat(64),
+            acknowledged_segment: 2, acknowledged_offset: 128, acknowledged_cursor: 8, acknowledged_event_seq: 4, updated_ms: 101,
+        })?
+        assert journal_ack_floor("/spool", ["a", "b"])? == .Some(2)
+        assert journal_ack_cursor_floor("/spool", ["a", "b"])? == .Some(8)
+        let all = read_consumer_positions("/spool")?
+        assert all.len() == 2
+
+        // Dead-letter durability
+        let loaded_b = load_consumer_position("/spool", "b")? ?? { assert false; return }
+        assert loaded_b.consumer == "webhook.b"
+        append_dead_letter("/spool", "b", 422, "HTTP 422", loaded_b, b"{\"events\":[]}", 200)?
+        let dl = std.sys.Fs.read_text(dead_letter_path("/spool", "b"))?
+        assert dl.contains("\"status\":422") && dl.contains("\"endpoint\":\"b\"")
+
+        // WAL write, read, torn-tail crash recovery, and reclaim
+        let seed = [7u8; 32]
+        {
+            let (writer, snap0) = WalWriter.open("/spool", seed)?
+            defer writer.close()
+            assert snap0.total_events == 0 && snap0.stream.len() == 64
+            let ev1 = Event { kind: "accepted", timestamp_ms: 1000, created_ms: 1000, message_id: "1", sender: "a@example.org", recipient: "b@example.net" }
+            let ev2 = Event { kind: "delivered", timestamp_ms: 2000, created_ms: 1000, message_id: "1", sender: "a@example.org", recipient: "b@example.net", reply_code: 250 }
+            let snap1 = writer.append_batch([ev1, ev2], true)?
+            assert snap1.total_events == 2 && snap1.segments.len() == 1
+        }
+
+        // Append torn garbage bytes to the end of segment 1 to simulate a crash mid-write.
+        let end = 0u64
+        {
+            let seg1_path = wal_segment_path(wal_dir("/spool"), 1)
+            let fd = std.sys.Fs.open(seg1_path, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            end = std.sys.Fs.size(fd)?
+            let _ = std.sys.Fs.write_at(fd, end, b"TORN_GARBAGE")?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+
+        // Recovery preserves the 2 valid records and opens segment 2 for new writes.
+        {
+            let (writer2, snap2) = WalWriter.open("/spool", seed)?
+            defer writer2.close()
+            assert snap2.total_events == 2 && snap2.segments.len() == 2 && snap2.segments[0].committed_len == end
+            let ev3 = Event { kind: "bounced", timestamp_ms: 3000, created_ms: 1000, message_id: "2", sender: "a@example.org", recipient: "c@example.net", reply_code: 550 }
+            let snap3 = writer2.append_batch([ev3], true)?
+            assert snap3.total_events == 3
+
+            let seqs = Vec.new<u64>()
+            let kinds = Vec.new<str>()
+            read_wal_records("/spool", snap3, 1, 0) { rec =>
+                seqs.push(rec.seq)
+                let (k, _ts) = parse_wal_meta(rec.json.view_of())
+                kinds.push(k)
+                true
+            }?
+            assert seqs == [1u64, 2, 3] && kinds == ["accepted", "delivered", "bounced"]
+
+            // Reclaim segment 1 once all consumers acknowledge segment 2.
+            assert writer2.reclaim_before(2)? == 1
+
+            // Transient ENOSPC fault during append + rollover must not permanently wedge WalWriter.
+            let ev4 = Event { kind: "delivered", timestamp_ms: 4000, created_ms: 1000, message_id: "3", sender: "a@example.org", recipient: "d@example.net", reply_code: 250 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try writer2.append_batch([ev4.clone()], true)) is .Err(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let snap4 = writer2.append_batch([ev4], true)?
+            assert snap4.total_events == 4
+        }
+    }
+}
+
+test "journal projector decodes bounce_classification into webhook event meta" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let proj = JournalProjector.new([], "", "")
+        let payload = b"{\"ms\":2000,\"event\":\"bounced\",\"id\":\"42\",\"to\":\"u@dest.example\",\"why\":\"550 5.1.1 User unknown\",\"bounce_classification\":\"InvalidRecipient\"}\n"
+        let .Some((ev, rem)) = project_item(mut proj, "/spool", "stream", [], 1, 64, .Finish { id: 42 }, payload) else {
+            assert false; return
+        }
+        assert rem == .Some(42)
+        assert ev.kind == "bounced" && ev.reply_code == 550 && ev.enhanced_code == "5.1.1"
+        assert ev.meta.len() == 1 && ev.meta[0].key == "bounce_classification" && ev.meta[0].value == "InvalidRecipient"
+
+        // Without bounce_classification, meta stays empty.
+        let plain = b"{\"ms\":2000,\"event\":\"delivered\",\"id\":\"43\",\"to\":\"u@dest.example\",\"reply\":\"250 2.0.0 OK\"}\n"
+        let .Some((ev2, _)) = project_item(mut proj, "/spool", "stream", [], 1, 128, .Finish { id: 43 }, plain) else {
+            assert false; return
+        }
+        assert ev2.meta.is_empty()
+    }
+}
