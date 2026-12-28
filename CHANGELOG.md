@@ -44,6 +44,15 @@ First experimental preview. Use only with local test mail.
   journal receipts. Extend the [Python adapter](docs/kumo-static.md)
   with single-recipient MIME building, attachments and optional simple
   substitutions. Add raw and structured loopback comparisons with KumoMTA.
+- Add native [remote webhook delivery](docs/webhooks.md) (`[[webhook]]`) in
+  Blood with verified HTTPS (plain HTTP restricted to loopback), HMAC-SHA256
+  signing over timestamp and exact body, count/size/time batching, durable
+  per-endpoint consumer positions, `Retry-After` and jittered backoff,
+  dead-letter quarantine or halt on permanent errors, and Prometheus metrics.
+- Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
+  with RFC 8601 `Authentication-Results` headers, forged-header stripping,
+  OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
+  loading, `inbound_auth` JSON events and optional DMARC enforcement.
 - Add [compiled policy hooks](docs/policy-hooks.md) (`pkg/policy`) covering
   SMTP recipient checks, SMTP and HTTP (including Static `/api/inject/v1`)
   message inspection/header edits/durable metadata/labels/pools/rejections,

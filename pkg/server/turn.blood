@@ -34,6 +34,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
             }
         }
     }
+    if s.authenticating > 0 { drain_inbound_auth(mut s, now) }
     if s.config.worker == 0 && !s.config.reuse_relay { resume_paused(mut s, now) }
     prepare(mut s, now)?
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
@@ -71,6 +72,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         s.engine.tidy(seconds(now)) catch { why =>
             write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker, mut s.event_log_failed)
         }
+        reclaim_webhook_wal(mut s)
     } else if now >= s.next_trim_ms && (s.config.worker != 0 || s.config.api is .Some(api) && api.journal_receipts) {
         // At high throughput several gigabytes can pass through the spool
         // between full cleanups. Retire at most one file per short interval.
@@ -81,6 +83,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         } }
     }
     if !s.async_seals { sign_inline(mut s, now) }
+    publish_webhooks(mut s)
     let events = s.engine.take_events()
     let had_events = !events.is_empty()
     write_events(events, now, s.config.worker, mut s.event_log_failed)
@@ -100,7 +103,7 @@ priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
         let left = s.pending_by.saturating_sub(std.sys.Clock.now() / 1_000_000)
         wake = std.num.min(wake, now.saturating_add(left))
     } else if s.engine.has_pending() { wake = std.num.min(wake, s.last_commit_ms + LINGER_MS) }
-    if s.looking > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
+    if s.looking > 0 || s.authenticating > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
     for p in s.paused {
         if !is_paused(s, p) { continue }
         if can_resume(s, p, now) { return 0 }
@@ -275,6 +278,7 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
     if s.waiting.is_empty() && (!s.engine.has_pending() || now < s.last_commit_ms + LINGER_MS) { return }
     s.last_commit_ms = now
     let (safe, poll_error) = commit_while_busy(mut s, now)
+    if safe { publish_webhooks(mut s) }
     settle_batch(mut s, now, safe, move poll_error)?
 }
 
@@ -349,7 +353,7 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls 
 
 pub fn Server.is_idle(s: Server) -> bool {
     let (a, b) = s.connections()
-    a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.policy_in_flight == 0 &&
+    a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && s.policy_in_flight == 0 &&
         s.rcpt_pending.is_empty() && s.msg_pending.is_empty() && s.api_policy_pending.is_empty() &&
         !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending()
 }
@@ -367,11 +371,22 @@ priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } fails { spool.Error } {
     close_sockets(mut s)
     let now = now_ms()
-    // The first commit makes bounces safe, the second one ends the messages they are about.
-    let saved = try { s.engine.commit(seconds(now))?; s.engine.commit(seconds(now))? }
+    // The first commit makes bounces safe, the second ends the messages they are about,
+    // and any further commits drain remaining closing dependencies before publishing webhooks.
+    let saved = try {
+        s.engine.commit(seconds(now))?
+        s.engine.commit(seconds(now))?
+        while s.engine.has_pending() && s.engine.staged_bytes() > 0 {
+            s.engine.commit(seconds(now))?
+        }
+    }
     let left = s.engine.held()
+    // `e.detailed` only holds already-committed events, so publish even if a later commit failed.
+    publish_webhooks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
-    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.close(seconds(now))?
@@ -382,7 +397,9 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.abandon()
