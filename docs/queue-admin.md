@@ -103,7 +103,15 @@ required data, mismatched revisions, damaged state, an earlier clock
 than the active snapshot's write second,
 or disabled administration while a rule is active. The snapshot limit
 is 4 MiB including cancellation intents. All rules share a 512 KiB
-budget for per-queue cancellation counts.
+budget for per-queue cancellation counts. Before adding a rule the relay
+checks that the corresponding list can fit in a 1 MiB reply, reserving
+the whole counter budget for the bounce list. An oversized set of rules
+returns HTTP 503 with `rule_limit` before the new rule takes effect.
+If an older spool already exceeds the reply limit, the rules stay in
+force and GET may return HTTP 413. Use the original POST records to
+verify the resource and ID before sending a direct DELETE, or wait
+for expiry. The queue CLI needs a readable list to resume a hold.
+Never edit a snapshot to shorten a list.
 
 | Resource | Example POST body |
 |---|---|
@@ -115,7 +123,9 @@ A scheduled selector matches every field you supply. Configure clients
 to omit unused `campaign`, `tenant` and `domain` fields, including on
 rebind. Sending `null` or an empty string for any of these fields now
 returns HTTP 400. Alternatively, supply `queue_names` with 1–64 distinct
-exact names for suspension or bounce. Empty lists, mixed selectors and
+exact names for suspension or bounce. These two POST bodies are limited
+to 64 KiB including JSON escaping and whitespace. Other rule requests
+retain the 16 KiB limit. Empty lists, mixed selectors and
 unknown fields also return HTTP 400. As with KumoMTA, suspension
 prevents new assignments. Transactions already in progress may complete.
 Deleting one hold leaves other matching holds in force.
