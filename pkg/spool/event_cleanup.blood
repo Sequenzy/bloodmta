@@ -116,6 +116,17 @@ priv fn decode_event_floor(bytes: [u8]) -> Option<EventFloor> {
     })
 }
 
+priv fn commit_event_floor(mut s: Store, floor: EventFloor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = encode_event_floor(floor)
+    let file = std.sys.AtomicFile.create(std.path.join(s.dir, "event-floor-v1"), 384)?
+    file.write_all(data.view_of()) catch { why => { file.abort(); fail why } }
+    file.commit_durable_staged(.Stable) catch { why => {
+        if why is .SyncDir { .. } { s.pending_floor = .Some(floor) }
+        fail why.into_io_error()
+    } }
+    s.pending_floor = .Some(floor)
+}
+
 priv fn save_event_floor(dir: str, floor: EventFloor) needs { std.sys.Fs } fails { std.sys.IoError } {
     let data = encode_event_floor(floor)
     let file = std.sys.AtomicFile.create(std.path.join(dir, "event-floor-v1"), 384)?
@@ -255,10 +266,89 @@ priv fn segment_events_reclaimable(s: Store, g: Segment, now: u32) -> bool {
     now >= g.newest_event_time.saturating_add(s.options.event_retention_seconds)
 }
 
+priv struct RelocateSim {
+    priv cur_active: bool
+    priv cur_len: u64
+    priv first_batch: bool = true
+    priv last_stayed_empty: bool = false
+    priv added_bytes: u64 = 0
+}
+
+priv fn RelocateSim.flush(mut sim: RelocateSim, b: u64, reserved: bool, segment_bytes: u64) {
+    if b == 0 { return }
+    let stored = if reserved { padded_size(b) } else { b }
+    let fits = sim.cur_active && (sim.cur_len == SEGMENT_HEADER || sim.cur_len + stored <= segment_bytes)
+    if sim.first_batch {
+        sim.first_batch = false
+        if !fits { sim.last_stayed_empty = true }
+    }
+    if fits {
+        if !reserved { sim.added_bytes += stored }
+        sim.cur_len += stored
+    } else if reserved {
+        let alloc = std.num.max(segment_bytes, BLOCK_BYTES + stored)
+        sim.added_bytes += alloc
+        sim.cur_len = BLOCK_BYTES + stored
+        sim.cur_active = true
+    } else {
+        sim.added_bytes += SEGMENT_HEADER + stored
+        sim.cur_len = SEGMENT_HEADER + stored
+        sim.cur_active = true
+    }
+}
+
+/// Simulate `move_messages` + `write_batch` + `start_segment` for `from` to
+/// compute the exact disk bytes added and whether `last` stays untouched/empty.
+priv fn simulate_relocate(s: Store, from: u64) -> (u64, bool) {
+    let last = s.segments[s.segments.len() - 1]
+    let sim = RelocateSim { cur_active: s.active is .Some(_), cur_len: last.len }
+    let batch = 0u64
+    for e in s.entries {
+        if (e.state != .Live && e.state != .Relocated) || e.segment.to_u64() != from { continue }
+        let rec = expanded_len(e)
+        if batch > 0 && batch + rec > s.options.segment_bytes {
+            sim.flush(batch, s.options.reserved, s.options.segment_bytes)
+            batch = 0
+        }
+        batch += rec
+    }
+    sim.flush(batch, s.options.reserved, s.options.segment_bytes)
+    (sim.added_bytes, sim.last_stayed_empty)
+}
+
+/// Decide whether relocating `oldest`'s live messages in v10/v11 will strictly
+/// reduce on-disk journal bytes, preventing zero-gain ping-pong while allowing
+/// a large live message to unlock finished, acknowledged successor segments.
+priv fn compact_event_worthwhile(s: Store, oldest: Segment, occupied: u64, percent: u64, now: u32) -> bool {
+    let empty_successor_bytes = 0u64
+    let all_successors_empty = true
+    for i in 1..s.segments.len() - 1 {
+        let g = s.segments[i]
+        if g.live == 0 && segment_events_reclaimable(s, g, now) {
+            empty_successor_bytes += std.num.max(g.len, g.allocation)
+        } else {
+            all_successors_empty = false
+            break
+        }
+    }
+    let last = s.segments[s.segments.len() - 1]
+    let active_frees = if all_successors_empty && last.live == 0 && segment_events_reclaimable(s, last, now) {
+        std.num.max(last.len, last.allocation)
+    } else { 0u64 }
+    let (added_bytes, last_stayed_empty) = simulate_relocate(s, oldest.id)
+    let unlocked_bytes = empty_successor_bytes + (if last_stayed_empty { active_frees } else { 0 })
+    let freed_bytes = occupied + unlocked_bytes
+    if freed_bytes <= added_bytes { return false }
+    if percent >= 100 || oldest.live_bytes * 100 <= occupied * percent { return true }
+    if unlocked_bytes == 0 { return false }
+    percent >= 90 || unlocked_bytes >= oldest.live_bytes
+}
+
 /// Net bytes in the oldest reclaimable prefix of sealed segments whose events
 /// are acknowledged and past the configured minimum retention time.
 pub fn Store.reclaimable_bytes(s: Store, now: u32) -> u64 {
-    if !s.event_reclaimable || s.segments.len() < 2 { return 0 }
+    if !s.event_reclaimable || s.segments.len() < 2 || s.book.uncertain ||
+        s.pipeline_error is .Some(_) || s.has_damaged_segment() { return 0 }
     let total = 0u64
     for i in 0..s.segments.len() - 1 {
         let g = s.segments[i]
@@ -273,7 +363,8 @@ pub fn Store.reclaimable_bytes(s: Store, now: u32) -> u64 {
 /// Repeating the exact current position is a no-op and succeeds without disk I/O.
 pub fn Store.record_ack(mut s: Store, stream: str, consumer: str, cursor: u64, now: u64) needs { std.sys.Fs } fails { AckError } {
     if !s.event_reclaimable { fail .NotSupported }
-    if s.segments.is_empty() || s.syncing != 0 || s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment() || s.removed_oldest {
+    if s.segments.is_empty() || s.syncing != 0 || s.book.uncertain || s.pipeline_error is .Some(_) ||
+        s.has_damaged_segment() || s.removed_oldest || s.pending_floor is .Some(_) {
         fail .Unavailable
     }
     if !valid_consumer_name(consumer) { fail .InvalidConsumer }
@@ -301,7 +392,8 @@ pub fn Store.record_ack(mut s: Store, stream: str, consumer: str, cursor: u64, n
 /// Remove a decommissioned consumer from the durable acknowledgment set.
 pub fn Store.delete_ack(mut s: Store, stream: str, consumer: str) needs { std.sys.Fs } fails { AckError } {
     if !s.event_reclaimable { fail .NotSupported }
-    if s.segments.is_empty() || s.syncing != 0 || s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment() || s.removed_oldest {
+    if s.segments.is_empty() || s.syncing != 0 || s.book.uncertain || s.pipeline_error is .Some(_) ||
+        s.has_damaged_segment() || s.removed_oldest || s.pending_floor is .Some(_) {
         fail .Unavailable
     }
     if !valid_consumer_name(consumer) { fail .InvalidConsumer }

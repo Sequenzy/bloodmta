@@ -92,9 +92,13 @@ safety stop.
 3. **Compaction**: once the oldest sealed segment's events are acknowledged
    and past minimum retention, any remaining live messages in it can be
    copied forward into the active segment as `Relocated` records so one old
-   undelivered message cannot pin gigabytes of finished data. Normal
-   maintenance compacts when live bytes are at most 25% of the segment; when
-   the journal is full, urgent maintenance compacts up to 90% live.
+   undelivered message cannot pin gigabytes of finished data. Compaction runs
+   only when relocating strictly reduces on-disk bytes (never ping-ponging a
+   full segment for zero net savings). Normal maintenance compacts when live
+   bytes are at most 25% of the segment or when finished acknowledged
+   successors behind it exceed the live bytes moved; when the journal is full,
+   urgent maintenance compacts up to 90% live or whenever relocating unlocks
+   any finished acknowledged successor segment.
 4. **Crash-safe 4-step reclaim**: once the oldest sealed segment `K` has zero
    live messages, no damage, `end_cursor <= ack_position`, and satisfies
    minimum retention:

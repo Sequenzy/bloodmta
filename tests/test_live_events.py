@@ -75,6 +75,11 @@ class Feed(BaseHTTPRequestHandler):
         if self.headers.get_all("Authorization") != ["Bearer " + TOKEN]:
             self.send_error(403)
             return
+        if self.server.ack_steps:
+            code = self.server.ack_steps.popleft()
+            if code != 200:
+                self.send_error(code)
+                return
         ack = self.server.acks[-1]
         raw = notify.encode({"stream": ack["stream"], "acknowledged": ack["cursor"]})
         self.send_response(200)
@@ -101,7 +106,7 @@ class LiveEvents(unittest.TestCase):
         self.state = self.root / "outbox"
         self.env = dict(os.environ, BLOODMTA_NOTIFY_SECRET=SECRET, BLOODMTA_ADMIN_TOKEN=TOKEN)
         self.feed = HTTPServer(("127.0.0.1", 0), Feed)
-        self.feed.steps, self.feed.requests, self.feed.acks = deque(), [], []
+        self.feed.steps, self.feed.requests, self.feed.acks, self.feed.ack_steps = deque(), [], [], deque()
         self.inbox = event_receiver.Receiver(("127.0.0.1", 0), Inbox)
         self.inbox.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.addCleanup(self.inbox.db.close)
@@ -360,6 +365,12 @@ class LiveEvents(unittest.TestCase):
             (410, {"code": "events_reclaimed", "stream": secrets.token_hex(32), "floor": 2, "reclaimed_events": 1}),
         ):
             self.cli(bad, options=run_opts, code=2)
+        # --once --ack must exit 1 (ack_pending=True) when /ack returns 503, then exit 0 on retry.
+        self.feed.ack_steps.append(503)
+        failed = self.cli(reclaimed, page(2, 5, RETRY, DONE), options=run_opts, code=1)
+        self.assertTrue(failed["ack_pending"] and failed["caught_up"] and failed["pending"] == 0)
+        ok = self.cli(reclaimed, page(2, 5, RETRY, DONE), options=run_opts, code=0)
+        self.assertNotIn("ack_pending", ok)
 
 
 if __name__ == "__main__":
