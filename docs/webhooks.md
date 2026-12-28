@@ -120,7 +120,7 @@ Retries of a failed batch keep the exact same JSON body, `Idempotency-Key` and
 | Field | Type | Notes |
 |---|---|---|
 | `event_id` | string | Stable unique ID (`evt_` + 32 hex chars) derived deterministically from the stream and immutable record position. Deduplicate on `event_id`. |
-| `seq` | integer | Monotonic per-stream event ordinal. |
+| `seq` | integer | Monotonic per-stream event ordinal (in retained-journal mode, `admin_rebind` events use the `admin-events.wlog` sidecar sequence; always deduplicate on `event_id`). |
 | `type` | string | One of `accepted`, `delivered`, `deferred`, `bounced`, `expired`, `admin_bounce`, `admin_rebind`, `dropped`. |
 | `timestamp_ms` | integer | Decision or acceptance time in Unix milliseconds. |
 | `created_ms` | integer or `null` | Original message acceptance time in Unix milliseconds. |
@@ -129,7 +129,7 @@ Retries of a failed batch keep the exact same JSON body, `Idempotency-Key` and
 | `recipient` | string | Envelope `RCPT TO` address. |
 | `queue` | object | `{ name, tenant, campaign, domain }` scheduled queue labels. |
 | `source` | object | `{ name, address }` configured source pool name and IP address (`""` when unspecified). |
-| `destination` | object | `{ site, server, address }` MX site, remote server hostname and `ip:port` (`""` when not applicable). |
+| `destination` | object | `{ site, server, address }` MX site, remote server hostname and `ip:port` (`""` when not applicable; in retained-journal mode without `smart_host`, `server` on `delivered` and `address` may be `""` because retained spool segments do not store remote peer IPs). |
 | `response` | object or `null` | `{ code, enhanced_code, text }` parsed SMTP reply or delivery status; `null` when no delivery response applies (such as `accepted`). |
 | `attempt` | integer | `0` for `accepted`, `1..N` for delivery/deferral/bounce attempts. |
 | `next_attempt_ms` | integer or `null` | Next scheduled retry time in Unix milliseconds for `deferred`; `null` otherwise. |
@@ -266,3 +266,4 @@ expose per-endpoint webhook metrics:
 | `blodmta_webhook_events_dead_letter_total{endpoint}` | counter | Individual events durably quarantined to dead-letter after permanent errors. |
 | `blodmta_webhook_halted{endpoint}` | gauge | `1` when halted in `permanent_error_action = "halt"` mode, else `0`. |
 | `blodmta_webhook_acknowledged_segment{endpoint}` | gauge | Latest durably acknowledged segment ID. |
+| `blodmta_webhook_wal_errors_total` | counter | WAL append failures on non-retained spools (events are retained in memory and retried). |

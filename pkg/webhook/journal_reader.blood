@@ -125,19 +125,21 @@ priv fn resolve_meta(mut proj: JournalProjector, dir: str, marks: [spool.Segment
 }
 
 /// Projects committed v8/v9 journal events starting after `(start_seg, start_offset)`
-/// up to `max_events` or `max_bytes` (whichever comes first).
-/// Returns `(events, advanced_segment, advanced_offset, advanced_records)`.
+/// up to `max_events` matched events, `max_bytes`, or 4096 scanned source events.
+/// Returns `(events, advanced_segment, advanced_offset, advanced_records, next_seq, source_events_scanned)`.
 pub fn JournalProjector.read_batch(mut proj: JournalProjector, dir: str, stream: str,
     marks: [spool.SegmentMark], start_seg: u64, start_offset: u64, start_seq: u64,
-    max_events: u64, max_bytes: u64, filter: [str]) -> (Vec<Event>, u64, u64, u64, u64) needs { std.sys.Fs } fails { spool.Error } {
+    max_events: u64, max_bytes: u64, already_has_events: bool, filter: [str]) -> (Vec<Event>, u64, u64, u64, u64, u64) needs { std.sys.Fs } fails { spool.Error } {
     let out = Vec.new<Event>()
     let cur_seg = start_seg
     let cur_off = start_offset
     let total_records = 0u64
+    let scanned_source = 0u64
     let seq = start_seq
-    let approx_bytes = 128u64
+    let approx_bytes = 0u64
     let scratch = std.bytes.Bytes.with_capacity(512)
     let stop = false
+    let stopped_before = false
 
     for mark in marks {
         if stop { break }
@@ -147,56 +149,58 @@ pub fn JournalProjector.read_batch(mut proj: JournalProjector, dir: str, stream:
             if cur_seg < mark.id { cur_seg = mark.id; cur_off = off }
             continue
         }
-        let seg_off = off
         let (next_off, recs) = spool.read_segment_range(dir, mark, off) { rec_at, rec_next, item, payload =>
             let projected = project_item(mut proj, dir, stream, marks, mark.id, rec_at, item, payload)
             match move projected {
-                .Some(ev) => {
+                .Some((ev, remove_id)) => {
                     let wanted = filter.is_empty() || filter.any({ f => f == ev.kind })
                     if wanted {
-                        seq += 1
-                        ev.seq = seq
+                        ev.seq = seq + 1
                         scratch.clear()
                         append_event_json(mut scratch, ev)
                         let add_len = scratch.len() + 1
-                        if !out.is_empty() && approx_bytes + add_len > max_bytes {
-                            // Do not consume this record yet; stop right before it.
+                        if (already_has_events || !out.is_empty()) && approx_bytes + add_len > max_bytes {
+                            // Advance exactly up to `rec_at` (consuming any prior header/padding/receipt
+                            // records once) without consuming this event, incrementing `seq`, or evicting `proj.live`.
+                            cur_seg = mark.id
+                            cur_off = rec_at
+                            stopped_before = true
                             stop = true
                             return false
                         }
                         approx_bytes += add_len
                         out.push(move ev)
                     }
+                    seq += 1
+                    scanned_source += 1
+                    if remove_id is .Some(rid) { let _ = proj.live.remove(rid) }
                 }
                 .None => {}
             }
-            seg_off = rec_next
             cur_seg = mark.id
             cur_off = rec_next
-            if out.len() >= max_events {
+            if out.len() >= max_events || scanned_source >= 4096 {
                 stop = true
                 return false
             }
             true
         }?
-        // If we finished the segment without stopping early on an unconsumed record,
-        // advance cleanly to `next_off` (covering trailing receipts/padding too).
         if !stop {
             cur_seg = mark.id
             cur_off = next_off
             total_records += recs
+        } else if stopped_before {
+            if recs > 0 { total_records += recs - 1 }
         } else {
-            // `recs` includes the stopped-before record only if `seg_off < next_off`.
-            // Keep `cur_off = seg_off` so the next batch re-reads the unconsumed record!
-            if seg_off < next_off && recs > 0 { total_records += recs - 1 } else { total_records += recs }
+            total_records += recs
         }
     }
-    (move out, cur_seg, cur_off, total_records, seq)
+    (move out, cur_seg, cur_off, total_records, seq, scanned_source)
 }
 
 priv fn project_item(mut proj: JournalProjector, dir: str, stream: str,
     marks: [spool.SegmentMark], segment_id: u64, rec_at: u64,
-    item: spool.HistoryItem, payload: [u8]) -> Option<Event> needs { std.sys.Fs } {
+    item: spool.HistoryItem, payload: [u8]) -> Option<(Event, Option<u64>)> needs { std.sys.Fs } {
     match item {
         .Envelope { id } => {
             let .Ok(env) = try mail.Envelope.decode(payload) else { return .None }
@@ -216,7 +220,7 @@ priv fn project_item(mut proj: JournalProjector, dir: str, stream: str,
                 domain: meta.domain.clone(),
             }
             remember_meta(mut proj, id, move meta)
-            .Some(move ev)
+            .Some((move ev, .None))
         }
         .Retry { id, due, attempts } => {
             let .Ok(text) = try std.text.from_utf8_slice(payload) else { return .None }
@@ -235,19 +239,21 @@ priv fn project_item(mut proj: JournalProjector, dir: str, stream: str,
                 server = proj.smart_host_name.clone()
                 addr = proj.smart_host_addr.clone()
             }
-            .Some(build_outcome_event(stream, segment_id, rec_at, "deferred", id, d.ms, d.to,
+            let ev = build_outcome_event(stream, segment_id, rec_at, "deferred", id, d.ms, d.to,
                 meta_opt, d.source, lookup_source_address(proj.sources.view_of(), d.source),
-                site, server, addr, code, enh, rtext, d.why, attempts, due.to_u64() * 1000))
+                site, server, addr, code, enh, rtext, d.why, attempts, due.to_u64() * 1000)
+            .Some((move ev, .None))
         }
         .Finish { id } => {
             let .Ok(text) = try std.text.from_utf8_slice(payload) else { return .None }
             let .Ok(d) = try std.json.decode<JournalDecision>(text) else { return .None }
-            let meta_opt = resolve_meta(mut proj, dir, marks, id, true)
+            // Do not evict `id` from `proj.live` here; caller removes it only after accepting the event.
+            let meta_opt = resolve_meta(mut proj, dir, marks, id, false)
             let prev_attempts = if meta_opt is .Some(m) { m.attempts } else { 0u16 }
             let is_attempt = d.event == "delivered" || d.event == "bounced" || d.event == "dropped"
             let attempt = if is_attempt { prev_attempts.saturating_add(1) } else { prev_attempts }
             let raw_reason = if d.event == "delivered" { d.reply.clone() } else { d.why.clone() }
-            let (code, enh, rtext) = parse_smtp_summary(raw_reason)
+            let (code, enh, rtext) = if is_attempt { parse_smtp_summary(raw_reason) } else { (0u16, "", "") }
             let site = site_from_ready_label(d.site)
             let server = if d.event != "delivered" { server_from_reason(d.why) } else { "" }
             let addr = ""
@@ -255,9 +261,10 @@ priv fn project_item(mut proj: JournalProjector, dir: str, stream: str,
                 server = proj.smart_host_name.clone()
                 addr = proj.smart_host_addr.clone()
             }
-            .Some(build_outcome_event(stream, segment_id, rec_at, d.event, id, d.ms, d.to,
+            let ev = build_outcome_event(stream, segment_id, rec_at, d.event, id, d.ms, d.to,
                 meta_opt, d.source, lookup_source_address(proj.sources.view_of(), d.source),
-                site, server, addr, code, enh, rtext, raw_reason, attempt, 0))
+                site, server, addr, code, enh, rtext, raw_reason, attempt, 0)
+            .Some((move ev, .Some(id)))
         }
     }
 }
