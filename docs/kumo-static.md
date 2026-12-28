@@ -1,11 +1,16 @@
-# Migrating raw static HTTP submissions
+# KumoMTA injection through the Python adapter
 
 [The optional Python adapter](../tools/kumo_static.py) accepts a narrow
 subset of KumoMTA's `POST /api/inject/v1`. Use it for trusted clients that
-already produce complete MIME messages and can save a stable key before
-sending. It runs separately from BloodMTA and uses the public
+can save a stable key before sending. Use a raw MIME string or
+[build a message with attachments](kumo-builder.md) for one recipient.
+The adapter runs separately from BloodMTA and uses the public
 [submission API](../API.md#submission-and-recovery). It has no database,
 queue, automatic retries or fallback transport.
+
+Journal accounts can also accept [raw Static MIME directly](kumo-native.md).
+The adapter computes a different receipt digest because it translates
+the input. Keep retries on the original listener.
 
 ## Try it locally
 
@@ -26,6 +31,10 @@ shell history, logs and source control.
 ```sh
 python3 tools/kumo_static.py --port 8001 --upstream 8000
 ```
+
+For [simple Jinja substitutions](kumo-substitutions.md) on structured
+messages, add `--simple-substitutions` to both the server command and
+the offline digest command. Leave it off to reject Jinja requests.
 
 Save this UTF-8 request as `notice.json` in a private directory.
 
@@ -76,7 +85,7 @@ This confirms queue acceptance. SMTP delivery can still fail.
 
 The normal success count equals the number of recipients. The deferred
 flag reproduces KumoMTA's zero counter only. BloodMTA queues the supplied
-raw content immediately. No generator queue or deferred spooling is used.
+message immediately. No generator queue or deferred spooling is used.
 The adapter sends at most one native POST per incoming request. It never
 requests provisional 202 and treats one as an uncertain result.
 
@@ -123,13 +132,15 @@ counts.
   `Accept`, `Accept-Encoding`, `Connection` and `User-Agent`. Headers
   including the request line fit in 8 KiB. No chunking, compressed bodies,
   repeated headers, browser origins, `Expect` or `Prefer`.
-- Require explicit `template_dialect` of `Static`. A missing dialect could
-  imply a template engine. Use raw UTF-8 MIME only. No builder objects,
-  template expansion, substitutions, custom tracing, queue labels or
-  per-recipient metadata. Both optional flags must be booleans and
+- Require explicit `template_dialect` of `Static` for raw MIME and the
+  [Static builder](kumo-builder.md). The optional `Jinja` subset accepts
+  simple placeholders in the subject and text or HTML bodies only.
+  Custom tracing, queue labels and per-recipient metadata are unsupported.
+  Both optional generation and spool flags must be booleans and
   `deferred_spool` must stay false. Extra fields and duplicate JSON keys
   fail the request.
-- Use one bare sender and 1–100 distinct `{"email":"..."}` recipients.
+- Use one bare sender and 1–100 distinct `{"email":"..."}` recipients
+  for raw MIME. Builder requests take one recipient with an optional name.
   Use dotted DNS domains and ASCII local parts made of letters, digits,
   underscores, hyphens, plus signs and separating dots. Maximum lengths
   are 64 bytes for the local part and 254 bytes overall. Domain comparison
@@ -140,7 +151,7 @@ counts.
   see the same headers and body. Use separate messages for private
   personalization. The caller controls visible headers. BloodMTA applies
   its own normalization, header additions, signing and delivery policy.
-  Supply complete MIME including encodings. KumoMTA-specific rebuilding,
+  For raw input supply complete MIME including encodings. KumoMTA-specific rebuilding,
   Lua hooks, trace headers, partial recipient errors and management APIs
   are outside this adapter.
 
@@ -152,7 +163,10 @@ built executable, OpenSSL and a writable private cache directory.
 ```sh
 python3 -B tests/test_kumo_static.py
 python3 -B tests/kumo_static_live.py .blood/bloodmta
+python3 -B tests/kumo_builder_live.py .blood/bloodmta
 ```
 
-The exercise checks a suppressed batch, both counters, receipt lookup, exact replays,
-changed-content conflicts, two SMTP deliveries and four DKIM signatures.
+The exercises check suppression, counters, receipt lookup, exact replays,
+changed-content conflicts, rendered MIME, SMTP delivery and DKIM signatures.
+The optional [structured comparison](kumo-compare-builder.md) checks
+decoded content against a local KumoMTA.

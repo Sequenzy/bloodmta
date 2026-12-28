@@ -23,9 +23,11 @@ export BLOODMTA_ADMIN_TOKEN="bm1_$(openssl rand -hex 32)"
 printf '%s' "$BLOODMTA_ADMIN_TOKEN" | sha256sum
 ```
 
-All requests use `Authorization: Bearer` on the local API port. POST and
-DELETE require JSON and a content length. Never put tokens in URLs or
-request logs. Use a reason without customer data or secrets. The native
+All requests use `Authorization: Bearer` on the local API port. GET requests
+normally have an empty body. Kumo admin reads also accept a four-byte
+JSON `null` as described below. POST and DELETE require JSON and a content length.
+Never put tokens in URLs or request logs. Use a reason without customer
+data or secrets. The native
 listener binds to loopback. Keep the admin token out of submission clients.
 
 Optional settings under `[api]` apply independently.
@@ -43,8 +45,8 @@ Optional settings under `[api]` apply independently.
 
 | Request | Result |
 |---|---|
-| `GET /api/machine-info` | Identifies this server as BloodMTA. |
-| `GET /metrics` | Native gauges plus `scheduled_count{queue="campaign:tenant@domain"}` and resolved `ready_count{service="smtp_client:source->site@smtp_client"}`. |
+| `GET /api/machine-info` | [Server identity and start time](kumo-monitor.md) with host details withheld. |
+| `GET /metrics` | Native gauges plus [queue, connection, provider and traffic metrics](kumo-monitor.md). |
 | `GET /api/admin/inspect-sched-q/v1?queue_name=pool%3Aroute%40target.test&limit=5` | Queue count, held count, delayed count, timestamp and sample. |
 | `GET /api/admin/inspect-ready-q/v1?queue_name=unspecified-%3Esmart-host%40smtp_client` | Ready and connection counts, any direct ready suspension and a sample for a source and resolved site. Add `&include_scheduled_queues=true` to list the queues with ready mail here. |
 | `GET /api/admin/ready-q-states/v1` | The `states_by_ready_queue` object shows resolved sites that need another dial and are at a site or provider limit. Supply `?queues=` with a URL-encoded comma-separated list of up to 64 distinct names to narrow the result. |
@@ -82,11 +84,20 @@ Responses are limited to 1 MiB. Read errors give an unknown outcome.
 
 Each of the following resources accepts POST to register a temporary rule,
 GET to list active rules and DELETE with `{"id":"<returned uuid>"}` to
-cancel a rule. A rule expires after five minutes by default. Supply
-`duration` in positive whole seconds, minutes, hours or days, or an
-RFC 3339 `expires` timestamp up to one day ahead. Active rules keep their IDs, deadlines
-and order across a restart. At most 128 can be active. A rule that expires
-during downtime does not resume on restart.
+cancel a rule. A rule expires after five minutes by default. Give at most
+one non-null deadline. Both `duration` and `expires` treat null as omitted.
+
+- `duration` accepts a JSON number of seconds such as `90` or `90.125`,
+  with up to three decimal places and no exponent. It also accepts
+  positive whole counts of days, hours, minutes, seconds and milliseconds.
+  Use each unit at most once in descending order, as in `"1m 30s"`,
+  `"1s 500ms"` or `"90 seconds"`. The total must be between 1 ms and
+  24 hours inclusive. Finer units and fractional string counts are rejected.
+- `expires` accepts an RFC 3339 timestamp up to one day ahead. The server
+  discards fractions smaller than one millisecond before checking the deadline.
+
+Active rules keep their IDs, deadlines and order across a restart. At most
+128 can be active. A rule that expires during downtime does not resume on restart.
 
 While the server runs, its rule clock keeps the latest wall time it has
 seen. If the wall clock moves backwards, the countdown pauses until it
@@ -119,12 +130,13 @@ Never edit a snapshot to shorten a list.
 | `/api/admin/suspend-ready-q/v1` | `{"name":"unspecified->smart-host@smtp_client","reason":"review","duration":"90 seconds"}` |
 | `/api/admin/bounce/v1` | `{"queue_names":["pool:route@target.test"],"reason":"operator cancellation","duration":"60s"}` |
 
-A scheduled selector matches every field you supply. Configure clients
-to omit unused `campaign`, `tenant` and `domain` fields, including on
-rebind. Sending `null` or an empty string for any of these fields now
-returns HTTP 400. Alternatively, supply `queue_names` with 1–64 distinct
-exact names for suspension or bounce. These two POST bodies are limited
-to 64 KiB including JSON escaping and whitespace. Other rule requests
+A scheduled selector matches every field you supply. For field-based
+selection, omit unused `campaign`, `tenant` and `domain` fields, including
+on rebind. A null or empty field returns HTTP 400. Alternatively, supply
+`queue_names` with 1–64 distinct exact names for suspension or bounce.
+Only that form also permits all three unused fields together as null.
+These two POST bodies are limited to 64 KiB including JSON escaping and
+whitespace. Other rule requests
 retain the 16 KiB limit. Empty lists, mixed selectors and
 unknown fields also return HTTP 400. As with KumoMTA, suspension
 prevents new assignments. Transactions already in progress may complete.
@@ -180,6 +192,48 @@ durable finish and emits `expired`. It never injects a new message or
 waits for a retry deadline. An interrupted or failed mutation can have
 an ambiguous outcome. Check the original IDs before acting again. Never
 resubmit on the basis of missing logs alone.
+
+## Adapting a KumoMTA client
+
+The [KumoMTA Rust client](https://github.com/KumoCorp/kumomta/blob/2026.12.14-73ab3827/crates/kumo-api-client/src/lib.rs)
+serializes the unit value as a JSON `null` body on GET. The queue endpoints,
+`/metrics` and `/api/machine-info` accept exactly those four bytes with
+`Content-Type: application/json` and `Content-Length: 4`. Event feed and
+native submission reads still require an empty body. Stock `kcli` needs
+an authenticated transport that adds the BloodMTA admin Bearer credential
+on the trusted loopback connection.
+
+The [request types](https://github.com/KumoCorp/kumomta/blob/2026.12.14-73ab3827/crates/kumo-api-types/src/lib.rs)
+serialize all three unused selector fields as null when you supply exact
+queue names. For scheduled suspension and bounce only, BloodMTA accepts
+the complete set of three nulls alongside a valid, nonempty `queue_names`.
+The following suspension holds exactly one queue for 90 seconds.
+
+```json
+{
+  "campaign": null,
+  "tenant": null,
+  "domain": null,
+  "reason": "review",
+  "duration": "1m 30s",
+  "queue_names": ["pool:route@target.test"]
+}
+```
+
+For partial field selectors, construct the request from the operator's
+chosen fields and omit only options known to be absent. Never strip nulls
+or empty lists from unvalidated JSON. Partial null sets, concrete fields
+mixed with queue names and global actions fail. Bounce and rebind accept
+`routing_domain: null` and `suppress_logging: false`. Rebind accepts
+`trigger_rebind_event: false` and either value of `always_flush`.
+A routing domain, suppressed logging or a policy hook returns HTTP 400.
+
+Read the raw list JSON to retain `queue_names`. The Kumo Rust list types
+omit that field, so decoding and reusing a list entry can lose the entire
+selector. In particular, [`kcli bounce-list`](https://github.com/KumoCorp/kumomta/blob/2026.12.14-73ab3827/crates/kcli/src/bounce_list.rs)
+can show an exact-name rule as `everything`. Inspection and machine
+information use BloodMTA's own response subset and decimal message IDs.
+Use a client that understands these fields.
 
 ## Restore controls with the spool
 
