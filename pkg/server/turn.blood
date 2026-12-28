@@ -222,6 +222,8 @@ priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Task
             inbound_event(mut s, at, ev)
         } else if kind == OUTBOUND && at < s.outbound.len() && s.outbound[at].link.live && s.outbound[at].link.serial == serial {
             outbound_event(mut s, at, ev)
+        } else if kind == TRACE && at < s.tracers.len() && s.tracers[at].link.live && s.tracers[at].link.serial == serial {
+            trace_event(mut s, at, ev, now_ms())
         } else { continue }
         progress = true
     }
@@ -290,25 +292,31 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
 
 /// A poll error and a commit failure are independent. Answer exactly the batch
 /// that reached the disk before propagating any error from the overlapping poll.
-priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls } fails { std.sys.IoError } {
+priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } fails { std.sys.IoError } {
     answer_batch(mut s, now, safe)
     if poll_error is .Some(why) { fail why }
 }
 
-priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     let answered = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
     answer_senders(mut s, move answered, now, safe)
 }
 
-priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     s.disk_error = !safe
     for w in answered {
         // The client may have hung up meanwhile. Its message is still ours to deliver.
         if !is_there(s, w) { continue }
+        let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
         if safe {
             s.inbound[w.at].session.accept(mut s.inbound[w.at].link.out, "Queued")
         } else {
             s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store the message now, try again later" })
+        }
+        if s.trace_in > 0 && s.inbound[w.at].link.out.len() > from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[w.at].link.out.view_range(from, s.inbound[w.at].link.out.len()))
+            trace_inbound_write(mut s, w.at, sent.view_of(), now)
         }
         s.inbound[w.at].waiting = false
         pump_inbound(mut s, w.at, now)
@@ -316,29 +324,41 @@ priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, saf
 }
 
 /// Ends connections that have been idle for too long.
-priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
+priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock } {
     for i in 0..s.api_clients.len() {
         if s.api_clients[i].link.live && !s.api_clients[i].working && now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i) }
     }
     for i in 0..s.inbound.len() {
         if !s.inbound[i].link.live || now < s.inbound[i].link.deadline_ms { continue }
+        let from = if s.trace_in > 0 { s.inbound[i].link.out.len() } else { 0 }
         s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Idle for too long")
+        if s.trace_in > 0 && s.inbound[i].link.out.len() > from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[i].link.out.view_range(from, s.inbound[i].link.out.len()))
+            trace_inbound_write(mut s, i, sent.view_of(), now)
+        }
         let _ = flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i)
         close_inbound(mut s, i)
     }
     for i in 0..s.outbound.len() {
         if s.outbound[i].link.live && now >= s.outbound[i].link.deadline_ms { lose_outbound(mut s, i, "timed out", now) }
     }
+    for i in 0..s.tracers.len() {
+        if s.tracers[i].link.live && s.tracers[i].link.deadline_ms != 0 && now >= s.tracers[i].link.deadline_ms {
+            close_tracer(mut s, i)
+        }
+    }
 }
 
 /// Stops taking mail. Connections finish what they are doing. Call [[Server.turn]] until
 /// [[Server.is_idle]], but not for too long, then [[Server.finish]].
-pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if s.stopping { return }
     s.stopping = true
     close_listeners(mut s)
     s.api_ready.clear()
     s.api_active = false
+    close_all_tracers(mut s)
     // Flush replies for work already completed. Do not start new submissions.
     for i in 0..s.api_clients.len() {
         if !s.api_clients[i].link.live || s.api_clients[i].link.closing { continue }
@@ -408,6 +428,7 @@ pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.
 
 priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     close_listeners(mut s)
+    close_all_tracers(mut s)
     for i in 0..s.api_clients.len() { close_api(mut s, i) }
     for client in mut s.inbound { client.session.wipe_input(); close_link(mut client.link, mut s.poller) }
     for i in 0..s.outbound.len() { close_link(mut s.outbound[i].link, mut s.poller) }

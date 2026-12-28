@@ -1,19 +1,63 @@
-# Experimental queue administration
+# Queue administration
 
-These loopback controls implement the scheduled queue operations used by
-clients of [KumoMTA 2026.12.14](https://github.com/KumoCorp/kumomta/blob/2026.12.14-73ab3827/crates/kumo-api-types/src/lib.rs).
+These loopback controls implement the queue administration, metrics and
+live tracing endpoints used by clients of
+[KumoMTA 2026.12.14](https://docs.kumomta.com/reference/http/kumod/).
 Test with a disposable spool and a loopback sink. Administrative access
-allows reading other tenants’ addresses and permanently removing queued
-messages. Restrict it to trusted operators.
+allows reading other tenants’ addresses, inspecting live SMTP commands
+and permanently removing queued messages. Restrict it to trusted operators.
 
 For counts and exact temporary holds, see the [queue CLI](queue-cli.md).
 This credential also permits reading the [live event feed](live-events.md)
 on retained journals.
 
+## KumoMTA 2026.12.14 HTTP API comparison
+
+Every `kumod` HTTP endpoint from KumoMTA 2026.12.14 compared with BloodMTA:
+
+| KumoMTA endpoint | Status in BloodMTA | Compatibility notes |
+|---|---|---|
+| `GET /api/check-liveness/v1` | Implemented | Returns `200 OK` (`text/plain`) when ready, `503` when stopping, damaged, disk/receipt/event-log failed or at receipt capacity. Requires admin bearer token. |
+| `GET /api/machine-info` | Implemented | Returns `MachineInfoV1` fields (`process_kind: "bloodmta"`, `version`, `online_since`, with host/hardware details withheld as `""` / `0` / `null`). See [kumo-monitor.md](kumo-monitor.md). |
+| `GET /metrics` | Implemented | Prometheus 0.0.4 text format: native `blodmta_*` gauges plus `scheduled_count_total`, `scheduled_count`, `ready_count`, `connection_count`, `total_connection_count`, `queued_count_by_provider`, `connection_count_by_provider`, `total_messages_received`, `total_messages_delivered`, `total_messages_transfail`, `total_messages_fail` and `blodmta_metrics_label_limit`. Dynamic label values are bounded at 256 per family (overflow folded into `__other__`). See [kumo-monitor.md](kumo-monitor.md). |
+| `GET /metrics.json` | Not implemented | Use `GET /metrics` (Prometheus exposition format). |
+| `POST /api/admin/suspend/v1` | Implemented | Accepts `campaign`, `tenant`, `domain`, `queue_names` (1–64; all three unused fields may be `null` together when `queue_names` is set), `reason`, `duration` (humantime string or JSON seconds up to 24h, default `5m`), `expires` (RFC 3339). Rejects empty, partial-`null`, or broad all-queue selectors and unsupported fields (`routing_domain`, `suppress_logging`). Returns `{"id":"<uuid>"}`. |
+| `GET /api/admin/suspend/v1` | Implemented | Returns array of active rules (`id`, `duration`, `expires`, `reason`, and selector fields). |
+| `DELETE /api/admin/suspend/v1` | Implemented | Accepts `{"id":"<uuid>"}` (case-insensitive hex). Returns `200 {}` or `404`. |
+| `POST /api/admin/suspend-ready-q/v1` | Implemented | Accepts `name` (`source->site@smtp_client`), `reason`, `duration`, `expires`. Returns `{"id":"<uuid>"}`. |
+| `GET /api/admin/suspend-ready-q/v1` | Implemented | Returns array of active ready-queue suspensions (`id`, `name`, `reason`, `duration`, `expires`). |
+| `DELETE /api/admin/suspend-ready-q/v1` | Implemented | Accepts `{"id":"<uuid>"}`. Returns `200 {}` or `404`. |
+| `POST /api/admin/bounce/v1` | Implemented | Accepts `campaign`, `tenant`, `domain`, `routing_domain`, `queue_names` (1–64; all three unused `campaign`/`tenant`/`domain` fields may be `null` together when `queue_names` is set), `reason`, `duration`, `expires`, `suppress_logging`. Rejects empty, partial-`null`, or broad all-queue selectors. Returns `{"id":"<uuid>","bounced":{},"total_bounced":0}`. |
+| `GET /api/admin/bounce/v1` | Implemented | Returns array of active bounce rules (`id`, `duration`, `expires`, `reason`, selector fields including `routing_domain`, `total_bounced`, `bounced`). |
+| `DELETE /api/admin/bounce/v1` | Implemented | Accepts `{"id":"<uuid>"}`. Returns `200 {}` or `404`. |
+| `POST /api/admin/rebind/v1` | Implemented | Accepts `campaign`, `tenant`, `domain`, `routing_domain`, `reason`, `always_flush`, `suppress_logging`, `trigger_rebind_event` (`false` only; `true` rejected with `400 unsupported_field`), and `data` keys `campaign`, `tenant`, `egress_pool`, `routing_domain`. Unknown `data` keys are rejected. Returns `{"rebound":<n>}`. |
+| `GET /api/admin/inspect-message/v1` | Implemented | Accepts `id` (decimal BloodMTA spool ID) and `want_body=false` (`want_body=true` rejected with `400 unsupported_field`). Returns `id` and `message` (`sender`, `recipient`, `num_attempts`, `due`, `meta`). |
+| `GET /api/admin/inspect-sched-q/v1` | Implemented | Accepts `queue_name`, `limit` (0–100, default 20), `want_body=false`. Returns `queue_name`, `now`, `last_changed`, `num_scheduled`, `delayed_metric`, `held`, `queue_config`, `messages`. |
+| `GET /api/admin/inspect-ready-q/v1` | Implemented | Accepts `queue_name`, `include_scheduled_queues`, `limit` (0–100, default 20), `want_body=false`. Returns `queue_name`, `now`, `egress_pool`, `egress_source`, `protocol`, `state` (`ready_count`, `connection_count`, `suspended`, `connection_limited`, `connection_rate_throttled`, `watchdog_threshold`), `path_config`, `constraints`, `mx`, `dispatchers`, optional `scheduled_queue_names`, `num_scheduled`, `delayed_metric`, `held`, `queue_config`, `messages`. |
+| `GET /api/admin/ready-q-states/v1` | Implemented | Accepts optional `queues` filter (comma-separated or repeated `queues=` params, up to 64 distinct names). Returns `{"states_by_ready_queue":{...}}` with `connection_limited` and `connection_rate_throttled`. |
+| `GET /api/admin/trace-smtp-server/v1` | Implemented | RFC 6455 WebSocket live inbound SMTP trace. Filtered (`source_addr`, `only_new`, `only_one`, `max_events`), bounded (4 subscribers, 256 KiB buffer), credentials always redacted, bodies hidden by default (`include_body: true` opts into a 4 KiB preview). |
+| `GET /api/admin/trace-smtp-client/v1` | Implemented | RFC 6455 WebSocket live outbound SMTP trace. Filtered (`source_addr`, `mx_addr`, `mx_host`, `ready_queue`, `egress_pool`, `egress_source`, `domain`, `routing_domain`, `campaign`, `tenant`, `mail_from`, `rcpt_to`, `only_new`, `only_one`, `max_events`), bounded, bodies hidden by default. |
+| `POST /api/admin/abort-ready-q-conn/v1` | Not implemented | Active outbound connections are not terminated via the admin API. |
+| `GET /api/admin/resolve-egress-path/v1` | Not implemented | Use `GET /api/admin/inspect-ready-q/v1` for live resolved routes. |
+| `POST /api/admin/bump-config-epoch` | Not implemented | Configuration is static and loaded at startup. |
+| `POST /api/admin/set_diagnostic_log_filter/v1` | Not implemented | Diagnostics are fixed at startup. |
+| `POST /api/admin/spool-compact/v1` | Not implemented | Compaction runs automatically in the spool loop. |
+| `GET /api/admin/memory/stats` | Not implemented | Use Prometheus buffer gauges on `GET /metrics`. |
+| `GET /api/admin/task-dump` | Not implemented | Not applicable to BloodMTA’s event-loop runtime. |
+| `POST /api/admin/xfer/v1` | Out of scope | Moving queued mail between servers is out of scope. |
+| `POST /api/admin/xfer/cancel/v1` | Out of scope | Moving queued mail between servers is out of scope. |
+| `POST /api/xfer/inject/v1` | Out of scope | Moving queued mail between servers is out of scope. |
+| `POST /api/inject/v1` | Implemented (opt-in) | Raw Static MIME injection with journal receipt replay when `api.kumo_static = true` and `api.journal_receipts = true`; see [kumo-native.md](kumo-native.md) and [kumo-static.md](kumo-static.md). |
+
+Unsupported or unknown fields on every implemented endpoint fail closed with
+HTTP 400 and a structured error naming the rejected field (for example,
+`{"code":"unsupported_field","field":"trigger_rebind_event","retryable":false}`
+or `{"code":"unknown_field","field":"bogus","retryable":false}`).
+
 ## Enable the API
 
-Use a single server with an existing [submission API](../API.md). Add
-`admin_token_sha256` under `[api]` with the SHA-256 digest of a **second**
+Use a single server (`workers = 1`) with an existing [submission API](../API.md).
+Add `admin_token_sha256` under `[api]` with the SHA-256 digest of a **second**
 random BloodMTA token. An admin credential cannot submit. Submission and
 SMTP credentials cannot administer queues. Generate an ephemeral lab token
 in a private shell and put only its printed digest in the private config.
@@ -45,17 +89,20 @@ Optional settings under `[api]` apply independently.
 
 | Request | Result |
 |---|---|
-| `GET /api/machine-info` | [Server identity and start time](kumo-monitor.md) with host details withheld. |
-| `GET /metrics` | Native gauges plus [queue, connection, provider and traffic metrics](kumo-monitor.md). |
-| `GET /api/admin/inspect-sched-q/v1?queue_name=pool%3Aroute%40target.test&limit=5` | Queue count, held count, delayed count, timestamp and sample. |
-| `GET /api/admin/inspect-ready-q/v1?queue_name=unspecified-%3Esmart-host%40smtp_client` | Ready and connection counts, any direct ready suspension and a sample for a source and resolved site. Add `&include_scheduled_queues=true` to list the queues with ready mail here. |
-| `GET /api/admin/ready-q-states/v1` | The `states_by_ready_queue` object shows resolved sites that need another dial and are at a site or provider limit. Supply `?queues=` with a URL-encoded comma-separated list of up to 64 distinct names to narrow the result. |
-| `GET /api/admin/inspect-message/v1?id=123` | One live decimal BloodMTA ID, envelope addresses, next due time, attempts and queue labels. |
+| `GET /api/check-liveness/v1` | Returns `200 OK` (`text/plain`) when ready to accept traffic, or `503` when unavailable. |
+| `GET /api/machine-info` | [Server identity and start time](kumo-monitor.md) with host details withheld (`MachineInfoV1`). |
+| `GET /metrics` | Native `blodmta_*` gauges plus bounded [Kumo-style queue, provider, connection and traffic metrics](kumo-monitor.md). |
+| `GET /api/admin/inspect-sched-q/v1?queue_name=pool%3Aroute%40target.test&limit=5` | Queue count, held count, delayed count, `last_changed`, `queue_config`, timestamp and sample. |
+| `GET /api/admin/inspect-ready-q/v1?queue_name=unspecified-%3Esmart-host%40smtp_client` | Ready and connection counts, pool/source, direct ready suspension, dial limits, `path_config`, `constraints`, `mx`, active `dispatchers` and sample. Add `&include_scheduled_queues=true` to list the queues with ready mail here. |
+| `GET /api/admin/ready-q-states/v1` | The `states_by_ready_queue` object shows resolved sites that need another dial and are at a site or provider limit. Supply `?queues=` (comma-separated or repeated) with up to 64 distinct names to narrow the result. |
+| `GET /api/admin/inspect-message/v1?id=123` | One live decimal BloodMTA ID, envelope addresses, next due time, attempts and queue metadata (including `egress_pool` and `routing_domain` when overridden). |
 
 Use the returned names verbatim. Omit the campaign and colon if there is
-no campaign, and use only the domain if both labels are empty. Counts
-include paused work. Ready and scheduled metrics overlap. Never sum them
-as independent populations. An unresolved queue has no ready site.
+no campaign, and use only the domain if both labels are empty. When a
+`routing_domain` override is active, the public scheduled queue name appends
+`!<routing_domain>` (for example `pool:route@example.org!relay.example.net`).
+Counts include paused work. Ready and scheduled metrics overlap. Never sum
+them as independent populations. An unresolved queue has no ready site.
 A message already assigned to an outbound connection may be inspectable
 by ID while absent from scheduler counts. An absent ID cannot establish
 a successful delivery. Reconcile with the event log and original receipt.
@@ -73,12 +120,40 @@ backoff and operator suspensions are separate. A missing state cannot prove
 the route is healthy.
 
 Queue samples default to 20 and accept limits from 0 to 100. Message bodies
-are withheld. The server rejects `want_body=true`. The state endpoint walks
-resolved sites. Queue totals use ready and delayed counters. Ready samples
-visit selected lists until the requested limit. Scheduled samples can also
-scan the shared retry wheel when selected mail is delayed. An exact ID
-lookup may scan every spool slot, without copying the list of live IDs.
-Responses are limited to 1 MiB. Read errors give an unknown outcome.
+are withheld. The server rejects `want_body=true` with `400 unsupported_field`.
+The state endpoint walks resolved sites. Queue totals use ready and delayed
+counters. Ready samples visit selected lists until the requested limit.
+Scheduled samples can also scan the shared retry wheel when selected mail
+is delayed. An exact ID lookup may scan every spool slot, without copying
+the list of live IDs. Responses are limited to 1 MiB. Read errors give an
+unknown outcome.
+
+## Prometheus metrics
+
+`GET /metrics` exports the existing `blodmta_*` gauges alongside the
+KumoMTA-compatible series described in [kumo-monitor.md](kumo-monitor.md):
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `scheduled_count_total` | gauge | — | Total messages across all scheduled queues. |
+| `scheduled_count` | gauge | `queue` | Messages in each non-empty scheduled queue (`campaign:tenant@domain[!routing_domain]`). |
+| `ready_count` | gauge | `service` | Messages ready for delivery under `smtp_client` and each resolved site (`smtp_client:<source>-><site>@smtp_client`). |
+| `connection_count` | gauge | `service` | Active SMTP connections for `esmtp_listener`, `smtp_client` and each active `smtp_client:<ready_name>`. |
+| `total_connection_count` | counter | `service` | Total connections established for `esmtp_listener` and `smtp_client`. |
+| `queued_count_by_provider` | gauge | `provider` | Bound scheduled messages grouped by matched provider or MX site. |
+| `connection_count_by_provider` | gauge | `provider` | Active outbound connections grouped by matched provider or MX site. |
+| `total_messages_received` | counter | `service` | Total committed messages received by `esmtp_listener` and `http_listener`. |
+| `total_messages_delivered` | counter | `service` | Total messages delivered by `smtp_client`. |
+| `total_messages_transfail` | counter | `service` | Total temporary delivery failures for `smtp_client`. |
+| `total_messages_fail` | counter | `service` | Total permanent delivery refusals for `smtp_client`. |
+| `blodmta_metrics_label_limit` | gauge | — | Dynamic label cap per metric family (`256`). |
+
+To prevent unbounded memory or scrape growth under high domain or MX churn,
+each dynamic label family (`scheduled_count`, `ready_count`,
+`connection_count`, `queued_count_by_provider`,
+`connection_count_by_provider`) tracks at most **256** distinct dynamic
+labels; any additional labels are summed into `queue="__other__"`,
+`service="smtp_client:__other__"` or `provider="__other__"`.
 
 ## Change a queue
 
@@ -96,8 +171,9 @@ one non-null deadline. Both `duration` and `expires` treat null as omitted.
 - `expires` accepts an RFC 3339 timestamp up to one day ahead. The server
   discards fractions smaller than one millisecond before checking the deadline.
 
-Active rules keep their IDs, deadlines and order across a restart. At most
-128 can be active. A rule that expires during downtime does not resume on restart.
+Active rules keep their IDs, deadlines, suppression flags and order across
+a restart. At most 128 can be active. A rule that expires during downtime
+does not resume on restart.
 
 While the server runs, its rule clock keeps the latest wall time it has
 seen. If the wall clock moves backwards, the countdown pauses until it
@@ -126,15 +202,16 @@ Never edit a snapshot to shorten a list.
 
 | Resource | Example POST body |
 |---|---|
-| `/api/admin/suspend/v1` | `{"campaign":"pool","tenant":"route","domain":"target.test","reason":"review","duration":"5m"}` |
-| `/api/admin/suspend-ready-q/v1` | `{"name":"unspecified->smart-host@smtp_client","reason":"review","duration":"90 seconds"}` |
-| `/api/admin/bounce/v1` | `{"queue_names":["pool:route@target.test"],"reason":"operator cancellation","duration":"60s"}` |
+| `/api/admin/suspend/v1` | `{"campaign":"pool","tenant":"route","domain":"example.org","reason":"review","duration":"5m"}` |
+| `/api/admin/suspend-ready-q/v1` | `{"name":"unspecified->smart-host@smtp_client","reason":"review","duration":"1m 30s"}` |
+| `/api/admin/bounce/v1` | `{"queue_names":["pool:route@example.org"],"reason":"operator cancellation","duration":"60s","suppress_logging":false}` |
 
 A scheduled selector matches every field you supply. For field-based
-selection, omit unused `campaign`, `tenant` and `domain` fields, including
-on rebind. A null or empty field returns HTTP 400. Alternatively, supply
-`queue_names` with 1–64 distinct exact names for suspension or bounce.
-Only that form also permits all three unused fields together as null.
+selection, omit unused `campaign`, `tenant`, `domain` and (on bounce/rebind)
+`routing_domain` fields. A null or empty `campaign`, `tenant` or `domain`
+field returns HTTP 400. Alternatively, supply `queue_names` with 1–64
+distinct exact names for suspension or bounce. Only that form also permits
+all three unused `campaign`, `tenant` and `domain` fields together as null.
 These two POST bodies are limited to 64 KiB including JSON escaping and
 whitespace. Other rule requests
 retain the 16 KiB limit. Empty lists, mixed selectors and
@@ -147,8 +224,12 @@ the rule ends. Never use it to cancel a single message in a shared queue.
 The POST returns a rule ID. Poll GET for the ID’s `total_bounced` and
 `bounced` counts. A zero POST count says nothing about cancellation. A
 successful removal syncs the local finish record before the server reports
-it. It emits `admin_bounce`, distinct from a recipient rejection, and
-does not send a DSN. Removing a rule cannot restore mail.
+it. By default it emits `admin_bounce` to stdout, distinct from a recipient
+rejection, and does not send a DSN. Setting `"suppress_logging": true`
+omits stdout `admin_bounce` lines for that rule (and persists across restarts)
+while still updating rule counts and durable journal finish records on
+retained v8/v9 spools so offline event exports remain consistent. Removing
+a rule cannot restore mail.
 
 Before a cancellation sweep, the relay saves the IDs it is about to
 finish. On recovery it reconciles these with the durable spool. A failed
@@ -156,42 +237,144 @@ barrier can require reopening the spool. Unknown counts give HTTP 503.
 Keep the queue isolated and reconcile the IDs before retrying an action.
 A cancellation count cannot prove a recipient did not already receive mail.
 
-## Rebind and expire
+## Rebind, routing changes and expire
 
-`POST /api/admin/rebind/v1` moves the **already scheduled** messages selected
-by campaign, tenant or domain to new queue labels. The
-[KumoMTA rebind schema](https://github.com/KumoCorp/kumomta/blob/2026.12.14-73ab3827/crates/kumo-api-types/src/rebind.rs)
-also permits policy extensions that this implementation rejects.
+`POST /api/admin/rebind/v1` moves **already scheduled** messages selected
+by `campaign`, `tenant`, `domain` or `routing_domain` to new queue labels
+or outbound routes. Setting `"trigger_rebind_event": true` is rejected with
+`400 unsupported_field` because BloodMTA has no Lua hooks.
 
 ```json
 {
   "campaign": "pool",
   "tenant": "route",
-  "domain": "target.test",
-  "data": {"campaign": "review"},
-  "reason": "move scheduled work to a separate campaign",
-  "always_flush": true
+  "domain": "example.org",
+  "data": {
+    "campaign": "review",
+    "egress_pool": "backup",
+    "routing_domain": "relay.example.net"
+  },
+  "reason": "move scheduled work to backup pool",
+  "always_flush": true,
+  "suppress_logging": false
 }
 ```
 
-Set a hold on the destination queue first if required. A changed label or
-`always_flush=true` makes retries immediately eligible under the destination
-queue’s holds. The response includes a `rebound` count. An `admin_rebind`
-event records the operation. Only `campaign` and `tenant` may be changed.
-The ID, envelope addresses, original submission receipt, message bytes,
-signing requirements and outbound route remain unchanged. A checksummed
-`admin-labels-v1` file under the spool lock preserves labels across restarts.
-Keep that file and `admin-labels-v1.required` with the spool. The limit
-is 1,024 selected messages per rebind and 10,000 live label overrides or
-4 MiB of stored overrides. Output stays private to the spool.
+Supported `data` keys:
+
+- `campaign`, `tenant`: move selected messages to the new queue labels.
+- `egress_pool`: move selected messages to another configured named
+  `[[pool]]` (see [configuration.md](configuration.md#routing-options)).
+  BloodMTA deterministically picks a weighted source from that pool by
+  message ID, moves the message onto a lane bound to that source IP, EHLO
+  name and per-source limits, and persists the override across restarts.
+  Unknown pool names fail with HTTP 400 `unknown_pool`. If a pool named by
+  a persisted override is later removed from configuration, startup refuses
+  to open the spool rather than silently sending from the wrong source.
+- `routing_domain`: override the DNS domain used for MX resolution and
+  provider matching without altering the SMTP `RCPT TO` recipient address
+  or MIME headers. The scheduled queue name gains the `!<routing_domain>`
+  suffix. When `smart_host` is configured, `routing_domain` still partitions
+  the scheduled queue and applies provider matching, while delivery continues
+  through the fixed smart host without DNS MX lookups.
+
+Set a hold on the destination queue first if required. Any label, pool or
+routing-domain change, or `always_flush=true`, makes retries immediately
+eligible under the destination queue’s holds. The response includes a
+`rebound` count. An `admin_rebind` event records the operation unless
+`"suppress_logging": true` is set. The message ID, envelope addresses,
+original submission receipt, message bytes and signing requirements remain
+unchanged. A checksummed `admin-labels-v1` file under the spool lock
+preserves overrides across restarts. Keep that file and
+`admin-labels-v1.required` with the spool. The limit is 1,024 selected
+messages per rebind and 10,000 live overrides or 4 MiB of stored overrides.
+Output stays private to the spool.
 
 With the reserved expiry setting enabled, setting `data.campaign` to
 that exact label **immediately expires** the selected messages. This action
-requires the full original campaign, tenant and domain. It records a
-durable finish and emits `expired`. It never injects a new message or
-waits for a retry deadline. An interrupted or failed mutation can have
-an ambiguous outcome. Check the original IDs before acting again. Never
-resubmit on the basis of missing logs alone.
+requires the full original `campaign`, `tenant` and `domain`, rejects
+`suppress_logging: true` and routing overrides, records a durable finish
+and emits `expired`. It never injects a new message or waits for a retry
+deadline. An interrupted or failed mutation can have an ambiguous outcome.
+Check the original IDs before acting again. Never resubmit on the basis of
+missing logs alone.
+
+## Live SMTP tracing
+
+Two authenticated RFC 6455 WebSocket endpoints stream real-time SMTP
+conversation events:
+
+- `GET /api/admin/trace-smtp-server/v1` — inbound SMTP sessions.
+- `GET /api/admin/trace-smtp-client/v1` — outbound SMTP delivery sessions.
+
+Plain HTTP GET without `Upgrade: websocket` returns `426 Upgrade Required`.
+After the `101 Switching Protocols` handshake, the client sends one masked
+JSON text frame specifying optional filters (or `{}` for defaults). Unknown
+or direction-mismatched filter fields return an error JSON frame and close
+with status `1008`.
+
+| Filter field | Endpoints | Meaning |
+|---|---|---|
+| `source_addr` | Inbound & outbound | Array of up to 64 IP addresses or IPv4 CIDRs (e.g. `["192.0.2.0/24"]`). Matches peer IP on inbound, local bind IP on outbound. |
+| `only_new` | Inbound & outbound | If `true`, trace only sessions created after subscribing. |
+| `only_one` | Inbound & outbound | If `true`, lock onto the first matching session and ignore others. |
+| `max_events` | Inbound & outbound | Optional cap (1–100,000); closes cleanly once reached. |
+| `include_body` | Inbound & outbound | Defaults to `false`. Message bodies are hidden by default (`MessageData` reports byte count and `redacted: true`). Setting `true` includes a bounded 4 KiB sanitized preview. |
+| `terse` | Inbound & outbound | Accepted boolean for compatibility; bodies remain hidden unless `include_body: true`. |
+| `mx_addr`, `mx_host` | Outbound only | Filter by remote MX IP/CIDR list or hostname. |
+| `ready_queue`, `egress_pool`, `egress_source` | Outbound only | Filter by exact ready queue name, pool name or source name. |
+| `domain`, `routing_domain`, `campaign`, `tenant`, `mail_from`, `rcpt_to` | Outbound only | Per-message filters applied while a message is active on the session. |
+
+**Safety and bounds:**
+
+- **Credentials are always hidden:** `AUTH` command arguments and SASL
+  challenge/response lines are always replaced with `AUTH [redacted]` /
+  `[AUTH response redacted]` (`redacted: true`), even when `include_body`
+  is enabled.
+- **Message bodies are hidden by default:** `DATA` and `BDAT` payloads emit
+  `kind: "MessageData"` with `bytes` and `redacted: true` unless the caller
+  explicitly sets `include_body: true` (still capped at 4 KiB per message).
+- **Bounded resources:** at most **4** concurrent trace subscribers are
+  allowed (additional upgrades receive `503 trace_limit`). Each subscriber
+  has a **256 KiB** output buffer cap; if a slow reader falls behind, events
+  are dropped without blocking SMTP delivery and a `{"kind":"Dropped","count":N}`
+  frame reports the gap once buffer space frees up. Each traced command/reply
+  line is capped at 2 KiB.
+- **Zero idle cost:** when no trace subscriber is connected, SMTP sessions
+  skip tracing with a single integer check (`trace_in == 0` / `trace_out == 0`)
+  and parallel plaintext batch paths remain active.
+
+## Why queue controls are single-worker only (`workers = 1`)
+
+Multi-worker relay mode (`workers` from 2 to 8) does **not** enable `[api]`
+or queue administration. Supporting KumoMTA-style queue controls across
+multiple workers without degrading relay throughput or weakening crash
+guarantees has four concrete architectural barriers:
+
+1. **Per-worker local message IDs collide:** each worker owns an independent
+   spool directory (`spool/worker-0` … `spool/worker-(N-1)`) whose sequence
+   IDs start at 1. Different workers routinely hold live messages with the
+   same decimal ID, so `GET /api/admin/inspect-message/v1?id=42` is ambiguous
+   without changing the spool ID format or breaking existing worker spools.
+2. **Crash-atomic rule and label snapshots assume one spool lock:**
+   `admin-rules-v1`, `admin-labels-v1`, their `.required` witnesses and
+   `BounceIntent` reconciliation rely on one exclusive spool lock and one
+   spool commit stream. Replicating a `suspend`, `DELETE`, `bounce` or
+   `rebind` across `N` independent worker spools without a distributed
+   two-phase control journal can leave partial holds or divergent bounce
+   counts after a crash.
+3. **Share-nothing worker loops avoid cross-worker barriers:** each worker
+   runs `Server.run_dispatch` with its own poller, scheduler, TLS contexts
+   and dedicated disk-sync thread so socket I/O and signing overlap disk
+   flushes. Synchronizing all workers for inspections, rebinds or rule
+   mutations would either stall admin calls behind the slowest worker’s disk
+   sync or introduce cross-thread locking into the relay hot path.
+4. **Carrier thread budget:** multi-worker startup already reserves
+   `2 * workers + 1` carriers (accept dispatcher plus one socket loop and
+   one disk writer per worker) before assigning DKIM signing carriers.
+
+Use `workers = 1` whenever you need HTTP submission, queue inspection,
+holds, bounces, rebinds, Prometheus queue metrics or live SMTP tracing.
 
 ## Adapting a KumoMTA client
 
@@ -224,9 +407,9 @@ For partial field selectors, construct the request from the operator's
 chosen fields and omit only options known to be absent. Never strip nulls
 or empty lists from unvalidated JSON. Partial null sets, concrete fields
 mixed with queue names and global actions fail. Bounce and rebind accept
-`routing_domain: null` and `suppress_logging: false`. Rebind accepts
-`trigger_rebind_event: false` and either value of `always_flush`.
-A routing domain, suppressed logging or a policy hook returns HTTP 400.
+`routing_domain` (string or `null`) and `suppress_logging` (`true` or
+`false`). Rebind accepts `trigger_rebind_event: false` and either value of
+`always_flush`; `trigger_rebind_event: true` returns `400 unsupported_field`.
 
 Read the raw list JSON to retain `queue_names`. The Kumo Rust list types
 omit that field, so decoding and reusing a list entry can lose the entire
@@ -246,34 +429,38 @@ A missing required file or an inconsistent pair stops startup. Never repair
 a mismatch by deleting files. Keep the spool isolated until every held
 and cancelled ID is reconciled.
 
-Valid legacy snapshots from this development branch upgrade under the
-writer lock. The new checksums exclude older readers that know the earlier
-format. Still older executables may ignore controls altogether. A stale
-legacy pair before migration, a coordinated rollback or removal of both
-files together can escape detection. Never change binaries or restore a
-spool with egress enabled.
+**Spool compatibility:** this update does not change any spool or journal
+segment layout. New fields in `admin-rules-v1` (`routing_domain`,
+`suppress_logging`) and `admin-labels-v1` (`egress_pool`, `routing_domain`)
+are omitted when unset, so existing spools open without migration. Once a
+spool stores a rule or label override using one of those new fields, do not
+downgrade to an older executable that does not recognize them. Never change
+binaries or restore a spool with egress enabled.
 
 ## Verification and limits
 
-Run `blood check`, `blood test` and
-`python3 tests/queue_admin.py .blood/bloodmta` after building the checkout.
-The live test uses fresh credentials, a disposable spool and a loopback
-receiver. It checks credentials, selector validation, overlapping holds,
-TTL, rule deletion, delayed mail, label recovery, corrupt metadata,
-durable cancellation and original receipt replay. The separate
-[restart drill](../tests/admin_restart.py) kills the relay five times,
-checks overlapping holds, verifies exact cancellation counts and rejects
-16 unsafe rules restores. The queue administration test rejects 12 unsafe
-label restores.
+Run `blood check`, `blood test`,
+`python3 tests/queue_admin.py .blood/bloodmta`,
+`python3 tests/admin_restart.py .blood/bloodmta`,
+`python3 tests/queue_trace.py .blood/bloodmta` and
+`python3 tests/queue_cli_live.py .blood/bloodmta` after building.
+The live tests use fresh credentials, disposable spools and loopback
+receivers. They verify KumoMTA request/response compatibility, clear field
+rejections, `check-liveness`, `machine-info`, Prometheus metrics and label
+caps, overlapping holds, compound durations, pool and routing-domain rebinds
+across SIGKILL, `suppress_logging` across restart, live inbound/outbound
+WebSocket tracing with credential and body redaction, corrupt metadata and
+receipt replay.
 
-The Blood tests also cover queue withdrawal at every retry wheel level,
-in-flight deliveries and simulated storage failures with crash recovery.
-They check that a confirmed cancellation never reappears, that a confirmed
-rebind keeps its labels and that unrelated mail survives.
+The Blood unit and crash tests also cover queue withdrawal at every retry
+wheel level, in-flight deliveries and simulated storage failures (`SimFs`
+with `eio_at` / `meta_eio_at` / `drop_dirty_on_sync_eio`) around bounces,
+label rebinds and pool/routing-domain rebinds.
 
-This is a subset of the admin API. It does not implement Lua rebind
-hooks, arbitrary message metadata updates, routing-domain changes, node
-transfers, automatic controls, active connection termination or the full
-KumoMTA inspection schema. Suppressing administrative event logs is
-unsupported. A crash can lose stdout events. [Retained journals](event-atomicity.md)
-can recover committed delivery decisions. Keep a separate audit trail of admin actions.
+Remaining differences from full KumoMTA: no Lua rebind hooks, no arbitrary
+message metadata keys beyond `campaign`/`tenant`/`egress_pool`/`routing_domain`,
+no cross-node queue transfers (`xfer`), no automatic shaping controls, no
+active connection termination (`abort-ready-q-conn`), no `/metrics.json`
+and no multi-worker queue controls. A crash can lose stdout events; use
+[retained journals](event-atomicity.md) to recover committed delivery
+decisions and keep a separate audit trail of admin actions.

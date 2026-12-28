@@ -188,12 +188,12 @@ def exercise():
                           {**KUMO_EXACT, "reason": "x", "duration": "1day 1ms"},
                           {**KUMO_EXACT, "reason": "x", "duration": 0.0001},
                           {**KUMO_EXACT, "reason": "x", "duration": 0},
-                          {**KUMO_EXACT, "reason": "x", "suppress_logging": True},
                           {"campaign": None, "tenant": None, "domain": None, "reason": "all"},
                           {"tenant": None, "domain": None, "queue_names": [QUEUE], "reason": "x"},
                           b'{"domain":"x.test","domain":"y.test","reason":"x"}'):
             admin("bounce", malformed, status=400)
             admin("suspend", malformed, status=400)
+        admin("suspend", {**KUMO_EXACT, "reason": "x", "suppress_logging": True}, status=400)
         assert admin("bounce") == []
         assert admin("suspend") == []
         other_body_limits()
@@ -253,9 +253,8 @@ def exercise():
         admin("inspect-message", id=removed, status=404)
         assert len(m.events("expired")) == 1
         moved = submit("move")
-        for flag in ("suppress_logging", "trigger_rebind_event"):
-            admin("rebind", {**SELECTOR, "data": {"campaign": "other"},
-                             "reason": "unsupported", flag: True}, status=400)
+        admin("rebind", {**SELECTOR, "data": {"campaign": "other"},
+                         "reason": "unsupported", "trigger_rebind_event": True}, status=400)
         assert admin("rebind", {**SELECTOR, "data": {"campaign": "staging"},
                                 "reason": "temporary label", "routing_domain": None, "always_flush": False,
                                 "trigger_rebind_event": False, "suppress_logging": False}) == {"rebound": 1}
