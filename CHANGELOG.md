@@ -47,6 +47,14 @@ First experimental preview. Use only with local test mail.
   Add optional background policy workers for slow inbound lookups, optional
   `pool.name` in TOML, and an
   [outside-consumer example](examples/custom-policy/README.md).
+- Add KumoMTA-compatible [automatic traffic shaping](docs/traffic-shaping.md)
+  (`pkg/shaping`) layered on top of `pkg/policy`. Supports multi-file TOML
+  shaping rules (`shaping_files`), bounded linear-time Thompson NFA regex
+  matching, `Immediate` and `Threshold` triggers, `SetConfig` slowdowns and
+  scoped `Suspend` / `SuspendTenant` / `SuspendCampaign` holds with automatic
+  TTL recovery, live reload via `POST /api/admin/shaping/reload/v1` and
+  `SIGHUP`, active state inspection via `GET /api/admin/shaping/v1`, structured
+  shaping journal events, and Prometheus shaping metrics.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.
