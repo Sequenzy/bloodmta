@@ -1207,3 +1207,72 @@ test "deferred template load_for_xfer materializes and DKIM-signs cleanly with s
         assert val_ok.status == 200
     }
 }
+
+priv layer RouteOverridePolicy: policy.Policy {
+    fn active() -> policy.Active { policy.Active { message: true } }
+    fn on_rcpt(_ctx: policy.RcptContext) -> policy.RcptDecision { .Accept }
+    fn on_message(_ctx: policy.MessageContext) -> policy.MessageDecision {
+        .Accept { mutation: policy.MessageMutation { routing_domain: .Some("gateway.example.test") } }
+    }
+    fn queue_config(_ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig { base.clone() }
+    fn select_source(_ctx: policy.SourceContext, default_source: str) -> str { default_source.clone() }
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig { base }
+    fn dkim_sign(_ctx: policy.DkimContext, _available: [dkim.Setup], matching: Vec<dkim.Setup>) -> Vec<dkim.Setup> { matching.clone() }
+    fn observe_log(_record: policy.LogRecord) {}
+}
+
+test "deferred delivery fails closed on on_message routing_domain override and exposes reason" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        RouteOverridePolicy
+    } {
+        let cfg = template_config(true, false)
+        if cfg.api is .Some(a) { cfg.api = .Some(ApiConfig { suppress_dsn: true, ..a }) }
+        let (s, _) = Server.start(cfg, "/q-def-rd", mta.Settings { hostname: "mx.example.org", limits: queue.Limits { max_connections: 1 } })?
+        defer s.stop_now()
+
+        let ans = route_api(mut s, HttpRequest {
+            method: "POST", path: "/api/inject/v1", authorized: true, key: "rd-1",
+            body: r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi","text_body":"body"}}"#,
+        }, 1_800_000_000_000)
+        assert ans.status == 200 && s.held() == 1
+
+        s.engine.advance(1_800_000_001)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        }
+        let .Some((site, _)) = s.engine.connect(1_800_000_001_000) else { assert false; return }
+        s.engine.connected(site)
+        let .Sign { job } = s.engine.take(site, 1_800_000_001_000) else { assert false; return }
+        let .Err(failed) = job.sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+        assert failed.error_reason().contains("routing_domain override requires eager generation")
+        s.engine.sign_failed(move failed, 1_800_000_001)
+        s.engine.commit(1_800_000_001)?
+        s.engine.closed(site)
+        let saw_bounce = s.engine.take_events().any { ev =>
+            ev is .Bounced { why, .. } && why.contains("routing_domain override requires eager generation")
+        }
+        assert saw_bounce && s.held() == 0
+    }
+}
+
+test "plain Static raw /api/inject/v1 >256 KiB stays on non-template path when templates enabled" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = template_config(true, false)
+        cfg.max_message = 2 * 1024 * 1024
+        let (s, _) = Server.start(cfg, "/q-static-big", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        // Build a ~300 KiB raw MIME message (> 256 KiB template source cap).
+        let line = "${"A".repeat(76)}\\r\\n"
+        let big_body = line.repeat(4000)
+        let raw_req = "{\"template_dialect\":\"Static\",\"envelope_sender\":\"news@example.org\",\"recipients\":[{\"email\":\"u@example.test\",\"metadata\":{\"tier\":1}}],\"content\":\"From: news@example.org\\r\\nTo: u@example.test\\r\\nSubject: Large Static\\r\\n\\r\\n$big_body\"}"
+        assert !kumo_uses_templates(raw_req)
+        let ans = route_api(mut s, HttpRequest {
+            method: "POST", path: "/api/inject/v1", authorized: true, key: "big-static-1", body: raw_req,
+        }, 1_800_000_000_000)
+        assert ans.status == 200 && ans.body.contains("\"success_count\":1") && s.held() == 1
+    }
+}
