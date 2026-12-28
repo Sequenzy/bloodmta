@@ -1,16 +1,4 @@
-/* From the repository root, with OpenSSL development headers installed:
- *
- *   ( set -e
- *   out=$(mktemp -d)
- *   trap 'rm -f "$out/check" "$out/sanitized" && rmdir "$out"' EXIT
- *   for mode in "" -DBLODMTA_PACK_SCALAR; do
- *     cc -O3 -Wall -Wextra -Werror $mode pkg/spool/packing.c tests/packing.c -lcrypto -o "$out/check"
- *     "$out/check"
- *     clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
- *       $mode pkg/spool/packing.c tests/packing.c -lcrypto -o "$out/sanitized"
- *     "$out/sanitized"
- *   done )
- */
+/* Run with python3 tests/test_packing.py from the repository root. */
 #define _GNU_SOURCE
 #include <openssl/evp.h>
 #include <stdint.h>
@@ -153,6 +141,19 @@ int main(void) {
     substitutions();
     boundaries();
     long_run();
+#ifdef BLODMTA_PACK_TEST
+    extern int blodmta_simd_decoded, blodmta_simd_encoded;
+    const char *simd = NULL;
+#if defined(__x86_64__) && !defined(BLODMTA_PACK_SCALAR)
+    if (__builtin_cpu_supports("avx2")) simd = "AVX2";
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(BLODMTA_PACK_SCALAR)
+    simd = "NEON";
+#endif
+    CHECK(blodmta_simd_decoded == (simd != NULL));
+    CHECK(blodmta_simd_encoded == (simd != NULL));
+    printf("ok   packing %s (%zu checks)\n", simd ? simd : "scalar", checks);
+#else
     printf("ok   packing (%zu checks)\n", checks);
+#endif
     return 0;
 }

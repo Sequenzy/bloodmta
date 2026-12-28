@@ -38,6 +38,10 @@ python3 tools/submit.py capabilities
 python3 tools/submit.py < mail.json
 ```
 
+`capabilities` reports `max_receipt_lookup_keys` when the server provides it.
+A value of 128 enables [batch receipt lookup](../API.md#batch-receipt-lookup)
+over HTTP. If the value is zero or absent, look up each key with `status`.
+
 The default command validates without queuing. To enqueue, explicitly run
 `submit` with a unique, persistent key of 1–128 ASCII letters, digits, underscores
 or hyphens. Keep the key and the original bytes together, including whitespace.
@@ -58,12 +62,31 @@ order. A live entry includes its retry count and due time in Unix seconds.
 true, the server reached its search budget. Use the event log to resolve missing
 entries and keep the original key.
 
+## Batch receipt lookup
+
+For journal accounts with `max_receipt_lookup_keys = 128`, send 1–128
+distinct keys as a JSON array on standard input.
+
+```sh
+printf '%s\n' '["job-42","job-43"]' | python3 tools/submit.py lookup
+```
+
+This makes one read-only request. The client checks key order, receipt
+structure and unique message IDs across the batch. Compare each returned
+`request_sha256` with the exact bytes you saved. A `null` receipt means
+the server has no record yet. The original request may still be in flight.
+Keep its key and bytes and follow the [recovery rules](../API.md#submission-and-recovery).
+The command never enqueues or retries mail. An unknown outcome stops
+the whole lookup without returning partial results.
+
+## Exit status
+
 Each invocation writes one JSON object. Errors include `code`, `field` and
 `retryable`. Treat the exit status as follows.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Capabilities, validation result, receipt or queue snapshot |
+| 0 | Capabilities, validation result, receipt, batch lookup (possibly including nulls) or queue snapshot |
 | 1 | API rejection, unknown key on explicit lookup, or key conflict |
 | 2 | Invalid arguments, token or input size (maximum 1 MiB) |
 | 3 | Connection failed before sending, or a read-only request failed or returned an invalid response |

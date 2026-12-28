@@ -129,6 +129,27 @@ class QueueClient(unittest.TestCase):
             self.cli(*RESUME, status=3)
             self.sent([("GET", SUSPEND, None)])
 
+    def test_maximum_scheduled_name_and_other_limits(self):
+        domain = ("a" * 63 + ".") * 3 + "b" * 56 + ".test"
+        queue = "|" * 255 + ":" + "+" * 255 + "@" + domain
+        self.assertEqual(len(queue), 765)
+        name = "%7C" * 255 + "%3A" + "%2B" * 255 + "%40" + domain
+        selector = {"queue_names": [queue]}
+        self.peer.responses = [(200, {"id": UID}), (200, dict(COUNTS, queue_name=queue, messages=[])),
+                               (200, [dict(RULE, **selector)]), (200, {})]
+        self.assertEqual(self.cli("hold", "scheduled", queue, "60", "review"), {"id": UID})
+        self.assertEqual(self.cli("inspect", "scheduled", queue), dict(COUNTS, queue_name=queue))
+        self.assertEqual(self.cli("resume", "scheduled", queue, UID), {"removed": UID})
+        self.sent([("POST", SUSPEND, dict(selector, duration="60s", reason="review")),
+                   ("GET", f"/api/admin/inspect-sched-q/v1?queue_name={name}&limit=0", None),
+                   ("GET", SUSPEND, None), ("DELETE", SUSPEND, {"id": UID})])
+        ready = f"s->{domain},{domain[:-9]}@smtp_client"
+        self.assertEqual(len(ready), 513)
+        self.cli("inspect", "ready", ready, status=2)
+        self.cli("inspect", "scheduled", queue + "x", status=2)
+        self.cli("hold", "scheduled", queue, "60", "x" * 513, status=2)
+        self.sent([])
+
     def test_hold_and_exact_resume_both_queue_types(self):
         for kind, name, selector, path in (("ready", READY, {"name": READY}, "/api/admin/suspend-ready-q/v1"),
                                            ("scheduled", LOGIN_QUEUE, {"queue_names": [LOGIN_QUEUE]}, SUSPEND),

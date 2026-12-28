@@ -46,7 +46,7 @@ reviewed on `main`. Nothing else counts as done.
 ### Signing and TLS
 - [x] DKIM relaxed/relaxed canonicalization, multiple signatures
 - [x] Ed25519 (RFC 8463)
-- [x] RSA-SHA256 through OpenSSL, with a faster signer for RSA-2048 on 64-bit Arm. The new signer has had no independent review.
+- [x] RSA-SHA256 with OpenSSL, including optimized RSA-2048 signing on Arm64 and x86-64. The new signer has had no independent cryptographic audit.
 - [x] STARTTLS in and out, TLS 1.2 and 1.3, opportunistic or required
 
 ### Operations
@@ -84,7 +84,8 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
 - [ ] Global memory accounting including outbound mail, TLS and queues
 - [x] [Static recipient suppression](API.md#http-recipient-suppression) for new HTTP submissions
-- [ ] SMTP suppression, live policy updates and cancellation of already queued mail by recipient
+- [x] [Static SMTP recipient suppression](docs/configuration.md#smtp-recipient-suppression) at RCPT time
+- [ ] Live policy updates and cancellation of already queued mail by recipient
 
 ## M3: KumoMTA parity
 

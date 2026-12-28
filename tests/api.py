@@ -500,7 +500,14 @@ def async_submissions(extra, verify, pipeline=False):
             client.close()
             m.log.close()
 
-    with Receiver(port) as sink:
+    # As in delivery_signing, a connection from before SIGKILL can still
+    # own the blocked port. Bind the new receiver before configuring it.
+    with Receiver(0) as sink:
+        cfg = Path(m.config)
+        original = cfg.read_text()
+        old = f"remote_port = {port}\n"
+        assert original.count(old) == 1
+        cfg.write_text(original.replace(old, f"remote_port = {sink.server_address[1]}\n"))
         m.start()
         client = http.client.HTTPConnection("127.0.0.1", PORT, timeout=7)
         assert exchange(0)[0] == 200 and exchange(0, payloads[0]) == (200, receipts[0])
@@ -610,6 +617,10 @@ def journal_lifecycle(config):
         c.request("GET", "/v1/capabilities", headers={"Authorization": "Bearer " + TOKEN})
         with c.getresponse() as r:
             assert r.status == 200 and json.load(r)["max_receipt_lookup_keys"] == 128
+        assert cli("capabilities")["max_receipt_lookup_keys"] == 128
+        assert cli("lookup", data=b'["j-32","j-33","j-0"]') == {"receipts": [
+            {"key": "j-32", "receipt": receipts[32]}, {"key": "j-33", "receipt": None},
+            {"key": "j-0", "receipt": receipts[0]}]}
         for i, receipt in receipts.items():
             assert post(c, i) == (200, receipt)
             for suffix in ("", "/queue"):
@@ -643,9 +654,12 @@ def main():
         for token in (None, "bm1_" + "0" * 64, DIGEST):
             assert request("/v1/capabilities", token=token)[0] == 401
         assert request("/v1/health") == (200, {"live": True, "ready": True})
-        assert cli("capabilities")["max_request_bytes"] == 1048576
+        capabilities = cli("capabilities")
+        assert capabilities["max_request_bytes"] == 1048576
+        assert capabilities["max_receipt_lookup_keys"] == 0
         assert request("/v1/capabilities")[1]["max_receipt_lookup_keys"] == 0
         assert request(LOOKUP, b'["key"]')[0] == 404
+        assert cli("lookup", data=b'["key"]', expected_exit=1)["code"] == "not_found"
         assert cli() == {"state": "valid", "recipient_count": 2}
         assert request(POST, BODY)[0] == 400
         assert request(POST + "/absent")[0] == 404

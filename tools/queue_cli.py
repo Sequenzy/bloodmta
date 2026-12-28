@@ -17,6 +17,7 @@ RULE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9_.|-]{1,255}")
 USERNAME = re.compile(r"[A-Za-z0-9_.@+-]{1,255}")
 LIMIT = 1 << 20
+MAX_SCHEDULED_NAME = 255 + 1 + 255 + 1 + 253  # campaign:tenant@domain
 
 
 def host(value):
@@ -30,7 +31,7 @@ def queue_tenant(value):
 
 
 def queue_name(value, ready):
-    if not isinstance(value, str) or not 1 <= len(value) <= 512:
+    if not isinstance(value, str) or not 1 <= len(value) <= (512 if ready else MAX_SCHEDULED_NAME):
         return False
     if ready:
         match = re.fullmatch(r"[A-Za-z0-9_-]{1,63}->(.+)@smtp_client", value)

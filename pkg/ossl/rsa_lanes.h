@@ -212,7 +212,9 @@ LANES_INLINE void lanes_reduce_inline(lanes_num r, const lanes_num low, const ui
     }
 }
 
-/* Direct-column Karatsuba for 36 limbs (sqr & mul). */
+/* Direct-column Karatsuba for 36 limbs (sqr & mul). Middle columns of p1 can
+ * wrap. Recombine modulo 2^64 before extracting carries. Each resulting
+ * column fits in 64 bits, with at most 36 products of limbs <= 2^29 + 128. */
 #define DEFINE_KPROD(N, H, HP, HAS_SQR) \
 LANES_INLINE void lanes_kproduct_##N(lanes_num r, const lanes_num a, const lanes_num b, const lanes_pair *p, int same) { \
     const uint64x2_t zero = vdupq_n_u64(0), mask = vdupq_n_u64((1u << LIMB) - 1); \
@@ -328,8 +330,9 @@ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n
 
 /* ======================== Scalar 64-bit 11-limb Montgomery (3-prime p3) ======================== */
 
-/* Zero-spill AArch64 11-limb multiply-accumulate macros: keep t0..t10 resident in GP registers.
- * All operand counts stay <= 29 (within GCC's 30-operand asm limit) with zero hardcoded regs. */
+/* These multi-instruction blocks update the accumulators before the last input
+ * use. Keep the early-clobbers even if a caller passes identical input values.
+ * GCC counts read/write operands twice, giving 29 operands for MULADD and 30 for REDUCE. */
 #define SCALAR_MULADD11(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11, mult, ptr) do { \
     uint64_t _u0, _u1; \
     __asm__( \
@@ -390,8 +393,8 @@ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n
         "ldr  %12, [%15, #80]\n\t" \
         "umulh %12, %14, %12\n\t" \
         "adc  %11, %11, %12\n\t" \
-        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3), "+r"(t4), "+r"(t5), \
-          "+r"(t6), "+r"(t7), "+r"(t8), "+r"(t9), "+r"(t10), "+r"(t11), \
+        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4), "+&r"(t5), \
+          "+&r"(t6), "+&r"(t7), "+&r"(t8), "+&r"(t9), "+&r"(t10), "+&r"(t11), \
           "=&r"(_u0), "=&r"(_u1) \
         : "r"(mult), "r"(ptr), "m"(*(const uint64_t (*)[11])(ptr)) \
         : "cc" \
@@ -462,8 +465,8 @@ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n
         "umulh %12, %15, %12\n\t" \
         "adcs %10, %10, %12\n\t" \
         "adc  %11, %11, xzr\n\t" \
-        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3), "+r"(t4), "+r"(t5), \
-          "+r"(t6), "+r"(t7), "+r"(t8), "+r"(t9), "+r"(t10), "+r"(c_hi), \
+        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4), "+&r"(t5), \
+          "+&r"(t6), "+&r"(t7), "+&r"(t8), "+&r"(t9), "+&r"(t10), "+&r"(c_hi), \
           "=&r"(_u0), "=&r"(_u1) \
         : "r"(t11_in), "r"(q), "r"(nptr), "m"(*(const uint64_t (*)[11])(nptr)) \
         : "cc" \

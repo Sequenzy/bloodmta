@@ -72,6 +72,33 @@ defers mail without a plaintext retry.
 are rejected. Omit the setting for other TLS modes and for direct MX delivery.
 The `required` mode requires encryption but does not check the peer identity.
 
+## SMTP recipient suppression
+
+Set this optional list at the top level, before any tables. Restart after
+editing it. Omit the setting to disable the check.
+
+```toml
+smtp_suppressed_recipients = ["blocked@example.test", "other@example.test"]
+```
+
+Every SMTP worker checks the envelope after relay authorization, including
+for authenticated clients. A blocked `RCPT TO` receives
+`550 5.7.1 Recipient suppressed`. Other recipients in the same envelope
+can proceed to DATA or BDAT. With no accepted recipients the server
+refuses the message. Only admitted recipients count against the login's
+message quota. A refused recipient generates no queue entry or DSN.
+
+The list accepts 1–10,000 distinct bare mailboxes. Startup rejects invalid
+entries and duplicates after the same [normalization as HTTP](../API.md#http-recipient-suppression).
+The comparison folds ASCII case, removes local-part quoting and converts
+internationalized domains to ASCII. Dots, plus tags and non-ASCII local
+bytes stay distinct. Keep the list private. Authorized clients can test
+individual addresses.
+
+The SMTP and HTTP lists are independent. Set both to enforce the same
+policy on both paths. Neither changes message headers, recalls queued
+mail, filters internally generated bounces or updates from feedback.
+
 ## SMTP memory limits
 
 Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity

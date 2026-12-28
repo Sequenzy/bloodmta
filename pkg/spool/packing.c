@@ -13,6 +13,14 @@
 #define PACK_AVX2 1
 #endif
 
+/* Let the differential test verify actual dispatch in both directions. */
+#ifdef BLODMTA_PACK_TEST
+int blodmta_simd_decoded, blodmta_simd_encoded;
+#define MARK_SIMD(flag) ((flag) = 1)
+#else
+#define MARK_SIMD(flag) ((void)0)
+#endif
+
 static const uint8_t alphabet[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -56,6 +64,7 @@ static inline void encode_triple(const uint8_t *p, uint8_t *out, size_t count) {
  * it can occur in. A high bit in the input zeros the low-nibble lookup. */
 __attribute__((target("avx2")))
 static inline __m256i decode32(const uint8_t *p, uint8_t *out) {
+    MARK_SIMD(blodmta_simd_decoded);
     enum { SYMBOL = 1, NUMBER = 2, A_O = 4, P_Z = 8, LETTER = A_O | P_Z };
     const __m256i classes = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         0, 0, SYMBOL, NUMBER, A_O, P_Z, A_O, P_Z, 0, 0, 0, 0, 0, 0, 0, 0));
@@ -110,6 +119,7 @@ static int decode_lines(const uint8_t *src, size_t lines, uint8_t *out) {
  * extract all four 6-bit indices, then a 16-byte lookup adds ASCII offsets. */
 __attribute__((target("avx2")))
 static inline void encode24(__m256i in, __m256i shuf, uint8_t *out) {
+    MARK_SIMD(blodmta_simd_encoded);
     const __m256i v = _mm256_shuffle_epi8(in, shuf);
     const __m256i t0 = _mm256_and_si256(v, _mm256_set1_epi32(0x0FC0FC00));
     const __m256i t1 = _mm256_mulhi_epu16(t0, _mm256_set1_epi32(0x04000040));
@@ -163,6 +173,7 @@ static inline uint8x16_t lookup16(uint8x16_t c, uint8x16x4_t lo, uint8x16_t hi) 
 }
 
 static inline uint8x16_t decode16(const uint8_t *p, uint8_t *out, uint8x16x4_t lo, uint8x16_t hi) {
+    MARK_SIMD(blodmta_simd_decoded);
     uint8x16x4_t t = vld4q_u8(p);
     uint8x16_t a = lookup16(t.val[0], lo, hi), b = lookup16(t.val[1], lo, hi);
     uint8x16_t c = lookup16(t.val[2], lo, hi), d = lookup16(t.val[3], lo, hi);
@@ -187,6 +198,7 @@ static inline uint8x16_t decode_tail(const uint8_t *p, uint8_t *out, uint8x16x4_
 }
 
 static inline void encode16(const uint8_t *p, uint8_t *out, uint8x16x4_t table) {
+    MARK_SIMD(blodmta_simd_encoded);
     uint8x16x3_t t = vld3q_u8(p);
     uint8x16_t a = t.val[0], b = t.val[1], c = t.val[2], mask = vdupq_n_u8(63);
     uint8x16x4_t r = {{ vqtbl4q_u8(table, vshrq_n_u8(a, 2)),

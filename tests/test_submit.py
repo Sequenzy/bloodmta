@@ -103,6 +103,52 @@ class AgentClient(unittest.TestCase):
         self.assertEqual(self.cli("capabilities"), CAPS)
         self.sent([("POST", "/v1/validate")] * 2 + [("GET", "/v1/capabilities")])
 
+    def test_receipt_lookup_limit_in_capabilities(self):
+        for limit in (0, 128):
+            capabilities = dict(CAPS, max_receipt_lookup_keys=limit)
+            self.peer.responses.append((200, dict(capabilities, extra=TOKEN)))
+            self.assertEqual(self.cli("capabilities"), capabilities)
+        invalid = (False, True, None, "128", 128.0, -1, 1, 129)
+        for limit in invalid:
+            with self.subTest(limit=limit):
+                self.peer.responses.append((200, dict(CAPS, max_receipt_lookup_keys=limit)))
+                self.assertEqual(self.cli("capabilities", status=3), error("invalid_response", "api"))
+        self.sent([("GET", "/v1/capabilities")] * (2 + len(invalid)))
+
+    def test_batch_lookup_requires_order_and_complete_receipts(self):
+        body = b'["job","JOB"]'
+        first = {"key": "job", "receipt": QUEUED}
+        last = {"key": "JOB", "receipt": None}
+        self.peer.responses = [(200, {"receipts": [dict(first, extra=TOKEN), last]})]
+        self.assertEqual(self.cli("lookup", body=body), {"receipts": [first, last]})
+        for rows in ([last, first], [first], [first, first], [first, {"key": "JOB"}],
+                     [first, dict(last, receipt=QUEUED)], [first, dict(last, receipt={"state": "pending"})],
+                     [dict(first, receipt=dict(QUEUED, request_sha256="wrong")), last]):
+            self.peer.responses = [(200, {"receipts": rows})]
+            self.assertEqual(self.cli("lookup", body=body, status=3), error("invalid_response", "api"))
+        self.peer.responses = [(409, error("outcome_unknown")), None]
+        self.assertEqual(self.cli("lookup", body=body, status=4), error("outcome_unknown"))
+        self.assertEqual(self.cli("lookup", body=body, status=3), error("unavailable", "api", True))
+        self.assertEqual(len(self.peer.requests), 10)
+        for method, path, headers, raw in self.peer.requests:
+            self.assertEqual((method, path, raw), ("POST", "/v1/receipts/lookup", body))
+            self.assertIsNone(headers["Idempotency-Key"])
+            self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
+
+    def test_batch_lookup_local_validation_and_maximum_response(self):
+        keys = ["x"*125 + f"{i:03d}" for i in range(128)]
+        for invalid in [[], ["a", "a"], ["bad.key"], ["key-" + TOKEN], keys + ["more"], [1], [None], {}]:
+            self.assertEqual(self.cli("lookup", body=json.dumps(invalid).encode(), status=2),
+                             error("invalid_keys", "request"))
+        self.assertEqual(self.cli("lookup", body=b"!", status=2), error("invalid_keys", "request"))
+        self.assertEqual(self.cli("lookup", "--key", "a", status=2), error("unexpected_key", "key"))
+        self.assertEqual(self.peer.requests, [])
+        rows = [{"key": k, "receipt": dict(QUEUED, message_ids=[
+            str(2**64 - 1 - 100*i - j) for j in range(100)])} for i, k in enumerate(keys)]
+        self.peer.responses = [(200, {"receipts": rows})]
+        self.assertEqual(self.cli("lookup", body=json.dumps(keys).encode()), {"receipts": rows})
+        self.assertEqual(len(self.peer.requests), 1)
+
     def test_explicit_submit_replay_status(self):
         self.peer.responses = [(201, QUEUED), (200, QUEUED), (200, QUEUED)]
         for action in ("submit", "submit", "status"):

@@ -1,0 +1,164 @@
+namespace spool
+
+priv fn reader_number(s: Store, id: u64) -> i32 {
+    let .Some(reader) = s.active_read else { assert false; return -1 }
+    let .Some(fd) = reader.fd else { assert false; return -1 }
+    assert reader.id == id
+    fd.borrow().raw_fd()
+}
+
+test "active reader stays with the store across sync and retires on rollover and close" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let first = -1i32
+        let second = -1i32
+        with_store("/q", small()) { mut s, _ => try {
+            let r = s.append(b"env", b"first", 1)?
+            s.commit()?
+            first = reader_number(s, 1)
+            let staged = s.append(b"env", b"second", 2)?
+            let p = s.begin_sync()?
+            assert s.active is .None && first != p.fd.borrow().raw_fd()
+            // A load through the name would fail while it is missing.
+            assert (try std.sys.Fs.rename(path_of(1), "/q/held")) is .Ok(_)
+            assert (try body_of(s, r)) is .Ok("first")
+            let env = envelope("keep")
+            assert (try s.load_envelope(r, mut env)) is .Err(.Io { .. }) && std.bytes.eq(env.view_of(), b"keep")
+            assert (try body_of(s, staged)) is .Err(.BadRef)
+            assert (try s.load_envelope(staged, mut env)) is .Err(.BadRef)
+            assert (try std.sys.Fs.rename("/q/held", path_of(1))) is .Ok(_)
+            s.complete_sync(move p)?
+            assert reader_number(s, 1) == first
+            let _ = s.append(b"", std.bytes.Bytes.zeroed(4096).view_of(), 3)?
+            let roll = s.begin_sync()?
+            second = reader_number(s, 2)
+            assert (try body_of(s, staged)) is .Ok("second")
+            s.complete_sync(move roll)?
+        } }?
+        // The simulator may reuse the first descriptor during rollover.
+        for fd in [first, second] { assert (try std.sim.Disk.run(.StatFd { fd })) is .Err(_) }
+    }
+}
+
+test "active reader closes on a failed write or sync without losing prior mail" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let writes = 0u64
+        let syncs = 0u64
+        // SimDisk counts all writes from reset, including segment setup.
+        for at in 1..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = open("/q", small())?
+            defer s.abandon()
+            let r = s.append(b"", b"stored", 1)?
+            s.commit()?
+            let fd = reader_number(s, 1)
+            let staged = s.append(b"", b"new", 1)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            match try s.begin_sync() {
+                .Err(why) => { assert why is .Io { .. }; writes += 1 }
+                .Ok(p) => {
+                    if (try s.complete_sync(move p)) is .Ok(_) { continue }
+                    syncs += 1
+                }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert s.active is .None && s.active_read is .None
+            assert (try std.sim.Disk.run(.StatFd { fd })) is .Err(_)
+            assert body_of(s, r)? == "stored" && (try s.info(staged)) is .Err(.BadRef)
+        }
+        assert writes == 1 && syncs == 1
+    }
+}
+
+test "active reader refuses a replacement or link and can fall back to the original file" {
+    provide { Hardware, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spool-reader")?
+        defer tmp.close_quiet()
+        for variant in ["copy", "symlink", "hardlink"] {
+            let dir = std.path.join(tmp.path(), variant)
+            let (s, _) = open(dir, small())?
+            defer s.abandon()
+            let r = s.append(b"env", b"stored", 1)?
+            s.commit()?
+            let path = segment_path(dir, 1)
+            let held = std.path.join(dir, "held")
+            std.sys.Fs.rename(path, held)?
+            if variant == "copy" { std.sys.Fs.write(path, std.sys.Fs.read(held)?)? }
+            else if variant == "symlink" { std.sys.Fs.symlink(held, path)? }
+            else { std.sys.Fs.link_os(std.path.OsPath.from_str(held), std.path.OsPath.from_str(path))? }
+            // Recreate the window between verifying the writer and caching its reader.
+            let .Some(writer) = std.mem.replace(mut s.active, .None) else { assert false; return }
+            install_active(mut s, 1, path, move writer)
+            assert s.active_read is .Some(reader) && reader.fd is .None
+            assert body_of(s, r)? == "stored"
+            let env = std.bytes.Bytes.new()
+            assert (try s.load_envelope(r, mut env)) is .Err(.Io { .. }) && env.is_empty()
+            let later = s.append(b"", b"new", 1)?
+            let p = s.begin_sync()?
+            let out = envelope("keep")
+            assert (try s.load(r, mut out)) is .Err(.Io { .. })
+            assert (try s.load_envelope(r, mut out)) is .Err(.Io { .. })
+            assert std.bytes.eq(out.view_of(), b"keep")
+            assert (try std.sys.Fs.remove(path)) is .Ok(_)
+            assert (try std.sys.Fs.rename(held, path)) is .Ok(_)
+            assert (try body_of(s, r)) is .Ok("stored")
+            assert (try s.load_envelope(r, mut out)) is .Ok(_) && std.bytes.eq(out.view_of(), b"keepenv")
+            s.complete_sync(move p)?
+            assert body_of(s, later)? == "new"
+        }
+    }
+}
+
+test "active reader metadata errors leave checked reads available during the next sync" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let unavailable = 0u64
+        let identified = 0u64
+        for at in 1..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = open("/q", small())?
+            defer s.abandon()
+            let r = s.append(b"env", b"stored", 1)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: at })
+            let result = try s.commit()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if result is .Err(_) { continue } // Required segment setup failed.
+            if s.active_read is .Some(reader) {
+                if reader.fd is .Some(_) { continue }
+                identified += 1
+            } else { unavailable += 1 }
+            let _ = s.append(b"", b"later", 2)?
+            let p = s.begin_sync()?
+            assert (try body_of(s, r)) is .Ok("stored")
+            // Corrupt the committed record in place. A one-off read must
+            // still check the payload and preserve the caller's prefix.
+            assert (try std.sys.Fs.write_at(p.fd, SEGMENT_HEADER + RECORD_HEADER, b"x")) is .Ok(1)
+            let out = envelope("keep")
+            assert (try s.load(r, mut out)) is .Err(.Corrupt)
+            assert (try s.load_envelope(r, mut out)) is .Err(.Corrupt)
+            assert std.bytes.eq(out.view_of(), b"keep")
+            assert (try std.sys.Fs.write_at(p.fd, SEGMENT_HEADER + RECORD_HEADER, b"e")) is .Ok(1)
+            s.complete_sync(move p)?
+        }
+        assert unavailable > 0 && identified > 0
+    }
+}
+
+test "active reader follows a verified v9 resume and closes on abandon" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = v9_options()
+        seed_resume("/q", options)?
+        let fd = {
+            let (s, _) = open("/q", options)?
+            defer s.abandon()
+            assert s.resume_pending
+            let raw = reader_number(s, 1)
+            let _ = v7_submit(mut s, 2, 128)?
+            let p = s.begin_sync()?
+            assert (try v7_live(s, 1, 128)) is .Ok(_) && s.proof_count() == 1
+            s.complete_sync(move p)?
+            v7_live(s, 2, 128)?
+            assert s.segment_count() == 1 && reader_number(s, 1) == raw
+            raw
+        }
+        assert (try std.sim.Disk.run(.StatFd { fd })) is .Err(_)
+    }
+}
