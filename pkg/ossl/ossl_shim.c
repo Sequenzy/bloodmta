@@ -162,11 +162,13 @@ int64_t blodmta_rsa_load(const uint8_t *pem, size_t len, uint32_t is_private, ui
     return result;
 }
 
+#ifndef blodmta_rsa_load
 void blodmta_rsa_retain(uint64_t key) {
     rsa_key *held = (rsa_key *)(uintptr_t)key;
     if (!held) return;
     atomic_fetch_add_explicit(&held->refs, 1, memory_order_relaxed);
 }
+#endif
 
 void blodmta_rsa_free(uint64_t key) {
     rsa_key *held = (rsa_key *)(uintptr_t)key;
@@ -250,6 +252,7 @@ int64_t blodmta_rsa_verify(uint64_t key, const uint8_t *digest, size_t digest_le
     return result;
 }
 
+#ifndef blodmta_rsa_load
 /* Lock-free reader-side key generation store. Each committed reload installs a
  * pre-allocated immutable reference-counted table via an infallible pointer swap
  * and retains at least RING_HISTORY recent generations PLUS any older generation
@@ -616,3 +619,4 @@ int64_t blodmta_ring_sign(
     if (owned) table_release(t);
     return res;
 }
+#endif
