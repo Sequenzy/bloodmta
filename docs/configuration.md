@@ -29,6 +29,49 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   name = "example"
     #   mx = ["mx.example.net"]     # the domain of its mail servers, or `domains` of recipients
 
+## Direct MX isolation
+
+By default, the [delivery resolver](../pkg/dns/mx.blood) filters private
+IPv4 networks, shared address space, local IPv6 addresses and reserved
+ranges. It checks address literals and embedded IPv4 destinations too.
+It filters before taking up to four addresses per family. With no usable
+answer, a temporary DNS error still results in a retry. The setting
+`[dns].allow_local_delivery = true` explicitly bypasses this protection.
+Use it only with isolated test zones. An explicit `smart_host` is trusted
+separately. Restrict network egress even with the filter enabled. Prefixes
+cannot identify local services on public IPs or custom translation routes.
+
+The resolver keeps up to 128 outstanding requests including completed
+answers waiting for collection. More destinations wait in the scheduler.
+Up to 16 resolver workers divide a total cache budget of 20,000 answers.
+This limit counts entries, not bytes. The fixed relay bypasses this pool.
+The [loopback drill](../tests/mx_budget.py) exercises 512 stalled domains,
+the filter, restart and delivery through an explicit local override.
+
+## Verify a fixed SMTP relay
+
+For an isolated test with a TLS-capable loopback receiver, use the
+certificate's DNS name and the fixed IPv4 address separately.
+
+```toml
+smart_host = "127.0.0.1"
+remote_port = 2626
+smart_host_name = "edge.relay.test"
+outbound_tls = "verified"
+```
+
+The configured IP stays fixed. BloodMTA sends the lowercased DNS name in
+SNI and checks the certificate chain and peer name using OpenSSL. The queue
+site remains `smart-host`. The built-in discard sink does not offer STARTTLS.
+The [loopback test](../tests/e2e.py) uses a separate test certificate and
+trust store. A missing STARTTLS offer, untrusted chain or name mismatch
+defers mail without a plaintext retry.
+
+**Configuration change.** A fixed relay in verified mode now requires
+`smart_host_name`. A dotted DNS name is mandatory. IP literals and wildcards
+are rejected. Omit the setting for other TLS modes and for direct MX delivery.
+The `required` mode requires encryption but does not check the peer identity.
+
 ## SMTP memory limits
 
 Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity
@@ -39,6 +82,42 @@ TLS state, envelope addresses, replies, queued messages and HTTP requests use se
 When a body no longer fits, the server discards it through the DATA terminator or the end of
 the current BDAT chunk and replies `452`. If even the incoming read cannot fit, it replies
 `421` and closes the connection. In both cases the client can retry later.
+
+### Aggregate outbound limits
+
+For a single worker, set both values at the top level, before any tables.
+These example limits allow four concurrent SMTP connections across all sites
+and 16 MiB for outbound message buffers.
+
+```toml
+max_message = 1048576
+max_outbound = 4
+max_outbound_bytes = 16777216
+```
+
+`max_outbound` counts connections from dial through close, including idle
+and rate-limited sessions. Site and provider limits still apply. The byte
+budget reserves `2 * (max_message + 131072)` bytes before a dial or a new
+delivery. One buffer holds a spool record and the other can hold an
+unpacked or signed message. During SMTP transmission the charge falls
+to the capacity of the retained message buffer. A signing job that outlives
+its socket stays charged until it returns. If the next message cannot fit,
+the server leaves it on the queue without spending a rate token.
+
+The minimum byte budget is one reservation, 2,359,296 bytes in the example.
+Omit a limit to disable it. Explicit zero and multiple workers are rejected.
+If a recovered message no longer fits after lowering `max_message`, restore
+the previous configuration to drain the queue. The process also uses memory
+for TLS, network buffers, the message cache, DKIM scratch space, bounces,
+HTTP, queue metadata and spool maintenance. Keep headroom outside this budget.
+
+Authenticated `/v1/metrics` reports `blodmta_outbound_connection_limit`,
+`blodmta_outbound_buffer_limit_bytes` and `blodmta_outbound_reserved_bytes`.
+A zero limit means the cap is disabled. Compare `blodmta_receipts` with
+`blodmta_receipt_limit` to monitor remaining submission capacity.
+The [loopback test](../tests/outbound_budget.py) withholds SMTP replies,
+restarts after a forced stop, checks the original receipts and verifies
+both signatures on each delivered message.
 
 ## Authenticated SMTP submission
 
@@ -140,6 +219,11 @@ Existing `LOCK/v3` queues keep their original format. Older executables that onl
 understand v3 cannot open new v4 queues.
 
 ## Spool compatibility
+
+Keep a new spool for each [journal format](../API.md#inline-receipt-journal).
+The [retained event formats](event-atomicity.md) require a full spool backup.
+Keep [administrative snapshots and companions](queue-admin.md#restore-controls-with-the-spool)
+with the spool. Older executables may ignore holds and cancellations.
 
 New server spools can share repeated payloads within one commit. Keep the entire private
 spool directory together, including its `LOCK` directory and receipts. Old executables cannot

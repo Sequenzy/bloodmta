@@ -2,13 +2,17 @@
 namespace bloodmta
 
 /// Serialize whole JSON batches even when stdout is a pipe with a small buffer.
-priv layer WorkerJournal(lock: std.sync.Shared<std.sync.Mutex<u8>>): server.Journal needs { std.sys.Stdio } {
-    fn write(lines: [u8]) {
-        std.sync.Shared.with_mutex(lock) { mut _guard =>
-            if (try std.sys.Stdio.write_out_no_sigpipe(lines)) is .Err(_) {
-                let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(b"BloodMTA: event log write failed\n")
-            }
-        }
+priv layer WorkerJournal(lock: std.sync.Shared<std.sync.Mutex<u8>>, failed: std.sync.Shared<std.sync.Atomic<bool>>): server.Journal needs { std.sys.Stdio } {
+    fn write(lines: [u8]) fails { std.sys.IoError } {
+        let result: Result<(), std.sys.IoError> = std.sync.Shared.with_mutex(lock, { mut _guard =>
+            let sent = try std.sys.Stdio.write_out_no_sigpipe(lines)
+            // Publish the gap before another worker can write, and before any
+            // diagnostic to stderr. Later successful writes cannot clear it.
+            if sent is .Err(_) { failed.with({ flag => flag.store(true, .Release) }) }
+            sent
+        })
+        errdefer report_log_failure()
+        result?
     }
 }
 
@@ -30,7 +34,7 @@ priv fn release_inbox(move inbox: Inbox) {
     wake.release()
 }
 
-priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, index: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Lookup, server.Journal } {
+priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, index: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, failed: std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Lookup, server.Journal } {
     let count = settings.workers
     let config = settings.server.clone()
     config.listen.clear()
@@ -54,6 +58,7 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
         why => { say("cannot start worker $index: $why"); return 1 }
     }
     s.use_login_budget(budget)
+    s.use_worker_log_failure(failed)
     for damage in report.damage { say("worker $index spool damage: $damage") }
     let wake = s.waker() catch { std.sys.IoError { kind, .. } => { say("cannot wake worker $index: ${kind.message()}"); s.stop_now(); return 1 } }
     let incoming = std.sync.Channel.new<std.os.Fd>(64)
@@ -180,6 +185,8 @@ priv fn serve_workers(settings: Settings, address: dns.Address, watcher: std.sys
     let ready = std.sync.Channel.new<Inbox>(count)
     let start = std.sync.Channel.new<bool>(0)
     let journal = std.sync.Shared.new_mutex<u8>(0)
+    let failed = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move failed)
     let budget = std.sync.Shared.new_mutex(server.LoginBudget.new(settings.server))
     defer std.sync.Shared.release_mutex(move budget)
     let code: u8 = 0
@@ -187,7 +194,7 @@ priv fn serve_workers(settings: Settings, address: dns.Address, watcher: std.sys
         let tasks = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
         for i in 0..count {
             tasks.push_linear(fork {
-                run_worker(settings, budget, address, i, ready, start, stop, journal)
+                run_worker(settings, budget, address, i, ready, start, stop, journal, failed)
             })
         }
         let inboxes = Vec.new_linear<Inbox>()
@@ -210,12 +217,12 @@ priv fn serve_workers(settings: Settings, address: dns.Address, watcher: std.sys
     code
 }
 
-priv fn run_worker(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, address: dns.Address, i: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, journal: std.sync.Shared<std.sync.Mutex<u8>>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.NativeTls } {
+priv fn run_worker(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, address: dns.Address, i: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, journal: std.sync.Shared<std.sync.Mutex<u8>>, failed: std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.NativeTls } {
     let result: u8 = try {
         // Build private client and server contexts for this loop before
         // announcing readiness. No TLS session crosses worker boundaries.
-        provide { ossl.Tls(settings.identity.clone()), SmartHost(address), WorkerJournal(journal) } {
-            worker_loop(settings, budget, i, ready, start, stop)
+        provide { ossl.Tls(settings.identity.clone()), SmartHost(address, settings.smart_host_name), WorkerJournal(journal, failed) } {
+            worker_loop(settings, budget, i, ready, start, stop, failed)
         }
     } catch { secure.Failed { why } => { say("cannot start worker $i TLS: $why"); 1 } }
     if result != 0 { std.sync.Channel.close(ready) }

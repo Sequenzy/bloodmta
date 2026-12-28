@@ -5,8 +5,18 @@
 /// results of one turn of its loop, commits once, and only then answers the senders.
 namespace mta
 
+/// Additional space in a delivery buffer for the record header or added signatures.
+pub const DELIVERY_HEADROOM: u64 = 65_536
+
+/// Physical allocation for each ordinary reserved journal segment.
+pub const RESERVED_SEGMENT_BYTES: u64 = 8 * 1024 * 1024
+
 pub struct Settings {
+    pub queue_admin: bool = false
     pub journal: bool = false
+    pub reserved_journal: bool = false
+    /// Nonzero retains event history, using v8 for append and v9 for reserved segments.
+    pub event_journal_bytes: u64 = 0
     pub signing_policy: str = ""
     /// Our host name, for `Received` fields and bounces.
     pub hostname: str
@@ -22,6 +32,8 @@ pub struct Settings {
     pub pools: Vec<Pool> = []
     /// The largest message to store, with everything we add to it.
     pub max_stored: u64 = 104_857_600
+    /// Optional per-buffer bound, at least max_stored + DELIVERY_HEADROOM.
+    pub delivery_buffer: u64 = 0
     /// Write reversible packed bodies only in versioned worker spools.
     pub pack_bodies: bool = false
     pub worker: bool = false
@@ -53,11 +65,14 @@ pub struct Incoming {
 @derive(Eq, Show)
 pub enum Event {
     Accepted { id: u64, sender: str, recipient: str },
-    /// `source` is the name of the source it left from, or empty.
-    Delivered { id: u64, recipient: str, reply: str, source: str },
-    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str },
-    Bounced { id: u64, recipient: str, why: str },
-    /// Too old. The sender gets a bounce.
+    /// `source` names the configured address, `site` the ready queue used
+    /// by this attempt. Empty values mean no such label was available.
+    Delivered { id: u64, recipient: str, reply: str, source: str, site: str },
+    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str, source: str, site: str },
+    AdminBounce { id: u64, recipient: str, why: str },
+    AdminRebind { id: u64, recipient: str, why: str },
+    Bounced { id: u64, recipient: str, why: str, source: str, site: str },
+    /// Too old. HTTP submissions with retained events use this in place of a DSN.
     Expired { id: u64, recipient: str, why: str },
     /// A bounce that could not be delivered. There is nobody left to tell.
     Dropped { id: u64, recipient: str, why: str },
@@ -70,6 +85,8 @@ pub enum Event {
 pub struct Outbound {
     pub token: u32
     pub queue: u32
+    /// The queue may be rebound while we are waiting for an SMTP verdict.
+    priv site: u32
     pub id: u64
     pub message: smtp.Outgoing
     priv envelope: mail.Envelope
@@ -81,14 +98,20 @@ pub struct Outbound {
 pub linear struct Engine {
     priv store: spool.Store
     priv scheduler: queue.Scheduler
+    priv admin: Admin = Admin {}
     priv settings: Settings
+    /// Delivery callbacks without a timestamp use the loop's last clock.
+    priv now: u32 = 0
+    priv event_fault: bool = false
     /// What the mail in each queue has in common.
     priv lanes: Vec<Lane>
-    /// How to reach each site.
+    /// Keep site and source labels for inspection and late SMTP verdicts.
+    /// An expired idle entry can have its delivery targets released by tidy.
     priv routes: Map<u32, Way>
+    priv route_sweep: RouteSweep = RouteSweep {}
     /// Accepted but not committed: scheduled once they are safe.
     priv arriving: Vec<Arrival>
-    /// Messages to finish once the current batch, with their bounces, is safe.
+    /// Outcomes waiting for a bounce to commit or for the next batch to have room.
     priv closing: Vec<Closing>
     /// Held, but not scheduled, because the disk would not give them up. [[Engine.tidy]] tries
     /// again.
@@ -103,10 +126,17 @@ pub linear struct Engine {
 priv struct Closing {
     priv ref: spool.Ref
     priv queue: u32
-    /// Logged once the message is finished. `.None` when it is done already, and only the note
-    /// of it is missing: then it must not be tried again, whatever happens to the commit.
+    /// Only legacy finishes already mirrored to the live log have no event.
     priv event: Option<Event>
+    priv decided: u32 = 0
+    /// A permanent error stops new work. Other pending decisions can
+    /// still drain without reattempting this malformed record.
+    priv failed: bool = false
+    /// Still waiting for space to stage the bounce itself.
+    priv bounce: Option<PendingBounce> = .None
 }
+
+priv struct PendingBounce { priv envelopes: Vec<mail.Envelope>, priv body: std.bytes.Bytes }
 
 priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event }
 
@@ -124,18 +154,32 @@ pub struct Way {
 
 /// Opens the spool in `dir` and schedules everything in it.
 pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (Engine, spool.Report) needs { std.sys.Fs, std.sys.Random } fails { spool.Error } {
+    if settings.delivery_buffer != 0 && settings.delivery_buffer.saturating_sub(settings.max_stored) < DELIVERY_HEADROOM {
+        fail .BadOption
+    }
     let scheduler = queue.Scheduler.new(now) catch { std.sys.IoError { kind, .. } => fail spool.Error.Io { kind } }
     let seed = std.sys.Random.bytes(8) catch { _ => fail spool.Error.Io { kind: .Invalid } }
-    let (store, report) = spool.open(dir, spool.Options {
+    let options = spool.Options {
         salt, journal: settings.journal, sign_on_delivery: !settings.signing_policy.is_empty(), worker: settings.worker || (settings.pack_bodies && !settings.journal),
+        reserved: settings.reserved_journal, event_journal_bytes: settings.event_journal_bytes,
         share_bodies: true, max_message: settings.max_stored,
         sync: if settings.journal && std.os.target() is .MacOs { .Stable } else { .Ordered },
-    })?
+    }
+    if options.reserved { options.segment_bytes = RESERVED_SEGMENT_BYTES }
+    let (store, report) = spool.open(dir, options)?
+    // A quarantined message has no authoritative outcome to export.
+    // Leave the spool intact for inspection and refuse new traffic.
+    if settings.event_journal_bytes != 0 && store.has_damaged_segment() {
+        store.abandon()
+        fail .Corrupt
+    }
     let recent = Vec.filled<Option<Recent>>(std.num.min(settings.recent_slots, 1024), .None)
     let e = Engine {
-        recent, store: move store, scheduler: move scheduler, settings: move settings, lanes: [], routes: Map.new(),
+        recent, now, store: move store, scheduler: move scheduler, settings: move settings, lanes: [], routes: Map.new(),
         arriving: [], closing: [], unread: [], events: [], trace: std.bytes.load_u64_le(seed, 0),
     }
+    load_labels(mut e, dir) catch { why => { e.abandon(); fail why } }
+    load_controls(mut e, dir, now, report) catch { why => { e.abandon(); fail why } }
     for ref in e.store.refs() {
         let due = if (try e.store.info(ref)) is .Ok(i) { i.due } else { now }
         // A v6 queue cannot start until every outstanding signing
@@ -147,12 +191,21 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
 
 /// Schedules a held message whose queue is not known.
 priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sys.Fs } {
+    // A restart may lower max_message. Refuse an incompatible configuration
+    // before scheduling any work. The original queue remains recoverable.
+    if e.settings.delivery_buffer != 0 {
+        let .Ok(info) = try e.store.info(ref) else { return false }
+        if info.env_len.to_u64() + info.body_len.to_u64() > e.settings.max_stored ||
+            info.load_size() > e.settings.delivery_buffer { return false }
+    }
     let envelope = load_envelope(mut e, ref) catch {
         Unreadable {} => {
             if (try e.store.info(ref)) is .Ok(_) { e.unread.push(ref) }
-            return e.settings.signing_policy.is_empty()
+            return e.settings.signing_policy.is_empty() && e.settings.delivery_buffer == 0
         }
     }
+    if e.settings.delivery_buffer != 0 && envelope.packed is .Some(p) &&
+        p.prefix.to_u64() + p.original.to_u64() > e.settings.max_stored { return false }
     if envelope.signing is .Some(s) && s.policy != e.settings.signing_policy {
         e.unread.push(ref)
         return false
@@ -163,6 +216,9 @@ priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sy
 }
 
 pub fn Engine.held(e: Engine) -> u64 { e.store.len() }
+
+/// Existing mail can retire after the journal reaches this admission limit.
+pub fn Engine.event_budget_available(e: Engine) -> bool { e.store.event_budget_available() }
 
 /// Bytes currently waiting for a commit, used to bound signing batches.
 pub fn Engine.staged_bytes(e: Engine) -> u64 { e.store.staged_bytes() }
@@ -190,12 +246,16 @@ priv fn queue_name(m: mail.Envelope, lane: Lane) -> str {
 
 priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 {
     let lane = lane_of(e.settings, envelope, id)
+    if e.admin.labels.len() > 0 && e.admin.labels.lookup(id) is .Some(labels) { return label_queue(mut e, labels, lane) }
     lane_queue(mut e, queue_name(envelope, lane), lane)
 }
 
 priv fn lane_queue(mut e: Engine, name: str, lane: Lane) -> u32 {
     let id = e.scheduler.queue(name)
-    if id.to_u64() == e.lanes.len() { e.lanes.push(lane.clone()) }
+    if id.to_u64() == e.lanes.len() {
+        e.lanes.push(lane.clone())
+        if e.settings.queue_admin { register_queue(mut e, name, id) }
+    }
     id
 }
 
@@ -217,6 +277,12 @@ pub enum Rejection {
 /// only then may the sender hear `250`. On a rejection nothing is staged. `top` goes on top of
 /// the message: see [[prepare]].
 pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32) needs { spool.Hardware } fails { Rejection } {
+    if e.settings.event_journal_bytes != 0 {
+        if e.pipeline_failed() || !e.event_budget_available() { fail .Busy }
+        // Without a receipt the recovered message would look like SMTP
+        // mail and could send a DSN to the HTTP caller's envelope sender.
+        if m.protocol == "HTTP" && m.binding is .None { fail .BadEnvelope }
+    }
     let (hops, head) = mail.count_and_end(body, "received")
     if hops > mail.MAX_HOPS { fail .Loop }
     e.trace = e.trace.wrapping_add(1)
@@ -391,7 +457,7 @@ pub fn Engine.begin_sync(mut e: Engine, now: u32) -> Pending needs { spool.Hardw
 pub fn Engine.can_pipeline(e: Engine) -> bool { e.store.can_pipeline() }
 
 /// Until replay, no new delivery verdict could be durably recorded.
-pub fn Engine.pipeline_failed(e: Engine) -> bool { e.store.pipeline_failed() }
+pub fn Engine.pipeline_failed(e: Engine) -> bool { e.event_fault || e.admin.rule_fault || e.store.pipeline_failed() }
 
 pub fn Engine.begin_pipeline(mut e: Engine, now: u32) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
     if !e.can_pipeline() { fail .BatchFull }
@@ -400,6 +466,7 @@ pub fn Engine.begin_pipeline(mut e: Engine, now: u32) -> Pending needs { spool.H
 
 priv fn start_sync(mut e: Engine, now: u32, pipeline: bool) -> Pending needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
     if e.store.syncing() || e.store.staged_bytes() == 0 { fail .BatchFull }
+    e.now = now
     let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
     let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
     let sync = try {
@@ -432,25 +499,36 @@ pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) need
 }
 
 priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Closing>, result: Result<(), spool.Error>, now: u32) fails { spool.Error } {
+    e.now = now
     if result is .Err(why) {
         e.events.push(.DiskTrouble { why: "$why" })
         if !e.recent.is_empty() { for a in arriving { let _ = forget(mut e, a.ref) } }
         for c in move closing {
-            // Its bounce was among the arrivals and is gone, so the message is tried again.
-            if c.event is .Some(_) { e.scheduler.add(c.queue, c.ref.token(), now.saturating_add(60)) } else { e.closing.push(move c) }
+            // Only a legacy bounce may be retried after a failed commit.
+            // A retained outcome may already have reached disk and needs replay.
+            if e.settings.event_journal_bytes == 0 && c.event is .Some(_) {
+                e.scheduler.add(c.queue, c.ref.token(), now.saturating_add(60))
+            } else { e.closing.push(move c) }
         }
         fail why
+    }
+    if !e.admin.ending.is_empty() {
+        for event in move std.mem.replace(mut e.admin.ending, Vec.new<Event>()) { e.events.push(move event) }
     }
     for a in move arriving {
         let id = lane_queue(mut e, a.queue, a.lane)
         e.scheduler.add(id, a.ref.token(), now)
         e.events.push(move a.event)
     }
-    // Their bounces are safe now. These finishes go out with the next commit: a crash before it
-    // repeats a bounce, which beats losing one.
-    for c in closing {
-        finish(mut e, c.ref)
-        if c.event is .Some(event) { e.events.push(event.clone()) }
+    // This batch's bounces are safe. Resume dependent finishes and any
+    // outcomes that ran out of staging space, preserving their decision times.
+    for c in move closing {
+        if c.failed { e.closing.push(move c); continue }
+        let .Some(event) = move c.event else { finish(mut e, c.ref); continue }
+        match move c.bounce {
+            .Some(bounce) => stage_bounce(mut e, c.ref, c.queue, move event, move bounce, c.decided)
+            .None => record_verdict(mut e, c.ref, c.queue, move event, c.decided)
+        }
     }
 }
 
@@ -475,9 +553,10 @@ pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs }
     if e.store.syncing() { return }
     let unread = std.mem.replace(mut e.unread, Vec.new<spool.Ref>())
     for ref in unread { let _ = schedule(mut e, ref, now) }
+    tidy_routes(mut e, ROUTE_TIDY_STEPS)
     // Compaction commits. If that failed here, arrivals would be dropped behind our back, and
     // the next commit would succeed without them.
-    if !e.arriving.is_empty() || !e.closing.is_empty() {
+    if !e.arriving.is_empty() || !e.closing.is_empty() || !e.admin.ending.is_empty() {
         // Empty sealed segments can always go. Keep staged bounces with the
         // engine until it can publish them in a regular commit.
         let _ = e.store.reclaim()?
@@ -489,6 +568,15 @@ pub fn Engine.tidy(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs }
 /// Commits and closes.
 pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs } fails { spool.Error } {
     let first = try e.commit(now)
+    // A formerly full batch can leave both a bounce and its dependent
+    // finish to write. Store.close alone cannot publish that dependency.
+    if e.settings.event_journal_bytes != 0 {
+        while first is .Ok(_) && !e.closing.is_empty() && e.staged_bytes() > 0 {
+            first = try e.commit(now)
+        }
+        if first is .Ok(_) && e.event_fault { first = .Err(.Corrupt) }
+        if first is .Ok(_) && !e.closing.is_empty() { first = .Err(.BatchFull) }
+    }
     let Engine { store, .. } = move e
     store.close()?
     if first is .Err(why) { fail why }
@@ -502,3 +590,16 @@ pub fn Engine.abandon(move e: Engine) needs { std.sys.Fs } {
 
 /// Whether an idle connection to this site has work to request.
 pub fn Engine.has_ready(e: Engine, site: u32) -> bool { e.scheduler.has_ready(site) }
+
+pub fn Engine.reserve_first(mut e: Engine) needs { std.sys.Fs, spool.Hardware } fails { std.sys.IoError } {
+    e.store.reserve_first()?
+}
+
+/// Only the event loop may hand work to the reservation thread and take it back.
+pub fn Engine.take_prefill(mut e: Engine) -> Option<spool.Prefill> needs { std.sys.Fs } {
+    e.store.take_prefill()
+}
+
+pub fn Engine.accept_prefill(mut e: Engine, move job: spool.Prefill) needs { std.sys.Fs } {
+    e.store.accept_prefill(move job)
+}

@@ -25,11 +25,13 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     }
     let now = now_ms()
     s.engine.advance(seconds(now))
-    for found in Lookup.finished() {
-        s.looking = s.looking.saturating_sub(1)
-        match found.result {
-            .Ok(route) => s.engine.routed(found.queue, route, seconds(now))
-            .Err(why) => s.engine.unroutable(found.queue, why, seconds(now))
+    if s.looking > 0 {
+        for found in Lookup.finished() {
+            s.looking = s.looking.saturating_sub(1)
+            match found.result {
+                .Ok(route) => s.engine.routed(found.queue, route, seconds(now))
+                .Err(why) => s.engine.unroutable(found.queue, why, seconds(now))
+            }
         }
     }
     if s.config.worker == 0 && !s.config.reuse_relay { resume_paused(mut s, now) }
@@ -37,10 +39,27 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
     if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
     now = now_ms()
+    if s.config.api is .Some(admin) && admin.admin_token_sha256 is .Some(_) {
+        s.engine.admin_tick(now) catch { why => {
+            s.disk_error = true
+            write_events([.DiskTrouble { why: "queue controls: $why" }], now, s.config.worker, mut s.event_log_failed)
+        } }
+        if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "queue controls require recovery") }
+    }
     if s.config.worker != 0 || s.config.reuse_relay { resume_paused(mut s, now) }
     if !s.stopping {
-        while s.engine.unresolved() is .Some((queue, domain)) { s.looking += 1; Lookup.start(queue, domain) }
-        while s.engine.connect(now) is .Some((site, way)) { dial_site(mut s, site, way) }
+        // Leave excess work on the scheduler's FIFO. A queue handed out by
+        // unresolved() must receive an answer, so reserve room before taking it.
+        while can_lookup(s) {
+            let .Some((queue, domain)) = s.engine.unresolved() else { break }
+            s.looking += 1
+            Lookup.start(queue, domain)
+        }
+        // Check before taking a connection or spending any rate tokens.
+        while can_dial(s) {
+            let .Some((site, way)) = s.engine.connect(now) else { break }
+            dial_site(mut s, site, way)
+        }
     }
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
     if now >= s.next_tidy_ms && s.waiting.is_empty() {
@@ -49,24 +68,28 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         if !s.pending_api.is_empty() { let _ = commit_journal(mut s, now) }
         if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
         s.next_tidy_ms = now + 10_000
-        s.engine.tidy(seconds(now)) catch { why => write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker) }
+        s.engine.tidy(seconds(now)) catch { why =>
+            write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker, mut s.event_log_failed)
+        }
     } else if now >= s.next_trim_ms && (s.config.worker != 0 || s.config.api is .Some(api) && api.journal_receipts) {
         // At high throughput several gigabytes can pass through the spool
         // between full cleanups. Retire at most one file per short interval.
         s.next_trim_ms = now + 100
         s.engine.trim() catch { why => {
             s.next_trim_ms = s.next_tidy_ms
-            write_events([.DiskTrouble { why: "releasing segment: $why" }], now, s.config.worker)
+            write_events([.DiskTrouble { why: "releasing segment: $why" }], now, s.config.worker, mut s.event_log_failed)
         } }
     }
     if !s.async_seals { sign_inline(mut s, now) }
-    write_events(s.engine.take_events(), now, s.config.worker)
+    write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
 }
+
+priv fn can_lookup(s: Server) -> bool { s.config.lookup_slots == 0 || s.looking < s.config.lookup_slots }
 
 priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
     if !s.seals.is_empty() || !s.waiting.is_empty() || !s.arrived.is_empty() || (!s.api_active && !s.api_ready.is_empty()) { return 0 }
     let wake = std.num.min(s.next_second_ms, s.next_tidy_ms)
-    if !s.stopping { wake = std.num.min(wake, s.engine.wake_ms() ?? wake) }
+    if !s.stopping { wake = std.num.min(wake, s.engine.wake_for_work(can_dial(s), can_lookup(s)) ?? wake) }
     if !s.pending_api.is_empty() {
         if s.stopping { return 0 }
         let left = s.pending_by.saturating_sub(std.sys.Clock.now() / 1_000_000)
@@ -335,8 +358,9 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
     // The first commit makes bounces safe, the second one ends the messages they are about.
     let saved = try { s.engine.commit(seconds(now))?; s.engine.commit(seconds(now))? }
     let left = s.engine.held()
-    write_events(s.engine.take_events(), now, s.config.worker)
-    let Server { engine, worker_quotas, .. } = move s
+    write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
+    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.close(seconds(now))?
     if saved is .Err(why) { fail why }
@@ -346,7 +370,8 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, worker_quotas, .. } = move s
+    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.abandon()
 }

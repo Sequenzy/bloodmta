@@ -1,0 +1,240 @@
+/// Report actual scheduled entries. Counters exclude work already handed to
+/// a connection, which cannot safely be cancelled while the outcome is unknown.
+namespace server
+
+priv fn admin_stamp(ms: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ms, 9223372036854).to_i64() * 1_000_000 })
+}
+
+priv fn admin_error() -> Answer { problem(503, "queue_state_unknown", "queue", true) }
+
+priv fn admin_reply(mut out: std.bytes.Bytes) -> Answer {
+    if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "limit", false) }
+    Answer { status: 200, body: out.to_str() ?? { return admin_error() } }
+}
+
+priv fn gauge(mut out: std.bytes.Bytes, name: str, values: Map<str, u64>) {
+    out.push_str("# TYPE ${name}_count gauge\n")
+    for key in values.keys_view() {
+        let n = values.get(key) ?? 0
+        let label = key.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        if name == "ready" { out.push_str("ready_count{service=\"smtp_client:$label\"} $n\n") }
+        else { out.push_str("scheduled_count{queue=\"$label\"} $n\n") }
+        if out.len() > HTTP_BODY_LIMIT { return }
+    }
+}
+
+priv fn queue_metrics(s: Server) -> Answer {
+    let answer = metrics(s)
+    let out = std.bytes.Bytes.new()
+    out.push_str(answer.body)
+    let queues = Map.new<str, u64>()
+    let sites = Map.new<str, u64>()
+    let minimum = out.len()
+    s.engine.visit_counts(false) { q =>
+        let count = queues.get(q.name) ?? 0
+        if count == 0 { minimum += q.name.len() + 24 }
+        queues.insert(q.name.clone(), count + q.count)
+        if !q.ready_name.is_empty() {
+            if !sites.contains(q.ready_name) { minimum += q.ready_name.len() + 24 }
+            let ready = sites.get(q.ready_name) ?? 0
+            sites.insert(q.ready_name.clone(), ready + q.ready)
+        }
+        minimum <= HTTP_BODY_LIMIT
+    }
+    if minimum > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+    gauge(mut out, "scheduled", queues)
+    gauge(mut out, "ready", sites)
+    if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+    answer.body = out.to_str() ?? { return admin_error() }
+    answer
+}
+
+priv fn inspection(mut out: std.bytes.Bytes, m: mta.Inspection) {
+    out.push_str("{\"id\":\"${m.id}\",\"message\":{\"num_attempts\":${m.attempts}")
+    field(mut out, "recipient", m.recipient)
+    field(mut out, "sender", m.sender)
+    field(mut out, "due", admin_stamp(m.due.to_u64() * 1000))
+    out.push_str(",\"meta\":{\"campaign\":")
+    std.json.push_str(mut out, m.campaign)
+    field(mut out, "tenant", m.tenant)
+    out.push_str("}}}")
+}
+
+priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool, ms: u64) -> Answer needs { std.sys.Fs } {
+    let .Ok(q) = try inspect_query(path, message) else { return problem(400, "invalid_query", "request", false) }
+    if !ready && q.include_queues is .Some(_) { return problem(400, "invalid_query", "request", false) }
+    let out = std.bytes.Bytes.new()
+    if message {
+        let .Ok(found) = try s.engine.admin_lookup(q.id) else { return admin_error() }
+        let .Some(m) = found else { return problem(404, "not_found", "id", false) }
+        inspection(mut out, m)
+    } else {
+        let count: u64 = 0
+        let delayed: u64 = 0
+        let held: u64 = 0
+        let sites = std.Set.new<u32>()
+        let connections: u64 = 0
+        let names = std.Set.new<str>()
+        let scheduled = std.bytes.Bytes.new()
+        s.engine.visit_counts(ready) { row =>
+            if (ready && row.ready_name != q.name) || (!ready && row.name != q.name) { return true }
+            let n = if ready { row.ready } else { row.count }
+            count += n
+            if !ready { delayed += row.delayed }
+            if row.held { held += n }
+            if ready && sites.insert(row.site) { connections += row.connections.to_u64() }
+            if n > 0 && q.include_queues == .Some(true) && names.insert(row.name.clone()) {
+                if scheduled.len() > 0 { scheduled.push_byte(',') }
+                std.json.push_str(mut scheduled, row.name)
+            }
+            scheduled.len() <= HTTP_BODY_LIMIT
+        }
+        if scheduled.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+        if count == 0 { return problem(404, "not_found", "queue_name", false) }
+        let .Ok(sample) = try s.engine.admin_sample(q.name, ready, q.limit) else { return admin_error() }
+        out.push_str("{\"queue_name\":")
+        std.json.push_str(mut out, q.name)
+        field(mut out, "now", admin_stamp(ms))
+        if ready {
+            let source_end = q.name.find("->") ?? q.name.len()
+            field(mut out, "egress_source", q.name[0..source_end].clone())
+            field(mut out, "protocol", "smtp_client")
+            out.push_str(",\"state\":{\"ready_count\":$count,\"connection_count\":$connections,\"suspended\":")
+            for rule in s.engine.admin_rules() {
+                if rule.action == .Ready && rule.selector.name == q.name {
+                    rule_start(mut out, rule, ms)
+                    field(mut out, "name", rule.selector.name)
+                    out.push_byte('}')
+                    break
+                }
+            } else { out.push_str("null") }
+            out.push_byte('}')
+            if q.include_queues == .Some(true) {
+                out.push_str(",\"scheduled_queue_names\":[")
+                out.push_bytes(scheduled.view_of())
+                out.push_byte(']')
+            }
+        }
+        out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held,\"queue_config\":{},\"messages\":[")
+        for i in 0..sample.len() {
+            if i > 0 { out.push_byte(',') }
+            inspection(mut out, sample[i])
+        }
+        out.push_str("]}")
+    }
+    admin_reply(mut out)
+}
+
+priv fn rule_start(mut out: std.bytes.Bytes, rule: mta.Rule, ms: u64) {
+    let duration = (rule.expires_ms.saturating_sub(ms) + 999) / 1000
+    out.push_str("{\"id\":\"${rule.id}\",\"duration\":\"${duration}s\"")
+    field(mut out, "expires", admin_stamp(rule.expires_ms))
+    field(mut out, "reason", rule.reason)
+}
+
+priv fn admin_list(s: Server, action: mta.Directive, ms: u64) -> Answer {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for rule in s.engine.admin_rules() {
+        if rule.action != action { continue }
+        if rule.failed { return admin_error() }
+        if out.len() > 1 { out.push_byte(',') }
+        rule_start(mut out, rule, ms)
+        let sel = rule.selector
+        if !sel.name.is_empty() { field(mut out, "name", sel.name) }
+        if !sel.campaign.is_empty() { field(mut out, "campaign", sel.campaign) }
+        if !sel.tenant.is_empty() { field(mut out, "tenant", sel.tenant) }
+        if !sel.domain.is_empty() { field(mut out, "domain", sel.domain) }
+        if !sel.queue_names.is_empty() {
+            out.push_str(",\"queue_names\":")
+            out.push_str(std.json.encode(sel.queue_names))
+        }
+        if action == .Bounce {
+            out.push_str(",\"total_bounced\":${rule.total},\"bounced\":{")
+            let first = true
+            for key in rule.bounced.keys_view() {
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, key)
+                let n = rule.bounced.get(key) ?? 0
+                out.push_str(":$n")
+                if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+            }
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    admin_reply(mut out)
+}
+
+/// Only resolved queues with waiting work and a currently exhausted dial
+/// budget have a state. Suspensions remain on the suspension endpoints.
+priv fn ready_states(s: Server, path: str, ms: u64) -> Answer {
+    let names = std.Set.new<str>()
+    let mark = path.find("?") ?? path.len()
+    if mark + 1 < path.len() {
+        let args = path[mark + 1..path.len()]
+        if !args.starts_with("queues=") || args.contains("&") { return problem(400, "invalid_query", "request", false) }
+        let decoded = ""
+        if (try std.url.decode_component(args[7..args.len()].clone().replace("+", " "), mut decoded)) is .Err(_) {
+            return problem(400, "invalid_query", "request", false)
+        }
+        // A ready name can contain a comma-separated MX list. The client
+        // encodes the whole filter, including separators between names.
+        let start = 0u64
+        for i in 0..(decoded.len() + 1) {
+            if i < decoded.len() && decoded.byte(i) != ',' { continue }
+            let item = decoded[start..i]
+            if item.contains("->") && !item.ends_with("@smtp_client") {
+                if i < decoded.len() && item.len() < 512 { continue }
+                return problem(400, "invalid_query", "request", false)
+            }
+            if !admin_text(item) || names.len() >= 64 || !names.insert(item.clone()) {
+                return problem(400, "invalid_query", "request", false)
+            }
+            start = i + 1
+        }
+        if names.len() == 0 { return problem(400, "invalid_query", "request", false) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"states_by_ready_queue\":{")
+    let states = Map.new<str, queue.DialLimits>()
+    let minimum = out.len()
+    s.engine.visit_dial_limits(ms) { label, limits =>
+        if names.len() == 0 || names.contains(label) {
+            let merged = states.get(label) ?? queue.DialLimits {}
+            // Each distinct state has at least one reason and a timestamp.
+            if merged.connections is .None && merged.rate is .None { minimum += label.len() + 52 }
+            if limits.connections is .Some(at) { merged.connections = .Some(std.num.min(at, merged.connections ?? at)) }
+            if limits.rate is .Some(at) { merged.rate = .Some(std.num.min(at, merged.rate ?? at)) }
+            states.insert(label.clone(), merged)
+        }
+        minimum <= HTTP_BODY_LIMIT
+    }
+    if minimum > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+    let first = true
+    for name in states.keys_view() {
+        let .Ok(limits) = try states.get(name) else { return admin_error() }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, name)
+        out.push_str(":{")
+        if limits.connections is .Some(start) {
+            out.push_str("\"connection_limited\":{\"context\":\"site or provider connection limit\"")
+            field(mut out, "since", admin_stamp(start))
+            out.push_byte('}')
+        }
+        if limits.rate is .Some(start) {
+            if limits.connections is .Some(_) { out.push_byte(',') }
+            out.push_str("\"connection_rate_throttled\":{\"context\":\"site or provider connection rate\"")
+            field(mut out, "since", admin_stamp(start))
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+    }
+    out.push_str("}}")
+    admin_reply(mut out)
+}

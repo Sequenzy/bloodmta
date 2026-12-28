@@ -5,7 +5,9 @@ blood pkg fetch
 blood check
 blood test
 blood build bloodmta.main --release -o .blood/bloodmta
-for test in e2e auth inbound_budget chunking signing live_crash bulk group_crash workers doctor api quota; do
+for test in e2e auth inbound_budget chunking signing live_crash bulk group_crash workers doctor api quota \
+    mx_budget outbound_budget prefill queue_admin admin_restart log_failure worker_log_failure \
+    receipt_monitor event_export; do
     python3 "tests/$test.py" .blood/bloodmta
 done
 for test in tests/test_*.py; do

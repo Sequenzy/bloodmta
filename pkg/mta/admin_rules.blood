@@ -1,0 +1,271 @@
+/// Durable controls live beside the spool under its exclusive writer lock.
+/// The marker binds the spool guard to one revision, or the two sides of
+/// an interrupted update. A prior snapshot must never revive a bounce.
+namespace mta
+
+priv const RULE_BYTES: u64 = 4_194_304
+priv const RULE_LIMIT: u64 = 128
+priv const COUNTER_BYTES: u64 = 524_288
+
+@derive(std.Json)
+priv struct RuleCount { priv name: str, priv count: u64 }
+
+@derive(std.Json)
+priv struct BounceIntent { priv id: u64, priv name: str }
+
+@derive(std.Json)
+priv struct StoredRule {
+    priv id: str
+    priv action: str
+    priv selector: Selection
+    priv reason: str
+    priv expires_ms: u64
+    priv counts: Vec<RuleCount>
+    priv failed: bool
+}
+
+@derive(std.Json)
+priv struct RuleSnapshot {
+    priv guard: str
+    priv written_ms: u64
+    priv rules: Vec<StoredRule>
+    priv sweeping: str
+    priv pending: Vec<BounceIntent>
+}
+
+priv fn rule_text(s: str) -> bool {
+    if s.len() > 512 || s.trim().is_empty() { return false }
+    let bytes: [u8] = s
+    for c in bytes { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn valid_rule(r: Rule, ms: u64) -> bool {
+    if !valid_label(r.id) || !rule_text(r.reason) || r.expires_ms <= ms || r.expires_ms - ms > 86_400_000 { return false }
+    let sel = r.selector
+    if r.action == .Ready {
+        return rule_text(sel.name) && sel.name.contains("->") && sel.name.ends_with("@smtp_client") &&
+            sel.campaign.is_empty() && sel.tenant.is_empty() && sel.domain.is_empty() && sel.queue_names.is_empty()
+    }
+    if !specific(sel) || sel.queue_names.len() > 64 ||
+        !sel.domain.is_empty() && (!dns.is_host_name(sel.domain) || sel.domain != dns.to_lower(sel.domain)) ||
+        !sel.campaign.is_empty() && !valid_label(sel.campaign) ||
+        !sel.tenant.is_empty() && !valid_label(sel.tenant) { return false }
+    let seen = std.Set.new<str>()
+    for q in sel.queue_names { if !rule_text(q) || !seen.insert(q.clone()) { return false } }
+    true
+}
+
+priv fn read_control(path: str) -> Option<str> needs { std.sys.Fs } fails { spool.Error } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, .. } => fail spool.Error.Io { kind }
+    }
+    if st.kind != .File || st.nlink > 1 || st.mode & 63 != 0 || st.len > RULE_BYTES { fail .Corrupt }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, RULE_BYTES) catch {
+        std.sys.IoError { kind, .. } => fail spool.Error.Io { kind }
+    }
+    let value = bytes.to_str() catch { _ => fail spool.Error.Corrupt }
+    .Some(move value)
+}
+
+/// A failed directory barrier leaves the published name uncertain. Never
+/// release a hold or run a destructive sweep until the spool is reopened.
+priv fn write_control(mut admin: Admin, path: str, data: str) needs { std.sys.Fs } fails { spool.Error } {
+    if data.len() > RULE_BYTES { fail .TooLarge }
+    let file = std.sys.AtomicFile.create(path, 384) catch { std.sys.IoError { kind, .. } => fail spool.Error.Io { kind } }
+    file.write_all(std.bytes.of_str(data)) catch {
+        std.sys.IoError { kind, .. } => { file.abort(); fail spool.Error.Io { kind } }
+    }
+    match try file.commit_durable_staged(.Stable) {
+        .Ok(_) => {}
+        .Err(.SyncDir { .. }) => { admin.rule_fault = true; fail spool.Error.Io { kind: .Invalid } }
+        .Err(_) => fail spool.Error.Io { kind: .Invalid }
+    }
+}
+
+priv fn rule_hash(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+
+priv fn encode_rules(snapshot: RuleSnapshot) -> str {
+    let json = std.json.encode(snapshot)
+    // An old guard-only marker cannot certify a new image.
+    let digest = rule_hash("admin-rules-v1\n$json")
+    "$digest\n$json"
+}
+
+priv fn rule_marker(guard: str, current: str, next: str) -> str {
+    let body = if next.is_empty() || current == next { "$guard\n$current" } else { "$guard\n$current\n$next" }
+    let digest = rule_hash("admin-rules-v1.required\n$body")
+    "$digest\n$body"
+}
+
+/// A legacy guard alone is valid only for a pre-upgrade snapshot. A
+/// transition certifies exactly the previous and proposed content hashes.
+/// Return true if a transition should be narrowed before we can serve.
+priv fn verify_marker(marker: Option<str>, state: RuleSnapshot, legacy: bool, digest: str) -> bool fails { spool.Error } {
+    let .Some(raw) = marker else {
+        if legacy && state.rules.is_empty() && state.pending.is_empty() && state.sweeping.is_empty() { return false }
+        fail .Corrupt
+    }
+    if legacy && raw == state.guard { return false }
+    if !legacy && raw == rule_marker(state.guard, digest, "") { return false }
+    if raw.len() != 259 { fail .Corrupt }
+    let parts = raw.split("\n")
+    if parts.len() != 4 || parts[1] != state.guard || !label_digest(parts[2]) || !label_digest(parts[3]) ||
+        (parts[2] != digest && parts[3] != digest) || raw != rule_marker(state.guard, parts[2], parts[3]) { fail .Corrupt }
+    true
+}
+
+priv fn snapshot_of(admin: Admin, skip: str) -> RuleSnapshot {
+    let rows = Vec.new<StoredRule>()
+    for r in admin.rules {
+        if r.id == skip || r.expires_ms <= admin.clock_ms { continue }
+        let counts = Vec.new<RuleCount>()
+        for key in r.bounced.keys_view() {
+            counts.push(RuleCount { name: key.clone(), count: r.bounced.get(key) ?? 0 })
+        }
+        let action = match r.action { .Suspend => "suspend", .Ready => "ready", .Bounce => "bounce" }
+        rows.push(StoredRule { id: r.id.clone(), action, selector: r.selector.clone(),
+            reason: r.reason.clone(), expires_ms: r.expires_ms, counts, failed: r.failed })
+    }
+    RuleSnapshot { guard: admin.guard.clone(), written_ms: admin.clock_ms, rules: move rows, sweeping: "", pending: [] }
+}
+
+priv fn save_controls(mut a: Admin, skip: str, sweeping: str, move pending: Vec<BounceIntent>) needs { std.sys.Fs } fails { spool.Error } {
+    if a.rule_fault { fail .Corrupt }
+    let path = a.rules_path.clone()
+    let snapshot = snapshot_of(a, skip)
+    snapshot.sweeping = sweeping.clone()
+    snapshot.pending = move pending
+    let data = encode_rules(snapshot)
+    // An intent becoming a distinct count can enlarge the field name and
+    // decimal value. Reserve enough to checkpoint every possible outcome.
+    if data.len() + 24 * snapshot.pending.len() > RULE_BYTES { fail .TooLarge }
+    if a.rules_digest.is_empty() {
+        // Only this empty bootstrap image may survive without a marker.
+        let empty = RuleSnapshot { guard: a.guard.clone(), written_ms: a.clock_ms, rules: [], sweeping: "", pending: [] }
+        let json = std.json.encode(empty)
+        let initial = "${rule_hash(json)}\n$json"
+        write_control(mut a, path, initial)?
+        a.rules_digest = rule_hash(initial)
+    }
+    let next = rule_hash(data)
+    let witness = rule_marker(a.guard, a.rules_digest, next)
+    write_control(mut a, "$path.required", witness)?
+    // If either publication fails, force replay before a later operation
+    // can release a hold or consume a pending cancellation.
+    write_control(mut a, path, data) catch { why => { a.rule_fault = true; fail why } }
+    if a.rules_digest != next {
+        let final_marker = rule_marker(a.guard, next, "")
+        write_control(mut a, "$path.required", final_marker) catch { why => { a.rule_fault = true; fail why } }
+    }
+    a.rules_digest = move next
+}
+
+priv fn add_bounce(mut r: Rule, name: str, count: u64) {
+    let n = r.bounced.get(name) ?? 0
+    r.bounced.insert(name.clone(), n + count)
+    r.total += count
+}
+
+/// Bound aggregate queue counters as well as the current intent. Reserve
+/// space for all distinct names before any message can be retired.
+priv fn count_space(admin: Admin, owner: str, pending: Vec<BounceIntent>) -> bool {
+    let bytes: u64 = 0
+    let known = std.Set.new<str>()
+    for r in admin.rules {
+        for name in r.bounced.keys_view() {
+            bytes += 64 + std.json.encode(name).len()
+            if r.id == owner { let _ = known.insert(name.clone()) }
+        }
+    }
+    for item in pending {
+        if known.insert(item.name.clone()) { bytes += 64 + std.json.encode(item.name).len() }
+    }
+    bytes <= COUNTER_BYTES
+}
+
+priv fn unpack_rules(mut e: Engine, state: RuleSnapshot, damaged: bool) fails { spool.Error } {
+    if state.rules.len() > RULE_LIMIT || state.pending.len() > 1025 ||
+        state.pending.is_empty() != state.sweeping.is_empty() { fail .Corrupt }
+    let seen = std.Set.new<str>()
+    for row in state.rules {
+        let action: Directive = match row.action {
+            "suspend" => .Suspend
+            "ready" => .Ready
+            "bounce" => .Bounce
+            _ => fail spool.Error.Corrupt
+        }
+        let r = Rule { id: row.id.clone(), action, selector: row.selector.clone(), reason: row.reason.clone(),
+            expires_ms: row.expires_ms, failed: row.failed }
+        if !valid_rule(r, state.written_ms) || !seen.insert(r.id.clone()) ||
+            action != .Bounce && (row.failed || !row.counts.is_empty()) { fail .Corrupt }
+        for item in row.counts {
+            if item.name.is_empty() || item.count == 0 || item.count > std.u64.MAX - r.total ||
+                r.bounced.contains(item.name) { fail .Corrupt }
+            add_bounce(mut r, item.name, item.count)
+        }
+        e.admin.rules.push(move r)
+    }
+    if !count_space(e.admin, state.sweeping, state.pending) { fail .Corrupt }
+    if state.pending.is_empty() { return }
+    // No other operation may consume these IDs before the finish commit.
+    // Surviving IDs stay scheduled. Missing IDs count once only on clean
+    // replay. A damaged spool cannot establish a cancellation count.
+    let missing = std.Set.new<u64>()
+    for item in state.pending {
+        if item.name.is_empty() || item.id == 0 || !missing.insert(item.id) { fail .Corrupt }
+    }
+    e.store.visit_live { r =>
+        let _ = missing.remove(r.id)
+        !missing.is_empty()
+    }
+    for i in 0..e.admin.rules.len() {
+        if e.admin.rules[i].id != state.sweeping { continue }
+        if e.admin.rules[i].action != .Bounce { fail .Corrupt }
+        for item in state.pending {
+            if e.admin.rules[i].total == std.u64.MAX { fail .Corrupt }
+            if damaged { e.admin.rules[i].failed = true }
+            else if missing.contains(item.id) { add_bounce(mut e.admin.rules[i], item.name, 1) }
+        }
+        return
+    }
+    fail .Corrupt
+}
+
+priv fn load_controls(mut e: Engine, dir: str, now: u32, report: spool.Report) needs { std.sys.Fs } fails { spool.Error } {
+    let path = std.path.join(dir, "admin-rules-v1")
+    e.admin.rules_path = path.clone()
+    e.admin.clock_ms = now.to_u64() * 1000
+    let marker = read_control("$path.required")?
+    let .Some(data) = read_control(path)? else {
+        if marker is .Some(_) { fail .Corrupt }
+        e.admin.guard = std.enc.hex_32(std.crypto.sha256("controls\n${e.trace}"))
+        return
+    }
+    if (data.find("\n") ?? 0) != 64 { fail .Corrupt }
+    let json = data[65..data.len()]
+    let legacy = data[0..64] == rule_hash(json)
+    if !legacy && data[0..64] != rule_hash("admin-rules-v1\n$json") { fail .Corrupt }
+    let state = std.json.decode<RuleSnapshot>(json) catch { _ => fail spool.Error.Corrupt }
+    if !label_digest(state.guard) || std.json.encode(state) != json { fail .Corrupt }
+    let digest = rule_hash(data)
+    let pending_marker = verify_marker(marker, state, legacy, digest)?
+    e.admin.guard = state.guard.clone()
+    e.admin.rules_digest = digest.clone()
+    if !state.rules.is_empty() {
+        if state.written_ms / 1000 > now.to_u64() { fail .BadOption }
+        // Engine.open receives whole seconds. A new snapshot in this same
+        // second cannot predate a previously accepted 24-hour deadline.
+        e.admin.clock_ms = std.num.max(e.admin.clock_ms, state.written_ms)
+    }
+    unpack_rules(mut e, state, report.receipts_uncertain || !report.damage.is_empty())?
+    refresh_all(mut e)
+    e.admin_expire(now.to_u64() * 1000)?
+    if !e.admin.rules.is_empty() && !e.settings.queue_admin { fail .BadOption }
+    // Expiry may already have published a fully reconciled image.
+    if e.admin.rules_digest == digest {
+        if legacy || !state.pending.is_empty() { save_controls(mut e.admin, "", "", [])? }
+        else if pending_marker { write_control(mut e.admin, "$path.required", rule_marker(state.guard, digest, ""))? }
+    }
+}

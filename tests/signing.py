@@ -116,6 +116,8 @@ def api_request(port, token, body, submit=False):
 
 
 def concurrent(keys, config):
+    from api import ApiMta
+
     token = "bm1_" + secrets.token_hex(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     port = e.free_port()
@@ -124,7 +126,7 @@ def concurrent(keys, config):
             "content": {"subject": "signed api", "text": "first\n.\nlast\n"}}
     config += f'[api]\nport = {port}\nusername = "api"\ntoken_sha256 = "{digest}"\nsender_domains = ["{DOMAINS[0]}"]\n'
     with e.Receiver(e.free_port()) as receiver:
-        m = e.Mta("concurrent", receiver.server_address[1], extra=config, env={"BLOOD_THREADS": "3"})
+        m = ApiMta("concurrent", receiver.server_address[1], extra=config, env={"BLOOD_THREADS": "3"})
         assert api_request(port, token, data) == {"state": "valid", "recipient_count": 1}
         assert not receiver.mail and not m.events("accepted")
         count = 12
@@ -198,9 +200,140 @@ def shutdown(keys, config, workers=1):
         receiver.shutdown()
 
 
+def verify_profiles(raw, keys):
+    signatures = email.message_from_bytes(raw).get_all("DKIM-Signature", [])
+    assert len(signatures) == 2
+    tags = [dict(part.strip().split("=", 1) for part in header.split(";") if part.strip()) for header in signatures]
+    platform, customer = tags
+    assert [(t["d"], t["s"], t["a"]) for t in tags] == [
+        ("platform.test", "platform", "rsa-sha256"), ("customer.test", "customer", "rsa-sha256")]
+    assert "x" not in customer and int(platform["x"]) - int(platform["t"]) == 604800
+    assert platform["t"] == customer["t"] and platform["bh"] == customer["bh"]
+    for tag in tags:
+        names = "".join(tag["h"].split()).split(":")
+        assert names.count("from") == names.count("subject") == 2 and names.count("list-unsubscribe") == 1
+        assert names.count("feedback-id") == (2 if tag is platform else 0)
+
+    # The independent verifier checks the first signature. Neither profile
+    # covers other DKIM-Signature fields, so isolate the second by offset.
+    offset = raw.index(b"DKIM-Signature:", raw.index(b"DKIM-Signature:") + 1)
+    first, second = keys[DOMAINS[1]][1], keys[DOMAINS[0]][1]
+    assert e.dkim_is_valid(raw, first) and e.dkim_is_valid(raw[offset:], second)
+    assert not e.dkim_is_valid(raw, second) and not e.dkim_is_valid(raw[offset:], first)
+    tampered = raw.replace(b"Feedback-ID: track", b"Feedback-ID: other")
+    assert not e.dkim_is_valid(tampered, first) and e.dkim_is_valid(tampered[offset:], second)
+    for attack in [raw.replace(b"Subject: hello", b"Subject: other"), raw.replace(b"unique body", b"edited body"),
+                   raw.replace(b"Subject: hello", b"List-Unsubscribe: <mailto:bad@test>\r\nSubject: hello")]:
+        assert not e.dkim_is_valid(attack, first) and not e.dkim_is_valid(attack[offset:], second)
+
+
+def profiled(keys):
+    from api import ApiMta, DIGEST, PORT, POST, request
+    sender = "bounce@bounce.customer.test"
+    content = ('From: "User, Example" <user@News.Customer.Test>\r\nSubject: hello\r\n'
+               'Feedback-ID: track\r\n\r\nunique body\r\n')
+    body = dict(envelope_sender=sender, recipients=[dict(email="a@recipient.test")],
+                content=content, queue_signing_domain="customer.test")
+    profiles = ""
+    for profile, key in [("platform", 1), ("customer", 0)]:
+        profiles += f'''[[dkim]]
+domain = "bounce.customer.test"
+profile = "{profile}"
+from_domain = "news.customer.test"
+signing_domain = "{profile}.test"
+selector = "{profile}"
+key_file = "{Path(e.WORK, f"{key}.pem")}"
+'''
+    settings = profiles + f'''[api]
+port = {PORT}
+username = "test"
+token_sha256 = "{DIGEST}"
+sender_domains = ["bounce.customer.test"]
+journal_receipts = true
+sign_on_delivery = true
+queue_labels = true
+'''
+    with socket.create_server(("127.0.0.1", 0)) as blocked:
+        port = blocked.getsockname()[1]
+        m = ApiMta("profiled", port, relay="[]", extra=settings)
+        assert request("/v1/validate", json.dumps(body))[0] == 200
+        for rejected in [dict(body, queue_signing_domain="platform.test"),
+                         dict(body, queue_signing_domain="news.customer.test"),
+                         dict(body, content=content.replace("News.Customer.Test", "wrong.test")),
+                         dict(body, content="Bcc: other@hidden.test\r\n" + content),
+                         dict(body, content="X-Test: visible\r\n\tBcc: other@hidden.test\r\n" + content),
+                         dict(body, content="Resent-BCC: hidden@test\r\n" + content)]:
+            for path in ["/v1/validate", POST]:
+                assert request(path, json.dumps(rejected), "rejected") == (
+                    422, dict(code="invalid_headers", field="content", retryable=False))
+            assert request(POST + "/rejected")[0] == 404
+        assert not m.events("accepted")
+        wire = json.dumps(body).encode()
+        status, receipt = request(POST, wire, "held")
+        assert status == 201 and receipt["request_sha256"] == hashlib.sha256(wire).hexdigest()
+        m.stop(signal.SIGKILL)
+        m.log.close()
+        cfg = Path(m.config)
+        original = cfg.read_text()
+        for changed in [original.replace("news.customer.test", "orders.customer.test"),
+                        original.replace("platform.test", "other.test")]:
+            cfg.write_text(changed)
+            subprocess.run([e.BIN, "check", cfg], check=True, capture_output=True, timeout=5)
+            refused = subprocess.run([e.BIN, "serve", cfg], capture_output=True, timeout=5)
+            assert refused.returncode == 1 and b"listening on" not in refused.stderr
+    with e.Receiver(0) as sink:
+        cfg.write_text(original.replace(f"remote_port = {port}\n", f"remote_port = {sink.server_address[1]}\n"))
+        m.start()
+        assert request(POST, wire, "held") == (200, receipt)
+        changed = json.dumps(dict(body, queue_signing_domain="other.test"))
+        assert request(POST, changed, "held")[1]["code"] == "idempotency_conflict"
+        # Multi-recipient messages take the eager signing path.
+        fanout = dict(body, recipients=[dict(email="b@recipient.test"), dict(email="c@recipient.test")])
+        assert request(POST, json.dumps(fanout), "fanout")[0] == 201
+
+        # A caller may bind opaque metadata to the request without changing the message.
+        tagged = dict(body, recipients=[dict(email="d@recipient.test")],
+                      queue_metadata_sha256=hashlib.sha256(b"example").hexdigest())
+        encoded = json.dumps(tagged).encode()
+        code, proof = request(POST, encoded, "tagged")
+        assert code == 201 and proof["request_sha256"] == hashlib.sha256(encoded).hexdigest()
+        assert request(POST, encoded, "tagged") == request(POST + "/tagged") == (200, proof)
+        tagged["queue_metadata_sha256"] = hashlib.sha256(b"changed").hexdigest()
+        assert request(POST, json.dumps(tagged), "tagged")[0] == 409
+        sink.wait_for(4)
+        m.stop()
+        m.log.close()
+        assert sorted(rcpts for _, rcpts, _ in sink.mail) == [[f"{c}@recipient.test"] for c in "abcd"]
+        for address, _, raw in sink.mail:
+            assert address == sender and raw.endswith(content.encode())
+            verify_profiles(raw, keys)
+        sink.shutdown()
+    # Direct SMTP uses the same boundary. A header cannot impersonate
+    # another allowed identity or turn on the platform key by itself.
+    with e.Receiver(0) as sink:
+        m = e.Mta("profiled-smtp", sink.server_address[1], extra=profiles)
+        try:
+            m.send(sender, ["a@recipient.test"], content.replace("News.Customer.Test", "other.test"))
+            raise AssertionError("SMTP accepted an unauthorized From")
+        except smtplib.SMTPDataError as exc:
+            assert exc.smtp_code == 550
+        m.send(sender, ["b@recipient.test"], content)
+        m.send("user@news.customer.test", ["c@recipient.test"], content)
+        sink.wait_for(2)
+        m.stop()
+        m.log.close()
+        by_to = {rcpt[0]: raw for _, rcpt, raw in sink.mail}
+        assert set(by_to) == {"b@recipient.test", "c@recipient.test"} and len(sink.mail) == 2
+        verify_profiles(by_to["b@recipient.test"], keys)
+        assert b"DKIM-Signature:" not in by_to["c@recipient.test"]
+        sink.shutdown()
+
+
 if __name__ == "__main__":
     try:
         keys, config = test_keys()
+        profiled(keys)
+        print("PASS strict identities, shared-root signing, platform expiry and signatures after recovery", flush=True)
         concurrent(keys, config)
         print("PASS signed SMTP pipelines, error isolation, concurrent HTTP submission and DKIM verification", flush=True)
         shutdown(keys, config)

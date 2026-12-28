@@ -9,6 +9,9 @@ pub struct Config {
     pub worker: u64 = 0
     /// One smart host can reuse idle sessions across successive HTTP commits.
     pub reuse_relay: bool = false
+    /// Simultaneous route lookups through the supplied Lookup layer, including
+    /// queued results. Zero leaves synchronous fixed relays unrestricted.
+    pub lookup_slots: u64 = 0
     /// Per-loop share of the process signing budget in dispatch mode.
     /// Zero prepares inline, including on runtimes without spare carriers.
     pub worker_signers: u64 = 0
@@ -24,6 +27,9 @@ pub struct Config {
     pub max_inbound: u64 = 2000
     /// Aggregate capacity of SMTP input and message buffers, including unfilled spare bytes.
     pub max_inbound_bytes: u64 = DEFAULT_INBOUND_BYTES
+    /// Optional process limits for a single loop. Zero leaves the limit unset.
+    pub max_outbound: u64 = 0
+    pub max_outbound_bytes: u64 = 0
     /// The port to deliver to. Anything but 25 is for tests.
     pub remote_port: u16 = 25
     /// Signatures to add, chosen by the domain of the sender.
@@ -58,7 +64,7 @@ pub enum OutboundTls {
 }
 
 /// Room for what we put in front of a message: a trace field and signatures.
-priv const HEADROOM: u64 = 65_536
+pub const HEADROOM: u64 = 65_536
 
 /// The largest `max_message` that can be configured.
 pub const MAX_MESSAGE: u64 = 500_000_000
@@ -78,7 +84,8 @@ pub struct Found {
 }
 
 /// A write contains one or more complete newline-terminated JSON records.
-pub service Journal { fn write(lines: [u8]); }
+/// A failure may follow a partial write. Never replay a batch automatically.
+pub service Journal { fn write(lines: [u8]) fails { std.sys.IoError }; }
 
 /// What both kinds of connection have in common.
 priv struct Link {
@@ -129,6 +136,8 @@ priv struct Target {
 /// A server that we send mail to.
 priv struct Outbound {
     priv link: Link
+    /// Reserved while dialing, loading or signing. Reduced to actual buffer capacity on send.
+    priv held_bytes: u64 = 0
     priv client: smtp.Client
     /// The name we greet with.
     priv ehlo: str
@@ -180,10 +189,16 @@ pub linear struct Server {
     priv damaged: bool
     priv disk_error: bool
     priv receipt_error: bool = false
+    /// Once the event stream has a gap, later successful writes cannot repair it.
+    priv event_log_failed: bool = false
+    /// One shared stdout stream across all SMTP workers in dispatch mode.
+    priv worker_log_failure: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
     priv inbound: Vec<Inbound>
     priv adopted: u64 = 0
     priv inbound_bytes: u64 = 0
     priv outbound: Vec<Outbound>
+    priv outbound_bytes: u64 = 0
+    priv outbound_slot: u64 = 0
     priv serial: u32
     /// Counts the times that messages were taken, from a random start: part of new `Message-ID`s.
     /// Everybody sees it, so it says nothing about the spool's salt.
@@ -246,12 +261,35 @@ priv fn seconds(ms: u64) -> u32 { (ms / 1000).to_u32() }
 
 /// Opens the spool and starts to listen.
 pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) -> (Server, spool.Report) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, std.sys.Random } fails { StartError } {
+    let outbound_slot: u64 = 0
+    if config.max_outbound > 0 || config.max_outbound_bytes > 0 {
+        if config.worker != 0 || config.max_message > MAX_MESSAGE || config.max_outbound > 1_000_000 { fail .Spool { why: .BadOption } }
+        if config.max_outbound_bytes > 0 {
+            outbound_slot = outbound_reservation(config.max_message)
+            if config.max_outbound_bytes < outbound_slot { fail .Spool { why: .BadOption } }
+        }
+    }
+    settings.delivery_buffer = outbound_slot / 2
     let salt_bytes = std.sys.Random.bytes(16) catch { _ => fail .Listen { kind: .Invalid } }
     let now = now_ms()
     settings.max_stored = config.max_message + HEADROOM
     settings.worker_id = config.worker
+    settings.queue_admin = config.api is .Some(admin) && admin.admin_token_sha256 is .Some(_)
     settings.journal = config.api is .Some(a) && a.journal_receipts
+    settings.reserved_journal = config.api is .Some(a) && a.reserved_journal
+    let event_bytes = if config.api is .Some(a) { a.event_journal_bytes } else { 0 }
+    if settings.event_journal_bytes != 0 && settings.event_journal_bytes != event_bytes {
+        fail .Spool { why: .BadOption }
+    }
+    if event_bytes > 0 && (event_bytes < min_event_journal_bytes(settings.reserved_journal) || event_bytes > MAX_EVENT_JOURNAL_BYTES ||
+        settings.worker || config.worker != 0 || !settings.journal ||
+        !(config.api is .Some(a) && a.sign_on_delivery && !a.async_submissions && !a.async_pipeline)) {
+        fail .Spool { why: .BadOption }
+    }
+    settings.event_journal_bytes = event_bytes
     if config.api is .Some(a) && (a.async_group < 2 || a.async_group > 64 || a.async_delay_ms < 1 || a.async_delay_ms > 10 ||
+        (a.prefill_journal && !a.reserved_journal) ||
+        (a.reserved_journal && (!a.journal_receipts || !a.sign_on_delivery || a.async_submissions || a.async_pipeline)) ||
         (a.async_submissions && !a.sign_on_delivery) ||
         (!a.async_submissions && (a.async_pipeline || a.async_group != ASYNC_GROUP || a.async_delay_ms != ASYNC_DELAY_MS))) {
         fail .Spool { why: .BadOption }
@@ -278,7 +316,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     let s = Server {
         config: move config, quotas, engine: move engine, poller, listeners: [], api_clients: [], api_ready: [],
         receipts: std.path.join(dir, "receipts"), receipt_count: 0, damaged: report.lost_data(), disk_error: false,
-        inbound: [], outbound: [], serial: 0, rounds: std.bytes.load_u64_le(salt_bytes, 8), arrived: [], waiting: [], paused: [],
+        inbound: [], outbound: [], outbound_slot, serial: 0, rounds: std.bytes.load_u64_le(salt_bytes, 8), arrived: [], waiting: [], paused: [],
         free_inbound: [], free_outbound: [],
         buf: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new(), looking: 0, next_second_ms: now, next_tidy_ms: now + 10_000, last_commit_ms: now, stopping: false,
     }

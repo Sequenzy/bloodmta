@@ -300,8 +300,8 @@ def grouped_lifecycle(config):
         m.log.close()
 
 
-def delivery_signing(config):
-    """Kill after 201 but before EHLO, then verify both keys and exact replay."""
+def delivery_policy(config, reserved=False):
+    """Make two independent RSA keys and the matching wire verifier."""
     keys = [Path(WORK, f"outbound-{i}.pem") for i in range(2)]
     public = [key.with_suffix(".pub") for key in keys]
     for key, pub in zip(keys, public):
@@ -317,13 +317,21 @@ def delivery_signing(config):
         assert dkim_is_valid(raw[raw.index(b"DKIM-Signature:", raw.index(b"DKIM-Signature:") + 1):], public[1])
 
     extra = config + "journal_receipts = true\nsign_on_delivery = true\n"
+    if reserved:
+        extra += "reserved_journal = true\n"
     for i, key in enumerate(keys):
         extra += f'[[dkim]]\ndomain = "example.org"\nselector = "s{i}"\nkey_file = "{key}"\n'
+    return extra, keys, verify
+
+
+def delivery_signing(config, reserved=False):
+    """Kill after 201 but before EHLO, then verify both keys and exact replay."""
+    extra, keys, verify = delivery_policy(config, reserved)
     wire = "From: ann@example.org\r\nSubject: unique\r\nContent-Transfer-Encoding: base64\r\n\r\n" + ("QUJD"*19 + "\r\n") * 650
     payload = json.dumps(dict(BASE, recipients=BASE["recipients"][:1], content=wire)).encode()
     with socket.create_server(("127.0.0.1", 0)) as blocked:
         port = blocked.getsockname()[1]
-        m = ApiMta("delivery-signing", port, relay="[]", extra=extra)
+        m = ApiMta("reserved-signing" if reserved else "delivery-signing", port, relay="[]", extra=extra)
         cfg = Path(m.config)
         original = cfg.read_text()
         assert request("/v1/validate", payload)[0] == 200
@@ -341,7 +349,12 @@ def delivery_signing(config):
         assert len(m.events("accepted")) == 1
         m.stop(signal.SIGKILL)
         m.log.close()
-        assert Path(m.dir, "spool/LOCK/v6").is_file()
+        assert Path(m.dir, "spool/LOCK", "v7" if reserved else "v6").is_file()
+        if reserved:
+            assert next(Path(m.dir, "spool").glob("seg-*.log")).stat().st_size == 8 * 1024 * 1024
+            cfg.write_text(original.replace("reserved_journal = true", "reserved_journal = false"))
+            proc = subprocess.run([BIN, "serve", cfg], capture_output=True, timeout=5)
+            assert proc.returncode == 1 and b"listening on" not in proc.stderr, proc.stderr
         for invalid in ("async_submissions = true", 'async_submissions = "true"\nsign_on_delivery = true'):
             cfg.write_text(original.replace("sign_on_delivery = true", invalid))
             proc = subprocess.run([BIN, "check", cfg], capture_output=True, timeout=5)
@@ -379,7 +392,14 @@ def delivery_signing(config):
         else:
             cpus = []
             cfg.write_text(original)
-    with Receiver(port) as sink:
+    # A connection queued before SIGKILL can still own the old port.
+    # Bind the retry receiver first and retain its port across restarts.
+    with Receiver(0) as sink:
+        old = f"remote_port = {port}\n"
+        new = f"remote_port = {sink.server_address[1]}\n"
+        assert original.count(old) == cfg.read_text().count(old) == 1
+        original = original.replace(old, new)
+        cfg.write_text(cfg.read_text().replace(old, new))
         sink.rules["one@recipient.test"] = ["451 4.2.0 retry"]
         m.start()
         if cpus:
@@ -409,8 +429,9 @@ def delivery_signing(config):
         m.log.close()
         assert len(sink.mail) == 3
     print("ok   delivery signing, crash before EHLO, key and layout guards, retry, fanout and replay")
-    async_submissions(extra, verify)
-    async_submissions(extra, verify, pipeline=True)
+    if not reserved:
+        async_submissions(extra, verify)
+        async_submissions(extra, verify, pipeline=True)
 
 
 def async_submissions(extra, verify, pipeline=False):
@@ -610,6 +631,7 @@ def journal_lifecycle(config):
 def main():
     config = f'[api]\nport = {PORT}\nusername = "demo"\ntoken_sha256 = "{DIGEST}"\nsender_domains = ["example.org"]\nmax_receipts = 3\n'
     delivery_signing(config)
+    delivery_signing(config, reserved=True)
     journal_lifecycle(config)
     grouped_lifecycle(config)
     queue_lifecycle(config)

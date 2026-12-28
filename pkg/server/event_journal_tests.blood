@@ -1,0 +1,120 @@
+namespace server
+
+priv fn retained_config() -> Config {
+    let c = delivery_config()
+    c.max_message = HTTP_BODY_LIMIT
+    c.api = .Some(ApiConfig {
+        port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 16,
+        journal_receipts: true, sign_on_delivery: true, event_journal_bytes: MIN_EVENT_JOURNAL_BYTES,
+    })
+    c
+}
+
+test "the server rejects incompatible event journal options before creating a spool" {
+    provide { SigningEnv } {
+        let .Some(api) = retained_config().api else { assert false; return }
+        for invalid in [
+            ApiConfig { event_journal_bytes: MIN_EVENT_JOURNAL_BYTES - 1, ..api.clone() },
+            ApiConfig { event_journal_bytes: MAX_EVENT_JOURNAL_BYTES + 1, ..api.clone() },
+            ApiConfig { journal_receipts: false, ..api.clone() },
+            ApiConfig { sign_on_delivery: false, ..api.clone() },
+            ApiConfig { reserved_journal: true, ..api.clone() },
+            ApiConfig { reserved_journal: true, event_journal_bytes: mta.RESERVED_SEGMENT_BYTES, ..api.clone() },
+            ApiConfig { reserved_journal: true, event_journal_bytes: MAX_EVENT_JOURNAL_BYTES, async_submissions: true, ..api.clone() },
+            ApiConfig { prefill_journal: true, ..api.clone() },
+            ApiConfig { async_submissions: true, ..api.clone() },
+            ApiConfig { async_submissions: true, async_pipeline: true, ..api.clone() },
+            ApiConfig { group_receipts: true, ..api.clone() },
+        ] {
+            let config = Config { api: .Some(invalid.clone()), ..retained_config() }
+            let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" }) catch {
+                StartError.Spool { why: .BadOption } => continue
+                other => fail other
+            }
+            s.stop_now()
+            assert false
+        }
+        assert !std.sys.Fs.exists("/q")?
+    }
+}
+
+test "reserved event journal charges the first allocation and pending group and never grants 202" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let .Some(api) = retained_config().api else { assert false; return }
+        let options = ApiConfig { reserved_journal: true, prefill_journal: true,
+            event_journal_bytes: mta.RESERVED_SEGMENT_BYTES + 1, ..api.clone() }
+        let cfg = Config { api: .Some(move options), ..retained_config() }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test" })?
+        defer { s.api_clients.clear(); s.stop_now() }
+        s.engine.reserve_first()?
+        assert std.sys.Fs.exists("/q/LOCK/v9")? && !std.sys.Fs.exists("/q/LOCK/v8")?
+        assert health(s, 16).status == 200
+        ready_post(mut s, pending_post("a"))
+        ready_post(mut s, pending_post("b"))
+        let group = submit_group(mut s, 2, 1000)
+        assert group[0].status == 201 && s.pending_api.is_empty() && !s.engine.has_pending()
+        assert group[1].status == 503 && group[1].body == problem(503, "event_journal_full", "request", true).body
+        assert s.receipt_count == 1 && s.engine.receipt(receipt_name("agent", "b")) is .None
+        // The committed record fits entirely inside the first allocation.
+        // Once the staged bytes clear, a new submission fits again.
+        assert health(s, 16).status == 200
+        let replay = route_api(mut s, pending_post("a"), 2000)
+        assert replay.status == 200 && replay.body == group[0].body
+        assert route_api(mut s, pending_post("b"), 2000).status == 201
+        assert s.receipt_count == 2 && s.held() == 2 && s.pending_api.is_empty()
+    }
+}
+
+test "event journal checks every new key in a group and preserves replay under pressure" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(retained_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        let x = "x".repeat(900)
+        let y = "y".repeat(900)
+        let body = "$x\r\n".repeat(640)
+        let more = "$y\r\n".repeat(640)
+        let first = HttpRequest { body: raw_message("From: a@example.org\r\n\r\n$body"), ..pending_post("a") }
+        let second = HttpRequest { body: raw_message("From: a@example.org\r\n\r\n$more"), ..pending_post("b") }
+        let receipt = route_api(mut s, first, 1000)
+        assert receipt.status == 201 && s.pending_api.is_empty() && health(s, 16).status == 200
+        assert metrics(s).body.contains("blodmta_event_journal_full 0\n")
+        assert metrics(s).body.contains("blodmta_event_journal_limit_bytes 1048576\n")
+        let stale = try prepare_request(mut s, submit_request("prepared"), 1000)
+        assert stale is .Ok(_)
+        // The first item crosses the threshold. Neither a second new key
+        // nor previously prepared worker results may stage after that.
+        ready_post(mut s, second.clone())
+        ready_post(mut s, submit_request("fresh"))
+        assert submission_count(s, 1000) == 2
+        let blocked = problem(503, "event_journal_full", "request", true)
+        let group = submit_group(mut s, 2, 1000)
+        assert group[0].status == 201 && group[1].status == 503 && group[1].body == blocked.body
+        assert health(s, 16).status == 503 && s.receipt_count == 2 && s.held() == 2
+        let late = submit_journal(mut s, [move stale], 1000)
+        assert late[0].status == 503 && late[0].body == blocked.body && !s.engine.has_pending()
+        s.api_clients.clear()
+        s.stop_now()
+
+        let (again, _) = Server.start(retained_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer { again.api_clients.clear(); again.stop_now() }
+        assert health(again, 16).status == 503
+        assert metrics(again).body.contains("blodmta_event_journal_full 1\n")
+        let replay = route_api(mut again, first, 2000)
+        assert replay.status == 200 && replay.body == receipt.body
+        assert route_api(mut again, submit_request("a"), 2000).status == 409
+        let denied = route_api(mut again, pending_post("new"), 2000)
+        assert denied.status == 503 && denied.body == blocked.body
+        let status = HttpRequest { method: "GET", path: "/v1/submissions/b", authorized: true }
+        assert route_api(mut again, status, 2000).body == group[0].body
+        let validation = HttpRequest { path: "/v1/validate", ..submit_request("new") }
+        assert route_api(mut again, validation, 2000).status == 200
+        ready_post(mut again, submit_request("fresh"))
+        ready_post(mut again, second.clone())
+        let results = submit_group(mut again, 2, 2000)
+        assert results[0].status == 503 && results[0].body == blocked.body
+        assert results[1].status == 200 && results[1].body == group[0].body
+        assert again.receipt_count == 2 && again.held() == 2 && !again.engine.has_pending()
+        for key in ["prepared", "fresh", "new"] {
+            assert again.engine.receipt(receipt_name("agent", key)) is .None
+        }
+    }
+}

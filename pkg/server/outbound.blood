@@ -12,6 +12,34 @@ priv const HOLD_MS: u64 = 10_000
 /// At most 16 parts (under 1 MiB) before another socket gets its turn.
 priv const BODY_PARTS: u64 = 16
 
+/// One buffer for the stored content and one for the decoded or signed
+/// message. Each includes the admission allowance and room for signatures.
+pub fn outbound_reservation(max_message: u64) -> u64 {
+    max_message.saturating_add(HEADROOM + mta.DELIVERY_HEADROOM).saturating_mul(2)
+}
+
+priv fn can_dial(s: Server) -> bool {
+    let count = s.outbound.len() - s.free_outbound.len()
+    if count > 0xFF_FFFF || (s.config.max_outbound != 0 && count >= s.config.max_outbound) { return false }
+    s.outbound_slot == 0 || s.config.max_outbound_bytes - s.outbound_bytes >= s.outbound_slot
+}
+
+priv fn charge_outbound(mut s: Server, i: u64, bytes: u64) {
+    s.outbound_bytes = s.outbound_bytes - s.outbound[i].held_bytes + bytes
+    s.outbound[i].held_bytes = bytes
+}
+
+/// An existing socket may reuse its reservation, or need a larger buffer
+/// than its last flight. If another socket has claimed the room, end this
+/// session before taking a queue or rate token.
+priv fn reserve_outbound(mut s: Server, i: u64) -> bool {
+    if s.outbound_slot == 0 { return true }
+    let other = s.outbound_bytes - s.outbound[i].held_bytes
+    if s.config.max_outbound_bytes - other < s.outbound_slot { return false }
+    charge_outbound(mut s, i, s.outbound_slot)
+    true
+}
+
 /// Starts one connection to a site, at its best server.
 priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock } {
     let source = Source { name: way.source.clone(), ehlo: s.config.hostname.clone() }
@@ -41,6 +69,7 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
         ready: false, plain: false, flight: .None, carried: 0, most: way.per_connection, resume_ms: 0, trouble,
     }
     if place == s.outbound.len() { s.outbound.push(fresh) } else { s.outbound[place] = fresh }
+    if s.outbound_slot != 0 { charge_outbound(mut s, place, s.outbound_slot) }
     dial_next(mut s, place, now_ms())
 }
 
@@ -86,7 +115,11 @@ priv fn start_dial(target: std.sys.SocketAddr, from: Option<std.sys.IpAddr>) -> 
 
 /// Gives a place back once its site needs nothing more from it.
 priv fn free_outbound(mut s: Server, i: u64) {
-    s.outbound[i].targets.clear()
+    // A disconnected signer keeps its reservation until finish_seal,
+    // even if this slot is reused in the meantime.
+    if s.outbound[i].sealing { s.outbound[i].held_bytes = 0 }
+    else if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
+    s.outbound[i].targets = []
     s.outbound[i].client = smtp.Client.new("", .Off, false)
     s.free_outbound.push(i)
 }
@@ -304,7 +337,7 @@ priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Byte
         s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
         return false
     }
-    if !quit {
+    if !quit && reserve_outbound(mut s, i) {
         match s.engine.take_reusing(site, now, move spare) {
             .Send { message } => { send_envelope(mut s, i, move message); return true }
             .Sign { job } => {
@@ -332,6 +365,7 @@ priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Byte
             }
         }
     }
+    if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
     s.outbound[i].client.quit(mut s.outbound[i].link.out)
     // The other end still counts this connection until it handles QUIT.
     s.outbound[i].link.deadline_ms = now + QUIT_MS
@@ -339,6 +373,7 @@ priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Byte
 }
 
 priv fn send_envelope(mut s: Server, i: u64, move message: mta.Outbound) {
+    if s.outbound_slot != 0 { charge_outbound(mut s, i, message.bytes.cap()) }
     s.outbound[i].idle_until_ms = 0
     let m = message.message
     if s.config.worker != 0 { s.outbound[i].client.prefer_pipeline() }

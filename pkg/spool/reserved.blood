@@ -1,0 +1,244 @@
+/// v7 is a fresh journal, selected explicitly. Initialize extents before
+/// the first submission. Every group overwrites whole unused blocks and
+/// still waits for the same data sync. Never infer EOF from zero bytes.
+namespace spool
+
+priv const BLOCK_BYTES: u64 = 4096
+
+/// AtomicFile names its unpublished sibling .<leaf>.blood-tmp-<pid>-<seed>.
+/// Accept only the exact decimal spelling and the spool's own file names.
+priv fn reserved_temp(name: str) -> bool {
+    if !name.starts_with(".seg-") && !name.starts_with(".receipts-") { return false }
+    let parts = name.split(".blood-tmp-")
+    if parts.len() != 2 { return false }
+    let suffix = parts[0].strip_prefix(".seg-") ?? (parts[0].strip_prefix(".receipts-") ?? { return false })
+    if parse_segment_name("seg-$suffix") is .None { return false }
+    let numbers = parts[1].split("-")
+    if numbers.len() != 2 { return false }
+    let pid = std.num.parse_u64(numbers[0]) ?? { return false }
+    let seed = std.num.parse_u64(numbers[1]) ?? { return false }
+    pid <= std.i32.MAX.to_u64() && parts[1] == "$pid-$seed"
+}
+
+/// Called only with the v7 writer lock. A process killed during a large
+/// prefill can strand a whole reservation, or an unpublished archive.
+priv fn cleanup_reserved(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let removed = false
+    for entry in std.sys.Fs.list(dir)? {
+        if !reserved_temp(entry.name) { continue }
+        let path = std.path.join(dir, entry.name)
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .File || info.nlink > 1 { continue }
+        std.sys.Fs.remove(path)?
+        removed = true
+    }
+    if removed { sync_dir(dir)? }
+}
+
+/// Leave room for a complete padding header unless already aligned.
+priv fn padded_size(n: u64) -> u64 {
+    if n % BLOCK_BYTES == 0 { return n }
+    ((n + RECORD_HEADER + BLOCK_BYTES - 1) / BLOCK_BYTES) * BLOCK_BYTES
+}
+
+/// The first block records the physical length in the checksummed header.
+/// Reservations have batch zero, so they never certify earlier writes.
+priv fn pad_to(mut bytes: std.bytes.Bytes, end: u64, salt: u64, batch: u32, allocation: u32) needs { Hardware } {
+    let at = bytes.len()
+    if at == end { return }
+    bytes.resize(end, 0)
+    let r = Record { kind: .Padding, id: 0, batch, attempts: 0, due: allocation,
+        env_len: 0, body_len: (end - at - RECORD_HEADER).to_u32(), env_crc: 0,
+        crc: checksum(bytes.view_range(at + RECORD_HEADER, end)) }
+    put_record_header(mut bytes, at, r, salt)
+}
+
+priv fn require_absent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = try std.sys.Fs.lstat(path)
+    if info is .Ok(_) { fail std.sys.io(.Exists, path) }
+    if info is .Err(why) { if why.kind != .NotFound { fail why } }
+}
+
+priv fn padding_window(salt: u64) -> std.bytes.Bytes needs { Hardware } {
+    let pages = std.bytes.Bytes.with_capacity(WINDOW)
+    for i in 1u64..=(WINDOW / BLOCK_BYTES) { pad_to(mut pages, i * BLOCK_BYTES, salt, 0, 0) }
+    move pages
+}
+
+/// A short write or a crash during setup must never publish a partially
+/// initialized segment. The directory lock excludes other writers.
+priv fn prepare_reserved(path: str, move header: std.bytes.Bytes, salt: u64, allocation: u64) -> std.sys.AtomicFile needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
+    require_absent(path)?
+    pad_to(mut header, BLOCK_BYTES, salt, 0, allocation.to_u32())
+    let pages = padding_window(salt)
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(header.view_of()) catch { why => { file.abort(); fail why } }
+    let left = allocation - BLOCK_BYTES
+    while left != 0 {
+        let n = std.num.min(left, WINDOW)
+        file.write_all(pages.view_range(0, n)) catch { why => { file.abort(); fail why } }
+        left -= n
+    }
+    move file
+}
+
+/// The store owns the name and the only handle that can publish it.
+/// The worker gets a separate descriptor to the same temporary file.
+/// A late worker cannot be redirected to a new segment, even on a
+/// restart with the same options.
+priv struct Reservation {
+    priv file: std.sys.AtomicFile
+    priv writer: i32
+    priv identity: std.sys.FileId
+    priv done: Option<Prefill> = .None
+}
+
+pub linear struct Prefill {
+    priv fd: std.os.Fd
+    priv identity: std.sys.FileId
+    priv dir: str
+    priv id: u64
+    priv salt: u64
+    priv allocation: u64
+    priv attempted: bool = false
+    priv ready: bool = false
+}
+
+/// For worker shutdown only. Normally return even a failed or unsent
+/// job to [[Store.accept_prefill]] to retire its reservation immediately.
+pub fn Prefill.abort(move job: Prefill) needs { std.sys.Fs } {
+    let Prefill { fd, .. } = move job
+    std.sys.close_quiet(move fd)
+}
+
+priv fn discard_reservation(move r: Reservation) needs { std.sys.Fs } {
+    let Reservation { file, done, .. } = move r
+    match move done { .Some(job) => job.abort(), .None => {} }
+    file.abort()
+}
+
+/// stat_os is the lossless lstat operation. Require an actual file
+/// identity, even on a filesystem that can omit device numbers.
+priv fn staging_writer(file: std.sys.AtomicFile) -> (std.os.Fd, std.sys.FileId) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = file.temp_path()
+    let named = std.sys.Fs.stat_os(path)?
+    let .Some(identity) = named.file_id() else { fail std.sys.io(.Invalid, "") }
+    if named.kind != .File || named.nlink > 1 || named.len != 0 { fail std.sys.io(.Invalid, "") }
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteNoFollow, 384)?
+    errdefer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if opened.file_id() != .Some(identity) || opened.len != 0 { fail std.sys.io(.Invalid, "") }
+    (move fd, identity)
+}
+
+/// Optional. Try once per active v7 segment after three fifths is
+/// committed. Allocation failures leave normal rollover available.
+pub fn Store.take_prefill(mut s: Store) -> Option<Prefill> needs { std.sys.Fs } {
+    if !s.options.reserved || s.active is .None || s.lock is .None || s.syncing != 0 ||
+        s.prefill is .Some(_) || s.prefill_tried == s.last_segment || s.last_segment >= std.u32.MAX.to_u64() { return .None }
+    let current = s.segments[s.segments.len() - 1]
+    let allocation = s.options.segment_bytes
+    if current.len <= BLOCK_BYTES || current.len * 5 < allocation * 3 { return .None }
+    s.prefill_tried = s.last_segment
+    let id = s.last_segment + 1
+    let path = segment_path(s.dir, id)
+    if (try require_absent(path)) is .Err(_) { return .None }
+    let .Ok(file) = try std.sys.AtomicFile.create(path, 384) else { return .None }
+    let .Ok((fd, identity)) = try staging_writer(file) else { file.abort(); return .None }
+    let reservation = Reservation { file, identity, writer: fd.borrow().raw_fd() }
+    match std.mem.replace(mut s.prefill, .Some(move reservation)) { .Some(old) => discard_reservation(move old), .None => {} }
+    .Some(Prefill { fd, identity, dir: s.dir.clone(), id, allocation, salt: std.hash.mix64(s.options.salt.wrapping_add(id)) })
+}
+
+/// An unpublished image consists entirely of checksummed padding, even
+/// where the final header will go. No message, receipt or link to a
+/// previous segment is available to this worker.
+priv fn write_padding(job: Prefill) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
+    if std.sys.Fs.size(job.fd)? != 0 { fail std.sys.io(.Invalid, job.dir) }
+    let pages = padding_window(job.salt)
+    let left = job.allocation
+    while left != 0 {
+        let n = std.num.min(left, WINDOW)
+        std.sys.Fs.write_all(job.fd, pages.view_range(0, n))?
+        left -= n
+    }
+    std.sys.Fs.sync(job.fd, .Stable)?
+}
+
+/// Call on the worker. A retry can never mask a failed write or sync.
+pub fn Prefill.prepare(mut job: Prefill) needs { std.sys.Fs, Hardware } {
+    if job.attempted { return }
+    job.attempted = true
+    job.ready = (try write_padding(job)) is .Ok(_)
+}
+
+priv fn matches_prefill(s: Store, job: Prefill) -> bool {
+    s.options.reserved && s.lock is .Some(_) && s.syncing == 0 &&
+        job.dir == s.dir && job.id == s.last_segment + 1 &&
+        job.salt == std.hash.mix64(s.options.salt.wrapping_add(job.id)) &&
+        job.allocation == s.options.segment_bytes && job.ready
+}
+
+/// Only the issuing store may accept this exact, still-open descriptor.
+/// A late completion cannot displace another worker's reservation.
+pub fn Store.accept_prefill(mut s: Store, move job: Prefill) needs { std.sys.Fs } {
+    if !(s.prefill is .Some(r) && r.writer == job.fd.borrow().raw_fd() && r.identity == job.identity && r.done is .None) { job.abort(); return }
+    let .Some(r) = std.mem.replace(mut s.prefill, .None) else { job.abort(); return }
+    if !matches_prefill(s, job) { job.abort(); discard_reservation(move r); return }
+    match std.mem.replace(mut r.done, .Some(move job)) { .Some(old) => old.abort(), .None => {} }
+    match std.mem.replace(mut s.prefill, .Some(move r)) { .Some(old) => discard_reservation(move old), .None => {} }
+}
+
+/// Finish just the first block with the current high water mark and the
+/// previous segment's committed length. The regular AtomicFile commit
+/// still syncs this inode, renames it and syncs the directory.
+priv fn write_reserved_header(move job: Prefill, file: std.sys.AtomicFile, move header: std.bytes.Bytes) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
+    let Prefill { fd, identity, dir, salt, allocation, .. } = move job
+    {
+        errdefer std.sys.close_quiet(move fd)
+        let named = std.sys.Fs.stat_os(file.temp_path())?
+        let opened = std.sys.Fs.stat_fd(fd)?
+        if named.kind != .File || named.nlink > 1 || named.file_id() != .Some(identity) ||
+            opened.file_id() != .Some(identity) || opened.len != allocation || named.len != allocation {
+            fail std.sys.io(.Invalid, dir)
+        }
+        pad_to(mut header, BLOCK_BYTES, salt, 0, allocation.to_u32())
+        if std.sys.Fs.write_at(fd, 0, header.view_of())? != BLOCK_BYTES { fail std.sys.io(.Invalid, dir) }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn next_reserved(mut s: Store, path: str, move header: std.bytes.Bytes, salt: u64, allocation: u64) -> std.sys.AtomicFile needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
+    // Keep an outstanding job charged against disk usage until it
+    // returns. A failed foreground allocation may still need that job
+    // for the next retry. A successful one invalidates it by segment ID.
+    if s.prefill is .Some(pending) && pending.done is .None {
+        return prepare_reserved(path, move header, salt, allocation)?
+    }
+    if std.mem.replace(mut s.prefill, .None) is .Some(r) {
+        let Reservation { file, done, .. } = move r
+        if move done is .Some(job) {
+            if matches_prefill(s, job) && job.salt == salt && job.allocation == allocation {
+                require_absent(path) catch { why => { job.abort(); file.abort(); fail why } }
+                write_reserved_header(move job, file, move header) catch { why => { file.abort(); fail why } }
+                return move file
+            }
+            job.abort()
+        }
+        file.abort()
+    }
+    prepare_reserved(path, move header, salt, allocation)?
+}
+
+/// Reserve only the first segment of a brand new queue. Existing queues
+/// must remain readable even when space for another segment is unavailable.
+pub fn Store.reserve_first(mut s: Store) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
+    if !s.options.reserved || !s.segments.is_empty() || !s.staged.is_empty() || s.syncing != 0 { return }
+    if s.pipeline_error is .Some(_) { fail std.sys.io(.Invalid, s.dir) }
+    start_segment(mut s) catch { why => {
+        // A failed directory sync can still leave a published v9 tip.
+        // Reopen to establish which segment it names before any retry.
+        if s.options.event_journal_bytes != 0 { s.pipeline_error = .Some(.Corrupt) }
+        fail why
+    } }
+}

@@ -1,0 +1,113 @@
+namespace server
+
+test "admin durations use bounded whole seconds and an explicit deadline" {
+    assert admin_duration("30 seconds")? == 30_000
+    assert admin_duration("24h")? == 86_400_000
+    assert admin_duration("5m")? == 300000
+    for bad in ["0s", "-1s", "1.5", "1", "25h", "1111111111111111111111111111s"] {
+        assert (try admin_duration(bad)) is .Err(_)
+    }
+    let body = r#"{"reason":"maintenance","queue_names":["campaign:user@example.org"],"expires":"2027-01-01T00:01:00Z"}"#
+    let valid = admin_input(body, .Some(.Suspend), false, 1_798_761_600_000)?
+    assert valid.expires == 1_798_761_660_000
+    let expired: Option<AdminRequest> = try admin_input(body, .Some(.Suspend), false, valid.expires)
+    assert expired is .None
+    let relative = r#"{"reason":"maintenance","tenant":"t","duration":"5s","expires":null}"#
+    assert admin_input(relative, .Some(.Suspend), false, 1000)?.expires == 6000
+    let both = r#"{"reason":"maintenance","tenant":"t","duration":"5s","expires":"2027-01-01T00:01:00Z"}"#
+    let mixed: Option<AdminRequest> = try admin_input(both, .Some(.Suspend), false, 1_798_761_600_000)
+    assert mixed is .None
+    assert admin_id("01234567-89ab-cdef-0123-456789abcdef")
+    assert !admin_id("0123456789ab-cdef-0123-456789abcdef-")
+}
+
+test "admin selectors reject duplicate, ambiguous, unsupported and empty fields" {
+    for s in [r#"{"domain":"example.org","domain":"other.test","reason":"x"}"#,
+              r#"{"domain":"example.org","d\u006fmain":"other.test","reason":"x"}"#,
+              r#"{"domain":"example.org","tenant":"t","queue_names":["other.test"],"reason":"x"}"#,
+              r#"{"domain":"example.org","routing_domain":"other.test","reason":"x"}"#,
+              r#"{"tenant":null,"queue_names":[],"reason":"x"}"#,
+              r#"{"tenant":"t","reason":"x","suppress_logging":true}"#,
+              r#"{"tenant":"t","reason":"x","reasons":"y"}"#] {
+        let invalid: Option<AdminRequest> = try admin_input(s, .Some(.Bounce), false, 1000)
+        assert invalid is .None
+    }
+    assert (try inspect_query("/api/admin/inspect-message/v1?id=5&id=6", true)) is .Err(_)
+    assert (try inspect_query("/api/admin/inspect-message/v1?id=5&want_body=true", true)) is .Err(_)
+    assert (try inspect_query("/api/admin/inspect-sched-q/v1?queue_name=bad%2", false)) is .Err(_)
+    assert inspect_query("/api/admin/inspect-sched-q/v1?queue_name=a%3Ab%40mx.test", false)?.name == "a:b@mx.test"
+}
+
+test "ready state API filters a live connection limit by source and site" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let c = journal_config(4, 0)
+        c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000),
+            admin_token_sha256: .Some([42u8; 32]), max_receipts: 4, journal_receipts: true })
+        let settings = mta.Settings { hostname: "mx.test",
+            limits: queue.Limits { max_connections: 1, connect_rate: queue.Rate { count: 1 } } }
+        let (s, _) = Server.start(move c, "/q", move settings)?
+        defer s.stop_now()
+        let now = now_ms()
+        let path = "/api/admin/ready-q-states/v1"
+        let empty = r#"{"states_by_ready_queue":{}}"#
+        assert ready_states(s, path, now).body == empty
+        for suffix in ["?queues=", "?queues=foo,", "?queues=,bar", "?queues=foo&other=1", "?queues=foo%2Cfoo", "?queues=%ff", "?queues=a%0Ab"] {
+            assert ready_states(s, "$path$suffix", now).status == 400
+        }
+        assert route_api(mut s, submit_request("one"), now).status == 201
+        assert route_api(mut s, submit_request("two"), now).status == 201
+        let .Some((q, _)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: "mx.test", hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+        let req = HttpRequest { method: "GET", path: path.clone(), authorized: true }
+        let state = route_api(mut s, req, now + 5)
+        assert state.status == 200 && state.body.contains("unspecified->mx.test@smtp_client")
+        assert state.body.contains("connection_limited") && state.body.contains("connection_rate_throttled")
+        assert state.body.contains(admin_stamp(now))
+        assert ready_states(s, "${path}?queues=other", now).body == empty
+        let all = "${path}?queues=other%2Cunspecified-%3Emx.test%40smtp_client"
+        assert ready_states(s, all, now).body == state.body
+        s.engine.connected(site)
+        s.engine.closed(site)
+        assert ready_states(s, path, now + 1000).body == empty
+    }
+}
+
+test "ready state API merges provider limits for one MX list and matches a full filter" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let c = journal_config(4, 0)
+        c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000),
+            admin_token_sha256: .Some([42u8; 32]), max_receipts: 4, journal_receipts: true })
+        let settings = mta.Settings { hostname: "mx.test", providers: [
+            mta.Provider { name: "slots", domains: ["example.net"], limits: queue.Limits { max_connections: 1 } },
+            mta.Provider { name: "rate", domains: ["other.test"], limits: queue.Limits { connect_rate: queue.Rate { count: 1 } } },
+        ] }
+        let (s, _) = Server.start(move c, "/q", move settings)?
+        defer s.stop_now()
+        let now = now_ms()
+        for key in ["a", "b", "c", "d"] {
+            let req = submit_request(key)
+            if key == "c" || key == "d" { req.body = req.body.replace("Example.NET", "other.test") }
+            assert route_api(mut s, req, now).status == 201
+        }
+        for _ in 0..2 {
+            let .Some((q, _)) = s.engine.unresolved() else { assert false; return }
+            s.engine.routed(q, dns.Route { site: "a.test,b.test", hosts: [
+                dns.Host { name: "a.test", addresses: [.V4 { bits: 1 }] },
+                dns.Host { name: "b.test", addresses: [.V4 { bits: 2 }] },
+            ] }, seconds(now))
+        }
+        assert s.engine.connect(now) is .Some(_)
+        assert s.engine.connect(now + 1) is .Some(_)
+        let path = "/api/admin/ready-q-states/v1"
+        let filter = "unspecified-%3Ea.test%2Cb.test%40smtp_client"
+        let state = ready_states(s, path, now + 5)
+        assert state.status == 200
+        assert state.body.split("unspecified->a.test,b.test@smtp_client").len() == 2
+        assert state.body.contains("connection_limited") && state.body.contains("connection_rate_throttled")
+        assert ready_states(s, "${path}?queues=$filter", now + 5).body == state.body
+        assert ready_states(s, "${path}?queues=other%2C${filter},third", now + 5).body == state.body
+        assert ready_states(s, "${path}?queues=${filter}%2C$filter", now + 5).status == 400
+        assert ready_states(s, "${path}?queues=${filter},", now + 5).status == 400
+    }
+}

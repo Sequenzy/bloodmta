@@ -1,0 +1,310 @@
+namespace mta
+
+priv fn outcome_settings() -> Settings {
+    Settings { queue_admin: true, event_journal_bytes: 1_048_576, ..signing_settings() }
+}
+
+priv fn bound_recipients(to: Vec<str>) -> Incoming {
+    Incoming { binding: signed_submission().binding, protocol: "HTTP", ..incoming("a@x.test", to) }
+}
+
+priv fn outcome_lines() -> Vec<str> needs { std.sys.Fs } fails { spool.Error } {
+    let opts = spool.Options { journal: true, sign_on_delivery: true, share_bodies: true, event_journal_bytes: 1_048_576, salt: 22 }
+    let lines = Vec.new<str>()
+    export_events("/q", opts) { bytes =>
+        let .Ok(line) = try std.text.from_utf8_slice(bytes) else { return false }
+        lines.push(move line)
+        true
+    }?
+    lines
+}
+
+priv fn outcome_line(event: Event, when: u32) -> str {
+    let line = std.bytes.Bytes.new()
+    append_event(mut line, event, when.to_u64() * 1000)
+    line.to_str() ?? ""
+}
+
+test "quarantine stops retained traffic immediately and across restart" {
+    for reserved in [false, true] {
+        provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+            let config = Settings { reserved_journal: reserved, event_journal_bytes: 64 * 1024 * 1024, ..outcome_settings() }
+            let (e, _) = Engine.open("/q", config.clone(), 7, START)?
+            assert (try e.accept(bound_recipients(["u@target.test"]), b"", b"From: a@x.test\r\n\r\n", START)) is .Ok(_)
+            assert (try e.commit(START)) is .Ok(_)
+            let ref = e.store.refs()[0]
+            set_aside(mut e, ref)
+            assert e.pipeline_failed() && e.store.has_damaged_segment()
+            assert (try e.close(START)) is .Err(.Corrupt)
+            match move (try Engine.open("/q", config, 8, START)) {
+                .Err(why) => assert why is .Corrupt
+                .Ok((reopened, _)) => { reopened.abandon(); assert false }
+            }
+        }
+    }
+}
+
+test "v8 engine retains retry metadata and the delivery clock across restart and a later commit" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let expected = Vec.new<str>()
+        let due = 0u32
+        {
+            let (e, _) = Engine.open("/q", outcome_settings(), 7, START)?
+            defer e.abandon()
+            e.accept(bound_recipients(["u@target.test"]), b"", b"From: a@x.test\r\n\r\n", START)?
+            e.commit(START)?
+            expected.push(outcome_line(e.take_events()[0], START))
+            let .Some((site, m)) = next_out(mut e, START) else { assert false; return }
+            e.interrupted(move m, "mx", "socket \"closed\"\nagain", START + 1)
+            e.closed(site)
+            e.commit(START + 9)?
+            let events = e.take_events()
+            assert events.len() == 1
+            let .Deferred { attempts, until, .. } = events[0] else { assert false; return }
+            assert attempts == 1 && until > START + 9
+            due = until
+            expected.push(outcome_line(events[0], START + 1))
+        }
+        {
+            let (e, _) = Engine.open("/q", outcome_settings(), 8, START + 10)?
+            defer e.abandon()
+            let info = e.store.info(e.store.refs()[0])?
+            assert info.due == due && info.attempts == 1
+            assert next_out(mut e, due - 1) is .None
+            let .Some((site, message)) = next_out(mut e, due) else { assert false; return }
+            e.advance(due + 3)
+            e.delivered(move message, reply(250, "ok"))
+            e.closed(site)
+            e.commit(due + 8)?
+            let events = e.take_events()
+            assert events.len() == 1 && events[0] is .Delivered { id: 1, .. }
+            expected.push(outcome_line(events[0], due + 3))
+            assert e.held() == 0 && !e.has_pending()
+        }
+        assert outcome_lines()? == expected
+    }
+}
+
+test "v8 engine finishes all HTTP recipients without DSNs on refusal expiry and DNS failure after restart" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        for failure in 0..3 {
+            let _ = try std.sys.Fs.remove_tree("/q")
+            {
+                let (e, _) = Engine.open("/q", outcome_settings(), 7, START)?
+                defer e.abandon()
+                e.accept(bound_recipients(["one@target.test", "two@target.test"]), b"", b"X-Private: secret\r\n\r\n", START)?
+                e.commit(START)?
+            }
+            {
+                let (e, _) = Engine.open("/q", outcome_settings(), 8, START + 1)?
+                defer e.abandon()
+                let now = if failure == 1 { START + 3600 } else { START + 1 }
+                if failure == 2 {
+                    e.advance(now)
+                    let .Some((q, _)) = e.unresolved() else { assert false; return }
+                    e.unroutable(q, .NullMx, now)
+                } else {
+                    for _ in 0..2 {
+                        let .Some((site, message)) = next_out(mut e, now) else { assert false; return }
+                        e.refused(move message, "mx", reply(if failure == 1 { 451 } else { 550 }, "no"), now)
+                        e.closed(site)
+                    }
+                }
+                assert e.arriving.is_empty() && e.closing.is_empty()
+                e.commit(now + 3)?
+                assert e.held() == 0 && !e.has_pending() && e.receipt_count() == 1
+                let events = e.take_events()
+                assert events.len() == 2
+                for event in events {
+                    if failure == 1 { assert event is .Expired { .. } } else { assert event is .Bounced { .. } }
+                }
+            }
+            let lines = outcome_lines()?
+            assert lines.len() == 4 && lines.all({ line => !line.contains("secret") })
+            let (again, _) = Engine.open("/q", outcome_settings(), 9, START + 4000)?
+            assert again.held() == 0 && again.receipt_count() == 1
+            again.abandon()
+        }
+    }
+}
+
+test "v8 engine still commits SMTP bounces before retirement and drops rejected DSNs" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let expected = Vec.new<str>()
+        {
+            let (e, _) = Engine.open("/q", Settings { event_journal_bytes: 1, ..outcome_settings() }, 7, START)?
+            defer e.abandon()
+            let input = incoming("a@x.test", ["one@target.test"])
+            e.accept(input, b"", b"Subject: hi\r\n\r\n", START)?
+            assert !e.event_budget_available() && (try e.accept(input, b"", b"other", START)) is .Err(.Busy)
+            e.commit(START)?
+            expected.push(outcome_line(e.take_events()[0], START))
+            let .Some((site, message)) = next_out(mut e, START) else { assert false; return }
+            e.refused(move message, "mx", reply(550, "no"), START + 1)
+            e.closed(site)
+            assert e.held() == 2 && e.closing.len() == 1 && e.arriving.len() == 1
+            e.commit(START + 4)?
+            assert e.held() == 2 && e.has_pending()
+            e.commit(START + 7)?
+            let events = e.take_events()
+            assert events.len() == 2 && events[0] is .Accepted { id: 2, .. } && events[1] is .Bounced { id: 1, .. }
+            for event in events { expected.push(outcome_line(event, START + 1)) }
+            let .Some((s, dsn)) = next_out(mut e, START + 8) else { assert false; return }
+            assert dsn.message.sender.is_empty() && dsn.message.recipient == "a@x.test"
+            e.refused(move dsn, "other", reply(550, "no"), START + 9)
+            e.closed(s)
+            e.commit(START + 11)?
+            let last = e.take_events()
+            assert last.len() == 1 && last[0] is .Dropped { id: 2, .. } && e.held() == 0
+            expected.push(outcome_line(last[0], START + 9))
+        }
+        assert outcome_lines()? == expected
+    }
+}
+
+test "v8 engine validates all admin events before retirement and reports admin bounce separately" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        {
+            let (e, _) = Engine.open("/q", outcome_settings(), 7, START)?
+            defer e.abandon()
+            e.accept(bound_recipients(["one@target.test", "two@other.test"]), b"", b"Subject: hi\r\n\r\n", START)?
+            e.commit(START)?
+            let sel = Selection { domain: "other.test" }
+            let huge = "\n".repeat(spool.MAX_EVENT_BYTES / 2)
+            assert (try e.admin_finish(sel, huge, START)) is .Err(.TooLarge)
+            assert e.held() == 2 && !e.has_pending() && !e.pipeline_failed()
+            assert e.admin_finish(sel, "expiry", START + 1)? == 1
+            assert e.admin_register(admin_rule(.Bounce))?
+            e.admin_tick((START.to_u64() + 2) * 1000)?
+            assert e.admin_rules()[0].total == 1 && e.held() == 0 && !e.has_pending()
+        }
+        let lines = outcome_lines()?
+        assert lines.len() == 4
+        assert lines[2] == outcome_line(.Expired { id: 2, recipient: "two@other.test", why: "expiry" }, START + 1)
+        assert lines[3] == outcome_line(.AdminBounce { id: 1, recipient: "one@target.test", why: "operator action" }, START + 2)
+    }
+}
+
+test "v8 engine fails closed on an unrepresentable result without rescheduling delivered mail" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", outcome_settings(), 7, START)?
+        let http = bound_recipients(["one@target.test", "two@target.test"])
+        let unbound = Incoming { binding: .None, ..http.clone() }
+        assert (try e.accept(unbound, b"", b"Subject: hi\r\n\r\n", START)) is .Err(.BadEnvelope)
+        assert (try e.accept(http, b"", b"Subject: hi\r\n\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        // A separate accepted result awaiting room must still be written
+        // during shutdown even if the next result cannot be represented.
+        if next_out(mut e, START) is .Some((site, m)) {
+            if held_ref(e, m) is .Some(ref) {
+                let event = Event.Delivered { id: m.id, recipient: m.message.recipient.clone(), reply: "250 OK", source: "", site: "" }
+                e.closing.push(Closing { ref, queue: m.queue, event: .Some(move event), decided: START })
+            }
+            e.closed(site)
+        }
+        if next_out(mut e, START) is .Some((site, m)) {
+            e.delivered(move m, reply(250, "x".repeat(spool.MAX_EVENT_BYTES)))
+            e.closed(site)
+        }
+        assert e.pipeline_failed() && e.closing.len() == 2 && e.staged_bytes() == 0 && e.held() == 2
+        assert e.scheduler.counts() == (0, 0) && next_out(mut e, START + 100) is .None
+        assert (try e.accept(incoming("a@x.test", ["z@x.test"]), b"", b"new", START)) is .Err(.Busy)
+        assert (try e.close(START)) is .Err(.Corrupt)
+        let lines = outcome_lines()?
+        assert lines.len() == 3 && lines[2].contains("250 OK")
+    }
+}
+
+test "v8 engine drains decisions postponed by a full batch on normal shutdown" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", outcome_settings(), 7, START)?
+        let input = incoming("a@x.test", ["one@target.test", "two@target.test", "three@target.test"])
+        assert (try e.accept(input, b"", b"Subject: hi\r\n\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        // Model the state after BatchFull without allocating a 1 GiB batch.
+        let decided = START + 1
+        for _ in 0..3 {
+            if next_out(mut e, START) is .Some((site, m)) {
+                let queue = m.queue
+                let recipient = m.message.recipient.clone()
+                let id = m.id
+                if held_ref(e, m) is .Some(ref) {
+                    let event: Event = match id {
+                        1 => .Delivered { id, recipient, reply: "250 OK", source: "", site: "" }
+                        2 => .Deferred { id, recipient, until: START + 60, attempts: 1, why: "again", source: "", site: "" }
+                        _ => .Bounced { id, recipient, why: "550 no", source: "", site: "" }
+                    }
+                    let bounce: Option<PendingBounce> = if id != 3 { .None } else {
+                        let env = mail.Envelope { sender: "", recipient: "a@x.test", received: decided, eight_bit: false, utf8: false, tenant: "", campaign: "" }
+                        let body = std.bytes.Bytes.new()
+                        body.push_str("Subject: undeliverable\r\n\r\n")
+                        .Some(PendingBounce { envelopes: [env], body })
+                    }
+                    e.closing.push(Closing { ref, queue, event: .Some(move event), decided, bounce })
+                }
+                e.closed(site)
+            }
+        }
+        assert e.closing.len() == 3 && e.scheduler.counts() == (0, 0)
+        e.close(START + 9)?
+        let lines = outcome_lines()?
+        assert lines.len() == 7
+        for i in 3..7 { assert lines[i].starts_with("{\"ms\":1800000001000,") }
+        let (again, _) = Engine.open("/q", outcome_settings(), 9, START + 10)?
+        defer again.abandon()
+        assert again.held() == 2
+        let .Some((_, dsn)) = next_out(mut again, START + 10) else { assert false; return }
+        assert dsn.id == 4 && dsn.message.sender.is_empty()
+        assert next_out(mut again, START + 59) is .None
+        let .Some((_, retry)) = next_out(mut again, START + 60) else { assert false; return }
+        assert retry.id == 2 && next_out(mut again, START + 60) is .None
+    }
+}
+
+test "v9 engine retains signed HTTP retry and delivery with prewritten segments across restart" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, dkim.Ed25519Signer([7u8; 32]) } {
+        let budget = 32 * 1024 * 1024u64
+        let config = Settings { reserved_journal: true, event_journal_bytes: budget, ..signing_settings() }
+        let expected = std.bytes.Bytes.new()
+        let due = 0u32
+        {
+            let (e, _) = Engine.open("/q", config.clone(), 7, START)?
+            defer e.abandon()
+            e.reserve_first()?
+            assert std.sys.Fs.exists("/q/LOCK/v9")? && e.event_budget_available()
+            let submission = Incoming { protocol: "HTTP", ..signed_submission() }
+            e.accept(submission, b"", b"From: a@x.test\r\nMessage-ID: <test@x.test>\r\n\r\nbody\r\n", START)?
+            e.commit(START)?
+            let .Some((site, job)) = signing_attempt(mut e, START) else { assert false; return }
+            e.sign_failed(move job, START)
+            e.closed(site)
+            e.commit(START)?
+            let events = e.take_events()
+            assert events.len() == 2 && events[0] is .Accepted { id: 1, .. }
+            let .Deferred { attempts: 1, until, .. } = events[1] else { assert false; return }
+            due = until
+            for event in events { append_event(mut expected, event, START.to_u64() * 1000) }
+        }
+        {
+            let (e, report) = Engine.open("/q", config.clone(), 8, START + 1)?
+            defer e.abandon()
+            assert report.damage.is_empty() && report.messages == 1 && e.receipt_count() == 1
+            assert signing_attempt(mut e, due - 1) is .None
+            let .Some((site, job)) = signing_attempt(mut e, due) else { assert false; return }
+            let setup = dkim.Setup { key: "key", domain: "x.test", selector: "s", headers: dkim.default_headers(), oversign: ["from"] }
+            let .Ok(msg) = job.sign([setup], config.signing_policy) else { assert false; return }
+            assert text_of(msg).contains("\r\nDKIM-Signature: ")
+            e.delivered(move msg, reply(250, "ok"))
+            e.closed(site)
+            e.commit(due + 1)?
+            let events = e.take_events()
+            assert events.len() == 1 && events[0] is .Delivered { id: 1, .. } && e.held() == 0
+            append_event(mut expected, events[0], due.to_u64() * 1000)
+        }
+        let options = spool.Options { salt: 9, journal: true, reserved: true, share_bodies: true, sign_on_delivery: true,
+            segment_bytes: 8 * 1024 * 1024, event_journal_bytes: budget }
+        let actual = std.bytes.Bytes.new()
+        export_events("/q", options) { chunk => actual.push_bytes(chunk); true }?
+        assert std.bytes.eq(expected.view_of(), actual.view_of())
+    }
+}

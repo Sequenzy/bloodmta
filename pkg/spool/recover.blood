@@ -97,7 +97,7 @@ priv fn scan(fd: std.os.Fd, salt: u64, limit: u64, check_from: u64) -> (Vec<Foun
     for i in 0..out.len() {
         let x = out[i]
         let .Some(r) = x.record else { continue }
-        if x.from >= check_from || r.kind == .Receipt {
+        if x.from >= check_from || r.kind == .Receipt || r.kind == .Padding {
             let sound = payload_crc(mut w, fd, x.from + RECORD_HEADER, x.to)? == r.crc
             if sound && r.kind == .Shared {
                 sound = suffix_sound(mut w, fd, r, x.from, x.to, mut tails)?
@@ -152,13 +152,18 @@ priv fn parse_segment_name(name: str) -> Option<u64> {
     if id == 0 || id > std.u32.MAX.to_u64() { .None } else { .Some(id) }
 }
 
-priv fn list_segments(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn list_segments(dir: str, retained: bool) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files = Vec.new<File>()
     for entry in std.sys.Fs.list(dir)? {
         // Never overlook subqueues after a backup restored the wrong root lock.
         if worker_entry(entry) { fail std.sys.io(.Invalid, dir) }
         let .Some(id) = parse_segment_name(entry.name) else { continue }
-        let fd = std.sys.Fs.open(segment_path(dir, id), .Read)?
+        let path = segment_path(dir, id)
+        if retained {
+            let st = std.sys.Fs.lstat(path)?
+            if st.kind != .File || st.nlink > 1 { fail std.sys.io(.Invalid, path) }
+        }
+        let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.close_quiet(move fd)
         let head = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, 0, SEGMENT_HEADER, mut head)?
@@ -175,7 +180,7 @@ priv fn list_segments(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sy
 /// Check [[Report.lost_data]]: damage is reported, never hidden and never delivered.
 pub fn open(dir: str, move options: Options) -> (Store, Report) needs { std.sys.Fs } fails { Error } {
     check_options(options)?
-    let (lock, shared, multipart) = take_lock(dir, options.share_bodies, options.worker, options.journal, options.sign_on_delivery)?
+    let (lock, shared, multipart) = take_lock(dir, options)?
     let s = Store {
         dir: dir.clone(), options: move options, lock: .Some(move lock), active: .None,
         segments: [], last_segment: 0, strays: [], entries: [], free: [], next_id: 1, live: 0,
@@ -191,9 +196,11 @@ pub fn open(dir: str, move options: Options) -> (Store, Report) needs { std.sys.
     (move s, move report)
 }
 
-priv fn take_lock(dir: str, enable: bool, worker: bool, journal: bool, sign_on_delivery: bool) -> (std.os.Fd, bool, bool) needs { std.sys.Fs } fails { Error } {
+priv fn take_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool) needs { std.sys.Fs } fails { Error } {
+    let enable = options.share_bodies
+    let journal = options.journal
     try {
-        if worker {
+        if options.worker {
             let (fd, multipart) = open_worker_lock(dir)?
             return (move fd, true, multipart)
         }
@@ -211,7 +218,8 @@ priv fn take_lock(dir: str, enable: bool, worker: bool, journal: bool, sign_on_d
             let entries = layout_entries(dir)?
             if entries.any({ item => item.name == "receipts" || worker_entry(item) }) { fail std.sys.io(.Invalid, dir) }
             let fresh = entries.all({ item => item.name == "LOCK" })
-            let version = if sign_on_delivery { "v6" } else { "v5" }
+            let version = if options.event_journal_bytes != 0 { event_layout(options) } else if options.reserved { "v7" }
+                else if options.sign_on_delivery { "v6" } else { "v5" }
             layout_marker(root, version, fresh)?
             let lock = std.sys.Fs.open(std.path.join(root, version), .ReadWriteNoFollow)?
             errdefer std.sys.close_quiet(move lock)
@@ -258,8 +266,12 @@ priv fn take_lock(dir: str, enable: bool, worker: bool, journal: bool, sign_on_d
 }
 
 priv fn recover(mut s: Store, mut report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.options.reserved { cleanup_reserved(s.dir)? }
     if s.options.journal { s.book.uncertain = std.sys.Fs.exists(std.path.join(s.dir, "receipts-uncertain"))? }
-    let files = list_segments(s.dir)?
+    let retained = s.options.event_journal_bytes != 0
+    let files = list_segments(s.dir, retained)?
+    let tip = if retained { verify_event_chain(s.dir, files, s.options.reserved)? } else { 0u64 }
+    if !retained && std.sys.Fs.exists(std.path.join(s.dir, "event-tip-v1"))? { fail std.sys.io(.Invalid, s.dir) }
     if files.is_empty() {
         if s.options.journal && has_archives(s.dir)? { fail std.sys.io(.Invalid, s.dir) }
         return
@@ -271,8 +283,9 @@ priv fn recover(mut s: Store, mut report: Report) needs { std.sys.Fs } fails { s
         if report.lost_data() || chain.is_empty() && has_archives(s.dir)? { fail std.sys.io(.Invalid, s.dir) }
         if !chain.is_empty() { restore_archives(mut s, chain[0].header.prev_id)? }
     }
+    let highest = 0u64
     for i in 0..chain.len() {
-        replay(mut s, chain[i], i + 1 == chain.len(), mut slots, mut report)?
+        replay(mut s, chain[i], i + 1 == chain.len(), mut slots, mut report, mut highest, tip)?
     }
     if s.options.journal { restore_hints(mut s.book, slots) }
     // The same goes for a file that cannot be read at all.
@@ -310,7 +323,7 @@ priv fn committed_chain(mut s: Store, files: Vec<File>, mut report: Report) -> V
         }
         let skipped = if after is .Some(n) { f.id > n.prev_id } else { false }
         let .Some(h) = f.header else {
-            if f.size <= SEGMENT_HEADER && (skipped || !settled) {
+            if !s.options.reserved && f.size <= SEGMENT_HEADER && (skipped || !settled) {
                 // A crash or an error came while the file was being created.
                 drop_segment(s.dir, f.id, false)?
                 continue
@@ -344,20 +357,73 @@ priv fn committed_chain(mut s: Store, files: Vec<File>, mut report: Report) -> V
     back
 }
 
-priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>, mut report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>, mut report: Report, mut highest: u64, tip: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(segment_path(s.dir, link.id), .ReadWrite)?
     defer std.sys.close_quiet(move fd)
     // The process may have died between write and sync. What is about to be trusted must
     // be on the disk, not only in the page cache.
     if newest { std.sys.Fs.sync(fd, .Stable)? }
-    let (found, last_commit) = scan(fd, link.header.salt, link.limit, if newest { 0 } else { link.torn })?
-
+    let retained = s.options.event_journal_bytes != 0
+    let allocation = if s.options.reserved { std.sys.Fs.size(fd)? } else { 0 }
+    // A retained segment is never reclaimed. Verify its complete physical
+    // image, including unused space after the sealed logical boundary.
+    let scan_end = if retained && s.options.reserved { allocation } else { link.limit }
+    let (found, last_commit) = scan(fd, link.header.salt, scan_end, if newest || retained { 0 } else { link.torn })?
+    if retained && found.any({ x => !x.sound }) { fail std.sys.io(.Invalid, s.dir) }
+    if s.options.reserved {
+        if found.is_empty() || allocation % BLOCK_BYTES != 0 || !found[0].sound || found[0].to != BLOCK_BYTES ||
+            !(found[0].record is .Some(p) && p.kind == .Padding && p.batch == 0 && p.due.to_u64() == allocation) {
+            fail std.sys.io(.Invalid, s.dir)
+        }
+        // A reserve marker inside a later commit is corruption. At EOF
+        // an intact marker with a changed payload indicates a torn
+        // overwrite. Never certify this space in the next prev_len.
+        if newest || retained {
+            let used = found.len()
+            while used > 1 {
+                let x = found[used - 1]
+                if x.to % BLOCK_BYTES != 0 || x.to - x.from != BLOCK_BYTES ||
+                    !(x.record is .Some(r) && r.kind == .Padding && r.batch == 0 && r.due == 0 && r.id == 0 && !r.bound) {
+                    break
+                }
+                if x.from < last_commit { fail std.sys.io(.Invalid, s.dir) }
+                if !x.sound {
+                    block_new_keys(mut s)?
+                    report.damage.push(Damage { kind: .Torn, segment: link.id, from: x.from, to: x.to, id: 0 })
+                }
+                used -= 1
+            }
+            found.truncate(used)
+        }
+    }
+    if retained {
+        let used = if found.is_empty() { SEGMENT_HEADER } else { found[found.len() - 1].to }
+        let empty = if s.options.reserved { BLOCK_BYTES } else { SEGMENT_HEADER }
+        if (!newest && used != link.limit) || (link.id > tip && used != empty) { fail std.sys.io(.Invalid, s.dir) }
+        check_event_frames(found, s.options.reserved)?
+    }
     // Pipelined writes may include two groups since the last certified sync.
     // A sealed segment remembers the extent of the tail that had holes.
     let torn_from = if newest { last_commit } else { link.torn }
+    if s.options.reserved {
+        // A later page in the final group can reach the drive before
+        // its first sector. Count the surviving reservation as a hole,
+        // even if its payload happens to match the initial zeros. The
+        // gap path below freezes unknown keys and preserves the earlier
+        // confirmed prefix. A certified hole is always fatal.
+        for i in 1..found.len() {
+            let x = found[i]
+            if x.record is .Some(pad) && pad.kind == .Padding && pad.batch == 0 {
+                if x.from < torn_from || x.from % BLOCK_BYTES != 0 || x.to - x.from != BLOCK_BYTES {
+                    fail std.sys.io(.Invalid, s.dir)
+                }
+                found[i] = Found { record: .None, from: x.from, to: x.to, sound: false }
+            }
+        }
+    }
     let segment = Segment {
         previous: link.header.prev_id, first_proof: s.book.rows.len(),
-        id: link.id, salt: link.header.salt, len: link.limit, live: 0, live_bytes: 0,
+        id: link.id, salt: link.header.salt, len: link.limit, allocation, live: 0, live_bytes: 0,
         torn: link.torn, sound: link.sound, damaged: link.damaged,
     }
     let sound: u64 = 0
@@ -377,6 +443,23 @@ priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>,
     let hidden_ids: u64 = 0
     for x in found {
         let id: u64 = if x.record is .Some(r) { r.id } else { 0 }
+        if !retained && x.record is .Some(r) && (r.kind == .Finish || r.kind == .Retry) && r.body_len != 0 {
+            fail std.sys.io(.Invalid, s.dir)
+        }
+        if x.record is .Some(pad) && pad.kind == .Padding {
+            // A torn overwrite can leave a reserve header above an altered
+            // payload. Never skip damaged bytes as unused journal space.
+            if !s.options.reserved || pad.id != 0 || pad.bound ||
+                (x.from != SEGMENT_HEADER && (pad.batch == 0 || pad.due != 0)) ||
+                x.to % BLOCK_BYTES != 0 || x.to - x.from > BLOCK_BYTES + RECORD_HEADER {
+                fail std.sys.io(.Invalid, s.dir)
+            }
+            if !x.sound {
+                if x.from < torn_from || decayed { fail std.sys.io(.Invalid, s.dir) }
+                // A failed padding check also makes this group suspect.
+                block_new_keys(mut s)?
+            }
+        }
         if id >= s.next_id { s.next_id = id + 1 }
         if x.sound { continue }
         if x.record is .None {
@@ -405,14 +488,20 @@ priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>,
         if !x.sound {
             // A complete marker with a failed checksum could be an
             // acknowledged key. Never silently turn it into a new key.
-            if x.record is .Some(bad) && bad.kind == .Receipt { fail std.sys.io(.Invalid, s.dir) }
+            if x.record is .Some(bad) && bad.kind == .Receipt {
+                if !s.options.reserved || x.from < torn_from || decayed { fail std.sys.io(.Invalid, s.dir) }
+                // Only the header survived. Suppress every member in this
+                // group, serve earlier proofs and refuse all unknown keys.
+                block_new_keys(mut s)?
+                partial = .Some(bad)
+            }
             continue
         }
         let .Some(r) = x.record else { continue }
         if r.kind == .Receipt {
             if !s.options.journal { fail std.sys.io(.Invalid, s.dir) }
             let full = restore_submission(mut s, fd, found, i, r)?
-            if !full && x.from < torn_from { fail std.sys.io(.Invalid, s.dir) }
+            if !full && (retained || x.from < torn_from) { fail std.sys.io(.Invalid, s.dir) }
             if full { accepted_until = i + 1 + r.attempts.to_u64() }
             else {
                 partial = .Some(r)
@@ -425,10 +514,12 @@ priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>,
                 // An intact member with no readable receipt must not
                 // authorize another submission of an unidentified key.
                 if !(partial is .Some(p) && r.batch == p.batch && r.id >= p.id && r.id - p.id < p.attempts.to_u64()) {
-                    fail std.sys.io(.Invalid, s.dir)
+                    if !s.options.reserved || !s.book.uncertain || decayed || r.batch.to_u64() != torn_from ||
+                        x.from < torn_from || segment.torn != torn_from { fail std.sys.io(.Invalid, s.dir) }
                 }
                 continue
             }
+            if retained && r.kind != .Padding { check_event_transition(s, slots, r, mut highest)? }
             replay_record(mut s, x.from, r, link.id.to_u32(), mut slots)
         }
     }
@@ -437,7 +528,7 @@ priv fn replay(mut s: Store, link: Link, newest: bool, mut slots: Map<u64, u32>,
 priv fn replay_record(mut s: Store, at: u64, r: Record, segment: u32, mut slots: Map<u64, u32>) {
     let known = slots.lookup(r.id)
     match r.kind {
-        .Receipt => {}
+        .Receipt | .Padding => {}
         .Message | .Shared => {
             let e = Entry {
                 id: r.id, offset: at.to_u32(), env_len: r.env_len, body_len: r.body_len,

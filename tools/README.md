@@ -137,3 +137,12 @@ and any remaining queued mail can be discarded.
 Exit 0 indicates success. On failure, read the JSON `code`. Exit 2 indicates
 invalid arguments and exit 1 indicates a setup failure. Cleanup leaves any
 unrecognized files or directories for inspection.
+
+## Additional local tools
+
+- [Receipt capacity](../docs/receipt-capacity.md) checks available receipt
+  slots and estimates exhaustion from authenticated local metrics. It
+  cannot reserve slots or guarantee enough free disk.
+- [Offline report inspection](../docs/mail-reports.md) parses synthetic
+  delivery status and abuse reports. Output is unverified. It cannot
+  change queues, suppress recipients or deliver mail.

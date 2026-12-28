@@ -25,7 +25,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Append-only segment log, checksummed records
 - [x] Group commit: one fsync covers many messages, `250 OK` only after it
 - [x] Crash recovery: torn tails truncated, corruption reported and never delivered
-- [x] Segment reclaim once every message in it is finished
+- [x] Segment reclaim for ordinary layouts. [Retained layouts](docs/event-atomicity.md) keep every segment.
 - [x] Compact in-memory index (target: 32 bytes per queued message)
 - [x] Disk-full handling: refuse new mail with 452, keep delivering
 
@@ -67,11 +67,16 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Client-side MIME attachment builder
 - [ ] Templates, recipient substitutions and deferred generation
 - [ ] Bounce classification, VERP, bounce mailbox parsing
-- [ ] Feedback loop (ARF) parsing
+- [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
+- [ ] Authenticated feedback ingestion and complaint handling
 - [ ] Webhooks with retries
-- [ ] Admin API and CLI: list, inspect, suspend, resume, cancel, reroute, live trace
+- [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce and label changes
+- [ ] Admin CLI, routing changes and live trace
 - [x] Basic Prometheus gauges, liveness and readiness through the local API
 - [x] Aggregate SMTP input and body buffer limit with backpressure
+- [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
+- [x] [Receipt capacity checks](docs/receipt-capacity.md) and offline event recovery for finite batches
+- [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
 - [ ] Global memory accounting including outbound mail, TLS and queues
 - [ ] Suppression list
 
@@ -89,7 +94,7 @@ reviewed on `main`. Nothing else counts as done.
 
 ## Proof
 
-- [x] Crash simulation: an acknowledged message is never lost, whatever write fails
+- [x] Crash simulations check acknowledged messages against modeled failures. Physical power loss remains untested.
 - [ ] Network simulation: resets, partitions and slow peers never lose or corrupt mail
 - [ ] Fuzzing for every parser that reads network bytes
 - [x] Real-disk SIGKILL tests for the spool and live SMTP server

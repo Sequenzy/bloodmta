@@ -5,8 +5,13 @@ namespace server
 pub struct Submission {
     pub sender: str
     pub recipients: Vec<str>
+    pub tenant: str = ""
+    pub campaign: str = ""
+    /// Optional assertion from a trusted submitter. Never selects a signer.
+    pub signing_domain: str = ""
     /// A complete message in CRLF form, without SMTP dot-stuffing or terminator.
     pub body: std.bytes.Bytes
+    priv headers: HeaderSummary
 }
 
 /// Stable names only. Neither field ever contains client-supplied text.
@@ -109,8 +114,19 @@ priv fn read_content(mut p: std.json.Pull, json: [u8]) -> Content fails { std.js
     content
 }
 
+/// Facts collected during validation, using offsets in the normalized message.
+/// Folded continuation lines and body lines are never new fields.
+@derive(Copy)
+priv struct HeaderSummary {
+    priv end: u64 = 0
+    priv received: u64 = 0
+    priv have_date: bool = false
+    priv have_id: bool = false
+}
+
 @derive(Copy)
 priv struct Headers {
+    priv summary: HeaderSummary = HeaderSummary {}
     priv fields: u64 = 0
     priv in_from: bool = false
     priv have_from: bool = false
@@ -135,6 +151,12 @@ priv fn validate_header(mut h: Headers, line: [u8]) fails { InvalidSubmission } 
         if h.in_from {
             if h.have_from { fail invalid("content", "invalid_from") }
             h.have_from = true
+        } else if colon == 8 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "received") {
+            h.summary.received += 1
+        } else if colon == 4 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "date") {
+            h.summary.have_date = true
+        } else if colon == 10 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "message-id") {
+            h.summary.have_id = true
         }
         value = colon + 1
     }
@@ -146,7 +168,7 @@ priv fn check_size(n: u64, recipients: u64, max_message: u64) fails { InvalidSub
     if n > MAX_FANOUT_BYTES / recipients { fail invalid("recipients", "fanout_too_large") }
 }
 
-priv fn render(sender: str, move content: Content, recipients: u64, max_message: u64) -> std.bytes.Bytes fails { InvalidSubmission } {
+priv fn render(sender: str, move content: Content, recipients: u64, max_message: u64) -> (std.bytes.Bytes, HeaderSummary) fails { InvalidSubmission } {
     let source = content.text.view_of()
     check_size(source.len, recipients, max_message)?
     let out = std.bytes.Bytes.new()
@@ -160,6 +182,7 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
         in_headers = false
     }
     let headers = Headers {}
+    if !in_headers { headers.summary.end = out.len() - 2 }
     // A raw message in CRLF form can keep its decoded JSON allocation.
     // Allocate a replacement only if a newline needs normalization.
     let from = 0u64
@@ -172,7 +195,10 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
             if line.len == 0 {
                 if !headers.from_text { fail invalid("content", "invalid_from") }
                 in_headers = false
-            } else { validate_header(mut headers, line)? }
+            } else {
+                validate_header(mut headers, line)?
+                headers.summary.end += line.len + 2
+            }
         }
         if end < source.len && source[end] == '\r' {
             if end + 1 == source.len || source[end + 1] != '\n' { fail invalid("content", "invalid_content") }
@@ -189,16 +215,23 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
         }
     }
     if in_headers { fail invalid("content", "invalid_content") }
-    if out.is_empty() { return move content.text }
+    if out.is_empty() { return (move content.text, headers.summary) }
     if from < source.len { out.push_bytes(source[from..source.len]) }
     check_size(out.len(), recipients, max_message)?
-    out
+    (move out, headers.summary)
 }
 
-priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_message: u64) -> Submission fails { std.json.Bad, InvalidSubmission } {
+/// Keep the queue-name separators and authenticated tenant prefix unambiguous.
+pub fn valid_queue_label(label: str) -> bool { mta.valid_label(label) }
+
+priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_message: u64, labels: bool) -> Submission fails { std.json.Bad, InvalidSubmission } {
     if p.peek_kind()? != .Object { fail invalid("request", "invalid_schema") }
     p.enter_object()?
     let sender = ""
+    let have_metadata = false
+    let tenant = ""
+    let campaign = ""
+    let signing_domain = ""
     let recipients = Vec.new<str>()
     let content: Option<Content> = .None
     loop {
@@ -211,6 +244,28 @@ priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_me
             }
         } else if std.json.key_eq(key, "recipients") && recipients.is_empty() {
             recipients = read_recipients(mut p)?
+        } else if labels && std.json.key_eq(key, "queue_metadata_sha256") && !have_metadata {
+            // The original request bytes, including this commitment, are
+            // covered by the durable receipt hash. Never store raw metadata.
+            let digest = [0u8; 32]
+            if p.peek_kind()? != .Str { fail invalid("queue_metadata_sha256", "invalid_schema") }
+            let hex = p.read_str()?
+            if hex.len() != 64 || (try std.enc.hex_decode(hex, mut digest)) is .Err(_) {
+                fail invalid("queue_metadata_sha256", "invalid_schema")
+            }
+            have_metadata = true
+        } else if labels && std.json.key_eq(key, "queue_signing_domain") && signing_domain.is_empty() {
+            if p.peek_kind()? != .Str { fail invalid("queue_signing_domain", "invalid_schema") }
+            signing_domain = p.read_str()?
+            if !dns.is_host_name(signing_domain) { fail invalid("queue_signing_domain", "invalid_schema") }
+        } else if labels && std.json.key_eq(key, "queue_tenant") && tenant.is_empty() {
+            if p.peek_kind()? != .Str { fail invalid("queue_tenant", "invalid_schema") }
+            tenant = p.read_str()?
+            if !valid_queue_label(tenant) { fail invalid("queue_tenant", "invalid_schema") }
+        } else if labels && std.json.key_eq(key, "queue_campaign") && campaign.is_empty() {
+            if p.peek_kind()? != .Str { fail invalid("queue_campaign", "invalid_schema") }
+            campaign = p.read_str()?
+            if !valid_queue_label(campaign) { fail invalid("queue_campaign", "invalid_schema") }
         } else if std.json.key_eq(key, "content") && content is .None {
             content = .Some(read_content(mut p, json)?)
         } else { fail invalid("request", "invalid_schema") }
@@ -219,15 +274,19 @@ priv fn read_submission(mut p: std.json.Pull, json: [u8], domains: [str], max_me
     if sender.is_empty() { fail invalid("envelope_sender", "invalid_schema") }
     if recipients.is_empty() { fail invalid("recipients", "invalid_schema") }
     let .Some(value) = content else { fail invalid("content", "invalid_schema") }
-    let body = render(sender, move value, recipients.len(), max_message)?
-    Submission { sender, recipients, body }
+    let (body, headers) = render(sender, move value, recipients.len(), max_message)?
+    Submission { sender, recipients, body, headers, tenant, campaign, signing_domain }
 }
 
 /// Parse one bounded UTF-8 request. The caller supplies the authenticated
 /// account's sender domains and handles signing, storage and commit.
 pub fn parse_submission(json: str, domains: [str], max_message: u64) -> Submission fails { InvalidSubmission } {
+    parse_labeled_submission(json, domains, max_message, false)?
+}
+
+priv fn parse_labeled_submission(json: str, domains: [str], max_message: u64, labels: bool) -> Submission fails { InvalidSubmission } {
     let p = std.json.Pull.with_surrogates(json, .Reject)
-    read_submission(mut p, json, domains, max_message) catch {
+    read_submission(mut p, json, domains, max_message, labels) catch {
         std.json.Bad { .. } => fail invalid("request", "invalid_json")
         InvalidSubmission { field, code } => fail InvalidSubmission { field, code }
     }

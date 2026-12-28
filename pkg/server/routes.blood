@@ -14,6 +14,10 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
     if !s.pending_api.is_empty() && (!asynchronous || s.pending_api.contains(request.key)) {
         let _ = commit_journal(mut s, at_ms)
     }
+    if is_admin_path(request.path) {
+        if api.admin_token_sha256 is .None { return problem(404, "not_found", "path", false) }
+        return route_admin(mut s, request, at_ms)
+    }
     if request.method == "POST" && request.path == "/v1/receipts/lookup" {
         if !api.journal_receipts { return problem(404, "not_found", "path", false) }
         return lookup_receipts(s, request, api.login.username)
@@ -63,7 +67,7 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
 
 priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Intent needs { std.sys.Fs, dkim.Signer, std.sys.Clock } fails { Answer } {
     s.rounds = s.rounds.wrapping_add(1)
-    prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000)?
+    prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), event_status(s), s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000)?
 }
 
 /// One read barrier covers all keys. Bound both the work on the loop and the
@@ -136,9 +140,28 @@ priv struct PendingReceipt {
     priv answer: Answer
 }
 
+@derive(Copy, Eq)
+priv enum EventStatus { Ready, LogFailed, JournalFull }
+
+priv fn event_status(s: Server) -> EventStatus {
+    if s.event_log_failed { return .LogFailed }
+    if !s.engine.event_budget_available() { return .JournalFull }
+    .Ready
+}
+
+priv fn log_unavailable() -> Answer { problem(503, "event_log_unavailable", "request", true) }
+
+priv fn require_events(status: EventStatus) fails { Answer } {
+    match status {
+        .Ready => {}
+        .LogFailed => fail log_unavailable()
+        .JournalFull => fail problem(503, "event_journal_full", "request", true)
+    }
+}
+
 /// An early answer (including replay and successful validation) never stages
 /// mail. Every new key must have its own durable intent before entering the log.
-priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer } fails { Answer } {
+priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let bucket = api.login.message_rate.count
@@ -152,17 +175,33 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     if !validate {
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
         if prior is .Some(result) { fail result }
+        // Keep replays and conflicts authoritative, even after losing a log
+        // record. Refuse fresh keys before writing an intent or charging quota.
+        require_events(events)?
         if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
     }
-    let message = parse_submission(request.body, api.login.sender_domains.view_of(), limit) catch {
+    let message = parse_labeled_submission(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels) catch {
         error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
     }
-    if mail.is_looping(message.body.view_of()) { fail problem(422, "too_many_hops", "content", false) }
-    if mail.count_fields(message.body.view_of(), "date") == 0 {
+    if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
+        fail problem(422, "reserved_campaign", "queue_campaign", false)
+    }
+    if !message.signing_domain.is_empty() {
+        let domain = smtp.domain_of(message.sender)
+        if !config.signing.any({ setup =>
+            std.text.eq_ignore_ascii_case(setup.domain, domain) &&
+            setup.identity is .Some(identity) && !identity.platform &&
+            std.text.eq_ignore_ascii_case(identity.signing_domain, message.signing_domain)
+        }) { fail problem(422, "invalid_headers", "content", false) }
+    }
+    if message.headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
+    let header_end = message.headers.end
+    if !message.headers.have_date {
         let dated = std.bytes.Bytes.with_capacity(message.body.len() + 64)
         dated.push_str("Date: ")
         mail.push_date(mut dated, now)
         dated.push_str("\r\n")
+        header_end += dated.len()
         dated.push_bytes(message.body.view_of())
         message.body = move dated
     }
@@ -176,9 +215,8 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     // becomes durable. Oversized header blocks and fan-out use normal signing.
     let later = api.sign_on_delivery && !validate && count == 1
     if later {
-        let (found, end) = mail.count_and_end(message.body.view_of(), "message-id")
-        if end > 8192 { later = false }
-        else if found == 0 {
+        if header_end > 8192 { later = false }
+        else if !message.headers.have_id {
             let prefixed = std.bytes.Bytes.with_capacity(message.body.len() + 128)
             mail.push_message_id(mut prefixed, now, "$round.api", config.hostname)
             prefixed.push_bytes(message.body.view_of())
@@ -187,7 +225,7 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     }
     let body = message.body.view_of()
     let top = if later {
-        let _ = dkim.body_of(body) catch { _ => fail problem(422, "invalid_headers", "content", false) }
+        dkim.check_delivery_headers(body, message.sender, config.signing) catch { _ => fail problem(422, "invalid_headers", "content", false) }
         std.bytes.Bytes.new()
     } else {
         mta.prepare(config.signing, config.hostname, "$round.api", message.sender, body, now) catch {
@@ -196,12 +234,15 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         }
     }
     if validate { fail Answer { status: 200, body: "{\"state\":\"valid\",\"recipient_count\":$count}" } }
+    // Account names cannot contain '/'. Keep the authenticated namespace
+    // even when a trusted local submitter supplies a narrower queue selector.
+    let tenant = if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
     let incoming = mta.Incoming {
         sign_on_delivery: later,
         binding: if api.journal_receipts { .Some(spool.Binding { name: name.clone(), hash: hash.clone() }) } else { .None },
         sender: move message.sender, recipients: move message.recipients, utf8: true,
         eight_bit: std.bytes.find_non_ascii(body, 0, body.len) < body.len,
-        helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant: api.login.username.clone(),
+        helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant, campaign: move message.campaign,
     }
     Intent { path, name, hash, incoming, top, body: move message.body, debit }
 }
@@ -242,7 +283,7 @@ priv fn complete_receipt(staged: PendingReceipt) -> (Answer, bool) needs { std.s
 }
 
 priv fn health(s: Server, limit: u64) -> Answer {
-    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && s.receipt_count < limit
+    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && event_status(s) == .Ready && s.receipt_count < limit
     Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
 }
 
@@ -250,6 +291,7 @@ priv fn metrics(s: Server) -> Answer {
     let (a, b) = s.connections()
     let held = s.engine.held()
     let count = s.receipt_count
+    let log_failed: u64 = if s.event_log_failed { 1 } else { 0 }
     let used = s.inbound_bytes
     let budget = s.config.max_inbound_bytes
     let out = std.bytes.Bytes.new()
@@ -257,6 +299,18 @@ priv fn metrics(s: Server) -> Answer {
     out.push_str("# TYPE blodmta_smtp_connections gauge\nblodmta_smtp_connections{direction=\"in\"} $a\nblodmta_smtp_connections{direction=\"out\"} $b\n")
     out.push_str("# TYPE blodmta_smtp_buffer_bytes gauge\nblodmta_smtp_buffer_bytes $used\n")
     out.push_str("# TYPE blodmta_smtp_buffer_limit_bytes gauge\nblodmta_smtp_buffer_limit_bytes $budget\n")
+    out.push_str("# TYPE blodmta_outbound_connection_limit gauge\nblodmta_outbound_connection_limit ${s.config.max_outbound}\n")
+    out.push_str("# TYPE blodmta_outbound_buffer_limit_bytes gauge\nblodmta_outbound_buffer_limit_bytes ${s.config.max_outbound_bytes}\n")
+    out.push_str("# TYPE blodmta_outbound_reserved_bytes gauge\nblodmta_outbound_reserved_bytes ${s.outbound_bytes}\n")
     out.push_str("# TYPE blodmta_receipts gauge\nblodmta_receipts $count\n")
+    out.push_str("# TYPE blodmta_event_log_failed gauge\nblodmta_event_log_failed $log_failed\n")
+    if s.config.api is .Some(api) {
+        out.push_str("# TYPE blodmta_receipt_limit gauge\nblodmta_receipt_limit ${api.max_receipts}\n")
+        if api.event_journal_bytes != 0 {
+            let full: u64 = if s.engine.event_budget_available() { 0 } else { 1 }
+            out.push_str("# TYPE blodmta_event_journal_full gauge\nblodmta_event_journal_full $full\n")
+            out.push_str("# TYPE blodmta_event_journal_limit_bytes gauge\nblodmta_event_journal_limit_bytes ${api.event_journal_bytes}\n")
+        }
+    }
     Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }
 }

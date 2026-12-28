@@ -10,26 +10,38 @@ priv const LOOKUPS: u64 = 16
 priv fn lookup_width() -> u64 needs { std.tasks.Tasks } {
     std.num.min(LOOKUPS, std.tasks.Tasks.carrier_limit().saturating_sub(2))
 }
-/// Answers remembered by each task.
+/// Total queries waiting for a worker, running, or waiting for the loop to collect the result.
+priv const LOOKUP_SLOTS: u64 = 128
+/// Answers remembered across all tasks, divided among them at startup.
 priv const CACHE_SIZE: u64 = 20_000
 
 /// Passes lookups to the tasks that run [[look_up_forever]].
 priv layer BackgroundLookup(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<server.Found>): server.Lookup {
-    fn start(queue: u32, domain: str) { let _ = jobs.try_send(Job { queue, domain: domain.clone() }) }
+    // A channel failure must not strand a queue in Resolving. Keep these replies
+    // under the same slot limit, without waiting on the socket loop's own inbox.
+    let refused: std.sync.Shared<std.sync.Mutex<Vec<server.Found>>> = std.sync.Shared.new_mutex<Vec<server.Found>>([])
+    fn start(queue: u32, domain: str) {
+        if jobs.try_send(Job { queue, domain: domain.clone() }) is .Err(_) {
+            std.sync.Shared.with_mutex(refused, { mut pending =>
+                pending.push(server.Found { queue, result: .Err(.Temporary { why: "DNS worker unavailable" }) })
+            })
+        }
+    }
     fn finished() -> Vec<server.Found> {
         let out = Vec.new<server.Found>()
+        std.sync.Shared.with_mutex(refused, { mut pending => out = std.mem.replace(mut pending, Vec.new<server.Found>()) })
         let _ = std.sync.Channel.drain(answers, mut out)
         out
     }
 }
 
 /// Answers jobs until the channel closes.
-priv fn look_up_forever(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<server.Found>, config: dns.ResolverConfig, allow_local: bool) needs { dns.Transport, std.sys.Clock, std.sys.Random } {
-    let cache = dns.Cache.new(CACHE_SIZE) catch {
+priv fn look_up_forever(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<server.Found>, config: dns.ResolverConfig, allow_local: bool, cache_size: u64) needs { dns.Transport, std.sys.Clock, std.sys.Random } {
+    let cache = dns.Cache.new(cache_size) catch {
         std.sys.IoError { .. } => {
             // Every job needs an answer, or its queue would wait forever.
             while (try jobs.recv()) is .Ok(job) {
-                let _ = answers.try_send(server.Found { queue: job.queue, result: .Err(.Temporary { why: "no random numbers" }) })
+                if answers.send(server.Found { queue: job.queue, result: .Err(.Temporary { why: "no random numbers" }) }) is .Err(_) { return }
             }
             return
         }
@@ -39,11 +51,10 @@ priv fn look_up_forever(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<s
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
         random = std.hash.mix64(random)
         let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
-        let result = try {
-            let route = dns.route(mut cache, config, job.domain, random, now)?
-            if allow_local { route } else { route.only_remote()? }
-        }
-        let _ = answers.try_send(server.Found { queue: job.queue, result })
+        let result = try dns.delivery_route(mut cache, config, job.domain, random, now, allow_local)
+        // The loop reserved room for this answer before assigning the job.
+        // Shutdown closes the channel before joining workers.
+        if answers.send(server.Found { queue: job.queue, result }) is .Err(_) { return }
     }
 }
 

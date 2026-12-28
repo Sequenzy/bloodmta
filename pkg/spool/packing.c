@@ -8,6 +8,9 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(BLODMTA_PACK_SCALAR)
 #include <arm_neon.h>
 #define PACK_NEON 1
+#elif defined(__x86_64__) && !defined(BLODMTA_PACK_SCALAR)
+#include <immintrin.h>
+#define PACK_AVX2 1
 #endif
 
 static const uint8_t alphabet[] =
@@ -46,6 +49,62 @@ static inline void encode_triple(const uint8_t *p, uint8_t *out, size_t count) {
     out[2] = count > 1 ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
     out[3] = count > 2 ? alphabet[c & 63] : '=';
 }
+
+#ifdef PACK_AVX2
+/* The two 128-bit lanes each decode four quads. Each valid character
+ * belongs to one high-nibble class. The low nibble selects the classes
+ * it can occur in. A high bit in the input zeros the low-nibble lookup. */
+__attribute__((target("avx2")))
+static inline __m256i decode32(const uint8_t *p, uint8_t *out) {
+    enum { SYMBOL = 1, NUMBER = 2, A_O = 4, P_Z = 8, LETTER = A_O | P_Z };
+    const __m256i classes = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 0, SYMBOL, NUMBER, A_O, P_Z, A_O, P_Z, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i allowed = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        NUMBER | P_Z, NUMBER | LETTER, NUMBER | LETTER, NUMBER | LETTER,
+        NUMBER | LETTER, NUMBER | LETTER, NUMBER | LETTER, NUMBER | LETTER,
+        NUMBER | LETTER, NUMBER | LETTER, LETTER, SYMBOL | A_O,
+        A_O, A_O, A_O, SYMBOL | A_O));
+    const __m256i c = _mm256_loadu_si256((const __m256i *)p);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(c, 4), _mm256_set1_epi8(15));
+    const __m256i valid = _mm256_and_si256(_mm256_shuffle_epi8(classes, hi),
+                                           _mm256_shuffle_epi8(allowed, c));
+
+    /* Map '/' to its own offset, leaving '+' in class 2. Multiply-add
+     * first joins two sextets, then two pairs into a 24-bit word. */
+    const __m256i offsets = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i index = _mm256_add_epi8(hi, _mm256_cmpeq_epi8(c, _mm256_set1_epi8('/')));
+    const __m256i digits = _mm256_add_epi8(c, _mm256_shuffle_epi8(offsets, index));
+    const __m256i pairs = _mm256_maddubs_epi16(digits, _mm256_set1_epi16(0x0140));
+    const __m256i words = _mm256_madd_epi16(pairs, _mm256_set1_epi32(0x00011000));
+    /* Repeat the lane's last four output bytes at positions 12..15.
+     * Joining these to the next lane gives an exact 8 + 16 byte store
+     * without spilling a partial vector to the stack. */
+    const __m256i keep = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        2,1,0, 6,5,4, 10,9,8, 14,13,12, 8,14,13,12));
+    const __m256i bytes = _mm256_shuffle_epi8(words, keep);
+    const __m128i first = _mm256_castsi256_si128(bytes);
+    const __m128i last = _mm256_extracti128_si256(bytes, 1);
+    _mm_storel_epi64((__m128i *)out, first);
+    _mm_storeu_si128((__m128i *)(out + 8), _mm_alignr_epi8(last, first, 12));
+    return _mm256_cmpeq_epi8(valid, _mm256_setzero_si256());
+}
+
+/* The last load overlaps five quads, ending exactly at the CRLF. Each
+ * store stays within this line's 57 decoded bytes, even on rejection. */
+__attribute__((target("avx2")))
+static int decode_lines(const uint8_t *src, size_t lines, uint8_t *out) {
+    __m256i bad = _mm256_setzero_si256();
+    unsigned endings = 0;
+    for (size_t i = 0; i < lines; ++i, src += 78, out += 57) {
+        endings |= (src[76] ^ '\r') | (src[77] ^ '\n');
+        bad = _mm256_or_si256(bad, decode32(src, out));
+        bad = _mm256_or_si256(bad, decode32(src + 32, out + 24));
+        bad = _mm256_or_si256(bad, decode32(src + 44, out + 33));
+    }
+    return endings || _mm256_movemask_epi8(bad);
+}
+#endif
 
 #ifdef PACK_NEON
 /* Each full line has 19 quads. Decode the first 16 in parallel and
@@ -131,6 +190,14 @@ int64_t blodmta_pack(const uint8_t *src, size_t n, uint8_t *out, size_t cap) {
     }
     if (endings || vmaxvq_u8(flags) > 63 || vmaxvq_u8(more) > 63) return -1;
 #else
+#ifdef PACK_AVX2
+    if (lines && __builtin_cpu_supports("avx2")) {
+        if (decode_lines(src, lines, out)) return -1;
+        src += lines * 78;
+        out += lines * 57;
+        lines = 0;
+    }
+#endif
     for (size_t i = 0; i < lines; ++i, src += 78, out += 57) {
         if (src[76] != '\r' || src[77] != '\n') return -1;
         for (size_t j = 0; j < 19; ++j)
