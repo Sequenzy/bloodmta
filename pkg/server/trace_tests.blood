@@ -49,6 +49,9 @@ test "WebSocket frame parser handles small and extended frames and rejects unmas
     huge.push_byte(0x80 | 126)
     huge.push_u16_be(20_000)
     assert ws_parse_client_frame(huge.view_of()) is .Err(1009)
+    // RFC 6455 section 5.5: control frame (ping/pong/close) with payload > 125 is rejected (1002).
+    let big_ping = mask_frame(9, std.bytes.of_str(std.text.repeat("p", 126)), mask)
+    assert ws_parse_client_frame(big_ping.view_of()) is .Err(1002)
 }
 
 priv fn trace_filter_err(body: str, outbound: bool) -> (str, str) {
@@ -65,23 +68,154 @@ test "trace filter validation separates inbound and outbound fields and rejects 
     assert trace_filter_err(r#"{"ready_queue":"a->b@smtp_client"}"#, false) == ("unsupported_field", "ready_queue")
     assert trace_filter_err(r#"{"unknown":1}"#, true) == ("unknown_field", "unknown")
     let f_out = parse_trace_filter(r#"{"egress_pool":"backup","mx_host":"MX.Example.ORG","domain":"Target.Test","include_body":true}"#, true)?
-    assert f_out.egress_pool == "backup" && f_out.mx_host == "mx.example.org" && f_out.domain == "target.test" && f_out.include_body
+    assert f_out.egress_pool == "backup" && f_out.mx_host == "mx.example.org" && f_out.domain == "target.test" && f_out.include_body && f_out.has_msg_filter
+    // Per-message outbound filter must not match or lock only_one onto a session with no active message.
+    let t = Tracer {
+        link: new_link(-1, 1, 0),
+        input: std.bytes.Bytes.new(), outbound: true, configured: true,
+        filter: parse_trace_filter(r#"{"domain":"target.test","only_one":true}"#, true)?,
+    }
+    let no_msg = OutboundTraceContext { serial: 5, ready_queue: "s->mx@smtp_client", egress_pool: "", egress_source: "s", mx_host: "mx", mx_addr: "127.0.0.1", source_addr: "" }
+    assert !matches_outbound_tracer(t, no_msg)
+    let wrong_msg = OutboundTraceContext { has_msg: true, domain: "other.test", ..no_msg.clone() }
+    assert !matches_outbound_tracer(t, wrong_msg)
+    let right_msg = OutboundTraceContext { has_msg: true, domain: "target.test", ..no_msg.clone() }
+    assert matches_outbound_tracer(t, right_msg)
 }
 
-test "inbound trace redacts AUTH credentials and non-WebSocket trace returns 426" {
-    let (a, ra) = redact_inbound_line(b"AUTH PLAIN dXNlcgB1c2VyAHNlY3JldA==")
-    assert ra && a == "AUTH [redacted]" && !a.contains("dXNlcg")
-    let (b, rb) = redact_inbound_line(b"auth login dXNlcg==")
-    assert rb && b == "AUTH [redacted]" && !b.contains("dXNlcg")
-    let (c, rc) = redact_inbound_line(b"EHLO mail.example.org")
-    assert !rc && c == "EHLO mail.example.org"
+test "inbound SMTP Session tracing never leaks fragmented or pipelined AUTH or DATA/BDAT bodies" {
+    let out = std.bytes.Bytes.new()
+    let session = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test", auth: true }, true, mut out)
+    session.set_tracing(true, false)
+    // Fragmented AUTH command across two feeds.
+    session.feed(b"EHLO client.example.org\r\nAU")
+    let _ = session.step_with_auth(mut out, { _u, _s => false })
+    session.feed(b"TH PLAIN AHVzZXIAc2VjcmV0\r\n")
+    let _ = session.step_with_auth(mut out, { _u, _s => false })
+    // Pipelined AUTH LOGIN split across TCP reads before STARTTLS (must stay redacted across NeedInput).
+    let out2 = std.bytes.Bytes.new()
+    let s2 = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test", auth: true }, false, mut out2)
+    s2.set_tracing(true, false)
+    s2.feed(b"EHLO c.test\r\nAUTH LOGIN\r\ndXNlcg")
+    let _ = s2.step_with_auth(mut out2, { _u, _s => false })
+    s2.feed(b"==\r\nc2VjcmV0\r\n")
+    let _ = s2.step_with_auth(mut out2, { _u, _s => false })
+    // Attach race: tracer attaches between fragmented failed AUTH read 1 and read 2.
+    let out2b = std.bytes.Bytes.new()
+    let s2b = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test", auth: true }, false, mut out2b)
+    s2b.feed(b"EHLO c.test\r\nAUTH LOGIN\r\ndXNlcg")
+    let _ = s2b.step_with_auth(mut out2b, { _u, _s => false })
+    s2b.set_tracing(true, false)
+    s2b.feed(b"==\r\nc2VjcmV0\r\n")
+    let _ = s2b.step_with_auth(mut out2b, { _u, _s => false })
+    for items in [session.take_trace(), s2.take_trace(), s2b.take_trace()] {
+        for item in items {
+            match item {
+                .Line { text, .. } => {
+                    assert !text.contains("AHVzZXIAc2VjcmV0") && !text.contains("dXNlcg") && !text.contains("c2VjcmV0")
+                }
+                .Body { preview, .. } => assert preview.is_empty()
+            }
+        }
+    }
+    // Fragmented DATA command + body + pipelined AUTH after terminator.
+    let out3 = std.bytes.Bytes.new()
+    let s3 = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test", auth: true }, true, mut out3)
+    s3.set_tracing(true, false)
+    s3.feed(b"EHLO c.test\r\nMAIL FROM:<a@example.org>\r\n")
+    assert s3.step_with_auth(mut out3, { _u, _s => false }) == .Mail
+    s3.accept(mut out3, "")
+    s3.feed(b"RCPT TO:<b@example.org>\r\nDA")
+    assert s3.step_with_auth(mut out3, { _u, _s => false }) is .Rcpt { .. }
+    s3.accept(mut out3, "")
+    s3.feed(b"TA\r\nSubject: Private\r\n\r\nTOP_SECRET_DATA\r\n.\r\nAUTH PLAIN AHVzZXIAc2VjcmV0\r\n")
+    assert s3.step_with_auth(mut out3, { _u, _s => false }) == .Message
+    s3.accept(mut out3, "queued")
+    let _ = s3.step_with_auth(mut out3, { _u, _s => false })
+    let saw_body = false
+    let saw_redacted_auth = false
+    for item in s3.take_trace() {
+        match item {
+            .Line { text, redacted } => {
+                assert !text.contains("TOP_SECRET_DATA") && !text.contains("AHVzZXIAc2VjcmV0")
+                if redacted && text == "AUTH [redacted]" { saw_redacted_auth = true }
+            }
+            .Body { preview, bytes } => {
+                assert preview.is_empty() && bytes > 0
+                saw_body = true
+            }
+        }
+    }
+    assert saw_body && saw_redacted_auth
+    // Fragmented BDAT command + body + pipelined AUTH.
+    let out4 = std.bytes.Bytes.new()
+    let s4 = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test", auth: true }, true, mut out4)
+    s4.set_tracing(true, false)
+    s4.feed(b"EHLO c.test\r\nMAIL FROM:<a@example.org>\r\n")
+    assert s4.step_with_auth(mut out4, { _u, _s => false }) == .Mail
+    s4.accept(mut out4, "")
+    s4.feed(b"RCPT TO:<b@example.org>\r\nBD")
+    assert s4.step_with_auth(mut out4, { _u, _s => false }) is .Rcpt { .. }
+    s4.accept(mut out4, "")
+    s4.feed(b"AT 16 LAST\r\nSECRET_BDAT_BODYAUTH PLAIN AHVzZXIAc2VjcmV0\r\n")
+    assert s4.step_with_auth(mut out4, { _u, _s => false }) == .Message
+    s4.accept(mut out4, "queued")
+    let _ = s4.step_with_auth(mut out4, { _u, _s => false })
+    let bdat_body = false
+    let bdat_auth = false
+    for item in s4.take_trace() {
+        match item {
+            .Line { text, redacted } => {
+                assert !text.contains("SECRET_BDAT_BODY") && !text.contains("AHVzZXIAc2VjcmV0")
+                if redacted && text == "AUTH [redacted]" { bdat_auth = true }
+            }
+            .Body { preview, bytes } => {
+                assert preview.is_empty() && bytes == 16
+                bdat_body = true
+            }
+        }
+    }
+    assert bdat_body && bdat_auth
+    // Multi-chunk include_body=true caps preview at 4 KiB per message, not per read.
+    let out5 = std.bytes.Bytes.new()
+    let s5 = smtp.Session.new(smtp.ServerConfig { hostname: "mx.test" }, false, mut out5)
+    s5.set_tracing(true, true)
+    s5.feed(b"EHLO c.test\r\nMAIL FROM:<a@example.org>\r\n")
+    assert s5.step_with_auth(mut out5, { _u, _s => false }) == .Mail
+    s5.accept(mut out5, "")
+    s5.feed(b"RCPT TO:<b@example.org>\r\nDATA\r\n")
+    assert s5.step_with_auth(mut out5, { _u, _s => false }) is .Rcpt { .. }
+    s5.accept(mut out5, "")
+    let _ = s5.step_with_auth(mut out5, { _u, _s => false })
+    let chunk_a = std.text.repeat("A", 3000)
+    let chunk_b = std.text.repeat("B", 3000)
+    let chunk_c = std.text.repeat("C", 3000)
+    s5.feed(std.bytes.of_str("$chunk_a\r\n"))
+    let _ = s5.step_with_auth(mut out5, { _u, _s => false })
+    s5.feed(std.bytes.of_str("$chunk_b\r\n"))
+    let _ = s5.step_with_auth(mut out5, { _u, _s => false })
+    s5.feed(std.bytes.of_str("$chunk_c\r\n.\r\n"))
+    assert s5.step_with_auth(mut out5, { _u, _s => false }) == .Message
+    let shown_bytes: u64 = 0
+    for item in s5.take_trace() {
+        if item is .Body { preview, .. } {
+            assert !preview.contains("CCCC")
+            shown_bytes += preview.len()
+        }
+    }
+    assert shown_bytes > 3000 && shown_bytes <= 4096 + "...[truncated]".len()
+}
+
+test "non-WebSocket trace returns 426 and rejects query strings" {
     provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
         let (s, _) = Server.start(admin_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
         defer s.stop_now()
         let now = now_ms()
         let r1 = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/trace-smtp-server/v1", authorized: true }, now)
         let r2 = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/trace-smtp-client/v1", authorized: true }, now)
+        let r3 = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/trace-smtp-server/v1?x=1", authorized: true }, now)
         assert r1.status == 426 && r1.body.contains("upgrade_required")
         assert r2.status == 426 && r2.body.contains("upgrade_required")
+        assert r3.status == 400 && r3.body.contains("invalid_query")
     }
 }

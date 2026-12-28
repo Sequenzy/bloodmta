@@ -67,6 +67,34 @@ priv enum Phase {
     Closed,
 }
 
+/// One framed inbound SMTP trace item emitted by [[Session]] when live
+/// tracing is enabled. Credentials are redacted before copying; body bytes
+/// are withheld unless `trace_body` was opted in.
+pub enum TraceItem {
+    Line { text: str, redacted: bool },
+    Body { preview: str, bytes: u64 },
+}
+
+priv const TRACE_BODY_CAP: u64 = 4096
+
+priv fn trace_sanitize(bytes: [u8], max_len: u64) -> str {
+    let take = std.num.min(bytes.len, max_len)
+    let out = std.bytes.Bytes.with_capacity(take + 16)
+    for i in 0..take {
+        let c = bytes[i]
+        if c == '\r' || c == '\n' || c == '\t' || (c >= 32 && c < 127) { out.push_byte(c) }
+        else { out.push_byte('.') }
+    }
+    if bytes.len > take { out.push_str("...[truncated]") }
+    out.to_str() ?? ""
+}
+
+priv fn is_auth_command(line: [u8]) -> bool {
+    let trimmed = std.bytes.trim_ascii_start(line)
+    starts_with_word(trimmed, "auth ") || starts_with_word(trimmed, "auth\t") ||
+        std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "auth")
+}
+
 pub struct Session {
     priv config: ServerConfig
     priv phase: Phase
@@ -98,6 +126,11 @@ pub struct Session {
     priv chunk_refusal: Option<Refusal>
     priv messages: u64
     priv errors: u64
+    priv trace_on: bool = false
+    priv trace_body: bool = false
+    priv trace_body_shown: u64 = 0
+    priv trace_redact_tail: bool = false
+    priv trace_items: Vec<TraceItem> = []
 }
 
 /// Starts a session and writes the greeting to `out`. Set `tls` when the connection was
@@ -136,10 +169,34 @@ pub fn Session.exchange_body(mut s: Session, move body: std.bytes.Bytes) -> std.
 /// Whether the message has bytes above 127.
 pub fn Session.body_is_eight_bit(s: Session) -> bool { s.reader.eight_bit }
 
-/// Read-only state queries used by live SMTP tracing to hide bodies and credentials.
-pub fn Session.in_body(s: Session) -> bool { s.phase == .Content || s.phase == .Chunk }
-pub fn Session.in_auth(s: Session) -> bool { !(s.challenge is .None) }
-pub fn Session.is_tls(s: Session) -> bool { s.tls }
+/// Authoritative trace controls for live SMTP tracing.
+pub fn Session.set_tracing(mut s: Session, on: bool, include_body: bool) {
+    s.trace_on = on
+    s.trace_body = on && include_body
+    if !on {
+        s.trace_body_shown = 0
+        if s.used == s.input.len() { s.trace_redact_tail = false }
+        if !s.trace_items.is_empty() { s.trace_items.clear() }
+    }
+}
+
+pub fn Session.take_trace(mut s: Session) -> Vec<TraceItem> {
+    if s.trace_items.is_empty() { return [] }
+    std.mem.replace(mut s.trace_items, Vec.new<TraceItem>())
+}
+
+priv fn push_trace_body(mut s: Session, bytes: [u8], count: u64) {
+    if !s.trace_on || count == 0 { return }
+    let preview = ""
+    if s.trace_body {
+        let left = TRACE_BODY_CAP.saturating_sub(s.trace_body_shown)
+        if left > 0 {
+            preview = trace_sanitize(bytes, left)
+            s.trace_body_shown += std.num.min(bytes.len, left)
+        }
+    }
+    s.trace_items.push(.Body { preview, bytes: count })
+}
 
 /// Like [[Session.feed]], but may empty the caller's buffer by taking its
 /// allocation. Only a whole, dense message qualifies. Never take command bytes
@@ -151,6 +208,7 @@ pub fn Session.feed_buffer(mut s: Session, mut bytes: std.bytes.Bytes) {
         && cap <= body_budget(s) && s.buffer_bytes().saturating_add(cap).saturating_add(64) <= s.buffer_limit / 2 {
         if s.phase == .Content && whole_body(mut s.reader, bytes.view_of()) {
             bytes.truncate(n - 3)
+            if s.trace_on { push_trace_body(mut s, bytes.view_of(), n - 3) }
             s.body = std.mem.replace(mut bytes, std.bytes.Bytes.new())
             return
         }
@@ -158,6 +216,7 @@ pub fn Session.feed_buffer(mut s: Session, mut bytes: std.bytes.Bytes) {
         // normal read_chunk path responsible for checking and finishing it.
         if s.phase == .Chunk && s.chunk_last && s.chunk_refusal is .None && s.chunk_left == n
             && (cap - n >= 2 || bytes.byte(n - 1) == '\n') {
+            if s.trace_on { push_trace_body(mut s, bytes.view_of(), n) }
             s.body = std.mem.replace(mut bytes, std.bytes.Bytes.new())
             s.chunk_left = 0
             return
@@ -184,8 +243,13 @@ pub fn Session.feed(mut s: Session, bytes: [u8]) {
     // original allocation order so a rejection can still be drained.
     let taken: u64 = 0
     if s.phase == .Content && s.input.is_empty() && s.buffer_bytes().saturating_add(bytes.len).saturating_add(64) <= s.buffer_limit / 2 {
+        let before = s.body.len()
         s.reader.capacity_limit = body_budget(s)
         s.reader.read(bytes, mut taken, mut s.body)
+        if s.trace_on && taken > 0 {
+            let added = if s.body.len() > before { s.body.view_range(before, s.body.len()) } else { b"" }
+            push_trace_body(mut s, added, taken)
+        }
         if taken == bytes.len { return }
     }
     if !make_room(mut s.input, bytes.len - taken, s.buffer_limit.saturating_sub(s.body.cap())) {
@@ -221,9 +285,11 @@ pub fn Session.step_with_auth(mut s: Session, mut out: std.bytes.Bytes, verify: 
             .Commands => {
                 let .Some((from, to)) = next_line(mut s, mut out) else {
                     if s.phase == .Closed { continue }
+                    if s.used == s.input.len() { s.trace_redact_tail = false }
                     return .NeedInput
                 }
                 if !(s.challenge is .None) {
+                    if s.trace_on { s.trace_items.push(.Line { text: "[AUTH response redacted]", redacted: true }) }
                     if s.used < s.input.len() {
                         let raw = s.input.slice_mut(from, s.input.len()); std.mem.volatile_zero(mut raw)
                         hang_up(mut s, mut out, "Wait for authentication to finish")
@@ -235,10 +301,41 @@ pub fn Session.step_with_auth(mut s: Session, mut out: std.bytes.Bytes, verify: 
                     continue
                 }
                 // Parse AUTH in place. A Command would copy the initial response into a string.
-                if starts_with_word(s.input.view_range(from, to), "auth ") {
-                    begin_auth(mut s, from, to, mut out, verify)
+                if is_auth_command(s.input.view_range(from, to)) {
+                    if s.trace_on { s.trace_items.push(.Line { text: "AUTH [redacted]", redacted: true }) }
+                    let was_authed = s.authenticated()
+                    if starts_with_word(s.input.view_range(from, to), "auth ") {
+                        begin_auth(mut s, from, to, mut out, verify)
+                    } else {
+                        let parsed = try parse_command(s.input.view_range(from, to))
+                        match parsed {
+                            .Ok(c) => run_command(mut s, c, mut out)
+                            .Err(e) => syntax_error(mut s, e, mut out)
+                        }
+                    }
                     let raw = s.input.slice_mut(from, to); std.mem.volatile_zero(mut raw)
+                    // If AUTH did not succeed and more bytes are already pipelined in the
+                    // same read buffer (even if incomplete across TCP reads or before a tracer
+                    // attaches), redact them until the input buffer drains.
+                    if !s.authenticated() && !was_authed && s.used < s.input.len() {
+                        s.trace_redact_tail = true
+                    }
                     continue
+                }
+                if s.trace_redact_tail {
+                    if s.trace_on { s.trace_items.push(.Line { text: "[AUTH response redacted]", redacted: true }) }
+                    let parsed = try parse_command(s.input.view_range(from, to))
+                    let raw = s.input.slice_mut(from, to); std.mem.volatile_zero(mut raw)
+                    if s.used == s.input.len() { s.trace_redact_tail = false }
+                    match parsed {
+                        .Ok(c) => run_command(mut s, c, mut out)
+                        .Err(e) => syntax_error(mut s, e, mut out)
+                    }
+                    continue
+                }
+                if s.trace_on {
+                    let text = trace_sanitize(s.input.view_range(from, to), MAX_COMMAND)
+                    s.trace_items.push(.Line { text, redacted: false })
                 }
                 let parsed = try parse_command(s.input.view_range(from, to))
                 match parsed {
@@ -319,6 +416,7 @@ priv fn reset_message(mut s: Session) {
     s.body = std.bytes.Bytes.new()
     s.reader = DataReader.new(0)
     s.chunking = false
+    s.trace_body_shown = 0
 }
 
 priv fn run_command(mut s: Session, c: Command, mut out: std.bytes.Bytes) {
@@ -410,8 +508,13 @@ priv fn read_content(mut s: Session, mut out: std.bytes.Bytes) -> bool {
     // Reads already consumed by feed need only the disposition below.
     if !s.reader.done && s.used < s.input.len() {
         let used = s.used
+        let before = s.body.len()
         s.reader.capacity_limit = body_budget(s)
         s.reader.read(s.input.view_of(), mut used, mut s.body)
+        if s.trace_on && used > s.used {
+            let added = if s.body.len() > before { s.body.view_range(before, s.body.len()) } else { b"" }
+            push_trace_body(mut s, added, used - s.used)
+        }
         s.used = used
         s.searched = used
     }
@@ -444,6 +547,7 @@ priv fn read_content(mut s: Session, mut out: std.bytes.Bytes) -> bool {
 /// Reads the content after a BDAT line. Returns false when more input is needed.
 priv fn read_chunk(mut s: Session, mut out: std.bytes.Bytes) -> bool {
     let n = std.num.min(s.chunk_left, s.input.len() - s.used)
+    if s.trace_on && n > 0 { push_trace_body(mut s, s.input.view_range(s.used, s.used + n), n) }
     if s.chunk_refusal is .None {
         let budget = body_budget(s)
         if s.chunk_left > budget.saturating_sub(s.body.len()) || !make_room(mut s.body, n, budget) {
@@ -458,7 +562,7 @@ priv fn read_chunk(mut s: Session, mut out: std.bytes.Bytes) -> bool {
     s.phase = .Commands
     if std.mem.replace(mut s.chunk_refusal, .None) is .Some(why) {
         // The rest of the message can be on its way already. Without a sender it is refused too.
-        if s.has_sender { end_message(mut s) }
+        if s.has_sender { end_message(mut s) } else { s.trace_body_shown = 0 }
         error(mut s, mut out, why.code, why.enhanced, why.text)
         check_message_limit(mut s, mut out)
         return true
@@ -547,6 +651,7 @@ pub fn Session.tls_started(mut s: Session) {
     s.extended = false
     s.user = ""
     s.challenge = .None
+    s.trace_redact_tail = false
     s.tls = true
     s.phase = .Commands
 }

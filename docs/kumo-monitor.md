@@ -46,8 +46,8 @@ queued_count_by_provider{provider="smart-host"} 4
   dials. A connection shared by several queues counts once. Multiple provider
   groups can have the same public ready name.
 - `total_connection_count` counts total accepted inbound SMTP connections
-  under `service="esmtp_listener"` and total dialed outbound SMTP connections
-  under `service="smtp_client"` since process start.
+  under `service="esmtp_listener"` and total established outbound SMTP
+  sessions under `service="smtp_client"` since process start.
 
 Only nonempty scheduled queues and occupied connections contribute detail
 rows. A site with delayed work can have a ready count of zero. To bound
