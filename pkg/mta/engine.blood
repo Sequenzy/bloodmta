@@ -41,6 +41,12 @@ pub struct Settings {
     pub worker_id: u64 = 0
     /// Retain at most this many small messages for their first attempt.
     pub recent_slots: u64 = 0
+    /// Optional bounce classifier for SMTP refusals, deferrals and expiry.
+    pub classifier: Option<reports.Classifier> = .None
+    /// Optional VERP configuration for outbound envelope sender rewriting.
+    pub verp: Option<reports.VerpConfig> = .None
+    /// Optional tracking header configuration for delivery-time injection (v6).
+    pub tracking: Option<reports.TrackingConfig> = .None
 }
 
 /// A message as it arrived.
@@ -54,6 +60,8 @@ pub struct Incoming {
     pub utf8: bool = false
     pub tenant: str = ""
     pub campaign: str = ""
+    /// Optional tracking identifier emitted on `accepted` when tracking header is active.
+    pub tracking_id: str = ""
     /// For the `Received` field.
     pub helo: str
     pub client_ip: str
@@ -64,18 +72,18 @@ pub struct Incoming {
 /// `Bounced`, `Expired`, `Dropped` or `Damaged`, unless a crash repeats it.
 @derive(Eq, Show)
 pub enum Event {
-    Accepted { id: u64, sender: str, recipient: str },
+    Accepted { id: u64, sender: str, recipient: str, tracking_id: str = "" },
     /// `source` names the configured address, `site` the ready queue used
     /// by this attempt. Empty values mean no such label was available.
     Delivered { id: u64, recipient: str, reply: str, source: str, site: str },
-    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str, source: str, site: str },
+    Deferred { id: u64, recipient: str, attempts: u16, until: u32, why: str, source: str, site: str, category: str = "" },
     AdminBounce { id: u64, recipient: str, why: str },
     AdminRebind { id: u64, recipient: str, why: str },
-    Bounced { id: u64, recipient: str, why: str, source: str, site: str },
+    Bounced { id: u64, recipient: str, why: str, source: str, site: str, category: str = "" },
     /// Too old. HTTP submissions with retained events use this in place of a DSN.
-    Expired { id: u64, recipient: str, why: str },
+    Expired { id: u64, recipient: str, why: str, category: str = "" },
     /// A bounce that could not be delivered. There is nobody left to tell.
-    Dropped { id: u64, recipient: str, why: str },
+    Dropped { id: u64, recipient: str, why: str, category: str = "" },
     /// The disk lost the content. The file is kept aside for a person to look at.
     Damaged { id: u64 },
     DiskTrouble { why: str },
@@ -326,13 +334,13 @@ pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32
                 prefix: received.len().to_u32(), original: (body.len - cut).to_u32(), crc, parts,
             }
             for envelope in mut envelopes { envelope.packed = .Some(info) }
-            stage(mut e, envelopes, received.view_of(), packed.view_range(0, size), 0, scope_name, now, m.binding)?
+            stage(mut e, envelopes, received.view_of(), packed.view_range(0, size), 0, scope_name, now, m.binding, m.tracking_id)?
             count_staged(mut e, m)
             remember(mut e, move envelopes, received.view_of(), body[cut..body.len])
             return
         }
     }
-    stage(mut e, envelopes, received.view_of(), body, head, scope_name, now, m.binding)?
+    stage(mut e, envelopes, received.view_of(), body, head, scope_name, now, m.binding, m.tracking_id)?
     count_staged(mut e, m)
     remember(mut e, move envelopes, received.view_of(), body)
 }
@@ -351,27 +359,58 @@ pub fn Engine.accept_with_ids(mut e: Engine, m: Incoming, top: [u8], body: [u8],
 /// from `id`, which must never repeat on this host. This is the expensive part of taking a
 /// message, and several tasks can do it for several messages at once.
 pub fn prepare(signing: Vec<dkim.Setup>, hostname: str, id: str, sender: str, body: [u8], now: u32) -> std.bytes.Bytes needs { dkim.Signer } fails { Rejection } {
+    prepare_with_tracking(signing, hostname, id, sender, "", "", "", body, now, 0, .None)?.0
+}
+
+/// Like [[prepare]], optionally inserting a signed tracking header BEFORE DKIM signing.
+/// Returns `(top_headers, tracking_id)`. When `tracking` is `.None`, incurs no extra work.
+pub fn prepare_with_tracking(
+    signing: Vec<dkim.Setup>,
+    hostname: str,
+    id: str,
+    sender: str,
+    recipient: str,
+    tenant: str,
+    campaign: str,
+    body: [u8],
+    now: u32,
+    worker: u64,
+    tracking: Option<reports.TrackingConfig>,
+) -> (std.bytes.Bytes, str) needs { dkim.Signer } fails { Rejection } {
     // It would continue whatever field we put above it.
     if body.len > 0 && (body[0] == ' ' || body[0] == '\t') { fail .BadHeaders }
     let field = std.bytes.Bytes.new()
+    let tracking_id = ""
+    if tracking is .Some(tcfg) {
+        tracking_id = "$now.$id"
+        reports.push_tracking_header(mut field, tcfg, reports.TrackingPayload {
+            id: tracking_id.clone(),
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            tenant: tenant.clone(),
+            campaign: campaign.clone(),
+            timestamp: now,
+            worker,
+        })
+    }
     if mail.count_fields(body, "message-id") == 0 { mail.push_message_id(mut field, now, id, hostname) }
-    if signing.is_empty() { return field }
+    if signing.is_empty() { return (field, tracking_id) }
     let domain = sender_domain(sender)
-    if !signing.any({ setup => dns.to_lower(setup.domain) == domain }) { return field }
-    // Sign the exact header block that will leave. A generated field changes
-    // the headers only. Hash the original body in place, even for large mail.
+    if !signing.any({ setup => dns.to_lower(setup.domain) == domain }) { return (field, tracking_id) }
+    // Sign the exact header block that will leave. Generated fields (tracking
+    // header and Message-ID) are inserted BEFORE DKIM signing so DKIM covers them.
     let content = dkim.body_of(body) catch { dkim.BadMessage.Header | dkim.BadMessage.TooManyFields => fail .BadHeaders }
     let hasher = dkim.BodyHasher.new(.Relaxed)
     hasher.update(content)
     let hash = hasher.finish()
-    if field.is_empty() { return sign_message(signing, domain, body, hash, now)? }
+    if field.is_empty() { return (sign_message(signing, domain, body, hash, now)?, tracking_id) }
     let end = body.len - content.len
     let headers = std.bytes.Bytes.with_capacity(field.len() + end)
     headers.push_bytes(field.view_of())
     headers.push_bytes(body[0..end])
     let top = sign_message(signing, domain, headers.view_of(), hash, now)?
     top.push_bytes(field.view_of())
-    top
+    (top, tracking_id)
 }
 
 priv fn sender_domain(sender: str) -> str { dns.to_lower(smtp.domain_of(sender)) }
@@ -391,7 +430,7 @@ priv fn sign_message(signing: Vec<dkim.Setup>, domain: str, headers: [u8], hash:
 }
 
 /// Stages one content for all envelopes, or for none.
-priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>) fails { Rejection } {
+priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>, tracking_id: str) fails { Rejection } {
     let heads = Vec.with_capacity<std.bytes.Bytes>(envelopes.len())
     for envelope in envelopes {
         let head = envelope.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
@@ -416,7 +455,7 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
         let lane = lane_of(e.settings, envelope, refs[i].id)
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane,
-            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone() },
+            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), tracking_id: tracking_id.clone() },
         })
     }
 }

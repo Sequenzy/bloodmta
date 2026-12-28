@@ -196,6 +196,8 @@ pub fn Engine.closed(mut e: Engine, site: u32) { e.scheduler.closed(site) }
 pub struct Unsigned {
     priv message: Outbound
     priv delivery_buffer: u64
+    priv tracking: Option<reports.TrackingConfig> = .None
+    priv worker_id: u64 = 0
 }
 
 pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) -> Result<Outbound, Unsigned> needs { dkim.Signer } {
@@ -204,6 +206,33 @@ pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) 
     if s.policy != policy || start >= job.message.bytes.len() { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
     let domain = smtp.domain_of(job.message.envelope.sender)
+    if job.tracking is .Some(tcfg) {
+        let track = std.bytes.Bytes.new()
+        reports.push_tracking_header(mut track, tcfg, reports.TrackingPayload {
+            id: "${job.message.id}",
+            sender: job.message.envelope.sender.clone(),
+            recipient: job.message.envelope.recipient.clone(),
+            tenant: job.message.envelope.tenant.clone(),
+            campaign: job.message.envelope.campaign.clone(),
+            timestamp: job.message.envelope.received,
+            worker: job.worker_id,
+        })
+        let combined = std.bytes.Bytes.with_capacity(track.len() + body.len)
+        combined.push_bytes(track.view_of())
+        combined.push_bytes(body)
+        let .Ok(top) = try dkim.sign_domain(combined.view_of(), domain, signing, job.message.envelope.received) else { return .Err(move job) }
+        if top.is_empty() { return .Err(move job) }
+        let total_add = top.len() + track.len()
+        if job.delivery_buffer != 0 && job.message.message.size + total_add > job.delivery_buffer { return .Err(move job) }
+        let bytes = std.bytes.Bytes.with_capacity(job.message.message.size + total_add)
+        bytes.push_bytes(job.message.bytes.view_range(job.message.body_from, start))
+        bytes.push_bytes(top.view_of())
+        bytes.push_bytes(combined.view_of())
+        job.message.bytes = move bytes
+        job.message.body_from = 0
+        job.message.message.size = job.message.bytes.len()
+        return .Ok(move job.message)
+    }
     let .Ok(top) = try dkim.sign_domain(body, domain, signing, job.message.envelope.received) else { return .Err(move job) }
     if top.is_empty() { return .Err(move job) }
     if job.delivery_buffer != 0 && job.message.message.size + top.len() > job.delivery_buffer { return .Err(move job) }
@@ -229,7 +258,7 @@ pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) 
 pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) {
     let m = job.message
     let .Some(ref) = held_ref(e, m) else { return }
-    retry_later(mut e, ref, m.queue, .None, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", "4.3.0", "DKIM signing failed", now)
+    retry_later(mut e, ref, m.queue, .None, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", 0, "4.3.0", "DKIM signing failed", now)
 }
 
 pub enum Next {
@@ -264,9 +293,17 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                     }
                 }
                 let Loaded { envelope, bytes, body_from } = move got
-                let message = smtp.Outgoing { sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
+                let wire_sender = if e.settings.verp is .Some(vcfg) {
+                    reports.rewrite_sender(vcfg, envelope.sender, ref.id, e.settings.worker_id, envelope.received)
+                } else { envelope.sender.clone() }
+                let message = smtp.Outgoing { sender: wire_sender, recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
                 let item = Outbound { token, queue, site, id: ref.id, message, envelope, bytes, body_from }
-                if item.envelope.signing is .Some(_) { return .Sign { job: Unsigned { message: move item, delivery_buffer: e.settings.delivery_buffer } } }
+                if item.envelope.signing is .Some(_) {
+                    return .Sign { job: Unsigned {
+                        message: move item, delivery_buffer: e.settings.delivery_buffer,
+                        tracking: e.settings.tracking.clone(), worker_id: e.settings.worker_id,
+                    } }
+                }
                 return .Send { message: move item }
             }
         }
@@ -317,10 +354,10 @@ pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.
     let content = m.bytes.view_range(m.body_from, m.bytes.len())
     if reply.is_temporary() {
         if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
-        retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, status, reply.summary(), now)
+        retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, reply.code, status, reply.summary(), now)
     } else {
         if e.settings.queue_admin { e.admin.traffic.permanent = e.admin.traffic.permanent.saturating_add(1) }
-        close_message(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, status, reply.summary(), false, now)
+        close_message(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, reply.code, status, reply.summary(), false, now)
     }
 }
 
@@ -329,7 +366,7 @@ pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.
 pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str, now: u32) {
     let .Some(ref) = held_ref(e, m) else { return }
     if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
-    retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, "4.4.2", why, now)
+    retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, 0, "4.4.2", why, now)
 }
 
 /// [[retry_later]] for a message that is still on disk. Most of these only wait for a server to
@@ -338,22 +375,27 @@ priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Optio
     if !e.recent.is_empty() { let _ = forget(mut e, ref) }
     let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
     if next_try(e, ref, envelope, now) is .Some(_) || event_only(e, ref) {
-        retry_later(mut e, ref, queue, attempted, envelope, b"", "", status, why, now)
+        retry_later(mut e, ref, queue, attempted, envelope, b"", "", 0, status, why, now)
         return
     }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    retry_later(mut e, ref, queue, attempted, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, now)
+    retry_later(mut e, ref, queue, attempted, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", 0, status, why, now)
 }
 
 priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
     if event_only(e, ref) {
         if !e.recent.is_empty() { let _ = forget(mut e, ref) }
         let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-        close_message(mut e, ref, queue, .None, envelope, b"", "", status, why, false, now)
+        close_message(mut e, ref, queue, .None, envelope, b"", "", 0, status, why, false, now)
         return
     }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    close_message(mut e, ref, queue, .None, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, false, now)
+    close_message(mut e, ref, queue, .None, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", 0, status, why, false, now)
+}
+
+priv fn classify_failure(e: Engine, code: u16, status: str, why: str) -> str {
+    let .Some(c) = e.settings.classifier else { return "" }
+    c.classify(code, status, why)
 }
 
 /// Schedules a message again in a minute, unless it was set aside.
@@ -373,14 +415,15 @@ priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -
 }
 
 /// Schedules another try, or expires the message.
-priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, now: u32) {
+priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, code: u16, status: str, why: str, now: u32) {
     let .Some(due) = next_try(e, ref, envelope, now) else {
-        close_message(mut e, ref, queue, attempted, envelope, content, server, "4.4.7", "Too old to try again. The last problem was: $why", true, now)
+        close_message(mut e, ref, queue, attempted, envelope, content, server, 0, "4.4.7", "Too old to try again. The last problem was: $why", true, now)
         return
     }
     let attempts = attempts_after(e, ref)
     let (source, site) = attempt_labels(e, attempted)
-    record_verdict(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site }, now)
+    let category = classify_failure(e, code, status, why)
+    record_verdict(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site, category }, now)
 }
 
 /// The committed HTTP receipt covers every recipient, including eager
@@ -391,10 +434,11 @@ priv fn event_only(e: Engine, ref: spool.Ref) -> bool {
 
 /// HTTP with an event journal reports failures through the retained event. Avoid sending
 /// headers to the return path or making retirement wait for a separate DSN.
-priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, expired: bool, now: u32) {
-    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone() } } else {
+priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, code: u16, status: str, why: str, expired: bool, now: u32) {
+    let category = classify_failure(e, code, status, why)
+    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category: category.clone() } } else {
         let (source, site) = attempt_labels(e, attempted)
-        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site }
+        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site, category: category.clone() }
     }
     if event_only(e, ref) {
         record_verdict(mut e, ref, queue, move event, now)
@@ -405,7 +449,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
         remote: server.clone(), status: status.clone(), reason: why.clone(),
     }
     let .Some(bounce) = mail.bounce(envelope, content, failure) else {
-        record_verdict(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone() }, now)
+        record_verdict(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category }, now)
         return
     }
     let wide = mail.bounce_is_utf8(envelope)
@@ -416,7 +460,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
 /// Keep an unstaged bounce off the delivery scheduler in event journals. When the current
 /// batch fills, retry only this staging step using the original decision.
 priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Event, move bounce: PendingBounce, decided: u32) {
-    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None) catch {
+    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None, "") catch {
         problem => {
             if e.settings.event_journal_bytes == 0 {
                 e.events.push(.DiskTrouble { why: "no room for the bounce of message ${ref.id}: $problem" })
