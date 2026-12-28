@@ -8,6 +8,7 @@ as `/v1/submissions`. It does not need a Python process.
 | Input | Listener | Digest to check after a lost response |
 |---|---|---|
 | Raw Static MIME, 1–100 recipients | Native API with `kumo_static` enabled | SHA-256 of the exact HTTP body bytes |
+| Jinja/Static templates, structured MIME, per-recipient substitutions, 1–100 recipients, eager or deferred generation | Native API with `templates` enabled ([docs](templates.md)) | SHA-256 of the exact HTTP body bytes |
 | Raw Static MIME for 1–100 recipients or [structured content](kumo-builder.md) for one | [Python adapter](kumo-static.md) | Adapter `--digest` of the saved request |
 | [Simple placeholders](kumo-substitutions.md) in a single structured request | Adapter with `--simple-substitutions` | Adapter `--simple-substitutions --digest` |
 

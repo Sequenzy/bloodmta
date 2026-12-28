@@ -66,7 +66,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Loopback setup, JSON config diagnostics and a client with receipt and queue lookup
 - [x] Client-side MIME attachment builder
 - [x] [Single-recipient structured MIME](docs/kumo-builder.md) and [simple placeholders](docs/kumo-substitutions.md) through the adapter
-- [ ] Full templates, multi-recipient personalization and deferred generation
+- [x] [Full templates, multi-recipient personalization and deferred generation](docs/templates.md)
 - [x] [Bounce classification, VERP and bounce email parsing](docs/bounces-feedback.md)
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
