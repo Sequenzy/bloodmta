@@ -68,7 +68,11 @@ finally:
 
 ## Acceptance and recovery
 
-On a new submission HTTP 200 follows a successful journal sync. An exact
+On a new submission HTTP 200 follows a successful journal sync. Independent
+requests on different connections can share that sync, including requests to
+`/v1/submissions`. Each request still needs its own key. Reads and duplicate
+keys wait for earlier writes. Accounts with a message rate limit submit
+serially. A failed sync returns HTTP 409 for the affected writes. An exact
 replay returns the original counters without charging quota or sending
 again. The sample response is
 
