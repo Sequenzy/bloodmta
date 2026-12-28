@@ -112,6 +112,32 @@ class Inbox(unittest.TestCase):
         self.assertEqual(self.commit(initial), b'{"stored":1}')
         self.assertEqual(self.db.execute("SELECT count(*) FROM events").fetchone(), (3,))
 
+    def test_deferral_count_saturates_across_signed_batches(self):
+        self.commit(batch(ACCEPTED))
+        # Start near the native u16 limit without sending 65,533 fixture events.
+        with self.db:
+            self.db.execute("UPDATE active SET attempts=65533 WHERE id='1'")
+        last = dict(DEFERRED, attempts=65535, ms=4000, until=6)
+        with self.assertRaises(notify.Invalid):
+            self.commit(batch(last, start=1))  # Skips 65534.
+        prior = dict(DEFERRED, attempts=65534)
+        self.commit(batch(prior, start=1))
+        with self.assertRaises(notify.Invalid):
+            self.commit(batch(prior, start=2))
+        self.commit(batch(last, start=2))
+        for change in ({"attempts": 65534}, {"attempts": 65536}, {"attempts": 65535.0},
+                       {"attempts": 0}, {"until": 2**32}):
+            with self.subTest(change=change), self.assertRaises(notify.Invalid):
+                self.commit(batch(last | change, start=3))
+        again = dict(last, ms=6000, until=8)
+        done = dict(DELIVERED, ms=8000)
+        tail = batch(again, done, start=3)
+        self.assertEqual(self.commit(tail), b'{"stored":2}')
+        self.assertEqual(self.commit(tail), b'{"stored":2}')
+        rows = self.db.execute("SELECT record FROM events ORDER BY seq")
+        self.assertEqual([json.loads(row[0]) for row in rows], [ACCEPTED, prior, last, again, done])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM active").fetchone())
+
     def test_batch_is_atomic_and_replay_cannot_sign_missing_evidence(self):
         with self.assertRaises(notify.Invalid):
             self.commit(batch(ACCEPTED, DELIVERED, BOUNCED))

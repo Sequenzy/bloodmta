@@ -11,6 +11,7 @@ import unittest
 CLIENT = Path(__file__).resolve().parents[1] / "tools" / "queue_cli.py"
 TOKEN = "bm1_" + "a" * 64
 QUEUE = "pool|1:route@target.test"
+LOGIN_QUEUE = "Ops+US@example.org@target.test"
 READY = "unspecified->mx.test,mx2.test@smtp_client"
 UID = "12345678-9abc-4def-8123-456789abcdef"
 SUSPEND = "/api/admin/suspend/v1"
@@ -102,8 +103,35 @@ class QueueClient(unittest.TestCase):
             self.cli("inspect", "scheduled", QUEUE, status=3)
             self.sent([("GET", "/api/admin/inspect-sched-q/v1?queue_name=pool%7C1%3Aroute%40target.test&limit=0", None)])
 
+    def test_login_tenants_do_not_block_other_holds(self):
+        names = [LOGIN_QUEUE, "pool|1:" + LOGIN_QUEUE, "a" * 254 + "+@target.test"]
+        other = dict(RULE, id="a"+UID[1:], queue_names=names)
+        holds = [other, EXACT]
+        self.peer.responses = [(200, dict(COUNTS, queue_name=LOGIN_QUEUE, messages=[])),
+                               (200, holds), (200, holds), (200, holds), (200, {})]
+        self.assertEqual(self.cli("inspect", "scheduled", LOGIN_QUEUE), dict(COUNTS, queue_name=LOGIN_QUEUE))
+        self.assertEqual(self.cli("list", "scheduled")[0]["selector"], {"queue_names": names})
+        denied = self.cli("resume", "scheduled", LOGIN_QUEUE, other["id"], status=1)
+        self.assertEqual(denied["code"], "no_exact_hold")
+        self.assertEqual(self.cli(*RESUME), {"removed": UID})
+        self.sent([("GET", "/api/admin/inspect-sched-q/v1?queue_name=Ops%2BUS%40example.org%40target.test&limit=0", None),
+                   ("GET", SUSPEND, None), ("GET", SUSPEND, None), ("GET", SUSPEND, None),
+                   ("DELETE", SUSPEND, {"id": UID})])
+
+    def test_username_syntax_only_in_queue_name_tenant(self):
+        for name in ("pool+:route@target.test", "pool@x:route@target.test", "a|b+c@target.test",
+                     "pool:a|b@x@target.test", "a" * 255 + "+@target.test", "@target.test"):
+            self.cli("hold", "scheduled", name, "60", "review", status=2)
+        self.sent([])
+        for invalid in (dict(tenant="Ops+US@example.org"), dict(campaign="pool+1"),
+                        dict(queue_names=["pool:a|b+c@target.test"])):
+            self.peer.responses = [(200, [EXACT, dict(RULE, id="a"+UID[1:], **invalid)])]
+            self.cli(*RESUME, status=3)
+            self.sent([("GET", SUSPEND, None)])
+
     def test_hold_and_exact_resume_both_queue_types(self):
         for kind, name, selector, path in (("ready", READY, {"name": READY}, "/api/admin/suspend-ready-q/v1"),
+                                           ("scheduled", LOGIN_QUEUE, {"queue_names": [LOGIN_QUEUE]}, SUSPEND),
                                            ("scheduled", QUEUE, {"queue_names": [QUEUE]}, SUSPEND)):
             self.peer.responses = [(200, {"id": UID}), (200, [dict(RULE, **selector)]), (200, {})]
             self.assertEqual(self.cli("hold", kind, name, "86400", "review"), {"id": UID})

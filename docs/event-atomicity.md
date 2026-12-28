@@ -25,9 +25,13 @@ There is no conversion between layouts.
 | Decision | Evidence in the spool | Export |
 |---|---|---|
 | Acceptance | The original envelope has the sender, recipient and receipt time. The submission proof binds the complete set of HTTP recipients. | One `accepted` line per recipient, in journal order, including recipients already retired. |
-| Temporary failure | The retry record carries its due time, deferral count and the exact JSON line describing the decision. | `deferred`, with consecutive attempt numbers starting at one. |
+| Temporary failure | The retry record carries its due time, deferral count and the exact JSON line describing the decision. | `deferred`, with `attempts` increasing from 1 to 65535 and staying at 65535 for every later deferral. |
 | Retirement | The finish record includes the exact JSON line describing the verdict that released the recipient. | `delivered`, `bounced`, `expired`, `admin_bounce` or `dropped` as applicable. |
 | Administrative reschedule | A retry header can update a deadline without increasing the attempt count. | No delivery event. Keep a separate audit trail of admin actions. |
+
+The 16-bit deferral count can reach its limit before the message expires.
+The [retry policy](../pkg/queue/policy.blood) still determines the next
+deadline or expiry. Each further deferral commits a separate event.
 
 The [engine](../pkg/mta/events.blood) uses the time of the decision.
 The [exporter](../pkg/mta/export.blood) uses the original envelope time

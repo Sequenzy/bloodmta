@@ -79,9 +79,9 @@ over all previously consumed event objects in order. It verifies the
 entire prefix and compares frozen and waiting events against it before
 retrying or sending new events. Changed history,
 a shorter prefix, a different spool or repeated cursor conflicts require
-investigation. HTTP 503 or a connection failure pauses forwarding. A new
-spool may have no segment yet. Investigate sustained failures and check
-the relay's health and disk capacity.
+investigation. HTTP 503, a connection failure or a truncated response
+pauses forwarding. A new spool may have no segment yet. Investigate
+sustained failures and check the relay's health and disk capacity.
 
 The sender commits new events, active recipients and progress together.
 It queues at most 100,000 waiting records plus a frozen batch and can

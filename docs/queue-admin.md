@@ -88,6 +88,14 @@ RFC 3339 `expires` timestamp up to one day ahead. Active rules keep their IDs, d
 and order across a restart. At most 128 can be active. A rule that expires
 during downtime does not resume on restart.
 
+While the server runs, its rule clock keeps the latest wall time it has
+seen. If the wall clock moves backwards, the countdown pauses until it
+catches up. Queue inspection reports the rule clock as `now`. Lists and
+ready queue inspection round remaining durations up to whole seconds.
+New durations start at the rule clock. An explicit `expires` must be
+later than that clock and at most one day ahead. Existing deadlines stay
+fixed and expired rules stay removed.
+
 Keep `admin-rules-v1` and `admin-rules-v1.required` with the spool. The
 first is a checksummed snapshot. Its companion binds the expected revision.
 Both must be private, single-link regular files. Startup refuses missing

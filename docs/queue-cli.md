@@ -17,7 +17,15 @@ temporary suspensions.
 
 Use names from [queue metrics](queue-admin.md#observe-before-changing-a-queue)
 verbatim, omitting the `smtp_client:` metric prefix for a ready queue.
-Quote arguments so the shell preserves punctuation.
+Quote arguments so the shell preserves punctuation. If a name starts
+with a hyphen, put `--` before it, as in `inspect scheduled -- "$QUEUE"`.
+
+When no explicit tenant label is set, the scheduled queue can use the
+SMTP or API username as its tenant. For example, the login
+`Ops+US@example.org` can appear in `Ops+US@example.org@target.test` or
+`pool:Ops+US@example.org@target.test`. Keep the literal `+` and every
+`@` when passing the name. The last `@` separates the destination domain.
+Campaign and explicit tenant labels still exclude `+` and `@`.
 
 ```sh
 QUEUE='pool:route@target.test'

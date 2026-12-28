@@ -15,12 +15,18 @@ else:
 
 RULE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9_.|-]{1,255}")
+USERNAME = re.compile(r"[A-Za-z0-9_.@+-]{1,255}")
 LIMIT = 1 << 20
 
 
 def host(value):
     return (isinstance(value, str) and len(value) <= 253 and
             all(re.fullmatch(r"[a-z0-9_-]{1,63}", part) for part in value.split(".")))
+
+
+def queue_tenant(value):
+    # A queue without an explicit tenant label uses the SMTP or API username.
+    return LABEL.fullmatch(value) or USERNAME.fullmatch(value)
 
 
 def queue_name(value, ready):
@@ -34,8 +40,8 @@ def queue_name(value, ready):
     if not at:
         return host(domain)
     if not colon:
-        return LABEL.fullmatch(labels) and host(domain)
-    return LABEL.fullmatch(campaign) and (not tenant or LABEL.fullmatch(tenant)) and host(domain)
+        return queue_tenant(labels) and host(domain)
+    return LABEL.fullmatch(campaign) and (not tenant or queue_tenant(tenant)) and host(domain)
 
 
 def options():

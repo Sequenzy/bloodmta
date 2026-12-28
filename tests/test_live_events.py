@@ -40,6 +40,11 @@ class Feed(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         step = self.server.steps.popleft()
+        if isinstance(step, bytes):
+            if step:
+                self.wfile.write(step)
+            self.close_connection = True
+            return
         if isinstance(step, int):
             self.send_error(step)
             return
@@ -176,6 +181,9 @@ class LiveEvents(unittest.TestCase):
         self.assertEqual(self.cli(prefix, code=2), {"error": "changed_outbox"})
         with db:
             db.execute("UPDATE outgoing SET body=?", (body,))
+            db.execute("UPDATE pending SET record=?", (b" " + notify.encode(RETRY),))
+        self.assertEqual(self.cli(prefix, code=2), {"error": "changed_outbox"})
+        with db:
             db.execute("UPDATE pending SET record=?", (notify.encode(dict(RETRY, why="changed")),))
         self.assertEqual(self.cli(prefix, code=2), {"error": "changed_outbox"})
         path = self.root / "audit.jsonl"
@@ -190,7 +198,7 @@ class LiveEvents(unittest.TestCase):
         self.assertTrue(self.cli(503, code=1)["unavailable"])
         self.assertEqual(self.cli(422, code=2), {"error": "event_projection_limit"})
         for bad in (302, 401, 404, (b"PRIVATE", []), (raw, [("Content-Encoding", "gzip")]),
-                    (raw, [("Transfer-Encoding", "chunked")]), (raw, [("Content-Length", str(len(raw) + 1))]),
+                    (raw, [("Transfer-Encoding", "chunked")]),
                     (raw, [("Content-Length", "1"), ("Content-Length", "2")]),
                     (raw, [("Content-Length", str(notify.MAX_BATCH + 1))]),
                     (raw.replace(b'"start":0', b'"start":0,"start":0'), []),
@@ -239,6 +247,69 @@ class LiveEvents(unittest.TestCase):
                           setup="live.notify.MAX_PENDING=1", code=1)
         self.assertEqual((report["pending"], report["cursor"]), (2, 3))
         self.assertEqual(self.records(), [ACCEPT, RETRY])
+
+    def test_truncated_response_pauses_and_recovers_and_u64_max_cursor_is_rejected(self):
+        raw = notify.encode(page(0, 2, ACCEPT))
+        truncated = (
+            (raw, [("Content-Length", str(len(raw) + 1))]),
+            b"",
+            b"H",
+            b"HTTP",
+            b"HTTP/1.1 20",
+            b"HTTP/1.1 200",
+            b"HTTP/1.1 200 OK\r",
+            b"HTTP/1.1 200 OK\r\n",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Len",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n",
+        )
+        for cut in truncated:
+            with self.subTest(cut=cut):
+                report = self.cli(cut, code=1)
+                self.assertTrue(report["unavailable"])
+                self.assertEqual((report["cursor"], report["events"]), (0, 0))
+        malformed = (
+            b"GARBAGE",
+            b"HTTP/1.1 bogus",
+            b"HTTP/1.1 bogus\r\n",
+            b"HTTP/1.1 bogus\r\n\r\n",
+            b"HTTP/1.1 9999 OK\r\n\r\n",
+            b"HTTP/1.1 20\r",
+            b"HTTP/1.1 200 OK\r\nBad Header\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Len\r",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\n",
+            b"HTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * (live_events.MAX_HEAD + 16) + b"\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}x",
+        )
+        for bad in malformed:
+            with self.subTest(bad=bad[:40]):
+                self.assertEqual(self.cli(bad, code=2), {"error": "invalid_api_response"})
+        # Continuous sender survives mid-header and mid-body kill, then 409 rewind on restart.
+        second = notify.encode(page(2, 4, RETRY, DONE))
+        self.feed.steps.extend([
+            page(0, 2, ACCEPT, more=True),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n",
+            (second[:-4], [("Content-Length", str(len(second)))]),
+            409,
+            page(0, 4, ACCEPT, RETRY, DONE),
+            page(4, 4) | {"stream": secrets.token_hex(32)},
+        ])
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from tools import live_events as live; live.time.sleep = lambda _: None; raise SystemExit(live.main())",
+             "--state", self.state, "--api-port", str(self.feed.server_port), "--port", str(self.inbox.server_port)],
+            cwd=ROOT, env=self.env, capture_output=True, timeout=6)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertEqual(json.loads(result.stderr), {"error": "changed_stream"})
+        self.assertEqual(self.records(), [ACCEPT, RETRY, DONE])
+        self.assertEqual(self.inbox.receipts, 2)
+        db = sqlite3.connect(self.state / "live.sqlite3")
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE feed SET cursor=?", (str(2**64 - 1),))
+        self.assertEqual(self.cli(options=["--status"], env={}, code=2), {"error": "invalid_checkpoint"})
 
 
 if __name__ == "__main__":

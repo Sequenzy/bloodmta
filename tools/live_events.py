@@ -2,11 +2,11 @@
 """Forward committed events from one local retained journal to a signed loopback inbox."""
 from contextlib import ExitStack
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import sys
 import time
@@ -19,6 +19,11 @@ else:
 
 EMPTY = hashlib.sha256(b"BloodMTA live events v1").digest()
 ONCE_PAGES = 64
+MAX_HEAD = 8192
+STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: [ \t\x21-\x7e]*)?")
+STATUS_PREFIX = re.compile(rb"HTTP/1\.[01] [1-5](?:[0-9](?:[0-9](?: [ \t\x21-\x7e]*)?)?)?")
+HEADER_NAME = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+HEADER_LINE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[ \t\x21-\x7e]*")
 
 
 class LostCursor(Exception):
@@ -37,35 +42,85 @@ def extend(checksum, event):
     return hashlib.sha256(checksum + line).digest()
 
 
+def is_truncated_head(buf):
+    if not buf:
+        return True
+    lines = buf.split(b"\r\n")
+    if len(lines) == 1:
+        head = lines[0]
+        if head.endswith(b"\r"):
+            return bool(STATUS_LINE.fullmatch(head[:-1]))
+        return (b"HTTP/1.1 ".startswith(head) or b"HTTP/1.0 ".startswith(head)
+                or bool(STATUS_PREFIX.fullmatch(head)))
+    if not STATUS_LINE.fullmatch(lines[0]):
+        return False
+    if not all(HEADER_LINE.fullmatch(line) for line in lines[1:-1]):
+        return False
+    tail = lines[-1]
+    if tail in (b"", b"\r"):
+        return True
+    if tail.endswith(b"\r"):
+        return bool(HEADER_LINE.fullmatch(tail[:-1]))
+    return bool(HEADER_NAME.fullmatch(tail) or HEADER_LINE.fullmatch(tail))
+
+
 def fetch(port, token, cursor):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    request = (f"GET /api/admin/events/v1/{cursor} HTTP/1.1\r\n"
+               f"Host: 127.0.0.1:{port}\r\n"
+               f"Authorization: Bearer {token}\r\n"
+               f"Connection: close\r\n\r\n").encode("ascii")
     try:
-        conn.request("GET", f"/api/admin/events/v1/{cursor}",
-                     headers={"Authorization": "Bearer " + token, "Connection": "close"})
-        with conn.getresponse() as reply:
-            if reply.status == 409:
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as sock:
+            sock.sendall(request)
+            buf = bytearray()
+            while True:
+                end = buf.find(b"\r\n\r\n")
+                if end != -1:
+                    notify.require(end <= MAX_HEAD, "invalid_api_response")
+                    break
+                notify.require(len(buf) < MAX_HEAD + 4, "invalid_api_response")
+                chunk = sock.recv(min(4096, MAX_HEAD + 4 - len(buf)))
+                if not chunk:
+                    if is_truncated_head(bytes(buf)):
+                        raise Unavailable()
+                    raise notify.Invalid("invalid_api_response")
+                buf.extend(chunk)
+            lines = bytes(buf[:end]).split(b"\r\n")
+            status_match = STATUS_LINE.fullmatch(lines[0])
+            notify.require(status_match is not None, "invalid_api_response")
+            headers = {}
+            for line in lines[1:]:
+                notify.require(HEADER_LINE.fullmatch(line), "invalid_api_response")
+                name, value = line.decode("ascii").split(":", 1)
+                headers.setdefault(name.lower(), []).append(value.strip(" \t"))
+            status = int(status_match.group(1))
+            if status == 409:
                 raise LostCursor()
-            if reply.status == 503:
+            if status == 503:
                 raise Unavailable()
-            if reply.status == 422:
+            if status == 422:
                 raise notify.Invalid("event_projection_limit")
-            fields = reply.headers
-            lengths = fields.get_all("Content-Length", [])
-            notify.require(reply.status == 200 and not fields.defects and "Transfer-Encoding" not in fields
-                           and "Content-Encoding" not in fields and fields.get_all("Content-Type") == ["application/json"]
+            lengths = headers.get("content-length", [])
+            notify.require(status == 200 and "transfer-encoding" not in headers
+                           and "content-encoding" not in headers
+                           and headers.get("content-type") == ["application/json"]
                            and len(lengths) == 1 and re.fullmatch(r"[1-9][0-9]{0,5}", lengths[0])
                            and int(lengths[0]) <= notify.MAX_BATCH, "invalid_api_response")
-            raw = reply.read(int(lengths[0]))
-            notify.require(len(raw) == int(lengths[0]), "short_api_response")
+            expected = int(lengths[0])
+            raw = bytearray(buf[end + 4:])
+            notify.require(len(raw) <= expected, "invalid_api_response")
+            while len(raw) < expected:
+                chunk = sock.recv(min(65536, expected - len(raw)))
+                if not chunk:
+                    raise Unavailable()
+                raw.extend(chunk)
     except OSError:
         raise Unavailable() from None
-    finally:
-        conn.close()
-    page = notify.decode(raw.decode("utf-8"))
+    page = notify.decode(bytes(raw).decode("utf-8"))
     notify.require(page.keys() == {"stream", "start", "next", "more", "events"}
                    and isinstance(page["stream"], str) and re.fullmatch(r"[0-9a-f]{64}", page["stream"])
                    and type(page["start"]) is int and page["start"] == cursor
-                   and type(page["next"]) is int and page["next"] < 2**64
+                   and type(page["next"]) is int and page["next"] < 2**64 - 1
                    and type(page["more"]) is bool and isinstance(page["events"], list)
                    and len(page["events"]) <= 128 and len(page["events"]) <= page["next"] - cursor <= 256
                    and (page["next"] > cursor or not page["more"]), "invalid_event_page")
@@ -83,7 +138,7 @@ def initialize(db, args):
     api_port, port, stream, cursor, count, checksum = rows[0]
     state = notify.status(db)
     notify.require(0 <= state["sent"] <= count == state["sent"] + state["pending"]
-                   and 0 <= state["active"] <= count <= int(cursor) < 2**64
+                   and 0 <= state["active"] <= count <= int(cursor) < 2**64 - 1
                    and isinstance(checksum, bytes) and len(checksum) == len(EMPTY)
                    and (count or checksum == EMPTY)
                    and ((stream is None and cursor == "0") or re.fullmatch(r"[0-9a-f]{64}", stream or "")),
@@ -105,7 +160,9 @@ def unacknowledged(db):
         yield from records
     for (record,) in db.execute("SELECT record FROM pending ORDER BY seq"):
         notify.require(isinstance(record, bytes) and len(record) < notify.MAX_LINE, "changed_outbox")
-        yield notify.decode(record.decode("utf-8"))
+        saved = notify.decode(record.decode("utf-8"))
+        notify.require(record == notify.encode(saved), "changed_outbox")
+        yield saved
 
 
 def verified_event(checksum, event, index, sent, pending):
@@ -287,7 +344,7 @@ def main():
         return run(parser.parse_args())
     except notify.Invalid as exc:
         error = str(exc)
-    except (http.client.HTTPException, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
         error = "invalid_input_or_storage_error"
     except KeyboardInterrupt:
         return 130
