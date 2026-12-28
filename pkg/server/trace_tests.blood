@@ -1,0 +1,87 @@
+namespace server
+
+priv fn mask_frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x80 | (opcode & 0x0F))
+    if payload.len < 126 {
+        out.push_byte(0x80 | payload.len.to_u8())
+    } else {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(payload.len.to_u16())
+    }
+    out.push_bytes(mask)
+    for i in 0..payload.len { out.push_byte(payload[i] ^ mask[i & 3]) }
+    out
+}
+
+test "WebSocket accept key matches RFC 6455 test vector and HTTP parser validates upgrade" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let req = "GET /api/admin/trace-smtp-server/v1 HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nAuthorization: Bearer X\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let .Some(r) = parse_http(std.bytes.of_str(req))? else { assert false; return }
+    assert r.ws_upgrade && r.ws_key == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert is_trace_upgrade(r) == .Some(false)
+    // Wrong version does not upgrade.
+    let bad_ver = req.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12")
+    assert parse_http(std.bytes.of_str(bad_ver))? is .Some(r2) && !r2.ws_upgrade
+    // Invalid key length is rejected.
+    let bad_key = req.replace("dGhlIHNhbXBsZSBub25jZQ==", "short==")
+    assert http_result(bad_key) == 400
+}
+
+test "WebSocket frame parser handles small and extended frames and rejects unmasked or oversized input" {
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d]
+    let small = mask_frame(1, b"{\"only_one\":true}", mask)
+    for n in 0..small.len() {
+        assert ws_parse_client_frame(small.view_range(0, n)) is .Ok(.None)
+    }
+    let decoded = ws_parse_client_frame(small.view_of())
+    assert decoded is .Ok(.Some((1, payload, consumed))) && consumed == small.len() && payload.to_str()? == "{\"only_one\":true}"
+    let medium_text = std.text.repeat("a", 200)
+    let medium = mask_frame(1, std.bytes.of_str(medium_text), mask)
+    assert ws_parse_client_frame(medium.view_of()) is .Ok(.Some((1, p2, c2))) && c2 == medium.len() && p2.len() == 200
+    // Unmasked client frame is rejected (1002).
+    let unmasked = std.bytes.Bytes.new()
+    ws_push_frame(mut unmasked, 1, b"{}")
+    assert ws_parse_client_frame(unmasked.view_of()) is .Err(1002)
+    // Oversized frame header (> TRACE_REQUEST_LIMIT) is rejected (1009).
+    let huge = std.bytes.Bytes.new()
+    huge.push_byte(0x81)
+    huge.push_byte(0x80 | 126)
+    huge.push_u16_be(20_000)
+    assert ws_parse_client_frame(huge.view_of()) is .Err(1009)
+}
+
+priv fn trace_filter_err(body: str, outbound: bool) -> (str, str) {
+    let _ = parse_trace_filter(body, outbound) catch {
+        std.json.Bad { .. } => return ("json", "request")
+        BadAdmin { code, field } => return (code, field)
+    }
+    ("ok", "")
+}
+
+test "trace filter validation separates inbound and outbound fields and rejects unknown keys" {
+    let f_in = parse_trace_filter(r#"{"source_addr":["127.0.0.1","192.0.2.0/24"],"only_new":true,"max_events":50}"#, false)?
+    assert f_in.source_addrs.len() == 2 && f_in.only_new && !f_in.include_body && f_in.max_events == 50
+    assert trace_filter_err(r#"{"ready_queue":"a->b@smtp_client"}"#, false) == ("unsupported_field", "ready_queue")
+    assert trace_filter_err(r#"{"unknown":1}"#, true) == ("unknown_field", "unknown")
+    let f_out = parse_trace_filter(r#"{"egress_pool":"backup","mx_host":"MX.Example.ORG","domain":"Target.Test","include_body":true}"#, true)?
+    assert f_out.egress_pool == "backup" && f_out.mx_host == "mx.example.org" && f_out.domain == "target.test" && f_out.include_body
+}
+
+test "inbound trace redacts AUTH credentials and non-WebSocket trace returns 426" {
+    let (a, ra) = redact_inbound_line(b"AUTH PLAIN dXNlcgB1c2VyAHNlY3JldA==")
+    assert ra && a == "AUTH [redacted]" && !a.contains("dXNlcg")
+    let (b, rb) = redact_inbound_line(b"auth login dXNlcg==")
+    assert rb && b == "AUTH [redacted]" && !b.contains("dXNlcg")
+    let (c, rc) = redact_inbound_line(b"EHLO mail.example.org")
+    assert !rc && c == "EHLO mail.example.org"
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(admin_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        let r1 = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/trace-smtp-server/v1", authorized: true }, now)
+        let r2 = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/trace-smtp-client/v1", authorized: true }, now)
+        assert r1.status == 426 && r1.body.contains("upgrade_required")
+        assert r2.status == 426 && r2.body.contains("upgrade_required")
+    }
+}

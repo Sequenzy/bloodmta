@@ -1,0 +1,689 @@
+/// Live SMTP conversation tracing over RFC 6455 WebSockets.
+///
+/// Tracing is bounded in concurrent subscribers, per-subscriber memory and
+/// line length. Credentials are always redacted and message bodies are hidden
+/// by default unless explicitly opted into with a bounded preview.
+namespace server
+
+priv const TRACE: u64 = 6
+priv const MAX_TRACERS: u64 = 4
+priv const TRACE_BUFFER_LIMIT: u64 = 262_144
+priv const TRACE_REQUEST_LIMIT: u64 = 16_384
+priv const TRACE_LINE_LIMIT: u64 = 2048
+priv const TRACE_BODY_PREVIEW: u64 = 4096
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv struct TraceFilter {
+    priv source_addrs: Vec<str> = []
+    priv mx_addrs: Vec<str> = []
+    priv mx_host: str = ""
+    priv ready_queue: str = ""
+    priv egress_pool: str = ""
+    priv egress_source: str = ""
+    priv domain: str = ""
+    priv routing_domain: str = ""
+    priv campaign: str = ""
+    priv tenant: str = ""
+    priv mail_from: str = ""
+    priv rcpt_to: str = ""
+    priv include_body: bool = false
+    priv only_new: bool = false
+    priv only_one: bool = false
+    priv max_events: u64 = 0
+}
+
+priv struct Tracer {
+    priv link: Link
+    priv input: std.bytes.Bytes
+    priv outbound: bool = false
+    priv configured: bool = false
+    priv filter: TraceFilter = TraceFilter {}
+    priv min_serial: u32 = 0
+    priv locked_serial: u32 = 0
+    priv sent_events: u64 = 0
+    priv dropped: u64 = 0
+}
+
+priv fn ws_accept_key(key: str) -> str {
+    let combined = "$key$WS_GUID"
+    let hash = std.crypto.sha1(std.bytes.of_str(combined))
+    std.enc.base64_str(hash, .Standard)
+}
+
+priv fn ws_push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    out.push_byte(0x80 | (opcode & 0x0F))
+    if payload.len < 126 {
+        out.push_byte(payload.len.to_u8())
+    } else if payload.len <= 65_535 {
+        out.push_byte(126)
+        out.push_u16_be(payload.len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len)
+    }
+    out.push_bytes(payload)
+}
+
+priv fn ws_push_close(mut out: std.bytes.Bytes, code: u16) {
+    let payload = [((code >> 8) & 0xFF).to_u8(), (code & 0xFF).to_u8()]
+    ws_push_frame(mut out, 8, payload)
+}
+
+/// Parse one masked client->server WebSocket frame. Returns `.Ok(.None)` when
+/// more bytes are needed, `.Ok(.Some((opcode, payload, consumed)))` when complete,
+/// or `.Err(close_code)` on framing violation or size limit exceeded.
+priv fn ws_parse_client_frame(input: [u8]) -> Result<Option<(u8, std.bytes.Bytes, u64)>, u16> {
+    if input.len < 2 { return .Ok(.None) }
+    let b0 = input[0]
+    let b1 = input[1]
+    // Require FIN=1, RSV=0, MASK=1.
+    if (b0 & 0xF0) != 0x80 || (b1 & 0x80) == 0 { return .Err(1002) }
+    let opcode = b0 & 0x0F
+    let len_code = (b1 & 0x7F).to_u64()
+    let pos: u64 = 2
+    let plen: u64 = len_code
+    if len_code == 126 {
+        if input.len < 4 { return .Ok(.None) }
+        plen = (input[2].to_u64() << 8) | input[3].to_u64()
+        pos = 4
+    } else if len_code == 127 {
+        if input.len < 10 { return .Ok(.None) }
+        if (input[2] & 0x80) != 0 { return .Err(1002) }
+        plen = 0
+        for j in 0..8u64 { plen = (plen << 8) | input[2 + j].to_u64() }
+        pos = 10
+    }
+    if plen > TRACE_REQUEST_LIMIT { return .Err(1009) }
+    if input.len < pos + 4 + plen { return .Ok(.None) }
+    let mask = [input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]
+    pos += 4
+    let payload = std.bytes.Bytes.with_capacity(plen)
+    for j in 0..plen {
+        payload.push_byte(input[pos + j] ^ mask[j & 3])
+    }
+    .Ok(.Some((opcode, move payload, pos + plen)))
+}
+
+priv fn read_cidr_list(mut p: std.json.Pull, field_name: str) -> Vec<str> fails { std.json.Bad, BadAdmin } {
+    p.enter_array()?
+    let out = Vec.new<str>()
+    while p.next_elem_kind()? is .Some(_) {
+        let entry = p.read_str()?
+        if out.len() >= 64 || !is_relay_entry(entry) { fail invalid_field(field_name) }
+        out.push(move entry)
+    }
+    out
+}
+
+priv fn parse_trace_filter(body: str, outbound: bool) -> TraceFilter fails { std.json.Bad, BadAdmin } {
+    if body.len() > TRACE_REQUEST_LIMIT { fail bad_admin("body_too_large", "request") }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    let filter = TraceFilter {}
+    let seen = std.Set.new<str>()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid_field(key) }
+        if key == "source_addr" {
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            filter.source_addrs = read_cidr_list(mut p, "source_addr")?
+        } else if key == "terse" {
+            // Terse mode hides message bodies (the default). Setting terse=false
+            // alone does not expose bodies; require explicit include_body=true.
+            let _ = p.read_bool() catch { _ => fail invalid_field("terse") }
+        } else if key == "include_body" {
+            filter.include_body = p.read_bool() catch { _ => fail invalid_field("include_body") }
+        } else if key == "only_new" {
+            filter.only_new = p.read_bool() catch { _ => fail invalid_field("only_new") }
+        } else if key == "only_one" {
+            filter.only_one = p.read_bool() catch { _ => fail invalid_field("only_one") }
+        } else if key == "max_events" {
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let n = p.read_u64() catch { _ => fail invalid_field("max_events") }
+            if n == 0 || n > 100_000 { fail invalid_field("max_events") }
+            filter.max_events = n
+        } else if key == "mx_addr" {
+            if !outbound { fail unsupported("mx_addr") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            filter.mx_addrs = read_cidr_list(mut p, "mx_addr")?
+        } else if key == "mx_host" {
+            if !outbound { fail unsupported("mx_host") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("mx_host") }
+            if !dns.is_host_name(v) { fail invalid_field("mx_host") }
+            filter.mx_host = dns.to_lower(v)
+        } else if key == "ready_queue" {
+            if !outbound { fail unsupported("ready_queue") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("ready_queue") }
+            if !admin_text(v) { fail invalid_field("ready_queue") }
+            filter.ready_queue = move v
+        } else if key == "egress_pool" {
+            if !outbound { fail unsupported("egress_pool") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("egress_pool") }
+            if !mta.valid_label(v) { fail invalid_field("egress_pool") }
+            filter.egress_pool = move v
+        } else if key == "egress_source" {
+            if !outbound { fail unsupported("egress_source") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("egress_source") }
+            if !admin_text(v) { fail invalid_field("egress_source") }
+            filter.egress_source = move v
+        } else if key == "domain" {
+            if !outbound { fail unsupported("domain") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("domain") }
+            if !dns.is_host_name(v) { fail invalid_field("domain") }
+            filter.domain = dns.to_lower(v)
+        } else if key == "routing_domain" {
+            if !outbound { fail unsupported("routing_domain") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("routing_domain") }
+            if !dns.is_host_name(v) { fail invalid_field("routing_domain") }
+            filter.routing_domain = dns.to_lower(v)
+        } else if key == "campaign" {
+            if !outbound { fail unsupported("campaign") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("campaign") }
+            if !mta.valid_label(v) { fail invalid_field("campaign") }
+            filter.campaign = move v
+        } else if key == "tenant" {
+            if !outbound { fail unsupported("tenant") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("tenant") }
+            if !mta.valid_label(v) { fail invalid_field("tenant") }
+            filter.tenant = move v
+        } else if key == "mail_from" {
+            if !outbound { fail unsupported("mail_from") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("mail_from") }
+            if v.len() > 512 { fail invalid_field("mail_from") }
+            filter.mail_from = move v
+        } else if key == "rcpt_to" {
+            if !outbound { fail unsupported("rcpt_to") }
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let v = p.read_str() catch { _ => fail invalid_field("rcpt_to") }
+            if v.len() > 512 { fail invalid_field("rcpt_to") }
+            filter.rcpt_to = move v
+        } else {
+            fail bad_admin("unknown_field", key)
+        }
+    }
+    if !p.at_end() { fail bad_admin("invalid_json", "request") }
+    filter
+}
+
+priv fn is_trace_upgrade(request: HttpRequest) -> Option<bool> {
+    if !request.ws_upgrade || !request.authorized { return .None }
+    if request.path == "/api/admin/trace-smtp-server/v1" { return .Some(false) }
+    if request.path == "/api/admin/trace-smtp-client/v1" { return .Some(true) }
+    .None
+}
+
+priv fn active_tracer_count(s: Server) -> u64 {
+    let n: u64 = 0
+    for t in s.tracers { if t.link.live { n += 1 } }
+    n
+}
+
+priv fn recount_tracers(mut s: Server) {
+    let inn: u64 = 0
+    let outn: u64 = 0
+    for t in s.tracers {
+        if t.link.live && t.configured && !t.link.closing {
+            if t.outbound { outn += 1 } else { inn += 1 }
+        }
+    }
+    s.trace_in = inn
+    s.trace_out = outn
+}
+
+priv fn upgrade_trace(mut s: Server, api_idx: u64, request: HttpRequest, outbound: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if !(s.config.api is .Some(api) && api.admin_token_sha256 is .Some(_)) {
+        reply_api(mut s, api_idx, problem(404, "not_found", "path", false))
+        return
+    }
+    if active_tracer_count(s) >= MAX_TRACERS {
+        reply_api(mut s, api_idx, problem(503, "trace_limit", "request", true))
+        return
+    }
+    let slot: u64 = 0
+    while slot < s.tracers.len() && s.tracers[slot].link.live { slot += 1 }
+    let accept = ws_accept_key(request.ws_key)
+    let raw = s.api_clients[api_idx].link.fd
+    let serial = s.api_clients[api_idx].link.serial
+    // Detach the socket from api_clients without closing the descriptor.
+    clear_input(mut s.api_clients[api_idx])
+    s.api_clients[api_idx].request = .None
+    s.api_clients[api_idx].reuse = false
+    s.api_clients[api_idx].link.live = false
+    s.api_clients[api_idx].link.fd = -1
+    s.api_clients[api_idx].link.reading = false
+    s.api_clients[api_idx].link.writing = false
+    let link = new_link(raw, serial, 0)
+    link.reading = true
+    link.writing = false
+    link.out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+    let tracer = Tracer {
+        link, input: std.bytes.Bytes.with_capacity(1024), outbound, configured: false,
+        min_serial: s.serial,
+    }
+    if slot == s.tracers.len() { s.tracers.push(tracer) } else { s.tracers[slot] = tracer }
+    let _ = try std.sys.Poll.deregister(mut s.poller, raw)
+    if (try std.sys.Poll.register(mut s.poller, raw, token(TRACE, slot, serial), std.sys.Interest.of(.Readable).with(.Writable))) is .Err(_) {
+        close_tracer(mut s, slot)
+        return
+    }
+    s.tracers[slot].link.writing = true
+    if !flush_link(mut s.tracers[slot].link, mut s.poller, TRACE, slot) { close_tracer(mut s, slot) }
+}
+
+priv fn close_tracer(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if i >= s.tracers.len() || !s.tracers[i].link.live { return }
+    close_link(mut s.tracers[i].link, mut s.poller)
+    s.tracers[i].input = std.bytes.Bytes.new()
+    s.tracers[i].configured = false
+    recount_tracers(mut s)
+}
+
+priv fn close_all_tracers(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    for i in 0..s.tracers.len() { close_tracer(mut s, i) }
+}
+
+priv fn read_tracer(mut t: Tracer, limit: u64) -> Got needs { std.sys.Net } {
+    receive_upto(t.link, mut t.input, limit)
+}
+
+priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if i >= s.tracers.len() || !s.tracers[i].link.live { return }
+    if (ev.error || ev.hangup) && !ev.readable { close_tracer(mut s, i); return }
+    if ev.writable {
+        if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) { close_tracer(mut s, i); return }
+        if s.tracers[i].link.closing && is_flushed(s.tracers[i].link) { close_tracer(mut s, i); return }
+    }
+    if !ev.readable || s.tracers[i].link.closing { return }
+    let spare = TRACE_REQUEST_LIMIT + 16 - std.num.min(s.tracers[i].input.len(), TRACE_REQUEST_LIMIT + 16)
+    if spare == 0 {
+        ws_push_close(mut s.tracers[i].link.out, 1009)
+        s.tracers[i].link.closing = true
+        let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+        close_tracer(mut s, i)
+        return
+    }
+    match read_tracer(mut s.tracers[i], spare) {
+        .Bytes => {}
+        .Nothing => return
+        _ => { close_tracer(mut s, i); return }
+    }
+    loop {
+        match ws_parse_client_frame(s.tracers[i].input.view_of()) {
+            .Ok(.None) => break
+            .Err(code) => {
+                ws_push_close(mut s.tracers[i].link.out, code)
+                s.tracers[i].link.closing = true
+                let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+                close_tracer(mut s, i)
+                return
+            }
+            .Ok(.Some((opcode, payload, consumed))) => {
+                if consumed == s.tracers[i].input.len() { s.tracers[i].input.clear() }
+                else { s.tracers[i].input.consume(consumed) }
+                if opcode == 8 {
+                    ws_push_close(mut s.tracers[i].link.out, 1000)
+                    s.tracers[i].link.closing = true
+                    let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+                    close_tracer(mut s, i)
+                    return
+                } else if opcode == 9 {
+                    if payload.len() <= 125 && s.tracers[i].link.out.len() + payload.len() + 4 <= TRACE_BUFFER_LIMIT {
+                        ws_push_frame(mut s.tracers[i].link.out, 10, payload.view_of())
+                    }
+                } else if opcode == 10 {
+                    // Pong: ignore.
+                } else if opcode == 1 && !s.tracers[i].configured {
+                    let text = payload.to_str() catch { std.Malformed { .. } => {
+                        ws_push_close(mut s.tracers[i].link.out, 1007)
+                        s.tracers[i].link.closing = true
+                        let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+                        close_tracer(mut s, i)
+                        return
+                    } }
+                    let filter = parse_trace_filter(text, s.tracers[i].outbound) catch {
+                        std.json.Bad { .. } => {
+                            let err = r#"{"error":{"code":"invalid_json","field":"request"}}"#
+                            ws_push_frame(mut s.tracers[i].link.out, 1, std.bytes.of_str(err))
+                            ws_push_close(mut s.tracers[i].link.out, 1008)
+                            s.tracers[i].link.closing = true
+                            let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+                            close_tracer(mut s, i)
+                            return
+                        }
+                        BadAdmin { code, field: fld } => {
+                            let err = std.bytes.Bytes.new()
+                            err.push_str("{\"error\":{\"code\":")
+                            std.json.push_str(mut err, code)
+                            field(mut err, "field", fld)
+                            err.push_str("}}")
+                            ws_push_frame(mut s.tracers[i].link.out, 1, err.view_of())
+                            ws_push_close(mut s.tracers[i].link.out, 1008)
+                            s.tracers[i].link.closing = true
+                            let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+                            close_tracer(mut s, i)
+                            return
+                        }
+                    }
+                    s.tracers[i].filter = move filter
+                    s.tracers[i].configured = true
+                    recount_tracers(mut s)
+                } else {
+                    ws_push_close(mut s.tracers[i].link.out, 1002)
+                    s.tracers[i].link.closing = true
+                    let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
+                    close_tracer(mut s, i)
+                    return
+                }
+            }
+        }
+    }
+    if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) { close_tracer(mut s, i) }
+}
+
+priv fn push_tracer_frame(mut s: Server, i: u64, payload: [u8]) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if !s.tracers[i].link.live || s.tracers[i].link.closing { return }
+    let need = payload.len + 10
+    if s.tracers[i].link.out.len() + need > TRACE_BUFFER_LIMIT {
+        s.tracers[i].dropped = s.tracers[i].dropped.saturating_add(1)
+        return
+    }
+    if s.tracers[i].dropped > 0 {
+        let notice = "{\"kind\":\"Dropped\",\"count\":${s.tracers[i].dropped}}"
+        if s.tracers[i].link.out.len() + notice.len() + need + 10 <= TRACE_BUFFER_LIMIT {
+            ws_push_frame(mut s.tracers[i].link.out, 1, std.bytes.of_str(notice))
+            s.tracers[i].dropped = 0
+        }
+    }
+    ws_push_frame(mut s.tracers[i].link.out, 1, payload)
+    s.tracers[i].sent_events += 1
+    if s.tracers[i].filter.max_events > 0 && s.tracers[i].sent_events >= s.tracers[i].filter.max_events {
+        ws_push_close(mut s.tracers[i].link.out, 1000)
+        s.tracers[i].link.closing = true
+        recount_tracers(mut s)
+    }
+    if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) {
+        close_tracer(mut s, i)
+    } else if s.tracers[i].link.closing && is_flushed(s.tracers[i].link) {
+        close_tracer(mut s, i)
+    }
+}
+
+/// Lossy printable ASCII/UTF-8 safe representation bounded to `max_bytes`.
+priv fn sanitize_wire(raw: [u8], max_bytes: u64) -> str {
+    let take = std.num.min(raw.len, max_bytes)
+    let out = std.bytes.Bytes.with_capacity(take + 16)
+    for j in 0..take {
+        let c = raw[j]
+        if c == '\r' || c == '\n' || c == '\t' || (c >= 32 && c < 127) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    if raw.len > max_bytes { out.push_str("...[truncated]") }
+    out.to_str() ?? ""
+}
+
+priv fn starts_ci(line: [u8], prefix: str) -> bool {
+    line.len >= prefix.len() && std.bytes.eq_ignore_ascii_case(line, 0, prefix.len(), prefix)
+}
+
+/// Redact any SMTP AUTH command payload (PLAIN/LOGIN initial response or args).
+priv fn redact_inbound_line(line: [u8]) -> (str, bool) {
+    let trimmed = std.bytes.trim_ascii_start(line)
+    if starts_ci(trimmed, "auth") && (trimmed.len == 4 || trimmed[4] == ' ' || trimmed[4] == '\t') {
+        return ("AUTH [redacted]", true)
+    }
+    (sanitize_wire(line, TRACE_LINE_LIMIT), false)
+}
+
+priv fn matches_inbound_tracer(t: Tracer, serial: u32, peer_ip: str) -> bool {
+    if !t.link.live || !t.configured || t.outbound || t.link.closing { return false }
+    if t.filter.only_new && serial <= t.min_serial { return false }
+    if t.filter.only_one && t.locked_serial != 0 && t.locked_serial != serial { return false }
+    if !t.filter.source_addrs.is_empty() && !is_allowed(t.filter.source_addrs, peer_ip) { return false }
+    true
+}
+
+priv fn emit_inbound_event(mut s: Server, serial: u32, peer_ip: str, kind: str, payload: str, redacted: bool, bytes: u64, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_in == 0 { return }
+    let sid = session_uuid(serial)
+    let when = admin_stamp(now_ms)
+    let frame = std.bytes.Bytes.with_capacity(192 + payload.len())
+    frame.push_str("{\"when\":")
+    std.json.push_str(mut frame, when)
+    field(mut frame, "direction", "inbound")
+    field(mut frame, "session_id", sid)
+    field(mut frame, "peer_addr", peer_ip)
+    field(mut frame, "kind", kind)
+    if !payload.is_empty() || kind == "Read" || kind == "Write" { field(mut frame, "payload", payload) }
+    if kind == "MessageData" { frame.push_str(",\"bytes\":$bytes") }
+    frame.push_str(",\"redacted\":$redacted}")
+    for i in 0..s.tracers.len() {
+        if !matches_inbound_tracer(s.tracers[i], serial, peer_ip) { continue }
+        if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = serial }
+        push_tracer_frame(mut s, i, frame.view_of())
+    }
+}
+
+priv fn emit_inbound_body(mut s: Server, serial: u32, peer_ip: str, raw: [u8], now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_in == 0 || raw.len == 0 { return }
+    let sid = session_uuid(serial)
+    let when = admin_stamp(now_ms)
+    let hidden = std.bytes.Bytes.with_capacity(192)
+    hidden.push_str("{\"when\":")
+    std.json.push_str(mut hidden, when)
+    field(mut hidden, "direction", "inbound")
+    field(mut hidden, "session_id", sid)
+    field(mut hidden, "peer_addr", peer_ip)
+    field(mut hidden, "kind", "MessageData")
+    field(mut hidden, "payload", "[body omitted: ${raw.len} bytes]")
+    hidden.push_str(",\"bytes\":${raw.len},\"redacted\":true}")
+    let shown = std.bytes.Bytes.new()
+    for i in 0..s.tracers.len() {
+        if !matches_inbound_tracer(s.tracers[i], serial, peer_ip) { continue }
+        if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = serial }
+        if s.tracers[i].filter.include_body {
+            if shown.is_empty() {
+                shown.push_str("{\"when\":")
+                std.json.push_str(mut shown, when)
+                field(mut shown, "direction", "inbound")
+                field(mut shown, "session_id", sid)
+                field(mut shown, "peer_addr", peer_ip)
+                field(mut shown, "kind", "MessageData")
+                field(mut shown, "payload", sanitize_wire(raw, TRACE_BODY_PREVIEW))
+                shown.push_str(",\"bytes\":${raw.len},\"redacted\":false}")
+            }
+            push_tracer_frame(mut s, i, shown.view_of())
+        } else {
+            push_tracer_frame(mut s, i, hidden.view_of())
+        }
+    }
+}
+
+priv fn trace_inbound_read(mut s: Server, idx: u64, raw: [u8], was_body: bool, was_auth: bool, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_in == 0 || raw.len == 0 { return }
+    let serial = s.inbound[idx].link.serial
+    let peer_ip = s.inbound[idx].ip.clone()
+    if was_body {
+        emit_inbound_body(mut s, serial, peer_ip, raw, now_ms)
+        return
+    }
+    if was_auth {
+        emit_inbound_event(mut s, serial, peer_ip, "Read", "[AUTH response redacted]", true, 0, now_ms)
+        return
+    }
+    let pos: u64 = 0
+    while pos < raw.len {
+        let lf = std.bytes.find_byte(raw, pos, raw.len, '\n')
+        let end = if lf < raw.len { lf + 1 } else { raw.len }
+        let line_end = if end > pos && raw[end - 1] == '\n' { end - 1 } else { end }
+        if line_end > pos && raw[line_end - 1] == '\r' { line_end -= 1 }
+        let line = raw[pos..line_end]
+        let (text, redacted) = redact_inbound_line(line)
+        emit_inbound_event(mut s, serial, peer_ip, "Read", text, redacted, 0, now_ms)
+        let trimmed = std.bytes.trim_ascii_start(line)
+        let is_data = (trimmed.len == 4 && starts_ci(trimmed, "data")) ||
+            (trimmed.len >= 5 && starts_ci(trimmed, "bdat") && (trimmed[4] == ' ' || trimmed[4] == '\t'))
+        pos = end
+        if is_data && pos < raw.len {
+            // Pipelined body bytes arrived in the same packet as DATA/BDAT.
+            emit_inbound_body(mut s, serial, peer_ip, raw[pos..raw.len], now_ms)
+            break
+        }
+    }
+}
+
+priv fn trace_inbound_write(mut s: Server, idx: u64, raw: [u8], now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_in == 0 || raw.len == 0 { return }
+    let serial = s.inbound[idx].link.serial
+    let peer_ip = s.inbound[idx].ip.clone()
+    emit_inbound_event(mut s, serial, peer_ip, "Write", sanitize_wire(raw, TRACE_LINE_LIMIT), false, 0, now_ms)
+}
+
+priv fn format_ip(addr: std.sys.IpAddr) -> str {
+    match addr {
+        .V4(v4) => "${v4}"
+        .V6(v6) => "${v6}"
+    }
+}
+
+priv fn target_ip(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, .. } => "${ip}"
+        .V6 { ip, .. } => "${ip}"
+    }
+}
+
+priv struct OutboundTraceContext {
+    priv serial: u32
+    priv ready_queue: str
+    priv egress_pool: str
+    priv egress_source: str
+    priv mx_host: str
+    priv mx_addr: str
+    priv source_addr: str
+    priv has_msg: bool = false
+    priv domain: str = ""
+    priv routing_domain: str = ""
+    priv campaign: str = ""
+    priv tenant: str = ""
+    priv mail_from: str = ""
+    priv rcpt_to: str = ""
+}
+
+priv fn outbound_trace_context(s: Server, idx: u64) -> OutboundTraceContext {
+    let c = s.outbound[idx]
+    let (rq, pool, src) = s.engine.site_trace_info(c.site)
+    let mx_host = if c.at < c.targets.len() { c.targets[c.at].name.clone() } else { "" }
+    let mx_addr = if c.at < c.targets.len() { target_ip(c.targets[c.at].address) } else { "" }
+    let source_addr = if c.at < c.targets.len() {
+        if c.targets[c.at].from is .Some(ip) { format_ip(ip) } else { "" }
+    } else { "" }
+    let ctx = OutboundTraceContext {
+        serial: c.link.serial, ready_queue: rq, egress_pool: pool, egress_source: src,
+        mx_host, mx_addr, source_addr,
+    }
+    if c.flight is .Some(m) {
+        let meta = s.engine.outbound_trace_meta(m)
+        ctx.has_msg = true
+        ctx.domain = meta.domain
+        ctx.routing_domain = meta.routing_domain
+        ctx.campaign = meta.campaign
+        ctx.tenant = meta.tenant
+        ctx.mail_from = meta.sender
+        ctx.rcpt_to = meta.recipient
+    }
+    ctx
+}
+
+priv fn matches_outbound_tracer(t: Tracer, ctx: OutboundTraceContext) -> bool {
+    if !t.link.live || !t.configured || !t.outbound || t.link.closing { return false }
+    let f = t.filter
+    if f.only_new && ctx.serial <= t.min_serial { return false }
+    if f.only_one && t.locked_serial != 0 && t.locked_serial != ctx.serial { return false }
+    if !f.source_addrs.is_empty() && !is_allowed(f.source_addrs, ctx.source_addr) { return false }
+    if !f.mx_addrs.is_empty() && !is_allowed(f.mx_addrs, ctx.mx_addr) { return false }
+    if !f.mx_host.is_empty() && dns.to_lower(ctx.mx_host) != f.mx_host { return false }
+    if !f.ready_queue.is_empty() && ctx.ready_queue != f.ready_queue { return false }
+    if !f.egress_pool.is_empty() && ctx.egress_pool != f.egress_pool { return false }
+    if !f.egress_source.is_empty() && ctx.egress_source != f.egress_source { return false }
+    // Per-message filters apply once a message is active on the session, matching KumoMTA.
+    if ctx.has_msg {
+        if !f.domain.is_empty() && ctx.domain != f.domain { return false }
+        if !f.routing_domain.is_empty() && ctx.routing_domain != f.routing_domain { return false }
+        if !f.campaign.is_empty() && ctx.campaign != f.campaign { return false }
+        if !f.tenant.is_empty() && ctx.tenant != f.tenant { return false }
+        if !f.mail_from.is_empty() && ctx.mail_from != f.mail_from { return false }
+        if !f.rcpt_to.is_empty() && ctx.rcpt_to != f.rcpt_to { return false }
+    }
+    true
+}
+
+priv fn push_outbound_trace_fields(mut frame: std.bytes.Bytes, ctx: OutboundTraceContext, when: str, kind: str, payload: str, redacted: bool, bytes: u64) {
+    frame.push_str("{\"when\":")
+    std.json.push_str(mut frame, when)
+    field(mut frame, "direction", "outbound")
+    field(mut frame, "session_id", session_uuid(ctx.serial))
+    field(mut frame, "ready_queue", ctx.ready_queue)
+    if !ctx.egress_pool.is_empty() { field(mut frame, "egress_pool", ctx.egress_pool) }
+    if !ctx.egress_source.is_empty() { field(mut frame, "egress_source", ctx.egress_source) }
+    if !ctx.mx_host.is_empty() { field(mut frame, "mx_host", ctx.mx_host) }
+    if !ctx.mx_addr.is_empty() { field(mut frame, "peer_addr", ctx.mx_addr) }
+    if !ctx.source_addr.is_empty() { field(mut frame, "source_addr", ctx.source_addr) }
+    if ctx.has_msg {
+        field(mut frame, "domain", ctx.domain)
+        if !ctx.routing_domain.is_empty() { field(mut frame, "routing_domain", ctx.routing_domain) }
+        if !ctx.campaign.is_empty() { field(mut frame, "campaign", ctx.campaign) }
+        if !ctx.tenant.is_empty() { field(mut frame, "tenant", ctx.tenant) }
+        field(mut frame, "mail_from", ctx.mail_from)
+        field(mut frame, "rcpt_to", ctx.rcpt_to)
+    }
+    field(mut frame, "kind", kind)
+    if !payload.is_empty() || kind == "Read" || kind == "Write" { field(mut frame, "payload", payload) }
+    if kind == "MessageData" { frame.push_str(",\"bytes\":$bytes") }
+    frame.push_str(",\"redacted\":$redacted}")
+}
+
+priv fn trace_outbound_event(mut s: Server, idx: u64, kind: str, payload: str, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_out == 0 { return }
+    let ctx = outbound_trace_context(s, idx)
+    let when = admin_stamp(now_ms)
+    let frame = std.bytes.Bytes.with_capacity(256 + payload.len())
+    push_outbound_trace_fields(mut frame, ctx, when, kind, payload, false, 0)
+    for i in 0..s.tracers.len() {
+        if !matches_outbound_tracer(s.tracers[i], ctx) { continue }
+        if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = ctx.serial }
+        push_tracer_frame(mut s, i, frame.view_of())
+    }
+}
+
+priv fn trace_outbound_body(mut s: Server, idx: u64, body: [u8], now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_out == 0 { return }
+    let ctx = outbound_trace_context(s, idx)
+    let when = admin_stamp(now_ms)
+    let hidden = std.bytes.Bytes.with_capacity(256)
+    push_outbound_trace_fields(mut hidden, ctx, when, "MessageData", "[body omitted: ${body.len} bytes]", true, body.len)
+    let shown = std.bytes.Bytes.new()
+    for i in 0..s.tracers.len() {
+        if !matches_outbound_tracer(s.tracers[i], ctx) { continue }
+        if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = ctx.serial }
+        if s.tracers[i].filter.include_body {
+            if shown.is_empty() {
+                push_outbound_trace_fields(mut shown, ctx, when, "MessageData", sanitize_wire(body, TRACE_BODY_PREVIEW), false, body.len)
+            }
+            push_tracer_frame(mut s, i, shown.view_of())
+        } else {
+            push_tracer_frame(mut s, i, hidden.view_of())
+        }
+    }
+}
