@@ -101,6 +101,12 @@ event_journal_bytes = {budget}
         spool = Path(mta.dir, "spool")
         assert (spool / "LOCK" / layout).is_file()
         assert request("/v1/health")[0] == 200
+        initial = SEGMENT if reserved else 0
+        charge = f"blodmta_event_journal_charged_bytes {initial}".encode()
+        assert charge in request("/v1/metrics")[1].splitlines()
+        assert monitor("--journal-reserve-bytes", str(budget - initial))["code"] == "capacity_ok"
+        assert monitor("--journal-reserve-bytes", str(budget - initial + 1), status=1) == {
+            "code": "insufficient_journal_capacity"}
         export(config, 1)
         receipts, expected = {}, {}
         for key in keys:
@@ -141,6 +147,9 @@ event_journal_bytes = {budget}
             data = verify_export(config, receipts)
         mta.start()
         assert request("/v1/health")[0] == 503
+        total = sum(path.stat().st_size for path in spool.glob("seg-*.log"))
+        assert total >= budget
+        assert f"blodmta_event_journal_charged_bytes {total}".encode() in request("/v1/metrics")[1].splitlines()
         for key, (payload, receipt) in receipts.items():
             assert request(POST + "/" + key) == request(POST, payload, key) == (200, receipt)
         mta.stop()

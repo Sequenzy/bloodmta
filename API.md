@@ -532,6 +532,7 @@ includes message content or credentials. The metric prefix retains its original 
 | `blodmta_outbound_connection_limit` | Global outbound socket cap for a single worker. A zero reading means the setting was omitted. |
 | `blodmta_outbound_reserved_bytes`, `blodmta_outbound_buffer_limit_bytes` | Reserved outbound message buffers and their configured cap in bytes. A zero limit indicates no cap. These exclude TLS, signing scratch space and other resident memory. |
 | `blodmta_event_log_failed` | Stays at 1 after a detected event write failure until restart. Health then returns HTTP 503. |
+| `blodmta_event_journal_charged_bytes` | V8 and v9 only. Bytes charged against admission, including preallocated segments, pending reservations and staged records. Charges may exceed the threshold or drop after commit. See [receipt and journal capacity](docs/receipt-capacity.md). |
 | `blodmta_event_journal_full` | V8 and v9 only. A 1 indicates that the threshold currently prevents fresh admissions. |
 | `blodmta_event_journal_limit_bytes` | V8 and v9 only. Configured admission threshold in bytes. Check actual disk headroom separately. |
 

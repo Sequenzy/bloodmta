@@ -113,6 +113,25 @@ class NativeWire(unittest.TestCase):
         self.assertGreater(result["rate_per_hour"], 0)
         self.assert_reads(2)
 
+    def test_retained_charge_requires_matching_gauges_and_enough_bytes(self):
+        body = metrics() + b"blodmta_event_journal_limit_bytes 1048576\nblodmta_event_journal_full 0\n"
+        charge = b"blodmta_event_journal_charged_bytes 1048500\n"
+        self.peer.replies = [response(case) for case in (
+            body + charge, body + charge, body, metrics(), metrics() + charge,
+            body + charge.replace(b"1048500", b"1048576"),
+            body.replace(b"_full 0", b"_full 1") + charge,
+            body + charge, body + charge.replace(b"1048500", b"1048550"),
+        )]
+        self.assertEqual(self.cli("--journal-reserve-bytes", "76")["code"], "capacity_ok")
+        self.assertEqual(self.cli("--journal-reserve-bytes", "77", status=1)["code"], "insufficient_journal_capacity")
+        for _ in range(2):
+            self.assertEqual(self.cli("--journal-reserve-bytes", "1", status=3)["code"], "journal_charge_unavailable")
+        for _ in range(3):
+            self.assertEqual(self.cli(status=3)["code"], "invalid_metrics")
+        result = self.cli("--journal-reserve-bytes", "50", "--sample-seconds", "1", status=1)
+        self.assertEqual(result["code"], "insufficient_journal_capacity")
+        self.assert_reads(9)
+
     def test_credentials_and_invalid_arguments_fail_before_connect(self):
         for token in (None, "", TOKEN + "\r\nInjected: yes", TOKEN.upper(), TOKEN[:-1], TOKEN + "a"):
             result = self.cli(status=2, token=token, legacy=TOKEN if token is not None else None)
@@ -140,7 +159,8 @@ class NativeWire(unittest.TestCase):
 
 class Checks(unittest.TestCase):
     def test_invalid_inputs(self):
-        cases = ["--budget 0", "--budget +2", "--budget ١", "--budget 1_000", "--budget -1",
+        cases = ["--journal-reserve-bytes 0", "--journal-reserve-bytes 1099511627777",
+                 "--budget 0", "--budget +2", "--budget ١", "--budget 1_000", "--budget -1",
                  "--bud 10", "--reserve 0", "--reserve 1000001", "--port 0", "--port 65536",
                  "--port 127.0.0.1", "--sample-seconds 3601", "--sample-seconds 0", "--min-seconds 1",
                  "--rate-per-hour 1 --sample-seconds 1", "--rate-per-hour 0", "--rate-per-hour NaN",

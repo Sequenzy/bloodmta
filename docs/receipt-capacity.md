@@ -32,7 +32,21 @@ python3 tools/receipt_capacity.py --port 8000 --budget 2000 --reserve 1000 \
 python3 tools/receipt_capacity.py --sample-seconds 60 --min-seconds 3600 --reserve 1000
 ```
 
-At 81,000 of 100,000 keys, the second command exits with status 0
+For retained v8 or v9 spools, add a separate minimum in bytes.
+
+```sh
+python3 tools/receipt_capacity.py --budget 2000 --journal-reserve-bytes 33554432
+```
+
+This example also requires at least 32 MiB below the journal admission
+threshold. Each read checks the current charge against the threshold.
+An older server without the charge gauge or a layout without event
+retention gives exit 3. A shortfall gives exit 1. This is a snapshot.
+The threshold can be crossed by a single commit. It cannot reserve disk,
+predict retries or guarantee that the next 2,000 messages will fit.
+Account for a full extra segment if background preparation is enabled.
+
+At 81,000 of 100,000 keys, the four-hour example exits with status 0
 and prints this report.
 
 ```json
@@ -61,7 +75,7 @@ or detect every spool replacement.
 | Exit | Operator action |
 | --- | --- |
 | 0 | `capacity_ok` means this snapshot covers the requested plan. |
-| 1 | Stop fresh admissions on `insufficient_capacity`, `event_journal_full` or `event_log_failed`. |
+| 1 | Stop fresh admissions on `insufficient_capacity`, `insufficient_journal_capacity`, `event_journal_full` or `event_log_failed`. |
 | 2 | Correct invalid arguments or credentials. No request was made. |
 | 3 | Treat availability, authorization, framing, invalid gauges, inconsistent samples or no observed growth as unknown. Do not rely on a prior success. |
 
