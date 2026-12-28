@@ -195,19 +195,29 @@ moves already committed live messages without their membership flag. The origina
 receipt stays indexed even when every recipient finishes.
 
 The in-memory index stores both complete SHA-256 digests as 32-byte
-values. An append-only Blood `Map` keeps its insertion order, so each
-segment can archive its contiguous range of keys and values together.
-An ordinary receipt keeps one slot hint inline. A receipt with several
-recipients points into a shared vector of hints. The queue checks the full
-message ID before using any slot. Restart rebuilds the hints for live mail
-and keeps all original receipts, including ambiguous keys. The disk and
-HTTP encodings still use lowercase hex.
+values inside chronological per-segment batches (`ReceiptBatch`), paired
+with a flat open-addressed `u64` hash table keyed with a per-process
+random seed. Each batch owns its own fanout hint vector so fanout storage
+is freed with the batch and offsets never overflow. An ordinary receipt
+keeps one slot hint inline. The queue checks the full message ID before
+using any slot. Restart pre-sizes the table from archive lengths, loads
+batches in ascending segment order, and rebuilds live hints and exact
+per-batch live recipient counts by walking only live entries.
 
-Reclaim first publishes a durable archive with the segment ID, predecessor ID,
-fixed-size receipt rows and checksum. An empty archive preserves the chain through
-a segment without submissions. The oldest remaining segment identifies the needed
-archives. A crash before unlink leaves an extra copy that recovery ignores.
-No lookup or delivery relies on a stale slot without verifying the full message ID.
+Reclaim first publishes a durable archive (`BLODARC2` binary 78-byte rows
+with timestamps and segment salt in `v12`–`v16`, or v1 hex rows in legacy
+`v5`–`v11`) with the segment ID, predecessor ID and checksum. An empty
+archive preserves the chain through a segment without submissions. In
+`v12`–`v16`, once the oldest archive has zero live recipients (including
+compacted copies), no retained segment holds any event for its IDs, and
+`receipt_retention_seconds` has elapsed, expiry durably writes
+`receipt-floor-v1`, unlinks the archive, syncs the directory, marks the
+batch expired, and scrubs its hash-table slots via backward-shift deletion
+in bounded per-turn batches so expiry never stalls mail. Time-bounded
+segment rollover prevents low-volume traffic from pinning old receipts
+inside a single active segment indefinitely. A crash before unlink leaves
+an extra copy that recovery verifies and cleans up. No lookup or delivery
+relies on a stale slot without verifying the full message ID.
 
 For an API-only sender, the socket loop can hand signing work to a bounded
 pool. Only the loop stages mail. It keeps keys reserved while a task syncs

@@ -14,9 +14,18 @@ pub struct Options {
     /// spools, or existing v8/v9 spools without conversion. Pause fresh admissions at
     /// this many retained bytes. Delivery outcomes must still be able to commit.
     pub event_journal_bytes: u64 = 0
-    /// Optional minimum time in seconds to retain events in v10/v11 even after
+    /// Optional minimum time in seconds to retain events in v10/v11/v15/v16 even after
     /// consumer acknowledgment. Zero reclaims as soon as events are acknowledged.
     pub event_retention_seconds: u32 = 0
+    /// Positive enables crash-safe receipt expiry (layouts v12–v16 on new spools).
+    /// Zero keeps legacy permanent-receipt layouts (v5–v11).
+    pub receipt_retention_seconds: u32 = 0
+    /// True when the operator explicitly configured receipt_retention_seconds;
+    /// opening a pre-existing legacy v5–v11 spool then fails closed instead of
+    /// silently ignoring the setting or converting the spool.
+    pub receipt_retention_explicit: bool = false
+    /// Optional hint of the configured max_receipts bound for reserved-segment rollover.
+    pub max_receipts: u64 = 0
     /// Open a versioned subspool prepared by [[lock_workers]]. Always enables shared records.
     pub worker: bool = false
     /// Enable same-tenant bulk storage for a new or v2 spool.
@@ -101,7 +110,7 @@ priv struct Segment {
     priv previous: u64 = 0
     priv previous_len: u64 = 0
     priv max_accepted_id: u64 = 0
-    priv first_proof: u64 = 0
+    priv min_event_id: u64 = 0
     priv proof_count: u64 = 0
     priv id: u64
     priv salt: u64
@@ -159,10 +168,14 @@ pub linear struct Store {
     /// Sealed retained segments keep fixed sizes until reclaimed (v10/v11).
     priv sealed_event_bytes: u64 = 0
     priv event_reclaimable: bool = false
+    priv receipt_expirable: bool = false
     priv has_stream: bool = false
     priv stream_salt: u64 = 0
     priv floor: EventFloor = EventFloor {}
     priv pending_floor: Option<EventFloor> = .None
+    priv receipt_floor: ReceiptFloor = ReceiptFloor {}
+    priv pending_receipt_floor: Option<ReceiptFloor> = .None
+    priv removed_oldest_receipt: bool = false
     priv acks: Vec<ConsumerAck> = []
     priv padded_batch: bool = false
     priv last_segment: u64
@@ -211,6 +224,10 @@ priv const KEEP_BUFFER: u64 = 16_777_216
 priv fn check_options(o: Options) fails { Error } {
     if o.event_journal_bytes != 0 && (!o.sign_on_delivery || !o.journal) { fail .BadOption }
     if o.event_retention_seconds != 0 && (o.event_journal_bytes == 0 || o.event_retention_seconds > MAX_EVENT_RETENTION_SECONDS) { fail .BadOption }
+    if o.receipt_retention_seconds != 0 && (!o.journal || o.receipt_retention_seconds > MAX_RECEIPT_RETENTION_SECONDS) { fail .BadOption }
+    if o.receipt_retention_explicit && o.receipt_retention_seconds == 0 { fail .BadOption }
+    if o.receipt_retention_seconds != 0 && o.event_retention_seconds != 0 && o.receipt_retention_seconds < o.event_retention_seconds { fail .BadOption }
+    if o.max_receipts > MAX_PROOFS { fail .BadOption }
     if o.reserved && (!o.sign_on_delivery || o.segment_bytes % BLOCK_BYTES != 0) { fail .BadOption }
     if o.sign_on_delivery && !o.journal { fail .BadOption }
     if o.journal && (o.worker || !o.share_bodies) { fail .BadOption }
@@ -308,16 +325,7 @@ pub fn Store.by_token(s: Store, token: u32) -> Option<Ref> {
 /// Check the slot as well as the ID to exclude stale and uncommitted refs.
 pub fn Store.is_submission(s: Store, r: Ref) -> bool {
     if s.options.event_journal_bytes == 0 || s.by_token(r.slot) != .Some(r) { return false }
-    let rows = s.book.rows.values_view()
-    let lo = 0u64
-    let hi = rows.len
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if r.id < rows[mid].first { hi = mid }
-        else if r.id - rows[mid].first < rows[mid].count.to_u64() { return true }
-        else { lo = mid + 1 }
-    }
-    false
+    book_find_id(s.book, r.id) is .Some(_)
 }
 
 /// The entry of a message that is committed and not finished.
@@ -726,7 +734,24 @@ priv fn write_batch(mut s: Store, barrier: bool) needs { Hardware, std.sys.Fs } 
     // first commit, the segment size is a rollover target, not a hard cap.
     let fits = if s.written_records > 0 { true } else if s.active is .Some(_) {
         let len = s.segments[s.segments.len() - 1].len
-        len == SEGMENT_HEADER || len + stored <= s.options.segment_bytes
+        let size_ok = len == SEGMENT_HEADER || len + stored <= s.options.segment_bytes
+        let age_ok = if size_ok && s.receipt_expirable && !s.book.pending.is_empty() && !s.book.batches.is_empty() {
+            let b_idx = s.book.batches.len() - 1
+            let oldest = s.book.batches[b_idx].oldest_created
+            let now_t = s.book.pending[0].row.created
+            if s.book.batches[b_idx].rows.is_empty() || oldest == 0 || now_t <= oldest { true }
+            else {
+                let span = max_receipt_segment_span(s.options.receipt_retention_seconds)
+                if !s.options.reserved {
+                    now_t < oldest.saturating_add(span)
+                } else if now_t >= oldest.saturating_add(s.options.receipt_retention_seconds) {
+                    false
+                } else if s.options.max_receipts > 0 && s.book.retained * 4 >= s.options.max_receipts * 3 {
+                    now_t < oldest.saturating_add(span)
+                } else { true }
+            }
+        } else { true }
+        size_ok && age_ok
     } else { false }
     if !fits {
         seal_active(mut s)
@@ -756,7 +781,7 @@ priv fn encode_pending(mut s: Store, segment: Segment, first: u64) needs { Hardw
             let start = st.at + RECORD_HEADER
             let r = Record {
                 kind: .Receipt, id: item.row.first, attempts: item.row.count, batch: segment.len.to_u32(),
-                env_len: 0, body_len: 0, due: 0, env_crc: 0,
+                env_len: 0, body_len: 0, due: if s.receipt_expirable { item.row.created } else { 0 }, env_crc: 0,
                 crc: checksum(s.buf.view_range(start, start + PROOF_BYTES)),
             }
             put_record_header(mut s.buf, st.at, r, segment.salt)
@@ -853,8 +878,9 @@ priv fn start_segment(mut s: Store) needs { std.sys.Fs, Hardware } fails { std.s
     let start_cursor = if s.segments.is_empty() { s.floor.first_retained_cursor } else { s.segments[s.segments.len() - 1].end_cursor }
     let init_cursor = start_cursor + (if s.options.reserved { 2 } else { 1 })
     add_segment(mut s, Segment { id, salt, previous: prev_id, previous_len: prev_len, max_accepted_id,
-        first_proof: s.book.rows.len(), allocation, len: if s.options.reserved { BLOCK_BYTES } else { SEGMENT_HEADER },
+        allocation, len: if s.options.reserved { BLOCK_BYTES } else { SEGMENT_HEADER },
         start_cursor, end_cursor: init_cursor, live: 0, live_bytes: 0, torn: NOT_TORN, sound: 0, damaged: false })
+    if s.options.journal { book_add_batch(mut s.book, id, prev_id, salt, false) }
 }
 
 /// A reopened name may have changed since creation or replay. Compare
@@ -943,8 +969,13 @@ priv fn apply(mut s: Store, count: u64, bytes: u64, padded: bool) {
     let segment = s.segments[last].id.to_u32()
     for i in 0..count {
         let st = s.staged[i]
+        if st.kind == .Receipt { continue }
+        let e = s.entries[st.slot.to_u64()]
         if st.is_event {
             s.segments[last].event_count += 1
+            if e.id > 0 && (s.segments[last].min_event_id == 0 || e.id < s.segments[last].min_event_id) {
+                s.segments[last].min_event_id = e.id
+            }
             if st.event_time > 0 {
                 if s.segments[last].oldest_event_time == 0 || st.event_time < s.segments[last].oldest_event_time {
                     s.segments[last].oldest_event_time = st.event_time
@@ -954,8 +985,6 @@ priv fn apply(mut s: Store, count: u64, bytes: u64, padded: bool) {
                 }
             }
         }
-        if st.kind == .Receipt { continue }
-        let e = s.entries[st.slot.to_u64()]
         match st.kind {
             .Message | .Shared | .Relocated => {
                 if st.moved { release(mut s, e) }
@@ -970,6 +999,7 @@ priv fn apply(mut s: Store, count: u64, bytes: u64, padded: bool) {
                 s.segments[last].live_bytes += expanded_len(stored)
             }
             .Finish | .Quarantine => {
+                if s.options.journal { book_retire_id(mut s.book, e.id) }
                 release(mut s, e)
                 free_slot(mut s, st.slot)
             }
@@ -1144,6 +1174,7 @@ priv fn reclaim_prefix(mut s: Store, limit: u64, now: u32) -> u64 needs { std.sy
     // Legacy v8/v9 never reclaim any segment.
     if s.options.event_journal_bytes != 0 && !s.event_reclaimable { return 0 }
     if s.event_reclaimable && (s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment()) { return 0 }
+    if s.receipt_expirable && (s.removed_oldest_receipt || s.pending_receipt_floor is .Some(_)) { return 0 }
     let gone: u64 = 0
     // Recovery tells a lost segment from a reclaimed one by whether older files remain, so a
     // stray must go before any segment newer than it.
@@ -1152,10 +1183,11 @@ priv fn reclaim_prefix(mut s: Store, limit: u64, now: u32) -> u64 needs { std.sy
         let seg = s.segments[0]
         let committed_floor = s.pending_floor is .Some(_)
         if s.event_reclaimable && !s.removed_oldest && !committed_floor && !segment_events_reclaimable(s, seg, now) { break }
+        let batch_idx = if s.options.journal { s.book.batches.len() - s.segments.len() } else { 0u64 }
         try {
             if !s.removed_oldest {
                 if !committed_floor {
-                    if s.options.journal { archive_segment(s, seg)? }
+                    if s.options.journal { archive_segment(s, seg, batch_idx)? }
                     if s.event_reclaimable {
                         let next = s.segments[1]
                         let next_floor = EventFloor {
@@ -1181,6 +1213,7 @@ priv fn reclaim_prefix(mut s: Store, limit: u64, now: u32) -> u64 needs { std.sy
         } catch { e => fail io_error(e) }
         s.removed_oldest = false
         if std.mem.replace(mut s.pending_floor, .None) is .Some(committed) { s.floor = committed }
+        if s.options.journal { s.book.batches[batch_idx].archived = true }
         if s.options.event_journal_bytes != 0 {
             s.sealed_event_bytes = s.sealed_event_bytes.saturating_sub(std.num.max(seg.len, seg.allocation))
         }

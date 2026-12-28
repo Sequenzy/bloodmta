@@ -11,7 +11,8 @@ import sys
 import time
 
 
-MAX_RECEIPTS = 1_000_000
+MAX_RECEIPTS = 10_000_000
+MAX_RETENTION_SECONDS = 31_536_000
 MAX_REPLY = 16 * 1024
 TIMEOUT = 5
 
@@ -83,7 +84,7 @@ def native_gauges(lines):
         sampled.add(sample[1].partition("{")[0])
     if not declared <= sampled:
         raise Failure(3, "invalid_metrics")
-    # Older layouts expose no gauges. In v8 and v9 the retained journal
+    # Older layouts expose no gauges. In retained layouts the journal
     # can stop admission while almost every receipt slot is still free.
     charge = values.get("event_journal_charged_bytes")
     if "event_journal_full" in values or "event_journal_limit_bytes" in values or charge is not None:
@@ -94,7 +95,7 @@ def native_gauges(lines):
     return values
 
 
-def gauges(body, *, expected_journal_bytes=None, journal_reserve_bytes=0):
+def snapshot(body, *, expected_journal_bytes=None, journal_reserve_bytes=0):
     if not body.endswith(b"\n") or not body.isascii():
         raise Failure(3, "invalid_metrics")
     values = native_gauges(body[:-1].decode("ascii").split("\n"))
@@ -105,6 +106,16 @@ def gauges(body, *, expected_journal_bytes=None, journal_reserve_bytes=0):
     failed = values.get("event_log_failed")
     if not (0 <= used <= limit and 1 <= limit <= MAX_RECEIPTS and failed in (0, 1)):
         raise Failure(3, "invalid_metrics")
+    remaining = values.get("receipts_remaining")
+    if remaining is not None and remaining != limit - used:
+        raise Failure(3, "invalid_metrics")
+    expired = values.get("receipts_expired")
+    oldest = values.get("receipt_oldest_seconds")
+    if oldest is not None and used == 0 and oldest != 0:
+        raise Failure(3, "invalid_metrics")
+    retention = values.get("receipt_retention_seconds")
+    if retention is not None and retention > MAX_RETENTION_SECONDS:
+        raise Failure(3, "invalid_metrics")
     if failed:
         raise Failure(1, "event_log_failed")
     if values.get("event_journal_full"):
@@ -114,10 +125,17 @@ def gauges(body, *, expected_journal_bytes=None, journal_reserve_bytes=0):
             raise Failure(3, "journal_charge_unavailable")
         if values["event_journal_limit_bytes"] - values["event_journal_charged_bytes"] < journal_reserve_bytes:
             raise Failure(1, "insufficient_journal_capacity")
-    return used, limit
+    return dict(used=used, limit=limit, expired=expired,
+                oldest_receipt_seconds=oldest, retention_seconds=retention)
 
 
-def read_metrics(port, token, *, journal_reserve_bytes=0):
+def gauges(body, *, expected_journal_bytes=None, journal_reserve_bytes=0):
+    info = snapshot(body, expected_journal_bytes=expected_journal_bytes,
+                    journal_reserve_bytes=journal_reserve_bytes)
+    return info["used"], info["limit"]
+
+
+def read_snapshot(port, token, *, journal_reserve_bytes=0):
     if type(port) is not int or not 1 <= port <= 65535:
         raise Failure(2, "invalid_arguments")
     if not re.fullmatch(r"bm1_[0-9a-f]{64}", token):
@@ -161,36 +179,75 @@ def read_metrics(port, token, *, journal_reserve_bytes=0):
                 b"Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
                 b"Content-Length: " + str(len(body)).encode("ascii")):
         raise Failure(3, "invalid_response")
-    return gauges(body, journal_reserve_bytes=journal_reserve_bytes)
+    return snapshot(body, journal_reserve_bytes=journal_reserve_bytes)
+
+
+def read_metrics(port, token, *, journal_reserve_bytes=0):
+    info = read_snapshot(port, token, journal_reserve_bytes=journal_reserve_bytes)
+    return info["used"], info["limit"]
+
+
+def _coerce_sample(value):
+    if isinstance(value, dict):
+        return value
+    used, limit = value
+    return dict(used=used, limit=limit, expired=None, oldest_receipt_seconds=None, retention_seconds=None)
 
 
 def run(argv):
     args = options(argv)
     token = os.environ.get("BLOODMTA_TOKEN", os.environ.get("BLODMTA_TOKEN", ""))
-    used, limit = read_metrics(args.port, token, journal_reserve_bytes=args.journal_reserve_bytes)
+    first = _coerce_sample(read_snapshot(args.port, token, journal_reserve_bytes=args.journal_reserve_bytes))
+    used, limit = first["used"], first["limit"]
+    latest = first
     rate = Fraction(args.rate_per_hour or 0, 3600)
+    steady_by_expiry = False
     if args.sample_seconds and used < limit:
         before = used
+        expired_before = first["expired"]
         start = time.monotonic_ns()
         time.sleep(args.sample_seconds)
         # Exclude both request latencies. This is a lower bound on the time
         # between counter observations, hence conservative for this interval.
         elapsed = time.monotonic_ns() - start
-        used, new_limit = read_metrics(args.port, token, journal_reserve_bytes=args.journal_reserve_bytes)
-        if new_limit != limit or used < before or elapsed < args.sample_seconds * 1_000_000_000:
+        latest = _coerce_sample(read_snapshot(args.port, token, journal_reserve_bytes=args.journal_reserve_bytes))
+        used, new_limit = latest["used"], latest["limit"]
+        expired_after = latest["expired"]
+        if new_limit != limit or elapsed < args.sample_seconds * 1_000_000_000:
             raise Failure(3, "inconsistent_samples")
-        rate = Fraction((used - before) * 1_000_000_000, elapsed)
+        if expired_before is not None and expired_after is not None:
+            if expired_after < expired_before or (used + expired_after) < (before + expired_before):
+                raise Failure(3, "inconsistent_samples")
+            net_delta = used - before
+            expired_delta = expired_after - expired_before
+            if net_delta > 0:
+                rate = Fraction(net_delta * 1_000_000_000, elapsed)
+            elif expired_delta > 0:
+                rate = Fraction(0)
+                steady_by_expiry = True
+            else:
+                rate = Fraction(0)
+        else:
+            if used < before:
+                raise Failure(3, "inconsistent_samples")
+            rate = Fraction((used - before) * 1_000_000_000, elapsed)
 
     remaining = limit - used
     required = args.budget + args.reserve + math.ceil(rate * (args.min_seconds or 0))
     seconds = remaining // rate if rate else None
     result = dict(used=used, limit=limit, remaining=remaining, budget=args.budget, reserve=args.reserve,
-                  rate_per_hour=math.ceil(rate * 3600) if rate else None,
+                  rate_per_hour=(0 if steady_by_expiry else math.ceil(rate * 3600) if rate else None),
                   seconds_to_exhaustion=seconds if remaining else 0,
-                  required=None if args.min_seconds and not rate else required)
+                  required=None if args.min_seconds and not rate and not steady_by_expiry else required)
+    if latest["expired"] is not None:
+        result["expired"] = latest["expired"]
+    if latest["oldest_receipt_seconds"] is not None:
+        result["oldest_receipt_seconds"] = latest["oldest_receipt_seconds"]
+    if latest["retention_seconds"] is not None:
+        result["retention_seconds"] = latest["retention_seconds"]
     if remaining < required:
         return 1, dict(result, code="insufficient_capacity")
-    if args.sample_seconds and not rate:
+    if args.sample_seconds and not rate and not steady_by_expiry:
         return 3, dict(result, code="no_observed_growth")
     return 0, dict(result, code="capacity_ok")
 

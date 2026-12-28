@@ -199,7 +199,7 @@ def check_inbox(root, final):
 
 
 def exercise(reserved):
-    layout = "v11" if reserved else "v10"
+    layout = "v16" if reserved else "v15"
     root = Path(WORK, layout)
     root.mkdir()
     with socket.create_server((HOST, 0)) as blocked:

@@ -88,7 +88,7 @@ def export_raw(config, expected_status=0):
 
 
 def exercise_layout(reserved):
-    layout = "v11" if reserved else "v10"
+    layout = "v16" if reserved else "v15"
     budget = 2 * SEGMENT if reserved else 2 * 1024 * 1024
     msg_bytes = 600_000 if reserved else 200_000
     root = Path(WORK, "cleanup-" + layout)
@@ -362,7 +362,7 @@ def kumo_inject(key, recipients, payload_bytes, deferred=False):
 
 
 def exercise_kumo_native_and_monitor(reserved):
-    layout = "v11" if reserved else "v10"
+    layout = "v16" if reserved else "v15"
     budget = 2 * SEGMENT if reserved else 2 * 1024 * 1024
     msg_bytes = 600_000 if reserved else 200_000
     root = Path(WORK, "cleanup-kumo-" + layout)
@@ -538,7 +538,7 @@ def exercise_webhooks_join():
         try:
             cfg_outage = write_wh_cfg(dead_port)
             with serve(cfg_outage) as proc:
-                assert (spool / "LOCK" / "v10").is_file()
+                assert (spool / "LOCK" / "v15").is_file()
                 st, body, rec = submit_sized("wh-stuck", 4096)
                 assert st == 201, (st, rec)
                 receipts["wh-stuck"] = (body, rec)

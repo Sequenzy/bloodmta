@@ -1,10 +1,65 @@
-# Native receipt capacity
+# Native receipt capacity and expiry
 
-Each distinct native HTTP submission key consumes one slot, even for
-100 recipients. Delivery, queue drain, compaction, restart and identical
-replay do not free that slot. Pending or ambiguous outcomes can also
-consume capacity. The default ceiling is 100,000 keys and the maximum
-is 1,000,000. See the [request contract](../API.md#request-contract).
+Each distinct native HTTP submission key consumes one retained receipt slot,
+even for 100 recipients. Identical replays do not consume an extra slot.
+Pending or ambiguous outcomes also consume capacity while retained.
+
+## Receipt expiry (`LOCK/v12`–`v16`)
+
+New journal spools (`journal_receipts = true`) use layouts `LOCK/v12`–`v16`
+and expire archived submission receipts automatically after
+`api.receipt_retention_seconds` (default **604,800 seconds / 7 days**;
+allowed production range **3,600–31,536,000 seconds**, and never less than
+`api.event_retention_seconds`). While a receipt is retained, replaying its
+`Idempotency-Key` returns the original result and never sends twice.
+
+A receipt is **never** expired while:
+- any of its recipients is still queued (even after compaction relocates a
+  live message into a later segment), or
+- on retained event journals (`v15`/`v16`), before its acceptance, deferral,
+  and terminal events have all been cleaned up under the consumer-acknowledged
+  event journal rules.
+
+**After expiry, a key is unknown and will be accepted as a new submission if
+sent again.** Clients must bound their automatic retries strictly below
+`api.receipt_retention_seconds` (well below the 7-day default). Unsafe low
+values (`< 3600` seconds, `0`, or `< event_retention_seconds`) are refused at
+configuration time. (Only an explicit loopback test flag
+`allow_short_receipt_retention = true` allows values from 1 to 3599 seconds.)
+
+Because expired receipts free slots continuously, `api.max_receipts` is a
+bound on **concurrently retained** receipts rather than a lifetime total:
+- **Expirable journal spools (`v12`–`v16`)**: default 100,000; supported
+  ceiling **10,000,000** concurrent receipts.
+- **Measured scaling** (Linux arm64, `bench/spool/main.blood`, `BLODARC2`
+  binary archives, 3 open trials each):
+  - **1,000,000 receipts**: ~114–116 bytes/receipt (~110 MiB delta RSS),
+    ~0.30 s median restart (`0.28–0.40 s`), 79.2 MiB archive disk.
+  - **5,000,000 receipts**: ~102 bytes/receipt (~490 MiB delta RSS),
+    ~1.95 s median restart (`1.86–2.05 s`), 374 MiB archive disk.
+  - **10,000,000 receipts**: ~102 bytes/receipt (~975 MiB delta RSS),
+    ~3.49 s median restart (`3.21–5.63 s`), 748 MiB archive disk.
+- When `max_receipts` is reached on an expirable journal spool, fresh keys
+  receive HTTP `503 Service Unavailable` with
+  `{"code":"receipt_limit","field":"idempotency_key","retryable":true}` and
+  a `Retry-After` header estimating when the oldest retained receipt is due
+  to expire. Existing replays, conflicts, and lookups remain available.
+
+## Pre-existing and file-based spools
+
+Existing `LOCK/v5`–`v11` journal spools and file-based receipt spools
+(`journal_receipts = false`) are **never silently converted or reinterpreted**:
+- File-based receipts keep the 1,000,000 ceiling, never expire, reject
+  `api.receipt_retention_seconds`, and return `retryable: false` on
+  `receipt_limit`.
+- Pre-existing `v5`–`v11` spools keep their original permanent-receipt
+  behavior when `api.receipt_retention_seconds` is omitted (ceiling 1,000,000,
+  `retryable: false` on `receipt_limit`), and **refuse to open** if
+  `api.receipt_retention_seconds` is explicitly configured or
+  `max_receipts > 1,000,000`. To adopt receipt expiry, drain and export the
+  old spool and start a fresh spool directory.
+- Older binaries refuse `LOCK/v12`–`v16` spools at lock validation without
+  modifying any files.
 
 ## Check a planned burst or monitor growth
 
@@ -28,11 +83,11 @@ python3 tools/receipt_capacity.py --budget 2000 --reserve 1000
 python3 tools/receipt_capacity.py --port 8000 --budget 2000 --reserve 1000 \
   --rate-per-hour 4000 --min-seconds 14400
 
-# Estimate the rate from two readings and check an hour of headroom.
+# Estimate net growth from two readings and check an hour of headroom.
 python3 tools/receipt_capacity.py --sample-seconds 60 --min-seconds 3600 --reserve 1000
 ```
 
-For retained `v8`–`v11` spools, add a separate minimum in bytes.
+For retained `v8`–`v11` and `v15`–`v16` spools, add a separate minimum in bytes.
 
 ```sh
 python3 tools/receipt_capacity.py --budget 2000 --journal-reserve-bytes 33554432
@@ -40,20 +95,21 @@ python3 tools/receipt_capacity.py --budget 2000 --journal-reserve-bytes 33554432
 
 This example also requires at least 32 MiB below the journal admission
 threshold. Each read checks the current charge against the threshold.
-In `v10` and `v11`, consumer-acknowledged journal cleanup frees segment
-bytes while archiving submission receipts; receipt slot usage still grows
-monotonically up to `api.max_receipts` (receipt expiry is not implemented
-yet). An older server without the charge gauge or a layout without event
-retention gives exit 3. A shortfall gives exit 1. This is a snapshot.
-The threshold can be crossed by a single commit. It cannot reserve disk,
-predict retries or guarantee that the next 2,000 messages will fit.
-Account for a full extra segment if background preparation is enabled.
+In `v15` and `v16`, consumer-acknowledged journal cleanup frees segment
+bytes while archiving submission receipts, and receipt expiry subsequently
+frees aged receipt archives and in-memory slots once retention elapses. An
+older server without the charge gauge or a layout without event retention
+gives exit 3. A shortfall gives exit 1. This is a snapshot. The threshold
+can be crossed by a single commit. It cannot reserve disk, predict retries
+or guarantee that the next 2,000 messages will fit. Account for a full
+extra segment if background preparation is enabled.
 
-At 81,000 of 100,000 keys, the four-hour example exits with status 0
-and prints this report.
+At 81,000 of 100,000 retained keys, the four-hour example exits with status
+0 and prints this report (with `expired`, `oldest_receipt_seconds` and
+`retention_seconds` included when reported by the server):
 
 ```json
-{"budget":2000,"code":"capacity_ok","limit":100000,"rate_per_hour":4000,"remaining":19000,"required":19000,"reserve":1000,"seconds_to_exhaustion":17100,"used":81000}
+{"budget":2000,"code":"capacity_ok","expired":42000,"limit":100000,"oldest_receipt_seconds":1700000000,"rate_per_hour":4000,"remaining":19000,"required":19000,"reserve":1000,"retention_seconds":604800,"seconds_to_exhaustion":17100,"used":81000}
 ```
 
 One more occupied slot would block that plan. The check requires
@@ -62,48 +118,45 @@ Count all producers sharing the spool. Avoid counting the same burst
 in both the budget and the sustained rate. Omit the budget for no burst,
 or the horizon for no sustained allowance. The reserve defaults to one
 and cannot be zero because the server becomes unready at the ceiling.
-Options take positive decimal integers. See `--help` for ranges.
+Options take positive decimal integers (up to 10,000,000 for `--budget`
+and `--reserve`). See `--help` for ranges.
 
-The exhaustion estimate starts at the latest count and assumes only
-sustained traffic. It is the number of free slots divided by the rate,
-rounded down to whole seconds. A supplied rate or a sample alone reports
-the estimate. Add `--min-seconds` to gate on it. Without a rate the
-estimate is null, or zero when already full. Sampling excludes both HTTP
-round trips from elapsed monotonic time, conservatively estimating growth
-over the observed interval. Only the displayed hourly rate rounds up.
-An idle sample provides no forecast. Use a planned peak rate for sparse
-or bursty traffic. Two gauges cannot prove continuity across restarts
-or detect every spool replacement.
+When sampling (`--sample-seconds`) against an expiring server, the tool
+tracks both `blodmta_receipts` and `blodmta_receipts_expired`. If receipt
+expiry keeps pace with or outpaces fresh admissions (`used` stays flat or
+decreases while `expired` increases and `used + expired` is monotonic),
+net growth is reported as `0` (`seconds_to_exhaustion: null`) rather than
+failing as inconsistent. A decrease in `blodmta_receipts_expired` or in
+`used + expired` still fails with exit 3 `inconsistent_samples`. An idle
+sample with zero submissions and zero expirations still returns exit 3
+`no_observed_growth`.
 
 | Exit | Operator action |
 | --- | --- |
 | 0 | `capacity_ok` means this snapshot covers the requested plan. |
-| 1 | Stop fresh admissions on `insufficient_capacity`, `insufficient_journal_capacity`, `event_journal_full` or `event_log_failed`. |
+| 1 | Pause or throttle fresh admissions on `insufficient_capacity`, `insufficient_journal_capacity`, `event_journal_full` or `event_log_failed`. |
 | 2 | Correct invalid arguments or credentials. No request was made. |
 | 3 | Treat availability, authorization, framing, invalid gauges, inconsistent samples or no observed growth as unknown. Do not rely on a prior success. |
 
 For automation require both exit 0 and a JSON object with `code` equal
 to `capacity_ok`. Alert on missing output, timeout or any other result.
 Schedule repeated checks outside the tool. A check neither reserves
-slots nor replaces [native health](../API.md#monitoring), disk and memory monitoring, or reconciliation. For example, a
-failed receipt write can make the server unready without changing the
-two capacity gauges. Check health independently before admitting work.
+slots nor replaces [native health](../API.md#monitoring), disk and memory
+monitoring, or reconciliation.
 
 The only request is an authenticated `GET /v1/metrics` on IPv4
 `127.0.0.1` (default port 8000). Each read uses a fresh socket, ignores
 proxy settings, rejects redirects, and requires the current native
-HTTP/1.1 success headers and complete body within 16 KiB. Header or
-metric format changes may require updating the tool. It checks
-`blodmta_receipts`, `blodmta_receipt_limit` and `blodmta_event_log_failed`.
-Allow five seconds per read plus the sample interval and scheduling
-margin. The tool has no spool access, mutation endpoint or local state.
-As with any authenticated observation, the server can settle an
-already pending journal group before responding. Avoid tight polling.
+HTTP/1.1 success headers and complete body within 16 KiB. It checks
+`blodmta_receipts`, `blodmta_receipt_limit`, `blodmta_receipts_remaining`,
+`blodmta_receipts_expired`, `blodmta_receipt_oldest_seconds`,
+`blodmta_receipt_retention_seconds` and `blodmta_event_log_failed`.
 
-When blocked, pause fresh jobs and reconcile saved keys and exact request
-bytes. Preserve the entire spool, lock, receipts, client ledger and event
-state together. If resources permit, plan a reviewed increase of
-`api.max_receipts` within the supported ceiling and verify recovery and
-replay before resuming. Never remove receipts, clear uncertainty markers,
-rotate account names, substitute an empty spool or issue replacement keys
-to regain capacity. No expiry or cleanup is implemented here.
+When blocked on a legacy non-expiring spool, pause fresh jobs, reconcile
+saved keys, and either raise `api.max_receipts` within the 1,000,000
+legacy limit or migrate to a fresh `v12`–`v16` spool after draining. When
+blocked on an expirable spool, wait for aged receipts to expire (or raise
+`api.max_receipts` up to 10,000,000 if memory and restart budget allow)
+and ensure retained event consumers are acknowledging so archived receipts
+can expire. Never remove `receipt-floor-v1`, receipt archives, locks, or
+uncertainty markers by hand.
