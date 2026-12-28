@@ -93,6 +93,7 @@ priv fn read_recipient_meta(mut p: std.json.Pull) -> Vec<mail.Meta> fails { std.
     while p.next_field_key()? is .Some(raw) {
         if raw_meta.len() >= mail.MAX_META_ENTRIES { fail invalid("recipients", "invalid_schema") }
         let key = std.json.key_str(raw)?
+        if key == "tracking_id" || key == "bounce_classification" { fail invalid("recipients", "invalid_schema") }
         if !seen.insert(key.clone()) { fail invalid("recipients", "invalid_schema") }
         if p.peek_kind()? != .Str { fail invalid("recipients", "invalid_schema") }
         let value = p.read_str()?
@@ -451,11 +452,16 @@ priv fn read_kumo_replay_counts(body: str) -> (u64, u64) fails { std.json.Bad, I
 priv fn validate_rendered_mime(move body: std.bytes.Bytes, max_message: u64, forbid_bcc: bool) -> (std.bytes.Bytes, HeaderSummary) fails { InvalidSubmission } {
     let content = Content { text: move body }
     let (norm, summary) = render("", move content, 1, max_message)?
-    if forbid_bcc {
-        let bytes = norm.view_range(0, summary.end)
-        let at = 0u64
-        while at < bytes.len {
-            let end = std.bytes.find_byte(bytes, at, bytes.len, '\r')
+    let bytes = norm.view_range(0, summary.end)
+    let at = 0u64
+    let field_count = 0u64
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\r')
+        if at < end && bytes[at] != ' ' && bytes[at] != '\t' {
+            field_count += 1
+            if field_count > 1000 { fail invalid("content", "invalid_headers") }
+        }
+        if forbid_bcc {
             let colon = std.bytes.find_byte(bytes, at, end, ':')
             if colon < end {
                 let name = std.bytes.trim_ascii(bytes[at..colon])
@@ -464,8 +470,8 @@ priv fn validate_rendered_mime(move body: std.bytes.Bytes, max_message: u64, for
                     fail invalid("content", "invalid_headers")
                 }
             }
-            at = end + 2
         }
+        at = end + 2
     }
     (move norm, summary)
 }
@@ -532,27 +538,46 @@ priv fn prepare_template_intent(
     if job.deferred && !validate {
         for r in job.recipients {
             let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
-            let raw_hdr = compiled.check_headers_for(rspec, job.global_subst.view_of(), tpl_limits, true) catch {
+            let hdr_probe = compiled.check_headers_for(rspec, job.global_subst.view_of(), tpl_limits, true) catch {
                 err => fail template_error_answer(err)
             }
-            if raw_hdr is .Some(hdr_bytes) && !config.signing.is_empty() {
-                // Validate raw MIME headers against configured DKIM profiles at admission too.
-                let probe = std.bytes.Bytes.with_capacity(hdr_bytes.len() + 4)
-                probe.push_bytes(hdr_bytes.view_of())
-                probe.push_str("\r\n")
-                dkim.check_delivery_headers(probe.view_of(), job.sender, config.signing) catch {
-                    _ => fail problem(422, "invalid_headers", "content", false)
+            if mail.count_fields(hdr_probe.view_of(), "received") > mail.MAX_HOPS {
+                fail problem(422, "too_many_hops", "content", false)
+            }
+            if config.tracking is .Some(tcfg) {
+                if reports.strip_header(hdr_probe.view_of(), tcfg.header_name) is .Some(cleaned) {
+                    hdr_probe = move cleaned
                 }
             }
-        }
-        // When profiled DKIM is active on structured content, verify From domain match up front.
-        if job.content is .Structured { from, .. } {
-            let from_domain = dns.to_lower(smtp.domain_of(from.email))
-            for setup in config.signing {
-                if std.text.eq_ignore_ascii_case(setup.domain, sender_domain) {
-                    if setup.identity is .Some(id) && id.from_domain != from_domain {
-                        fail problem(422, "invalid_headers", "content", false)
-                    }
+            // Build the complete generated-header probe (including Date, Message-ID,
+            // and tracking header) so DKIM identity rules and the 1,000-field limit
+            // are verified identically across Raw, SimpleText, and Structured formats.
+            let gen = std.bytes.Bytes.new()
+            if config.tracking is .Some(tcfg) {
+                gen.push_str("${tcfg.header_name}: probe\r\n")
+            }
+            if mail.count_fields(hdr_probe.view_of(), "message-id") == 0 {
+                mail.push_message_id(mut gen, now, "probe", config.hostname)
+            }
+            if mail.count_fields(hdr_probe.view_of(), "date") == 0 {
+                gen.push_str("Date: ")
+                mail.push_date(mut gen, now)
+                gen.push_str("\r\n")
+            }
+            let dkim_probe = if gen.is_empty() {
+                move hdr_probe
+            } else {
+                let full = std.bytes.Bytes.with_capacity(gen.len() + hdr_probe.len())
+                full.push_bytes(gen.view_of())
+                full.push_bytes(hdr_probe.view_of())
+                move full
+            }
+            if !template.validate_mime_message(dkim_probe.view_of(), true) {
+                fail problem(422, "invalid_headers", "content", false)
+            }
+            if !config.signing.is_empty() {
+                dkim.check_delivery_headers(dkim_probe.view_of(), job.sender, config.signing) catch {
+                    _ => fail problem(422, "invalid_headers", "content", false)
                 }
             }
         }
@@ -723,7 +748,7 @@ priv fn prepare_template_intent(
 priv struct RenderedRecipientItem {
     priv recipient: str
     priv submission: Submission
-    priv ctx: policy.MessageContext
+    priv ctx: Option<policy.MessageContext> = .None
     priv meta: Vec<mail.Meta>
     priv pool: str = ""
     priv tenant_override: Option<str> = .None
@@ -800,7 +825,7 @@ priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, body: str
         items.push(RenderedRecipientItem {
             recipient: r.email.clone(),
             submission: move sub,
-            ctx,
+            ctx: .Some(move ctx),
             meta: r.meta.clone(),
         })
     }
@@ -817,9 +842,13 @@ priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, body: str
 /// Runs `on_message` for every rendered recipient inside a background policy worker.
 priv fn evaluate_template_batch_policy(move batch: EagerTemplateBatch, max_message: u64) -> EagerTemplateBatch needs { policy.Policy } fails { Answer } {
     let out = Vec.with_capacity<RenderedRecipientItem>(batch.items.len())
+    let cumulative_bytes = 0u64
     for item in move batch.items {
-        let decision = policy.Policy.on_message(item.ctx)
+        let .Some(ctx) = move item.ctx else { fail problem(422, "policy_rejected", "message", false) }
+        let decision = policy.Policy.on_message(ctx)
         let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move item.submission, move decision, max_message)?
+        cumulative_bytes += updated.body.len()
+        if cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
         let merged_meta = item.meta
         if !pmeta.is_empty() {
             for m in move pmeta { merged_meta.push(move m) }
@@ -830,7 +859,7 @@ priv fn evaluate_template_batch_policy(move batch: EagerTemplateBatch, max_messa
         out.push(RenderedRecipientItem {
             recipient: item.recipient,
             submission: move updated,
-            ctx: item.ctx,
+            ctx: .None,
             meta: move merged_meta,
             pool: move ppool,
             tenant_override: move ptenant,

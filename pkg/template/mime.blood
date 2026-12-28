@@ -69,13 +69,25 @@ priv fn ascii_lower_str(s: str) -> str {
 }
 
 priv fn is_reserved_header(lower_name: str) -> bool {
+    if lower_name.starts_with("content-") || lower_name.starts_with("resent-") { return true }
     match lower_name {
         "from" | "sender" | "to" | "cc" | "bcc" | "reply-to" | "subject" | "date" |
-        "message-id" | "mime-version" | "content-type" | "content-transfer-encoding" |
-        "content-disposition" | "content-id" | "received" | "dkim-signature" |
-        "return-path" | "resent-from" | "resent-sender" | "resent-to" |
-        "resent-cc" | "resent-bcc" | "resent-date" | "resent-message-id" => true
+        "message-id" | "mime-version" | "received" | "dkim-signature" | "return-path" => true
         _ => false
+    }
+}
+
+priv fn validate_custom_header(name: str, value: str) fails { TemplateError } {
+    check_header_safe(value)?
+    let lower = ascii_lower_str(name)
+    if lower == "list-unsubscribe" || lower == "list-unsubscribe-post" {
+        if !is_ascii_only(value) || value.contains("=?") || name.len() + 2 + value.len() > 998 {
+            fail .BadValue { detail: "invalid List-Unsubscribe header value" }
+        }
+        return
+    }
+    if value.len() > MAX_HEADER_VALUE_BYTES {
+        fail .BadValue { detail: "header value exceeds 989 bytes" }
     }
 }
 
@@ -347,6 +359,7 @@ pub fn validate_raw_header_block(hdrs: [u8], forbid_bcc: bool) -> bool {
             if colon == 0 || colon == line.len { return false }
             for c in line[0..colon] { if c <= 32u8 || c >= 127u8 { return false } }
             fields += 1
+            if fields > 1000 { return false }
             in_from = std.bytes.eq_ignore_ascii_case(line, 0, colon, "from")
             if in_from {
                 if have_from { return false }
@@ -711,9 +724,11 @@ priv fn render_header_field(tpl: Option<Template>, lit: str, vars: [Entry], limi
     val
 }
 
-/// Validates header templates (and static raw MIME headers) for one recipient so
-/// CRLF injection and malformed headers are rejected at admission even in deferred mode.
-pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits, forbid_bcc: bool) -> Option<std.bytes.Bytes> fails { TemplateError } {
+/// Validates header templates (and static headers) for one recipient and returns
+/// a complete header-only CRLF MIME probe (ending in `\r\n\r\n`) for every
+/// content format so admission can enforce CRLF safety, custom-header rules,
+/// and full DKIM identity/header-count validation even in deferred mode.
+pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits, forbid_bcc: bool) -> std.bytes.Bytes fails { TemplateError } {
     let vars = build_recipient_vars(global_subst, recipient)
     let v = vars.view_of()
     match m.kind {
@@ -728,29 +743,46 @@ pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: Recipien
             if !lines_ok || !validate_raw_header_block(norm_hdr.view_of(), forbid_bcc) {
                 fail .BadValue { detail: "invalid raw MIME headers" }
             }
-            .Some(move norm_hdr)
+            let probe = std.bytes.Bytes.with_capacity(norm_hdr.len() + 2)
+            probe.push_bytes(norm_hdr.view_of())
+            probe.push_str("\r\n")
+            probe
         }
-        .SimpleText { subject_tpl, literal_subject, .. } => {
+        .SimpleText { sender, subject_tpl, literal_subject, .. } => {
             let subj = render_header_field(subject_tpl, literal_subject, v, limits)?
-            if subj.len() > MAX_HEADER_VALUE_BYTES { fail .BadValue { detail: "subject exceeds 989 bytes" } }
-            .None
+            let out = std.bytes.Bytes.with_capacity(256)
+            push_address_header(mut out, "From", sender, "")?
+            push_address_header(mut out, "To", recipient.email, recipient.name)?
+            push_unstructured_header(mut out, "Subject", subj)?
+            out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n")
+            out
         }
-        .Structured { from_name_tpl, from_name_lit, reply_to_email, reply_to_name_tpl, reply_to_name_lit, has_subject, subject_tpl, subject_lit, header_names, header_tpls, header_lits, .. } => {
+        .Structured { from_email, from_name_tpl, from_name_lit, reply_to_email, reply_to_name_tpl, reply_to_name_lit, has_subject, subject_tpl, subject_lit, header_names, header_tpls, header_lits, .. } => {
+            let out = std.bytes.Bytes.with_capacity(512)
             let fname = render_header_field(from_name_tpl, from_name_lit, v, limits)?
-            if fname.len() > MAX_DISPLAY_NAME_BYTES { fail .BadValue { detail: "from.name exceeds 255 bytes" } }
+            push_address_header(mut out, "From", from_email, fname)?
+            push_address_header(mut out, "To", recipient.email, recipient.name)?
             if !reply_to_email.is_empty() {
                 let rname = render_header_field(reply_to_name_tpl, reply_to_name_lit, v, limits)?
-                if rname.len() > MAX_DISPLAY_NAME_BYTES { fail .BadValue { detail: "reply_to.name exceeds 255 bytes" } }
+                push_address_header(mut out, "Reply-To", reply_to_email, rname)?
             }
             if has_subject {
                 let subj = render_header_field(subject_tpl, subject_lit, v, limits)?
-                if subj.len() > MAX_HEADER_VALUE_BYTES { fail .BadValue { detail: "subject exceeds 989 bytes" } }
+                push_unstructured_header(mut out, "Subject", subj)?
             }
             for i in 0..header_names.len() {
+                let hname = header_names[i]
                 let hval = render_header_field(header_tpls[i], header_lits[i], v, limits)?
-                if hval.len() > MAX_HEADER_VALUE_BYTES { fail .BadValue { detail: "header value exceeds 989 bytes" } }
+                validate_custom_header(hname, hval)?
+                let lower = ascii_lower_str(hname)
+                if lower == "list-unsubscribe" || lower == "list-unsubscribe-post" {
+                    out.push_str("$hname: $hval\r\n")
+                } else {
+                    push_unstructured_header(mut out, hname, hval)?
+                }
             }
-            .None
+            out.push_str("MIME-Version: 1.0\r\n\r\n")
+            out
         }
     }
 }
@@ -822,11 +854,9 @@ pub fn CompiledMessage.render_for(m: CompiledMessage, recipient: RecipientSpec, 
             for i in 0..header_names.len() {
                 let hname = header_names[i]
                 let hval = render_header_field(header_tpls[i], header_lits[i], v, limits)?
+                validate_custom_header(hname, hval)?
                 let lower = ascii_lower_str(hname)
                 if lower == "list-unsubscribe" || lower == "list-unsubscribe-post" {
-                    if !is_ascii_only(hval) || hval.len() > 978 || hval.contains("=?") {
-                        fail .BadValue { detail: "invalid List-Unsubscribe header value" }
-                    }
                     out.push_str("$hname: $hval\r\n")
                 } else {
                     push_unstructured_header(mut out, hname, hval)?
