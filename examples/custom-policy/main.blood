@@ -1,0 +1,332 @@
+/// Minimal outside-consumer BloodMTA binary demonstrating all 7 compiled policy
+/// hooks, slow local HTTP calls on background policy workers, durable metadata,
+/// DKIM selection, and runtime per-site slowdown driven by Hook 7.
+namespace custom_mta
+
+priv struct RuntimeState {
+    priv slowed: bool = false
+    priv log_count: u64 = 0
+}
+
+/// Calls a local HTTP helper (`127.0.0.1:<port>`) and returns its HTTP status code, or 0 on I/O error.
+priv fn local_http_status(port: u16, path: str) -> u16 needs { std.sys.Net } {
+    if port == 0 { return 200 }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 })) catch { _ => return 0 }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    if (try std.sys.Net.send(fd, std.bytes.of_str(req))) is .Err(_) { return 0 }
+    let buf = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut buf, 1024)
+    let text = buf.to_str() ?? ""
+    // "HTTP/1.1 200 OK"
+    if text.len() < 12 || !text.starts_with("HTTP/") { return 0 }
+    let parts = text.split(" ")
+    if parts.len() < 2 { return 0 }
+    (std.num.parse_u64(parts[1]) ?? 0).to_u16()
+}
+
+/// Example compiled policy exercising all 7 hook points.
+pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, helper_port: u16): policy.Policy needs { std.sys.Net } {
+    fn active() -> policy.Active {
+        policy.Active {
+            rcpt: true,
+            message: true,
+            queue: true,
+            source: true,
+            site: true,
+            dkim: true,
+            log: true,
+            async_inbound: helper_port != 0,
+        }
+    }
+
+    // Hook 1: SMTP recipient policy, with optional slow local HTTP lookup.
+    fn on_rcpt(ctx: policy.RcptContext) -> policy.RcptDecision {
+        if ctx.recipient == "blocked@example.net" {
+            return .Reject { code: 550, enhanced: "5.7.25", text: "Blocked by example policy" }
+        }
+        if helper_port != 0 && ctx.recipient.starts_with("check-") {
+            let status = local_http_status(helper_port, "/rcpt?to=${ctx.recipient}")
+            if status == 403 {
+                return .Reject { code: 550, enhanced: "5.7.1", text: "Rejected by policy helper" }
+            }
+            if status == 0 || status >= 500 {
+                return .Reject { code: 451, enhanced: "4.7.1", text: "Policy helper unavailable" }
+            }
+        }
+        .Accept
+    }
+
+    // Hook 2: SMTP and HTTP message policy (headers, durable metadata, labels, pool, reject).
+    fn on_message(ctx: policy.MessageContext) -> policy.MessageDecision {
+        if helper_port != 0 && ctx.header("x-check-slow") == .Some("yes") {
+            let status = local_http_status(helper_port, "/msg")
+            if status == 403 {
+                return .Reject { code: 554, enhanced: "5.7.1", text: "Message rejected by policy helper" }
+            }
+            if status == 0 || status >= 500 {
+                return .Reject { code: 451, enhanced: "4.7.1", text: "Policy helper unavailable" }
+            }
+        }
+        if ctx.header("x-policy-deny") == .Some("yes") {
+            return .Reject { code: 554, enhanced: "5.7.1", text: "Rejected by example policy" }
+        }
+        if ctx.header("x-policy-temp") == .Some("yes") {
+            return .Reject { code: 451, enhanced: "4.7.1", text: "Try again later" }
+        }
+        let via = if ctx.channel == .Http { "http" } else { "smtp" }
+        let meta: Vec<mail.Meta> = [
+            mail.Meta { key: "env", value: "example" },
+            mail.Meta { key: "via", value: via },
+        ]
+        if ctx.header("x-trace-id") is .Some(trace) && !trace.is_empty() {
+            meta.push(mail.Meta { key: "trace", value: trace })
+        }
+        let tenant: Option<str> = match ctx.header("x-tenant") {
+            .Some(t) => .Some(t)
+            .None => .None
+        }
+        let campaign: Option<str> = match ctx.header("x-campaign") {
+            .Some(c) => .Some(c)
+            .None => .None
+        }
+        let pool: Option<str> = match ctx.header("x-pool") {
+            .Some(p) => .Some(p)
+            .None => .None
+        }
+        .Accept {
+            mutation: policy.MessageMutation {
+                headers: [
+                    .Add { name: "X-Policy-Applied", value: "example" },
+                    .Replace { name: "X-Tag", value: "normalized" },
+                ],
+                meta,
+                tenant,
+                campaign,
+                pool,
+            },
+        }
+    }
+
+    // Hook 3: queue settings by domain, tenant, and campaign.
+    fn queue_config(ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig {
+        let retry = if ctx.campaign == "fast-retry" {
+            queue.RetryPolicy { first: 1, longest: 2, max_age: 60 }
+        } else if ctx.campaign == "expire-fast" {
+            queue.RetryPolicy { first: 1, longest: 1, max_age: 2 }
+        } else { base.retry }
+        let pool = if ctx.pool.is_empty() && ctx.tenant == "vip" { "vip" } else { base.pool.clone() }
+        policy.QueueConfig { retry, pool }
+    }
+
+    // Hook 4: source selection within a pool.
+    fn select_source(ctx: policy.SourceContext, default_source: str) -> str {
+        if ctx.pool == "vip" && ctx.tenant == "vip" && ctx.members.any({ m => m.source == "src-b" }) {
+            return "src-b"
+        }
+        default_source.clone()
+    }
+
+    // Hook 5: per-site settings, dynamically tightened at runtime when Hook 7 sees a 421.
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig {
+        let slowed = std.sync.Shared.with_mutex(state, { s => s.slowed })
+        if slowed {
+            policy.SiteConfig {
+                limits: queue.Limits {
+                    max_connections: 1,
+                    message_rate: queue.Rate { count: 2, per_ms: 1000 },
+                    ..base.limits
+                },
+                per_connection: 1,
+                tls: base.tls,
+            }
+        } else { base }
+    }
+
+    // Hook 6: DKIM signing choice per message.
+    fn dkim_sign(ctx: policy.DkimContext, available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        if ctx.header("x-no-dkim") == .Some("yes") { return [] }
+        if ctx.header("x-dkim-alt") == .Some("yes") && available.len > 1 { return [available[1].clone()] }
+        default_setups.clone()
+    }
+
+    // Hook 7: observe every log record and trigger runtime slowdown on 421 deferrals.
+    fn observe_log(record: policy.LogRecord) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.log_count += 1
+            if record.kind == .Deferred && record.reply_code == 421 {
+                s.slowed = true
+            }
+        })
+    }
+}
+
+priv struct Pending { priv found: Vec<server.Found> }
+
+priv layer FixedLookup(host: dns.Address): server.Lookup {
+    let pending: std.sync.Shared<std.sync.Mutex<Pending>> = std.sync.Shared.new_mutex<Pending>(Pending { found: [] })
+    fn start(queue: u32, _domain: str) {
+        std.sync.Shared.with_mutex(pending, { mut p =>
+            p.found.push(server.Found {
+                queue,
+                result: .Ok(dns.Route {
+                    hosts: [dns.Host { name: "smart-host", addresses: [host] }],
+                    site: "smart-host",
+                }),
+            })
+        })
+    }
+    fn finished() -> Vec<server.Found> {
+        let out = Vec.new<server.Found>()
+        std.sync.Shared.with_mutex(pending, { mut p => out = std.mem.replace(mut p.found, Vec.new<server.Found>()) })
+        out
+    }
+}
+
+priv layer StdoutJournal: server.Journal needs { std.sys.Stdio } {
+    fn write(lines: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(lines)?
+    }
+}
+
+priv fn env_u16(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? ""
+    if raw.is_empty() { return fallback }
+    (std.num.parse_u64(raw) ?? fallback.to_u64()).to_u16()
+}
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? ""
+    if raw.is_empty() { fallback.clone() } else { raw }
+}
+
+priv fn sha256_bytes(text: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(text))
+}
+
+priv fn export_mode(spool_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = spool.Options {
+        salt: 0, journal: true, sign_on_delivery: true, share_bodies: true, event_journal_bytes: 16 * 1024 * 1024,
+    }
+    mta.export_events(spool_dir, opts) { line =>
+        (try std.sys.Stdio.write_out_no_sigpipe(line)) is .Ok(_)
+    } catch { _ => return 1 }
+    0
+}
+
+priv fn serve(move config: server.Config, spool_dir: str, move engine_settings: mta.Settings, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
+    let (s, _) = server.Server.start(move config, spool_dir, move engine_settings) catch {
+        why => { std.sys.Stdio.eprintln("start failed: $why"); return 1 }
+    }
+    let stop_at: u64 = 0
+    let code: u8 = 0
+    s.run_ready(50, 0, { => std.sys.Stdio.eprintln("READY") }, { mut srv =>
+        if stop_at == 0 {
+            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
+                srv.stop()
+                stop_at = std.sys.Clock.now() / 1_000_000 + 5000
+                return srv.is_idle()
+            }
+            false
+        } else { srv.is_idle() || std.sys.Clock.now() / 1_000_000 >= stop_at }
+    }) catch { _ => { code = 1 } }
+    let _ = s.finish() catch { _ => return 1 }
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let spool_dir = env_str("CUSTOM_SPOOL", "/tmp/custom-bloodmta-spool")
+    if args.len() == 1 && args[0] == "export-events" {
+        return export_mode(spool_dir)
+    }
+
+    let smtp_port = env_u16("CUSTOM_SMTP_PORT", 2525)
+    let api_port = env_u16("CUSTOM_API_PORT", 0)
+    let sink_port = env_u16("CUSTOM_SINK_PORT", 2526)
+    let helper_port = env_u16("CUSTOM_HELPER_PORT", 0)
+    let key1_path = env_str("CUSTOM_KEY1", "")
+    let key2_path = env_str("CUSTOM_KEY2", "")
+    let api_token = env_str("CUSTOM_API_TOKEN", "")
+    let admin_token = env_str("CUSTOM_ADMIN_TOKEN", "")
+    let retained = env_str("CUSTOM_RETAINED", "") == "1"
+
+    let keys = Vec.new<ossl.NamedKey>()
+    let signing = Vec.new<dkim.Setup>()
+    if !key1_path.is_empty() {
+        let pem = std.sys.Fs.read(key1_path) catch { _ => { std.sys.Stdio.eprintln("cannot read CUSTOM_KEY1"); return 1 } }
+        keys.push(ossl.NamedKey { name: "s1._domainkey.example.org", pem })
+        signing.push(dkim.Setup { key: "s1._domainkey.example.org", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] })
+    }
+    if !key2_path.is_empty() {
+        let pem = std.sys.Fs.read(key2_path) catch { _ => { std.sys.Stdio.eprintln("cannot read CUSTOM_KEY2"); return 1 } }
+        keys.push(ossl.NamedKey { name: "s2._domainkey.alt.example.org", pem })
+        signing.push(dkim.Setup { key: "s2._domainkey.alt.example.org", domain: "alt.example.org", selector: "s2", headers: dkim.default_headers(), oversign: ["from"] })
+    }
+
+    let signing_policy = if retained { std.enc.hex_32(std.crypto.sha256(b"example-policy-v1")) } else { "" }
+    let api_cfg: Option<server.ApiConfig> = if api_port != 0 && !api_token.is_empty() {
+        .Some(server.ApiConfig {
+            port: api_port,
+            login: server.Login { username: "api-user", token_sha256: sha256_bytes(api_token), sender_domains: ["example.org"] },
+            admin_token_sha256: if admin_token.is_empty() { .None } else { .Some(sha256_bytes(admin_token)) },
+            max_receipts: 1000,
+            journal_receipts: true,
+            kumo_static: true,
+            sign_on_delivery: retained,
+            event_journal_bytes: if retained { 16 * 1024 * 1024 } else { 0 },
+        })
+    } else { .None }
+
+    let listen: Vec<str> = if retained { [] } else { ["127.0.0.1:$smtp_port"] }
+    let relay_from: Vec<str> = if retained { [] } else { ["127.0.0.1", "192.0.2.0/24"] }
+    let loopback = std.sys.Ipv4Addr { addr: 0x7F00_0001 }
+    let sources: Vec<server.Source> = [
+        server.Source { name: "src-a", ipv4: .Some(loopback), ehlo: "src-a.example.org" },
+        server.Source { name: "src-b", ipv4: .Some(loopback), ehlo: "src-b.example.org" },
+    ]
+    let pools: Vec<mta.Pool> = [
+        mta.Pool { name: "default", members: [mta.Member { source: "src-a", weight: 1 }] },
+        mta.Pool { name: "vip", members: [mta.Member { source: "src-a", weight: 10 }, mta.Member { source: "src-b", weight: 1 }], is_default: false },
+    ]
+
+    let config = server.Config {
+        listen,
+        relay_from,
+        api: api_cfg,
+        hostname: "mx.example.org",
+        remote_port: sink_port,
+        signing,
+        signing_policy,
+        outbound_tls: .Off,
+        sources,
+    }
+    let engine_settings = mta.Settings {
+        hostname: "mx.example.org",
+        retry: queue.RetryPolicy { first: 2, longest: 4, max_age: 60 },
+        limits: queue.Limits { max_connections: 4, backoff_ms: 500, longest_backoff_ms: 2000 },
+        per_connection: 50,
+        pools,
+    }
+
+    let state = std.sync.Shared.new_mutex(RuntimeState {})
+    defer std.sync.Shared.release_mutex(move state)
+
+    let watcher = std.sys.Signals.open([.Term, .Int]) catch { _ => return 1 }
+    defer { let _ = try watcher.close() }
+
+    let no_tls: Option<ossl.Identity> = .None
+    let sink_addr: dns.Address = .V4 { bits: 0x7F00_0001 }
+    let exit_code: u8 = try {
+        provide {
+            spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, ossl.Tls(move no_tls),
+            peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement,
+            StdoutJournal, FixedLookup(sink_addr), std.tasks.PoolTasks,
+            ExamplePolicy(state, helper_port)
+        } {
+            serve(move config, spool_dir, move engine_settings, watcher)
+        }
+    } catch { _ => 1 }
+    exit_code
+}

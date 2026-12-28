@@ -287,6 +287,14 @@ with the spool. Older executables may ignore holds and cancellations.
 [Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
 files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
+Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
+Messages without policy `pool` or `meta` keep the original on-disk envelope
+encoding; messages that attach durable policy `pool` or `meta` set envelope
+flag bits 8 and 16, which older executables reject as `BadEnvelope`.
+
+An optional `name` key on `[[pool]]` names a pool so compiled policy hooks can
+select it explicitly without matching `sender_domains`.
+
 New server spools can share repeated payloads within one commit. Keep the entire private
 spool directory together, including its `LOCK` directory and receipts. Old executables cannot
 open this layout. A spool created with an older `LOCK` file stays on the original format

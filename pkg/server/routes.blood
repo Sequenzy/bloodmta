@@ -2,7 +2,7 @@
 /// path as a submit, without creating any intent, queue entry or delivery.
 namespace server
 
-priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock } {
+priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
     if !request.authorized {
         return problem(401, "unauthorized", "authorization", false)
@@ -67,9 +67,97 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
     answer
 }
 
-priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Intent needs { std.sys.Fs, dkim.Signer, std.sys.Clock } fails { Answer } {
+priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Intent needs { std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } fails { Answer } {
     s.rounds = s.rounds.wrapping_add(1)
     prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), event_status(s), s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000)?
+}
+
+/// Runs fast admission checks (replay, schema, suppression) before offloading
+/// Hook 2 (`on_message`) to a background worker when `async_inbound` is true.
+priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> (Submission, Option<u64>) needs { std.sys.Fs } fails { Answer } {
+    let validate = request.path == "/v1/validate"
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
+    if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
+    let name = receipt_name(api.login.username, request.key)
+    let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
+    let hash = if validate { "" } else { fingerprint(request.body) }
+    if !validate {
+        let known = journal_lookup(s, request, "")
+        let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                let saved = kumo_request(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(kumo_success_count(saved))
+            }
+            fail result
+        }
+        require_events(event_status(s))?
+        if s.receipt_count + s.pending_api.len() >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+    }
+    let kumo_success: Option<u64> = .None
+    let message = try {
+        if kumo {
+            let job = kumo_request(request.body)?
+            kumo_success = .Some(kumo_success_count(job))
+            kumo_message(move job, api.login.sender_domains.view_of(), s.config.max_message)?
+        } else {
+            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels)?
+        }
+    } catch {
+        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+    }
+    if api.suppressed_recipients is .Some(supp) {
+        for recipient in message.recipients {
+            if recipient_blocked(supp, recipient) { fail problem(403, "recipient_suppressed", "recipients", false) }
+        }
+    }
+    if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
+        fail problem(422, "reserved_campaign", "queue_campaign", false)
+    }
+    (move message, kumo_success)
+}
+
+/// Completes an HTTP submission after an async Hook 2 (`on_message`) worker returns.
+priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
+    let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    let asynchronous = api.async_submissions && request.prefer_async &&
+        request.method == "POST" && request.path == "/v1/submissions"
+    if !s.pending_api.is_empty() && (!asynchronous || s.pending_api.contains(request.key)) {
+        let _ = commit_journal(mut s, at_ms)
+    }
+    s.rounds = s.rounds.wrapping_add(1)
+    let validate = request.path == "/v1/validate"
+    let name = receipt_name(api.login.username, request.key)
+    let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
+    let hash = if validate { "" } else { fingerprint(request.body) }
+    let intent = finish_submit_intent(
+        s.config, s.receipt_count + s.pending_api.len(), s.quotas,
+        request, journal_lookup(s, request, ""), event_status(s),
+        move name, move path, move hash, true,
+        move message, kumo_success, meta, pool, tenant_override,
+        s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
+    ) catch { answer => return answer }
+    if api.journal_receipts {
+        let ids = stage_journal(mut s, intent, seconds(at_ms)) catch { answer => return answer }
+        if asynchronous && intent.incoming.sign_on_delivery &&
+            s.pending_api.len() + 1 < api.async_group && s.engine.staged_bytes() < HTTP_BODY_LIMIT {
+            return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
+        }
+        if !commit_journal(mut s, at_ms) { return unknown() }
+        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, intent.hash)
+    }
+    let saved = save_receipt(intent.path, intent.name, intent.hash, [])
+    s.receipt_error = false
+    let staged = stage_submit(mut s, intent, saved, seconds(at_ms)) catch { answer => return answer }
+    if !commit_api(mut s, at_ms) { return unknown() }
+    let (answer, failed) = complete_receipt(staged)
+    s.receipt_error = failed
+    answer
 }
 
 /// One read barrier covers all keys. Bound both the work on the loop and the
@@ -164,11 +252,9 @@ priv fn require_events(status: EventStatus) fails { Answer } {
 
 /// An early answer (including replay and successful validation) never stages
 /// mail. Every new key must have its own durable intent before entering the log.
-priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer } fails { Answer } {
+priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
-    let bucket = api.login.message_rate.count
-    let max_rcpt = recipient_limit(bucket)
     let validate = request.path == "/v1/validate"
     let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
     if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
@@ -211,13 +297,49 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     }
     // A changed policy cannot revoke a receipt. A fresh batch is all or
     // nothing, before quota, signing, a durable intent or a provisional 202.
-    if api.suppressed_recipients is .Some(policy) {
+    if api.suppressed_recipients is .Some(supp) {
         for recipient in message.recipients {
-            if recipient_blocked(policy, recipient) { fail problem(403, "recipient_suppressed", "recipients", false) }
+            if recipient_blocked(supp, recipient) { fail problem(403, "recipient_suppressed", "recipients", false) }
         }
     }
     if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
         fail problem(422, "reserved_campaign", "queue_campaign", false)
+    }
+    let meta = Vec.new<mail.Meta>()
+    let pool = ""
+    let tenant_override: Option<str> = .None
+    if policy.Policy.active().message {
+        let decision = policy.Policy.on_message(build_http_message_context(api, message))
+        let (updated, m, p, t) = apply_http_policy_decision(move message, move decision, limit)?
+        message = move updated
+        meta = move m
+        pool = move p
+        tenant_override = move t
+    }
+    finish_submit_intent(config, counted, quotas, request, known, events, move name, move path, move hash, false, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
+}
+
+priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move name: str, move path: str, move hash: str, check_replay: bool, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+    let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
+    let limit = config.max_message
+    let bucket = api.login.message_rate.count
+    let max_rcpt = recipient_limit(bucket)
+    let validate = request.path == "/v1/validate"
+    let kumo = kumo_success is .Some(_)
+    if check_replay && !validate {
+        let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                let saved = kumo_request(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(kumo_success_count(saved))
+            }
+            fail result
+        }
+        require_events(events)?
+        if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
     }
     if !message.signing_domain.is_empty() {
         let domain = smtp.domain_of(message.sender)
@@ -264,18 +386,36 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         }
     }
     let body = message.body.view_of()
-    // Account names cannot contain '/'. Keep the authenticated namespace
-    // even when a trusted local submitter supplies a narrower queue selector.
-    let tenant = if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
+    // Account names cannot contain '/'. Keep HTTP tenant labels scoped under the
+    // authenticated account so queue lookup and body sharing stay isolated.
+    let tenant = match tenant_override {
+        .Some(t) => if t.is_empty() {
+            api.login.username.clone()
+        } else if t == api.login.username || t.starts_with("${api.login.username}/") {
+            t.clone()
+        } else if t.contains("/") {
+            fail problem(422, "policy_rejected", "tenant", false)
+        } else {
+            "${api.login.username}/$t"
+        }
+        .None => if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
+    }
     let single_rcpt = if count == 1 { message.recipients[0].clone() } else { "" }
     let tracking_id = ""
     let top = if later {
-        dkim.check_delivery_headers(body, message.sender, config.signing) catch { _ => fail problem(422, "invalid_headers", "content", false) }
+        if policy.Policy.active().dkim {
+            let chosen = choose_dkim_setups(config.signing, message.sender, message.recipients, tenant, message.campaign, meta, body)
+            if !chosen.is_empty() {
+                dkim.check_selected_delivery_headers(body, chosen) catch { _ => fail problem(422, "invalid_headers", "content", false) }
+            }
+        } else {
+            dkim.check_delivery_headers(body, message.sender, config.signing) catch { _ => fail problem(422, "invalid_headers", "content", false) }
+        }
         std.bytes.Bytes.new()
     } else {
-        let (prepared_top, tid) = mta.prepare_with_tracking(
-            config.signing, config.hostname, "$round.api", message.sender, single_rcpt,
-            tenant, message.campaign, body, now, 0, config.tracking,
+        let (prepared_top, tid) = prepare_with_dkim_policy_tracking(
+            config, "$round.api", message.sender, message.recipients, single_rcpt,
+            tenant, message.campaign, meta, body, now,
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
             _ => fail problem(422, "invalid_headers", "content", false)
@@ -290,11 +430,12 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         sender: move message.sender, recipients: move message.recipients, utf8: true,
         eight_bit, tracking_id,
         helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant, campaign: move message.campaign,
+        pool: pool.clone(), meta: meta.clone(),
     }
     Intent { path, name, hash, incoming, top, body: move message.body, debit, kumo_success }
 }
 
-priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs } fails { Answer } {
+priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {
     let path = intent.path
     if saved != .Durable { s.receipt_error = true }
     if saved == .Unpublished { fail problem(503, "receipt_unavailable", "idempotency_key", true) }
@@ -318,7 +459,7 @@ priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u3
     PendingReceipt { file, answer: queued(201, ids, intent.hash) }
 }
 
-priv fn commit_api(mut s: Server, at_ms: u64) -> bool needs { spool.Hardware, std.sys.Fs } {
+priv fn commit_api(mut s: Server, at_ms: u64) -> bool needs { spool.Hardware, std.sys.Fs, policy.Policy } {
     s.last_commit_ms = at_ms
     s.disk_error = (try s.engine.commit(seconds(at_ms))) is .Err(_)
     !s.disk_error
