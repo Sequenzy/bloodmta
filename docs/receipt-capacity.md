@@ -32,7 +32,7 @@ python3 tools/receipt_capacity.py --port 8000 --budget 2000 --reserve 1000 \
 python3 tools/receipt_capacity.py --sample-seconds 60 --min-seconds 3600 --reserve 1000
 ```
 
-For retained v8 or v9 spools, add a separate minimum in bytes.
+For retained `v8`–`v11` spools, add a separate minimum in bytes.
 
 ```sh
 python3 tools/receipt_capacity.py --budget 2000 --journal-reserve-bytes 33554432
@@ -40,7 +40,10 @@ python3 tools/receipt_capacity.py --budget 2000 --journal-reserve-bytes 33554432
 
 This example also requires at least 32 MiB below the journal admission
 threshold. Each read checks the current charge against the threshold.
-An older server without the charge gauge or a layout without event
+In `v10` and `v11`, consumer-acknowledged journal cleanup frees segment
+bytes while archiving submission receipts; receipt slot usage still grows
+monotonically up to `api.max_receipts` (receipt expiry is not implemented
+yet). An older server without the charge gauge or a layout without event
 retention gives exit 3. A shortfall gives exit 1. This is a snapshot.
 The threshold can be crossed by a single commit. It cannot reserve disk,
 predict retries or guarantee that the next 2,000 messages will fit.

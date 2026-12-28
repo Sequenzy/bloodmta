@@ -72,24 +72,28 @@ The reader stops on an invalid transition or inconsistent
 response. A stream identifier alone cannot authenticate a server or
 prove the contents of a journal.
 
-Cursor zero resets the relay's single reader. Avoid competing API reads.
-After sender restart or HTTP 409 the sender reads again from zero,
-checking the stream, event count, raw cursor and a rolling SHA-256 digest
-over all previously consumed event objects in order. It verifies the
-entire prefix and compares frozen and waiting events against it before
-retrying or sending new events. Changed history,
-a shorter prefix, a different spool or repeated cursor conflicts require
-investigation. HTTP 503, a connection failure or a truncated response
-pauses forwarding. A new spool may have no segment yet. Investigate
-sustained failures and check the relay's health and disk capacity.
+Cursor `0` (or the current `floor` after cleanup) resets the relay's single
+reader. Avoid competing API reads. After sender restart or HTTP 409 the
+sender reads again from zero. If earlier segments were intentionally cleaned
+up, the relay answers HTTP `410 Gone` (`code: "events_reclaimed"`) with the
+`stream`, `floor` and `reclaimed_events`. The sender verifies the stream and
+that `floor` and `reclaimed_events` do not exceed its already-delivered
+checkpoint, then resumes verification from `floor` through its current cursor
+and compares frozen and waiting events against it before retrying or sending
+new events. Changed history, a shorter prefix, a different spool or repeated
+cursor conflicts require investigation. HTTP 503, a connection failure or a
+truncated response pauses forwarding. A new spool may have no segment yet.
+Investigate sustained failures and check the relay's health and disk capacity.
 
 The sender commits new events, active recipients and progress together.
 It queues at most 100,000 waiting records plus a frozen batch and can
 hold one more bounded page in memory. An invalid or lost acknowledgment
 keeps the original batch for retry. Backoff starts at 30 seconds and
 doubles to a 20-minute ceiling. The inbox deduplicates retries after a
-restart. Monitor free space in the inbox and retained spool throughout
-the run. Reading or acknowledging events frees no spool space.
+restart. Pass `--ack` (and optional `--ack-consumer NAME`, default `live`)
+on `v10`/`v11` spools to post the cursor to `POST /api/admin/events/v1/ack`
+only after every queued event through that cursor has a signed inbox
+acknowledgment. Without `--ack`, reading events frees no spool space.
 
 For a bounded pass, stop the continuous sender and use `--once`. The two
 status commands need no credentials and make no network requests.

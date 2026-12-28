@@ -65,7 +65,7 @@ def follow(client, env):
 
 
 def exercise(reserved):
-    layout = "v9" if reserved else "v8"
+    layout = "v11" if reserved else "v10"
     root = Path(WORK, "feed-" + layout)
     root.mkdir()
     with inbox(root) as (port, env), ExitStack() as stack:

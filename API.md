@@ -328,7 +328,7 @@ outcome is unknown.
 
 ### Retained event journal
 
-For a finite local batch, use a **new empty private spool** and the
+Use a **new empty private spool** and the
 [sign-on-delivery prerequisites](#sign-on-delivery). Add this threshold
 under `[api]` before the first start. Omit it to keep event retention off.
 
@@ -336,15 +336,20 @@ under `[api]` before the first start. Omit it to keep event retention off.
 journal_receipts = true
 sign_on_delivery = true
 event_journal_bytes = 268435456
+# Optional minimum retention time after consumer acknowledgment (0..31536000):
+event_retention_seconds = 3600
 ```
 
-The threshold is an integer byte count. The append layout (`LOCK/v8`)
-accepts 1 MiB through 1 TiB inclusive. Adding `reserved_journal = true`
-selects `LOCK/v9` and requires **more than 8 MiB**, up to 1 TiB.
-Only v9 supports `prefill_journal = true` with retention. Use one worker.
-Omit `group_receipts`, `async_submissions`, `async_pipeline`, `async_group`
-and `async_delay_ms`. Both layouts wait for a successful sync before HTTP
-201, including when a client sends `Prefer: respond-async`.
+The threshold is an integer byte count. New append spools (`LOCK/v10`)
+accept 1 MiB through 1 TiB inclusive. Adding `reserved_journal = true`
+selects `LOCK/v11` and requires **more than 8 MiB**, up to 1 TiB (at least
+24 MiB is recommended for continuous cleanup, or 32 MiB with
+`prefill_journal = true`). Existing `LOCK/v8` and `LOCK/v9` spools continue
+to work without conversion or automatic cleanup. Only `v9` and `v11` support
+`prefill_journal = true` with retention. Use one worker. Omit
+`group_receipts`, `async_submissions`, `async_pipeline`, `async_group` and
+`async_delay_ms`. Both layouts wait for a successful sync before HTTP 201,
+including when a client sends `Prefer: respond-async`.
 
 **Failure handling changes for HTTP submissions.** Every recipient bound
 to a committed HTTP receipt reports a permanent failure or expiry through
@@ -356,28 +361,38 @@ The threshold controls admission. It includes segment allocations, pending
 reservations and staged bytes. At or above it, health returns 503 and
 fresh keys receive HTTP 503 `event_journal_full`. Exact replays, conflicts,
 receipt reads and validation remain available. A crossing group and later
-delivery decisions can consume more disk. No segments are archived,
-compacted or reclaimed, including after drain and export. Check [receipt capacity](docs/receipt-capacity.md)
-and monitor free disk space separately.
+delivery decisions can consume more disk. Without a consumer acknowledgment
+no segments are reclaimed. Once an authenticated consumer acknowledges its
+position (and `event_retention_seconds` has elapsed), `v10` and `v11`
+archive old submission receipts, move any remaining live messages forward,
+and unlink finished oldest segments while the relay keeps running. Check
+[receipt capacity](docs/receipt-capacity.md) and monitor free disk space
+separately.
 
-After an orderly close, v9 can resume at the next unused block of a
-verified segment. A crash or missing hint can cost a new reservation.
+After an orderly close, `v9` and `v11` can resume at the next unused block
+of a verified segment. A crash or missing hint can cost a new reservation.
 Budget for full segments and preserve the whole directory.
 
 With a separate administrator credential, one [live event reader](docs/live-events.md)
-can page through committed decisions using `GET /api/admin/events/v1/0`.
-Use the returned `next` cursor. Recheck the entire prefix on a lost
-cursor. The feed exposes addresses and SMTP replies across tenants.
-It has no retention effect. Use the independent offline audit below.
+can page through committed decisions using `GET /api/admin/events/v1/<cursor>`
+(starting at `0`, or at the `floor` returned in HTTP `410 Gone`
+`events_reclaimed` after cleanup). Consumers record durable monotonic
+positions via `POST /api/admin/events/v1/ack` (`{"stream","cursor","consumer"}`),
+inspect positions via `GET /api/admin/events/v1/ack`, and remove retired
+consumers via `DELETE /api/admin/events/v1/ack`. With multiple consumers,
+the slowest acknowledged cursor determines what may be reclaimed.
 
 Stop the relay before running `bloodmta export-events CONFIG` with the
 original configuration. It takes the exclusive lock, runs full recovery
 and streams all retained acceptance, deferral and terminal events as JSONL.
-Discard any partial output on error. Keep `serve` stdout separate.
-Use the [signed notification tools](docs/notifications.md) to synchronize
-a private JSONL file and deliver its contents to a local inbox. Preserve
-the marker, all segments and `event-tip-v1` together. See
-[recovery and limits](docs/event-atomicity.md) before relying on this mode.
+When earlier segments were intentionally cleaned up, `export-events` exits 0
+and prints a single JSON boundary summary on stderr (`reclaimed_through_segment`,
+`first_retained_segment`, `first_retained_cursor`, `reclaimed_events`,
+`acknowledged_cursor`, `stream`). Missing or damaged files fail with exit 1.
+Discard any partial output on error. Keep `serve` stdout separate. Preserve
+the marker, all segments, receipt archives, `event-tip-v1`, `event-floor-v1`
+and `event-ack-v1` together. See [recovery and limits](docs/event-atomicity.md)
+before relying on this mode.
 
 ### Optional CPU placement on Linux
 
@@ -584,9 +599,15 @@ includes message content or credentials. The metric prefix retains its original 
 | `blodmta_outbound_connection_limit` | Global outbound socket cap for a single worker. A zero reading means the setting was omitted. |
 | `blodmta_outbound_reserved_bytes`, `blodmta_outbound_buffer_limit_bytes` | Reserved outbound message buffers and their configured cap in bytes. A zero limit indicates no cap. These exclude TLS, signing scratch space and other resident memory. |
 | `blodmta_event_log_failed` | Stays at 1 after a detected event write failure until restart. Health then returns HTTP 503. |
-| `blodmta_event_journal_charged_bytes` | V8 and v9 only. Bytes charged against admission, including preallocated segments, pending reservations and staged records. Charges may exceed the threshold or drop after commit. See [receipt and journal capacity](docs/receipt-capacity.md). |
-| `blodmta_event_journal_full` | V8 and v9 only. A 1 indicates that the threshold currently prevents fresh admissions. |
-| `blodmta_event_journal_limit_bytes` | V8 and v9 only. Configured admission threshold in bytes. Check actual disk headroom separately. |
+| `blodmta_event_journal_charged_bytes` | Retained layouts only. Bytes charged against admission, including preallocated segments, pending reservations and staged records. Charges may exceed the threshold or drop after commit or cleanup. See [receipt and journal capacity](docs/receipt-capacity.md). |
+| `blodmta_event_journal_full` | Retained layouts only. A 1 indicates that the threshold currently prevents fresh admissions. |
+| `blodmta_event_journal_limit_bytes` | Retained layouts only. Configured admission threshold in bytes. Check actual disk headroom separately. |
+| `blodmta_event_journal_bytes` | Retained layouts only. Retained segment bytes on disk, excluding unpublished prefill reservations and staging buffers. |
+| `blodmta_event_journal_reclaimable_bytes` | Retained layouts only. Net bytes in the oldest reclaimable prefix of sealed segments that are acknowledged and past `event_retention_seconds`. |
+| `blodmta_event_journal_oldest_event_seconds` | Retained layouts only. Unix timestamp (seconds) of the oldest retained event, or 0 when none are retained. |
+| `blodmta_event_journal_acked_cursor` | Retained layouts only. Effective durable acknowledged cursor across registered consumers (slowest wins; 0 when no consumer has acknowledged). |
+| `blodmta_event_journal_floor_cursor` | Retained layouts only. Oldest retained cursor (0 before any segment has been reclaimed). |
+| `blodmta_event_journal_head_cursor` | Retained layouts only. Current committed end cursor of the retained event journal. |
 
 A detected write failure stops new submissions on the native loop
 until restart. HTTP returns 503 `event_log_unavailable` for fresh keys.
