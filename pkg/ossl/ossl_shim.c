@@ -2,6 +2,8 @@
  * listed in ossl.blood. OpenSSL's error queue is always emptied, so an old error never shows up
  * in a later call on the same thread. */
 #include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -230,7 +232,6 @@ typedef struct {
     size_t len;
     uint8_t der[VERIFY_MAX_DER];
     EVP_PKEY *pkey;
-    EVP_PKEY_CTX *ctx;
 } rsa_verify_slot;
 
 typedef struct {
@@ -254,7 +255,6 @@ static void verify_cache_destroy(void *ptr) {
     verify_cache *c = (verify_cache *)ptr;
     if (!c) return;
     for (unsigned i = 0; i < VERIFY_CACHE_SLOTS; ++i) {
-        EVP_PKEY_CTX_free(c->rsa[i].ctx);
         EVP_PKEY_free(c->rsa[i].pkey);
         EVP_PKEY_free(c->ed[i].pkey);
     }
@@ -280,72 +280,84 @@ static verify_cache *thread_verify_cache(void) {
 }
 
 /* Verifies an RSA-SHA256 PKCS#1 v1.5 signature using a DER SubjectPublicKeyInfo key.
- * Rejects keys below 1024 bits (RFC 8301) or above 4096 bits. */
+ * Rejects keys below 1024 bits (RFC 8301), above 4096 bits, or with abnormal/oversized
+ * public exponents (> 64 bits, even, 0, or 1). */
 int64_t blodmta_rsa_verify_der(const uint8_t *der, size_t der_len, const uint8_t *digest, size_t digest_len,
                                const uint8_t *sig, size_t sig_len) {
     if (!der || der_len == 0 || der_len > 16384) { ERR_clear_error(); return BAD_KEY; }
     if (!digest || digest_len != 32) { ERR_clear_error(); return FAILED; }
 
     verify_cache *cache = der_len <= VERIFY_MAX_DER ? thread_verify_cache() : NULL;
+    EVP_PKEY *pkey = NULL;
+    int cached = 0;
     if (cache) {
         for (unsigned i = 0; i < VERIFY_CACHE_SLOTS; ++i) {
             rsa_verify_slot *s = &cache->rsa[i];
-            if (s->ctx && s->len == der_len && memcmp(s->der, der, der_len) == 0) {
-                if (!sig || sig_len == 0) { ERR_clear_error(); return 0; }
-                int ok = EVP_PKEY_verify(s->ctx, sig, sig_len, digest, digest_len);
-                ERR_clear_error();
-                return ok == 1 ? 1 : 0;
+            if (s->pkey && s->len == der_len && memcmp(s->der, der, der_len) == 0) {
+                pkey = s->pkey;
+                cached = 1;
+                break;
             }
         }
     }
 
-    const unsigned char *p = der;
-    EVP_PKEY *pkey = d2i_PUBKEY(NULL, &p, (long)der_len);
-    if (!pkey || p != der + der_len) {
-        EVP_PKEY_free(pkey);
-        ERR_clear_error();
-        return BAD_KEY;
+    if (!pkey) {
+        const unsigned char *p = der;
+        pkey = d2i_PUBKEY(NULL, &p, (long)der_len);
+        if (!pkey || p != der + der_len) {
+            EVP_PKEY_free(pkey);
+            ERR_clear_error();
+            return BAD_KEY;
+        }
+        if (!EVP_PKEY_is_a(pkey, "RSA")) {
+            EVP_PKEY_free(pkey);
+            ERR_clear_error();
+            return NOT_RSA;
+        }
+        int bits = EVP_PKEY_get_bits(pkey);
+        if (bits < 1024) {
+            EVP_PKEY_free(pkey);
+            ERR_clear_error();
+            return TOO_SHORT;
+        }
+        if (bits > 4096) {
+            EVP_PKEY_free(pkey);
+            ERR_clear_error();
+            return TOO_LONG;
+        }
+        BIGNUM *e = NULL;
+        int got_e = EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &e);
+        int bad_e = !got_e || !e || BN_is_negative(e) || BN_num_bits(e) > 64 || !BN_is_odd(e) || BN_is_one(e) || BN_is_zero(e);
+        BN_free(e);
+        if (bad_e) {
+            EVP_PKEY_free(pkey);
+            ERR_clear_error();
+            return BAD_KEY;
+        }
+        if (cache) {
+            rsa_verify_slot *slot = &cache->rsa[cache->rsa_next];
+            cache->rsa_next = (cache->rsa_next + 1) % VERIFY_CACHE_SLOTS;
+            EVP_PKEY_free(slot->pkey);
+            slot->len = der_len;
+            memcpy(slot->der, der, der_len);
+            slot->pkey = pkey;
+            cached = 1;
+        }
     }
-    if (!EVP_PKEY_is_a(pkey, "RSA")) {
-        EVP_PKEY_free(pkey);
-        ERR_clear_error();
-        return NOT_RSA;
-    }
-    int bits = EVP_PKEY_get_bits(pkey);
-    if (bits < 1024) {
-        EVP_PKEY_free(pkey);
-        ERR_clear_error();
-        return TOO_SHORT;
-    }
-    if (bits > 4096) {
-        EVP_PKEY_free(pkey);
-        ERR_clear_error();
-        return TOO_LONG;
-    }
-    EVP_PKEY_CTX *ctx = context(pkey, 0);
-    if (!ctx) {
-        EVP_PKEY_free(pkey);
-        ERR_clear_error();
-        return FAILED;
-    }
+
     int64_t result = 0;
     if (sig && sig_len > 0) {
+        EVP_PKEY_CTX *ctx = context(pkey, 0);
+        if (!ctx) {
+            if (!cached) EVP_PKEY_free(pkey);
+            ERR_clear_error();
+            return FAILED;
+        }
         int ok = EVP_PKEY_verify(ctx, sig, sig_len, digest, digest_len);
         result = ok == 1 ? 1 : 0;
-    }
-    if (cache) {
-        rsa_verify_slot *slot = &cache->rsa[cache->rsa_next];
-        cache->rsa_next = (cache->rsa_next + 1) % VERIFY_CACHE_SLOTS;
-        EVP_PKEY_CTX_free(slot->ctx);
-        EVP_PKEY_free(slot->pkey);
-        slot->len = der_len;
-        memcpy(slot->der, der, der_len);
-        slot->pkey = pkey;
-        slot->ctx = ctx;
-    } else {
         EVP_PKEY_CTX_free(ctx);
-        EVP_PKEY_free(pkey);
     }
+    if (!cached) EVP_PKEY_free(pkey);
     ERR_clear_error();
     return result;
 }
@@ -383,10 +395,14 @@ int64_t blodmta_ed25519_verify_raw(const uint8_t *pub, size_t pub_len, const uin
         }
     }
     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
-    int ok = (mctx && EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) == 1)
-                 ? EVP_DigestVerify(mctx, sig, sig_len, digest, digest_len)
-                 : -1;
-    int64_t result = mctx ? (ok == 1) : FAILED;
+    if (!mctx || EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) != 1) {
+        EVP_MD_CTX_free(mctx);
+        if (!cached) EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        return FAILED;
+    }
+    int ok = EVP_DigestVerify(mctx, sig, sig_len, digest, digest_len);
+    int64_t result = ok == 1 ? 1 : 0;
     EVP_MD_CTX_free(mctx);
     if (!cached) EVP_PKEY_free(pkey);
     ERR_clear_error();

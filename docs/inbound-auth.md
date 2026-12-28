@@ -35,8 +35,8 @@ timeout_ms = 5000
 | `listen` | required | Exact address string from the top-level `listen` list. |
 | `mode` | `"off"` | `"off"`, `"check"` (record results only), or `"reject"` (enforce DMARC `reject` policy). |
 | `authserv_id` | `hostname` | RFC 8601 authentication service identifier placed in `Authentication-Results` and stripped from forged incoming headers. |
-| `public_suffix_list` | built-in fallback | Path to a Mozilla `public_suffix_list.dat` file, loaded and validated once at startup. |
-| `psl_icann_only` | `false` | When `true`, ignores the `PRIVATE DOMAINS` section of the supplied PSL file. |
+| `public_suffix_list` | built-in fallback | Path to a Mozilla `public_suffix_list.dat` file, loaded and validated once at startup. Shared process-wide: all enabled `[[inbound_auth]]` sections must specify the same path (or all omit it). |
+| `psl_icann_only` | `false` | When `true`, ignores the `PRIVATE DOMAINS` section of the supplied PSL file (requires `public_suffix_list`; shared process-wide). |
 | `max_dkim_signatures` | `10` | Maximum `DKIM-Signature` fields verified per message (`1..32`). |
 | `max_lookups` | `30` | Maximum total DNS lookups per message across SPF, DKIM and DMARC (`10..64`). SPF itself always enforces RFC 7208's 10-lookup and 2-void-lookup limits. |
 | `timeout_ms` | `5000` | Total DNS time budget per message in milliseconds (`100..30000`). |
@@ -96,11 +96,14 @@ Every check reports one of seven distinct states: `pass`, `fail`, `softfail`,
 | Mode | DMARC outcome | SMTP response |
 | --- | --- | --- |
 | `check` | Any outcome | Accept (subject to normal spool commit) with `Authentication-Results`. |
-| `reject` | `pass`, `none`, `permerror`, or `fail` with `dis=none` / `dis=quarantine` | Accept with `Authentication-Results`. |
+| `reject` | `pass`, `none`, DNS DMARC record `permerror`, or `fail` with `dis=none` / `dis=quarantine` | Accept with `Authentication-Results`. |
+| `reject` | Malformed headers, >1000 headers, missing/multiple/malformed `From` | `550 5.6.0 The header needs exactly one From field, and valid lines`. |
 | `reject` | `fail` with effective `dis=reject` | `550 5.7.1 Message rejected by DMARC policy`. |
-| `reject` | `temperror` (DNS timeout / SERVFAIL on DMARC or aligned SPF/DKIM) | `451 4.7.1 Temporary authentication error, try again later`. |
+| `reject` | `temperror` with unknown or `reject` policy (DNS timeout / SERVFAIL on DMARC, or on aligned SPF/DKIM under `p=reject`) | `451 4.7.1 Temporary authentication error, try again later`. |
 
-Temporary DNS failures **never** produce a permanent `5xx` rejection.
+Temporary DNS failures **never** produce a permanent `5xx` rejection, and
+domains publishing `p=none` or `p=quarantine` are not deferred when an aligned
+SPF or DKIM lookup encounters a temporary DNS error.
 
 ## Headers, events and structured API
 
@@ -110,14 +113,16 @@ Temporary DNS failures **never** produce a permanent `5xx` rejection.
   configured `authserv_id` (case-insensitively, across comments and folds).
   Headers from other `authserv-id`s are left intact.
 - **Event log:** every checked message emits one JSON line with
-  `"event": "inbound_auth"`, reporting `client_ip`, `helo`, `from`, `spf`,
-  `spf_domain`, optional `spf_helo`, `dkim`, passing `dkim_domains`, `dmarc`,
-  `dmarc_from`, optional `dmarc_policy`, `dmarc_disposition`, and `action`
-  (`"accept"`, `"reject"`, or `"defer"`).
+  `"event": "inbound_auth"`, reporting `ms`, `client_ip`, `helo`, `from`, `spf`,
+  optional `spf_domain`, optional `spf_helo`, `dkim`, passing non-testing
+  `dkim_domains`, `dmarc`, optional `dmarc_from`, optional `dmarc_policy`,
+  `dmarc_disposition`, `action` (`"accept"`, `"reject"`, or `"defer"` — the
+  inbound-auth policy verdict emitted before downstream quota/spool commit
+  checks), and optional `worker`.
 - **In-process structured result:** `pkg/mailauth` returns `mailauth.MessageAuth`
   with typed SPF, per-signature DKIM, and DMARC structs, and `pkg/server`
-  attaches it to the inbound session so future policy hooks can inspect it
-  without reparsing headers.
+  exposes it via `Server.inbound_auth_result` while a checked message is staged
+  so future policy hooks can inspect it without reparsing headers.
 
 ## Public Suffix List: supply, updates and license
 

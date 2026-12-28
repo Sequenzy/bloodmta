@@ -11,7 +11,7 @@ test "Authentication-Results formats all mechanisms safely and prevents header i
         dkim: [
             DkimSignatureResult {
                 result: .Pass, domain: "sender.example", selector: "s1",
-                algorithm: "rsa-sha256", header_b: "AbCdEfGh",
+                algorithm: "rsa-sha256", header_b: "Ab/CdEf=",
             },
             DkimSignatureResult {
                 result: .Fail, domain: "bad\r\nInjected: yes", selector: "s2",
@@ -31,22 +31,65 @@ test "Authentication-Results formats all mechanisms safely and prevents header i
     assert text.starts_with("Authentication-Results: mx.example.org;")
     assert text.contains("spf=pass smtp.mailfrom=ann@sender.example") || text.contains("spf=pass smtp.mailfrom=\"ann@sender.example\"")
     assert text.contains("spf=neutral (no match) smtp.helo=mail.sender.example")
-    assert text.contains("dkim=pass header.d=sender.example header.s=s1 header.a=rsa-sha256 header.b=AbCdEfGh")
+    // RFC 2045 tspecials `/` and `=` must be quoted in pvalue.
+    assert text.contains("dkim=pass header.d=sender.example header.s=s1 header.a=rsa-sha256 header.b=\"Ab/CdEf=\"")
     assert text.contains("dmarc=pass (p=reject sp=quarantine dis=none) header.from=sender.example")
     // Verify no CRLF injection into a new header line.
     assert !text.contains("\r\nInjected:")
     assert !text.contains("\r\nX:")
     assert text.ends_with("\r\n")
+
+    // Multi-byte UTF-8 straddling byte 255 in pvalue never traps, and 32 huge DKIM clauses stay <= MAX_AUTH_RESULTS_BYTES.
+    let utf8_long = std.bytes.Bytes.new()
+    for _ in 0..150u64 { utf8_long.push_str("é") }
+    let big_sigs = Vec.new<DkimSignatureResult>()
+    for i in 0..32u64 {
+        big_sigs.push(DkimSignatureResult {
+            result: .Fail,
+            domain: "d$i.${std.text.repeat("a", 200)}.example",
+            selector: std.text.repeat("s", 200),
+            algorithm: "rsa-sha256",
+            header_b: "Ab/CdEf=",
+            reason: std.text.repeat("r", 128),
+        })
+    }
+    let big_auth = MessageAuth {
+        authserv_id: "mx.example.org",
+        client_ip: "192.0.2.10",
+        helo: utf8_long.into_str() ?? "h",
+        mail_from: "ann@sender.example",
+        spf: SpfResult { result: .Pass, domain: "sender.example", identity: "mailfrom" },
+        dkim: big_sigs,
+        dkim_overall: .Fail,
+        dmarc: DmarcResult {
+            result: .Pass, from_domain: "sender.example", org_domain: "sender.example",
+            policy: .Some(.Reject), published_policy: .Some(.Reject), disposition: .None,
+        },
+    }
+    let big_out = std.bytes.Bytes.new()
+    push_auth_results(mut big_out, big_auth)
+    assert big_out.len() <= MAX_AUTH_RESULTS_BYTES
+    assert (big_out.to_str() ?? "").contains("dmarc=pass")
 }
 
-test "strip_forged_auth_results removes only headers with our authserv-id" {
-    let msg = b"Authentication-Results: MX.EXAMPLE.ORG;\r\n\tspf=pass; dmarc=pass\r\nAuthentication-Results: other.mx.net; dkim=pass\r\nAuthentication-Results: (leading comment) \"mx.example.org\" 1; dmarc=pass\r\nFrom: ann@sender.example\r\nSubject: Hi\r\n\r\nBody\r\n"
+test "strip_forged_auth_results removes only headers with our authserv-id even with CFWS or malformed headers" {
+    let msg = b"Authentication-Results: MX.EXAMPLE.ORG;\r\n\tspf=pass; dmarc=pass\r\nAuthentication-Results: other.mx.net; dkim=pass\r\nAuthentication-Results: (leading comment) \"mx.example.org\" 1; dmarc=pass\r\nAuthentication-Results: mx . (c) example . org; dmarc=pass\r\nX-Malformed-Line-No-Colon\r\nFrom: ann@sender.example\r\nSubject: Hi\r\n\r\nBody\r\n"
     let .Some(cleaned) = strip_forged_auth_results(msg, "mx.example.org") else { assert false; return }
     let text = cleaned.to_str()?
     assert !text.contains("MX.EXAMPLE.ORG")
     assert !text.contains("leading comment")
+    assert !text.contains("mx . (c)")
     assert text.contains("Authentication-Results: other.mx.net; dkim=pass\r\n")
     assert text.contains("From: ann@sender.example\r\nSubject: Hi\r\n\r\nBody\r\n")
+
+    // In-place stripping removes the same headers without growing capacity.
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(msg)
+    let orig_cap = buf.cap()
+    assert strip_forged_auth_results_in_place(mut buf, "mx.example.org")
+    assert buf.cap() == orig_cap
+    assert std.bytes.eq(buf.view_of(), cleaned.view_of())
+    assert !strip_forged_auth_results_in_place(mut buf, "mx.example.org")
 
     // When no forged header matches our authserv-id, returns `.None` (no copy).
     assert strip_forged_auth_results(cleaned.view_of(), "mx.example.org") is .None
@@ -81,5 +124,18 @@ test "end-to-end check_message combines SPF (HELO + MAIL FROM), DKIM, and DMARC 
         assert bounce.spf.result == .Pass && bounce.spf.identity == "helo" && bounce.spf.domain == "helo.football.example.com"
         assert bounce.spf_helo is .None
         assert bounce.dmarc.result == .Pass && bounce.dmarc.spf_aligned
+
+        // Expensive HELO SPF must NEVER starve MAIL FROM SPF or DMARC under a tight lookup budget.
+        MockDns.set_txt("heavy-helo.example.net", ["v=spf1 a:h1.example.net a:h2.example.net a:h3.example.net a:h4.example.net a:h5.example.net -all"])
+        MockDns.set_txt("tight.example.org", ["v=spf1 ip4:192.0.2.5 -all"])
+        MockDns.set_txt("_dmarc.tight.example.org", ["v=DMARC1; p=reject"])
+        let fresh_cache = dns.Cache.new(100)?
+        let tight_cfg = CheckConfig { authserv_id: "mx.receiver.test", max_lookups: 4 }
+        let tight = check_message(mut fresh_cache, test_resolver(), psl, tight_cfg, MessageContext {
+            client_ip: "192.0.2.5", helo: "heavy-helo.example.net",
+            mail_from: "u@tight.example.org", now: 1528638000,
+        }, b"From: u@tight.example.org\r\n\r\nHi\r\n")
+        assert tight.spf.result == .Pass
+        assert tight.dmarc.result == .Pass && tight.dmarc.spf_aligned
     }
 }

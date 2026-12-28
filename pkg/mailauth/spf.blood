@@ -49,6 +49,9 @@ priv struct SpfState {
     priv now: u32
     priv lookups: u64
     priv void_lookups: u64
+    priv ptr_checked: bool = false
+    priv ptr_void: bool = false
+    priv ptr_hosts: Vec<str> = []
 }
 
 /// Standalone SPF check for callers and unit tests.
@@ -163,6 +166,7 @@ priv fn eval_spf(
         let target = expand_domain_spec(mut cache, resolver, mut budget, mut st, domain, redir_spec) catch {
             e => return (.PermError, "", e.why)
         }
+        if st.void_lookups > MAX_VOID_LOOKUPS { return (.PermError, "", "void lookup limit exceeded") }
         if !is_spf_domain(target) { return (.PermError, "", "invalid redirect domain") }
         let (code, exp_text, why) = eval_spf(mut cache, resolver, mut budget, mut st, target, allow_exp)
         if code == .None { return (.PermError, "", "redirect target has no SPF record") }
@@ -212,6 +216,7 @@ priv fn eval_mechanism(
             let expanded = expand_domain_spec(mut cache, resolver, mut budget, mut st, domain, target) catch {
                 e => return .PermError { why: e.why }
             }
+            if st.void_lookups > MAX_VOID_LOOKUPS { return .PermError { why: "void lookup limit exceeded" } }
             if !is_spf_domain(expanded) { return .PermError { why: "invalid include domain" } }
             let (code, _, why) = eval_spf(mut cache, resolver, mut budget, mut st, expanded, false)
             match code {
@@ -231,6 +236,7 @@ priv fn eval_mechanism(
                 }
                 .None => domain.clone()
             }
+            if st.void_lookups > MAX_VOID_LOOKUPS { return .PermError { why: "void lookup limit exceeded" } }
             eval_addr_match(mut cache, resolver, mut budget, mut st, host, v4_cidr, v6_cidr)
         }
         .Mx { target, v4_cidr, v6_cidr } => {
@@ -242,6 +248,7 @@ priv fn eval_mechanism(
                 }
                 .None => domain.clone()
             }
+            if st.void_lookups > MAX_VOID_LOOKUPS { return .PermError { why: "void lookup limit exceeded" } }
             let mx_ans = resolve_budgeted(mut cache, resolver, mut budget, host, .Mx) catch {
                 e => return .TempError { why: e.why }
             }
@@ -284,7 +291,9 @@ priv fn eval_mechanism(
                 }
                 .None => domain.clone()
             }
-            let validated = validated_ptr_hosts(mut cache, resolver, mut budget, mut st, want)
+            if st.void_lookups > MAX_VOID_LOOKUPS { return .PermError { why: "void lookup limit exceeded" } }
+            let validated = validated_ptr_hosts(mut cache, resolver, mut budget, mut st, want, true)
+            if st.void_lookups > MAX_VOID_LOOKUPS { return .PermError { why: "void lookup limit exceeded" } }
             for h in validated {
                 if domain_is_or_subdomain(h, want) { return .Match }
             }
@@ -296,6 +305,7 @@ priv fn eval_mechanism(
             let host = expand_domain_spec(mut cache, resolver, mut budget, mut st, domain, target) catch {
                 e => return .PermError { why: e.why }
             }
+            if st.void_lookups > MAX_VOID_LOOKUPS { return .PermError { why: "void lookup limit exceeded" } }
             let ans = resolve_budgeted(mut cache, resolver, mut budget, host, .A) catch {
                 e => return .TempError { why: e.why }
             }
@@ -372,18 +382,28 @@ priv fn domain_is_or_subdomain(host: str, target: str) -> bool {
 }
 
 /// RFC 7208 section 5.5 PTR lookup and forward validation.
-/// DNS errors on PTR or forward validation lookups are ignored (not TempError).
+/// Memoized on `SpfState` so repeated `ptr` mechanisms or `%{p}` macros cannot amplify
+/// uncached PTR/SERVFAIL queries. Prioritizes `prefer_domain` matches before capping at 10.
 priv fn validated_ptr_hosts(
     mut cache: dns.Cache,
     resolver: dns.ResolverConfig,
     mut budget: Budget,
     mut st: SpfState,
     prefer_domain: str,
+    count_cached_void: bool,
 ) -> Vec<str> needs { dns.Transport } {
+    if st.ptr_checked {
+        if count_cached_void && st.ptr_void { let _ = count_void(mut st) }
+        return st.ptr_hosts.clone()
+    }
+    st.ptr_checked = true
     let rev = reverse_dns_name(st.ip)
-    let ptr_ans = resolve_budgeted(mut cache, resolver, mut budget, rev, .Ptr) catch { dns.Unavailable { .. } => return [] }
+    let ptr_ans = resolve_budgeted(mut cache, resolver, mut budget, rev, .Ptr) catch {
+        dns.Unavailable { .. } => return []
+    }
     let raw_hosts = match ptr_ans {
         .NoName | .NoData => {
+            st.ptr_void = true
             let _ = count_void(mut st)
             return []
         }
@@ -392,16 +412,22 @@ priv fn validated_ptr_hosts(
             for item in data {
                 if item is .Ptr { host } {
                     let norm = normalize_domain(host)
-                    if !norm.is_empty() && out.len() < MAX_PTR_HOSTS { out.push(norm) }
+                    if !norm.is_empty() && out.len() < 64 { out.push(norm) }
                 }
             }
             out
         }
     }
-    // Check hostnames matching prefer_domain first (RFC 7208 section 5.5 recommendation).
-    let ordered = Vec.with_capacity<str>(raw_hosts.len())
-    for h in raw_hosts { if !prefer_domain.is_empty() && domain_is_or_subdomain(h, prefer_domain) { ordered.push(h.clone()) } }
-    for h in raw_hosts { if prefer_domain.is_empty() || !domain_is_or_subdomain(h, prefer_domain) { ordered.push(h.clone()) } }
+    // RFC 7208 section 5.5: prioritize hostnames matching prefer_domain BEFORE capping at MAX_PTR_HOSTS.
+    let ordered = Vec.with_capacity<str>(std.num.min(raw_hosts.len(), MAX_PTR_HOSTS))
+    for h in raw_hosts {
+        if ordered.len() >= MAX_PTR_HOSTS { break }
+        if !prefer_domain.is_empty() && domain_is_or_subdomain(h, prefer_domain) { ordered.push(h.clone()) }
+    }
+    for h in raw_hosts {
+        if ordered.len() >= MAX_PTR_HOSTS { break }
+        if prefer_domain.is_empty() || !domain_is_or_subdomain(h, prefer_domain) { ordered.push(h.clone()) }
+    }
     let kind = if st.ip is .V4 { .. } { dns.Kind.A } else { dns.Kind.Aaaa }
     let validated = Vec.new<str>()
     for h in ordered {
@@ -410,6 +436,7 @@ priv fn validated_ptr_hosts(
             if addresses_match(st.ip, data, 32, 128) { validated.push(h.clone()) }
         }
     }
+    st.ptr_hosts = validated.clone()
     validated
 }
 
@@ -513,7 +540,7 @@ priv fn parse_spf_record(record: str) -> ParsedSpf fails { ParseError } {
                 exp = .Some(mval.clone())
             } else {
                 // Unknown modifiers must still have valid macro-string syntax (RFC 7208 section 4.6).
-                validate_macro_string(mval, false)?
+                let _ = validate_macro_string(mval, false)?
             }
         } else {
             let dir = parse_directive(term)?
@@ -711,10 +738,9 @@ priv fn parse_ip6_cidr(s: str) -> (u64, u64, u8) fails { ParseError } {
 
 priv fn validate_domain_spec(spec: str) fails { ParseError } {
     if spec.is_empty() { fail parse_err("empty domain-spec") }
-    validate_macro_string(spec, false)?
+    let ended_with_macro = validate_macro_string(spec, false)?
     // RFC 7208 section 7.1: domain-end = ( "." toplabel [ "." ] ) / macro-expand
-    // If the spec does not end in a macro expansion `}`, `%%`, `%-`, `%_`, check toplabel.
-    if ends_with_macro(spec) { return }
+    if ended_with_macro { return }
     let trimmed = if spec.ends_with(".") { spec[0..spec.len() - 1] } else { spec }
     let dot_pos: Option<u64> = .None
     let i = trimmed.len()
@@ -725,22 +751,6 @@ priv fn validate_domain_spec(spec: str) fails { ParseError } {
     let .Some(dot) = dot_pos else { fail parse_err("domain-spec must have a valid toplabel or end with a macro") }
     let top = trimmed[dot + 1..trimmed.len()]
     if !is_toplabel(top) { fail parse_err("invalid toplabel in domain-spec") }
-}
-
-priv fn ends_with_macro(s: str) -> bool {
-    if s.ends_with("}") { return true }
-    // Check if trailing %% / %- / %_ is a macro (not preceded by an odd number of extra %s).
-    if s.len() >= 2 {
-        let last = s.byte(s.len() - 1)
-        if last == '%' || last == '-' || last == '_' {
-            let count: u64 = 0
-            let i = s.len() - 1
-            while i > 0 && s.byte(i - 1) == '%' { count += 1; i -= 1 }
-            if last == '%' { return count >= 1 && (count % 2) == 1 }
-            return (count % 2) == 1
-        }
-    }
-    false
 }
 
 /// RFC 7208 section 7.1: toplabel cannot be all digits, cannot start or end with `-`, <= 63 chars.
@@ -758,28 +768,35 @@ priv fn is_toplabel(label: str) -> bool {
     has_alpha || has_hyphen
 }
 
-priv fn validate_macro_string(s: str, is_exp: bool) fails { ParseError } {
+/// Validates RFC 7208 section 7.1 `macro-string` and returns whether the final element was
+/// an actual `macro-expand` (`%{...}`, `%%`, `%-`, `%_`), as opposed to a literal character.
+priv fn validate_macro_string(s: str, is_exp: bool) -> bool fails { ParseError } {
     let i: u64 = 0
+    let last_was_expand = false
     while i < s.len() {
         let c = s.byte(i)
         if c == '%' {
             if i + 1 >= s.len() { fail parse_err("dangling % in macro") }
             let next = s.byte(i + 1)
             if next == '%' || next == '-' || next == '_' {
+                last_was_expand = true
                 i += 2
                 continue
             }
             if next != '{' { fail parse_err("invalid macro escape") }
             let close = s.find_from("}", i + 2) catch { _ => fail parse_err("unclosed macro") }
             let _ = parse_macro_expr(s[i + 2..close], is_exp)?
+            last_was_expand = true
             i = close + 1
             continue
         }
         if c < 33 || c > 126 {
             if !(is_exp && c == ' ') { fail parse_err("invalid character in macro string") }
         }
+        last_was_expand = false
         i += 1
     }
+    last_was_expand
 }
 
 priv struct MacroExpr {
@@ -834,15 +851,18 @@ priv fn expand_domain_spec(
     spec: str,
 ) -> str needs { dns.Transport } fails { ParseError } {
     let raw = expand_macro_string(mut cache, resolver, mut budget, mut st, domain, spec, false)?
-    let norm = normalize_domain(raw)
-    if norm.len() <= 253 { return norm }
-    // RFC 7208 section 7.3: if expanded domain-spec exceeds 253 bytes, strip left labels.
-    let at: u64 = 0
-    while norm.len() - at > 253 {
-        let next_dot = norm.find_from(".", at) catch { _ => fail parse_err("macro expansion too long") }
-        at = next_dot + 1
+    let s = raw.trim()
+    if s.ends_with(".") && s.len() > 1 { s = s[0..s.len() - 1].clone() }
+    // RFC 7208 section 7.3: truncate left labels BEFORE rejecting `..` in truncated prefixes.
+    if s.len() > 253 {
+        let at: u64 = 0
+        while s.len() - at > 253 {
+            let next_dot = s.find_from(".", at) catch { _ => fail parse_err("macro expansion too long") }
+            at = next_dot + 1
+        }
+        s = s[at..s.len()].clone()
     }
-    norm[at..norm.len()].clone()
+    normalize_domain(s)
 }
 
 priv fn expand_macro_string(
@@ -871,7 +891,7 @@ priv fn expand_macro_string(
         if next != '{' { fail parse_err("invalid macro escape") }
         let close = s.find_from("}", i + 2) catch { _ => fail parse_err("unclosed macro") }
         let expr = parse_macro_expr(s[i + 2..close], is_exp)?
-        let val = macro_value(mut cache, resolver, mut budget, mut st, domain, expr.letter)
+        let val = macro_value(mut cache, resolver, mut budget, mut st, domain, expr.letter, is_exp)
         let transformed = apply_macro_transformers(val, expr.digits, expr.reverse, expr.delimiters)
         if expr.url_encode { push_url_encoded(mut out, transformed) }
         else { out.push_str(transformed) }
@@ -888,6 +908,7 @@ priv fn macro_value(
     mut st: SpfState,
     domain: str,
     letter: u8,
+    is_exp: bool,
 ) -> str needs { dns.Transport } {
     match letter {
         's' => st.sender.clone()
@@ -902,7 +923,7 @@ priv fn macro_value(
         }
         'd' => domain.clone()
         'i' => format_ip_macro(st.ip)
-        'p' => resolve_p_macro(mut cache, resolver, mut budget, mut st, domain)
+        'p' => resolve_p_macro(mut cache, resolver, mut budget, mut st, domain, is_exp)
         'v' => if st.ip is .V4 { .. } { "in-addr" } else { "ip6" }
         'h' => st.helo.clone()
         'c' => st.ip_text.clone()
@@ -947,8 +968,13 @@ priv fn resolve_p_macro(
     mut budget: Budget,
     mut st: SpfState,
     domain: str,
+    is_exp: bool,
 ) -> str needs { dns.Transport } {
-    let validated = validated_ptr_hosts(mut cache, resolver, mut budget, mut st, domain)
+    let validated = if is_exp {
+        if st.ptr_checked { st.ptr_hosts.clone() } else { return "unknown" }
+    } else {
+        validated_ptr_hosts(mut cache, resolver, mut budget, mut st, domain, false)
+    }
     for h in validated { if h == domain { return h.clone() } }
     for h in validated { if domain_is_or_subdomain(h, domain) { return h.clone() } }
     if !validated.is_empty() { return validated[0].clone() }
