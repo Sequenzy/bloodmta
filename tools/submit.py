@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate or enqueue one JSON submission through BloodMTA's loopback API."""
+"""Validate, submit or look up mail through BloodMTA's loopback API."""
 import argparse
 import hashlib
 import http.client
@@ -11,6 +11,8 @@ import sys
 
 REQUEST_LIMIT = 1 << 20
 RESPONSE_LIMIT = 64 << 10
+LOOKUP_LIMIT = 128
+KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 REJECTED, INVALID, UNAVAILABLE, UNKNOWN = 1, 2, 3, 4
 
 
@@ -32,15 +34,15 @@ class Parser(argparse.ArgumentParser):
 
 def options():
     parser = Parser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("command", nargs="?", choices=("validate", "submit", "status", "queue", "capabilities"),
-                        default="validate", help="default: validate stdin without queuing")
+    parser.add_argument("command", nargs="?", choices=("validate", "submit", "status", "queue", "capabilities", "lookup"),
+                        default="validate", help="default: validate stdin without queuing. lookup reads a JSON array of keys")
     parser.add_argument("--key", help="required for submit, status and queue")
     parser.add_argument("--port", type=int, default=8000, help="127.0.0.1 port (default: 8000)")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         raise Failure(INVALID, "invalid_port", "port")
     if args.command in ("submit", "status", "queue"):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.key or ""):
+        if not KEY.fullmatch(args.key or ""):
             raise Failure(INVALID, "invalid_key", "key")
     elif args.key is not None:
         raise Failure(INVALID, "unexpected_key", "key")
@@ -85,7 +87,49 @@ def queue_snapshot(result):
     return {"request_sha256": digest, "lookup_limited": limited, "messages": rows}
 
 
-def decode(command, status, data, token):
+def queued_receipt(result):
+    if not isinstance(result, dict) or result.get("state") != "queued":
+        invalid_response()
+    ids = result.get("message_ids")
+    digest = result.get("request_sha256")
+    if (isinstance(ids, list) and 1 <= len(ids) <= 100
+            and all(valid_id(i) for i in ids) and len(set(ids)) == len(ids)
+            and isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest)):
+        return {"state": "queued", "message_ids": ids, "request_sha256": digest}
+    invalid_response()
+
+
+def lookup_keys(body, token):
+    try:
+        keys = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        keys = None
+    if (not isinstance(keys, list) or not 1 <= len(keys) <= LOOKUP_LIMIT
+            or any(not isinstance(k, str) or not KEY.fullmatch(k) or token in k for k in keys)
+            or len(set(keys)) != len(keys)):
+        raise Failure(INVALID, "invalid_keys", "request")
+    return keys
+
+
+def lookup_result(result, keys):
+    rows = result.get("receipts")
+    if not keys or not isinstance(rows, list) or len(rows) != len(keys):
+        invalid_response()
+    receipts, seen = [], set()
+    for key, row in zip(keys, rows):
+        if not isinstance(row, dict) or row.get("key") != key or "receipt" not in row:
+            invalid_response()
+        receipt = row["receipt"]
+        if receipt is not None:
+            receipt = queued_receipt(receipt)
+            if seen.intersection(receipt["message_ids"]):
+                invalid_response()
+            seen.update(receipt["message_ids"])
+        receipts.append({"key": key, "receipt": receipt})
+    return {"receipts": receipts}
+
+
+def decode(command, status, data, token, keys=None):
     try:
         result = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
@@ -105,32 +149,40 @@ def decode(command, status, data, token):
             return {"state": "valid", "recipient_count": count}
     if command == "queue" and status == 200:
         return queue_snapshot(result)
-    if command in ("submit", "status") and result.get("state") == "queued":
-        ids = result.get("message_ids")
-        digest = result.get("request_sha256")
-        if (status in ((200, 201) if command == "submit" else (200,))
-                and isinstance(ids, list) and 1 <= len(ids) <= 100
-                and all(valid_id(i) for i in ids) and len(set(ids)) == len(ids)
-                and isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest)):
-            return {"state": "queued", "message_ids": ids, "request_sha256": digest}
+    if command == "lookup" and status == 200:
+        return lookup_result(result, keys)
+    if (command == "submit" and status in (200, 201)) or (command == "status" and status == 200):
+        return queued_receipt(result)
     if command == "capabilities" and status == 200:
         limits = ("max_request_bytes", "max_message_bytes", "max_recipients", "max_fanout_bytes")
         kinds = result.get("content")
         if (result.get("version") == "v1" and result.get("idempotency_key_required") is True
                 and all(type(result.get(k)) is int and result[k] > 0 for k in limits)
                 and isinstance(kinds, list) and kinds and all(k in ("raw", "text") for k in kinds)):
-            return {k: result[k] for k in (*limits, "version", "idempotency_key_required", "content")}
+            capabilities = {k: result[k] for k in (*limits, "version", "idempotency_key_required", "content")}
+            if "max_receipt_lookup_keys" in result:
+                lookup = result["max_receipt_lookup_keys"]
+                if type(lookup) is not int or lookup not in (0, LOOKUP_LIMIT):
+                    invalid_response()
+                capabilities["max_receipt_lookup_keys"] = lookup
+            return capabilities
     invalid_response()
 
 
 def request(command, args, token, body=None):
     path = "/v1/" + command
+    keys, limit = None, RESPONSE_LIMIT
     headers = {"Authorization": "Bearer " + token, "Connection": "close"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     if command == "submit":
         path = "/v1/submissions"
         headers["Idempotency-Key"] = args.key
+    elif command == "lookup":
+        path = "/v1/receipts/lookup"
+        keys = lookup_keys(body, token)
+        # Up to 128 receipts, each with a key and 100 quoted 20-digit IDs.
+        limit = 512 << 10
     elif command in ("status", "queue"):
         path = "/v1/submissions/" + args.key + ("/queue" if command == "queue" else "")
 
@@ -143,11 +195,11 @@ def request(command, args, token, body=None):
             raise NotConnected(UNAVAILABLE, "unavailable", "api", True)
         conn.request("GET" if body is None else "POST", path, body=body, headers=headers)
         with conn.getresponse() as reply:
-            data = reply.read(RESPONSE_LIMIT + 1)
-            if len(data) > RESPONSE_LIMIT or reply.length:
+            data = reply.read(limit + 1)
+            if len(data) > limit or reply.length:
                 invalid_response()
             try:
-                return decode(command, reply.status, data, token)
+                return decode(command, reply.status, data, token, keys)
             except Failure as error:
                 delay = reply.getheader("Retry-After", "")
                 if (reply.status == 429 and error.result["retryable"]
@@ -166,7 +218,7 @@ def run():
     if not re.fullmatch(r"bm1_[0-9a-f]{64}", token):
         raise Failure(INVALID, "invalid_token", "BLOODMTA_TOKEN")
     body = None
-    if args.command in ("validate", "submit"):
+    if args.command in ("validate", "submit", "lookup"):
         if sys.stdin is None:
             raise Failure(INVALID, "input_failed", "request")
         try:

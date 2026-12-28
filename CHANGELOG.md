@@ -28,6 +28,11 @@ First experimental preview. Use only with local test mail.
   signed local inbox against a stopped export in the crash drill.
 - Add a queue CLI for temporary holds and a collector-authenticated
   feedback importer for manual review.
+- Add an optional SMTP suppression list. Reject individual recipients at
+  `RCPT TO` and keep the HTTP list independent.
+- Read up to 128 journal receipts with `tools/submit.py lookup`.
+- Reject empty scheduled queue lists and null selector fields to prevent
+  unintended broad holds, bounces or rebinds. Omit unused selectors.
 
 The optional [Static adapter](docs/kumo-static.md) supports a small
 subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)

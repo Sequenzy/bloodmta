@@ -28,7 +28,7 @@ class Rsa(unittest.TestCase):
     def test_gcc(self): self.compiled("gcc", "-O2")
     def test_memory_and_overflow(self): self.compiled("clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all")
     def test_races(self): self.compiled("clang", "-O1", "-g", "-fsanitize=thread")
-    def test_other_processors_use_openssl(self): self.compiled("clang", "-O2", "-DRSA_NO_LANES")
+    def test_portable_signer_without_neon(self): self.compiled("clang", "-O2", "-DRSA_NO_LANES")
 
 
 if __name__ == "__main__":

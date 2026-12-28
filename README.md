@@ -19,9 +19,10 @@ Start with the [loopback walkthrough](#try-it-on-loopback). The test suite
 runs against a disposable spool and local recipients. No application
 repository or external mail account is required.
 
-- [HTTP recipient suppression](API.md#http-recipient-suppression) refuses
-  a new batch if any recipient is listed. Previously accepted keys keep
-  their receipts. Restart after changing the list.
+- [SMTP recipient suppression](docs/configuration.md#smtp-recipient-suppression)
+  refuses individual recipients at `RCPT TO`. A separate
+  [HTTP list](API.md#http-recipient-suppression) rejects a whole new batch
+  if any recipient is listed. Existing receipts remain valid.
 - [Queue administration](docs/queue-admin.md) uses a separate token for
   inspection, holds, cancellation and relabeling. Keep all rule and label
   files with the spool when restoring a test. The [queue CLI](docs/queue-cli.md)
@@ -75,8 +76,8 @@ the application, TLS and notification delivery. v9 prepares the first
 8 MiB segment before timing. Later segments count toward elapsed time.
 Both formats require a fresh finite spool and keep all history. See
 [all 54 pairs, build patches and limits](bench/mta/results/deferred/dkim-stack/RETAINED.md).
-These results apply to the linked builds. The current source on `main` has
-separate changes and keeps the original RSA implementation and CPU placement.
+These results apply to the linked builds. Later changes on `main` include
+RSA signing, CPU placement and spool reads. The table predates those changes.
 
 ### Earlier candidates
 

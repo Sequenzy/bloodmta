@@ -132,13 +132,22 @@ def exercise():
         for malformed in ({"reason": "empty"}, {"reason": "broad", "domains": ["target.test"]},
                           {"domain": "", "reason": "empty"}, {"domain": "target.test", "reason": "x", "duration": "0s"},
                           {"domain": "target.test", "reason": "x", "queue_names": [QUEUE]},
+                          {"domain": "target.test", "reason": "x", "queue_names": []},
+                          {"tenant": None, "domain": "target.test", "reason": "x"},
                           b'{"domain":"x.test","domain":"y.test","reason":"x"}'):
             admin("bounce", malformed, status=400)
+            admin("suspend", malformed, status=400)
         assert admin("bounce") == []
+        assert admin("suspend") == []
         submit("forbidden", campaign="expire-fast", status=422)
         first = rule("suspend", **SELECTOR)
         second = rule("suspend", queue_names=[QUEUE])
         a = submit("held")
+        # A null tenant or empty list must never widen an action to the entire domain.
+        admin("rebind", {"domain": "target.test", "tenant": None, "data": {"campaign": "new"},
+                         "reason": "invalid"}, status=400)
+        admin("bounce", {"queue_names": [], "domain": "target.test", "reason": "invalid"}, status=400)
+        assert admin("bounce") == []
         submit("other", tenant="sibling")
         assert sink.wait_for(1)[0][1] == ["other@target.test"]
         assert admin("inspect-message", id=a)["message"]["recipient"] == "held@target.test"

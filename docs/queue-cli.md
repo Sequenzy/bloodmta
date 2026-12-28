@@ -27,6 +27,11 @@ SMTP or API username as its tenant. For example, the login
 `@` when passing the name. The last `@` separates the destination domain.
 Campaign and explicit tenant labels still exclude `+` and `@`.
 
+The longest `campaign:tenant@domain` name is 765 bytes before URL encoding.
+Each label can use 255 bytes and the destination domain can use 253 bytes.
+Ready queue names remain limited to 512 bytes. Older relays that cap all
+names at 512 bytes cannot reload a stored rule with a longer selector.
+
 ```sh
 QUEUE='pool:route@target.test'
 READY='unspecified->smart-host@smtp_client'

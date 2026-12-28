@@ -110,7 +110,8 @@ Existing receipts, conflicts and uncertain outcomes take precedence. An
 exact replay after a policy change returns the original receipt. This
 setting does not recall accepted mail or stop its retries. SMTP ingress,
 internally generated bounces and visible headers are outside the check.
-Disable other submission paths if every new request must use this list.
+If you also accept SMTP, configure the separate
+[SMTP list](docs/configuration.md#smtp-recipient-suppression) or disable SMTP relay.
 There is no live reload or automatic complaint processing.
 
 ## Per-account limits
@@ -505,6 +506,8 @@ journal account in one round trip. It takes no quota or receipt slots.
 `GET /v1/capabilities` reports `max_receipt_lookup_keys` as 128 for a journal
 and 0 for file-based receipts. A zero or absent limit means clients should
 use individual GETs. The batch endpoint returns 404 on file-based spools.
+The [loopback client](tools/README.md#batch-receipt-lookup) supports this
+request with `python3 tools/submit.py lookup`.
 
 Authenticate as usual and send a JSON array of 1–128 distinct, case-sensitive
 keys, for example `["invoice-31","invoice-32"]`. The usual key and HTTP body

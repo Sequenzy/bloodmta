@@ -120,6 +120,14 @@ priv struct Staged {
     priv moved: bool
 }
 
+/// The writer's identity stays available for a one-off read even if the
+/// optional read-only descriptor could not be opened.
+priv struct ActiveRead {
+    priv id: u64
+    priv identity: std.sys.FileId
+    priv fd: Option<std.os.Fd>
+}
+
 /// One open spool directory. Only one process can hold it.
 pub linear struct Store {
     priv dir: str
@@ -128,10 +136,8 @@ pub linear struct Store {
     /// The segment taking writes, always the last of `segments`. `.None` until the first
     /// commit, and again after a failed one.
     priv active: Option<std.os.Fd>
-    /// Persistent read-only descriptor for the active segment, used by `read_record`
-    /// while `active` is lent out to an in-flight `Pending` sync.
-    priv active_read: Option<std.os.Fd>
-    priv active_read_id: u64 = 0
+    /// Remains with the store while a Pending owns the writer.
+    priv active_read: Option<ActiveRead>
     priv segments: Vec<Segment>
     /// v8 and v9 never reclaim a sealed segment. Its allocation and
     /// committed length stay fixed even as live recipients retire.
@@ -802,37 +808,57 @@ priv fn start_segment(mut s: Store) needs { std.sys.Fs, Hardware } fails { std.s
         if s.options.event_journal_bytes != 0 { save_event_tip(s.dir, id, header.view_of())? }
         move fresh
     }
-    let old = std.mem.replace(mut s.active, .Some(move fd))
-    match move old {
-        .Some(stale) => std.sys.close_quiet(move stale)
-        .None => {}
-    }
-    seal_active_read(mut s)
-    if (try std.sys.Fs.open(path, .Read)) is .Ok(rfd) {
-        let old_read = std.mem.replace(mut s.active_read, .Some(move rfd))
-        match move old_read { .None => {}, .Some(stale) => std.sys.close_quiet(move stale) }
-        s.active_read_id = id
-    }
+    install_active(mut s, id, path, move fd)
     s.strays.truncate(s.strays.len() - 1)
     add_segment(mut s, Segment { id, salt, previous: prev_id, first_proof: s.book.rows.len(), allocation,
         len: if s.options.reserved { BLOCK_BYTES } else { SEGMENT_HEADER }, live: 0, live_bytes: 0, torn: NOT_TORN, sound: 0, damaged: false })
 }
 
-priv fn seal_active_read(mut s: Store) needs { std.sys.Fs } {
-    s.active_read_id = 0
-    let old = std.mem.replace(mut s.active_read, .None)
-    match move old {
-        .Some(fd) => std.sys.close_quiet(move fd)
-        .None => {}
+/// A reopened name may have changed since creation or replay. Compare
+/// open descriptors, and never block on a FIFO or follow a replaced link.
+priv fn open_reader(path: str, expected: Option<std.sys.FileId>) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    // Virtual filesystems may report zero for an unknown link count.
+    if opened.kind != .File || opened.nlink > 1 || (opened.nlink == 0 && std.sys.Fs.native_fd(fd) is .Some(_)) ||
+        (expected is .Some(_) && opened.file_id() != expected) {
+        fail std.sys.io(.Invalid, path)
+    }
+    move fd
+}
+
+priv fn active_reader(id: u64, path: str, writer: std.os.Fd) -> Option<ActiveRead> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(writer) else { return .None }
+    let .Some(identity) = st.file_id() else { return .None }
+    if st.kind != .File { return .None }
+    let fd = (try open_reader(path, .Some(identity))).ok()
+    .Some(ActiveRead { id, identity, fd: move fd })
+}
+
+priv fn install_active(mut s: Store, id: u64, path: str, move writer: std.os.Fd) needs { std.sys.Fs } {
+    let reader = active_reader(id, path, writer)
+    close_fd(std.mem.replace(mut s.active, .Some(move writer)))
+    close_reader(std.mem.replace(mut s.active_read, move reader))
+}
+
+priv fn close_fd(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move file { .Some(fd) => std.sys.close_quiet(move fd), .None => {} }
+}
+
+priv fn close_reader(move reader: Option<ActiveRead>) needs { std.sys.Fs } {
+    if move reader is .Some(r) {
+        let ActiveRead { fd, .. } = move r
+        close_fd(move fd)
     }
 }
 
+priv fn seal_active_read(mut s: Store) needs { std.sys.Fs } {
+    close_reader(std.mem.replace(mut s.active_read, .None))
+}
+
 priv fn seal_active(mut s: Store) needs { std.sys.Fs } {
-    let old = std.mem.replace(mut s.active, .None)
-    match move old {
-        .Some(fd) => std.sys.close_quiet(move fd)
-        .None => {}
-    }
+    close_fd(std.mem.replace(mut s.active, .None))
     seal_active_read(mut s)
 }
 
@@ -959,29 +985,38 @@ pub fn Store.load_envelope(s: Store, r: Ref, mut out: std.bytes.Bytes) needs { s
     let e = live_entry(s, r)?
     let salt = s.segments[segment_index(s, e.segment.to_u64())?].salt
     let bytes = std.bytes.Bytes.new()
+    let size = RECORD_HEADER + envelope_length(e).to_u64()
+    // Status and administrative lookups must surface a missing segment
+    // even while the writer still has its inode open.
     try {
-        let fd = std.sys.Fs.open(segment_path(s.dir, e.segment.to_u64()), .Read)?
+        let fd = open_segment_reader(s, e.segment.to_u64())?
         defer std.sys.close_quiet(move fd)
-        let _ = std.sys.Fs.read_at(fd, e.offset.to_u64(), RECORD_HEADER + envelope_length(e).to_u64(), mut bytes)?
+        let _ = std.sys.Fs.read_at(fd, e.offset.to_u64(), size, mut bytes)?
     } catch { error => fail io_error(error) }
+    if bytes.len() != size { fail .Corrupt }
     let head = decode_record_header(bytes.view_of(), salt)
     let ok = if head is .Some(h) {
         matches_entry(h, e)
-            && bytes.len() == RECORD_HEADER + envelope_length(e).to_u64()
             && std.hash.crc32c(bytes.view_range(RECORD_HEADER, bytes.len())) == h.env_crc
     } else { false }
     if !ok { fail .Corrupt }
     out.push_bytes(bytes.view_range(RECORD_HEADER, bytes.len()))
 }
 
+priv fn open_segment_reader(s: Store, segment: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let expected: Option<std.sys.FileId> = if s.active_read is .Some(reader) && reader.id == segment { Option.Some(reader.identity) } else { .None }
+    open_reader(segment_path(s.dir, segment), expected)?
+}
+
 priv fn read_record(s: Store, e: Entry, salt: u64, mut out: std.bytes.Bytes) -> bool needs { Hardware, std.sys.Fs } fails { std.sys.IoError } {
-    if s.active is .Some(fd) && s.segments[s.segments.len() - 1].id == e.segment.to_u64() {
+    let segment = e.segment.to_u64()
+    if s.active is .Some(fd) && s.segments[s.segments.len() - 1].id == segment {
         return read_checked(fd, e, salt, mut out)?
     }
-    if s.active_read is .Some(fd) && s.active_read_id == e.segment.to_u64() {
+    if s.syncing != 0 && s.active_read is .Some(reader) && reader.id == segment && reader.fd is .Some(fd) {
         return read_checked(fd, e, salt, mut out)?
     }
-    let fd = std.sys.Fs.open(segment_path(s.dir, e.segment.to_u64()), .Read)?
+    let fd = open_segment_reader(s, segment)?
     defer std.sys.close_quiet(move fd)
     read_checked(fd, e, salt, mut out)?
 }
@@ -1140,16 +1175,9 @@ pub fn Store.close(move s: Store) needs { Hardware, std.sys.Fs } fails { Error }
 
 /// Closes without committing, as a crash would. Staged work is dropped.
 pub fn Store.abandon(move s: Store) needs { std.sys.Fs } {
-    seal_active(mut s)
     let Store { lock, active, active_read, prefill, .. } = move s
     match move prefill { .Some(r) => discard_reservation(move r), .None => {} }
-    match move active {
-        .Some(fd) => std.sys.close_quiet(move fd)
-        .None => {}
-    }
-    match move active_read {
-        .Some(fd) => std.sys.close_quiet(move fd)
-        .None => {}
-    }
-    match move lock { .None => {}, .Some(fd) => std.sys.close_quiet(move fd) }
+    close_fd(move active)
+    close_reader(move active_read)
+    close_fd(move lock)
 }

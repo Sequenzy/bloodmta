@@ -111,9 +111,12 @@ budget for per-queue cancellation counts.
 | `/api/admin/suspend-ready-q/v1` | `{"name":"unspecified->smart-host@smtp_client","reason":"review","duration":"90 seconds"}` |
 | `/api/admin/bounce/v1` | `{"queue_names":["pool:route@target.test"],"reason":"operator cancellation","duration":"60s"}` |
 
-A scheduled selector matches all specified labels and the domain. An
-alternative selector is a list of up to 64 exact `queue_names`. Empty,
-mixed and unknown selectors fail closed. As with KumoMTA, suspension
+A scheduled selector matches every field you supply. Configure clients
+to omit unused `campaign`, `tenant` and `domain` fields, including on
+rebind. Sending `null` or an empty string for any of these fields now
+returns HTTP 400. Alternatively, supply `queue_names` with 1–64 distinct
+exact names for suspension or bounce. Empty lists, mixed selectors and
+unknown fields also return HTTP 400. As with KumoMTA, suspension
 prevents new assignments. Transactions already in progress may complete.
 Deleting one hold leaves other matching holds in force.
 
