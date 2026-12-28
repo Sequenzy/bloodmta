@@ -333,3 +333,27 @@ An overlapping write or sync error withdraws unconfirmed arrivals, keeps
 earlier confirmed receipts, and prevents further use of that writer. The
 server stops with the segment unsealed so recovery can examine both
 groups. A later error syncing a prewritten suffix follows the same rule.
+
+### Inbound PROXY protocol and outbound SOCKS5
+
+Per-listener HAProxy PROXY protocol (`pkg/server/proxy_protocol.blood`) and
+per-source outbound SOCKS5 (`pkg/server/socks5.blood`) keep all per-connection
+state in side tables (`Server.proxy_slots`, `Server.socks5_slots`) that remain
+empty when unconfigured so the default socket path pays zero extra allocation
+or framing work.
+
+On a PROXY-enabled SMTP or HTTP listener, `add_client_on` / `accept_http_listener`
+checks the raw socket peer IP against pre-parsed IPv4/IPv6 `trusted_proxies`
+CIDRs before reading any bytes or emitting a `220` greeting, closing untrusted
+peers immediately. Trusted connections buffer at most 4112 bytes with a bounded
+handshake deadline, preserve any pipelined trailing bytes, normalize IPv4-mapped
+IPv6 addresses, and propagate the resolved client IP/port and proxy peer IP to
+`relay_from`, `Received:`, `pkg/mailauth` SPF checks, `pkg/policy`, live traces,
+and accepted event logs.
+
+On a SOCKS5-configured `[[source]]`, `dial_site` connects non-blockingly to the
+configured proxy address (optionally bound to `socks5_proxy_source_address`),
+completes RFC 1928 method negotiation, optional RFC 1929 username/password auth
+(wiping password bytes after queuing), and RFC 1928 `CONNECT` (`ATYP` 1/3/4)
+before feeding any pipelined target banner into `smtp.Client`. `STARTTLS`,
+MTA-STS, DANE, and connection pooling operate transparently over the tunnel.
