@@ -15,6 +15,37 @@ An opt-in [HTTP 202](API.md#pending-responses) is provisional and can be lost.
 
 ## Loopback benchmarks
 
+### Linux HTTP 201 with recoverable events
+
+A separate [retained-journal candidate](bench/mta/results/deferred/dkim-stack/RETAINED.md)
+handled three synthetic Sequenzy export notices through a loopback TLS relay.
+After a lost reply and a 503 following acceptance, the test recovered the
+original IDs without resubmitting. It verified three deliveries, six DKIM
+signatures and six signed events after a forced restart. This is a supervised
+QA test. Live worker routing, complaint handling and application event
+processing remain open. Keep customer mail on KumoMTA.
+
+The server chart uses the v9 stream run. All nine dual-signature pairs
+cleared 2× with a median of **3.026× KumoMTA**. All six single-key text
+and HTML pairs missed. With prebuilt requests, every workload median
+cleared 2× and two individual pairs missed. The append control was slower
+than KumoMTA on single-key text and HTML. No pair reached 4×.
+
+| HTTP 201 journal and client | Confirmed/s | Speed | ≥2× | ≥4× | CPU usage % | CPU µs/msg | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| v9 prewritten, stream | 960 / 364 | 2.495× | 12/18 | 0/18 | 37.3 / 50.1 | 1,733.4 / 5,566.4 | 10.9 / 152.0 |
+| v8 append, stream | 452 / 359 | 1.215× | 0/18 | 0/18 | 22.8 / 48.7 | 2,358.4 / 5,429.7 | 10.7 / 147.3 |
+| v9 prewritten, prebuilt | 1,052 / 361 | 2.887× | 16/18 | 0/18 | 40.1 / 48.4 | 1,650.4 / 5,380.9 | 11.0 / 155.9 |
+
+Paired values show BloodMTA / KumoMTA. These native benchmarks exclude
+the application, TLS and notification delivery. v9 prepares the first
+8 MiB segment before timing. Later segments count toward elapsed time.
+Both formats require a fresh finite spool and keep all history. See
+[all 54 pairs, build patches and limits](bench/mta/results/deferred/dkim-stack/RETAINED.md).
+The default executable is unchanged.
+
+### Earlier candidates
+
 **These measurements use an experimental candidate.** The public executable
 is unchanged. The [candidate patch](bench/mta/results/deferred/dkim-stack/candidate.patch)
 applies to [BloodMTA `41b3d01`](https://github.com/Sequenzy/bloodmta/commit/41b3d0142534a36749ff0e3c5b9918a8164914d1)

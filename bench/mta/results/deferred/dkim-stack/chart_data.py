@@ -2,6 +2,7 @@
 """Generate the landing page data from the published loopback reports."""
 import argparse
 import csv
+import gzip
 from hashlib import sha256
 from datetime import datetime
 from io import StringIO
@@ -168,6 +169,76 @@ def http_series(machine, folder, mode, hashes, cpus, output, *, reserved=False, 
     return workloads, inputs
 
 
+RETAINED = {
+    'v8': 'd89d77baee1a431012b498a4d688cae6bfbe65a237a2e86c6ddebc7f907b5708',
+    'v8single': 'f531f3de077c88425f3f2447babbbfe89dd8c1f39b0b85ac40ea8384ee062a0c',
+    'v9': 'ec958c2d80773bf7406716751d5220a3ab22b4225dddea7de2ddf0ac6d0ec6f8',
+    'v9single': '8fbfdd8be53c11df53af96c3639077bdf50845cf795597011658c8f918695f23',
+    'v9pre': 'c1b94ce32f909428be1243efede7c1fceee713861ce73b9d1527e0a888c41fe2',
+    'v9presingle': 'fcf74a5e4a4816a9775ad08b28001beea01171d820fe0c392f643e686bda0daa',
+}
+
+
+def retained_series(folder, output, version, *, prebuilt=False):
+    """Export all raw trials, including the append control and any misses."""
+    build = ('866606433e7c911135741660a4160eb49c94b908a3c3faeedb5461e9d785bfd2' if prebuilt else
+             '610903157ff4b8841c484ca57c94ab3f741ab868348c0aef7a8e03a6576b291a')
+    policy = 'http201' + version + ('prebuilt' if prebuilt else '')
+    protocol = 'HTTP 201 ' + version + (' prebuilt' if prebuilt else ' stream')
+    rows = []
+    for signatures in (1, 2):
+        key = version + ('pre' if prebuilt else '') + ('single' if signatures == 1 else '')
+        path = folder / f'http-201-retained-{key}.json.gz'
+        raw = gzip.decompress(path.read_bytes())
+        check(sha256(raw).hexdigest() == RETAINED[key], path)
+        report = json.loads(raw)
+        n = 1024
+        driver = 'pilot_single.py' if signatures == 1 else 'pilot_bench.py'
+        files = report['sha256']
+        check(report['complete'] is True and report['messages'] == n and report['rounds'] == 3
+              and report['cpus'] == [4, 5, 6, 7] and report['mode'] == 201
+              and report['keep_alive'] and report['clients'] == report['outstanding'] == report['messages_per_post'] == 1
+              and report['reserved_journal'] is (version == 'v9') and report['prefill_journal'] is report['reserved_journal']
+              and not report['respond_async'] and not report['async_pipeline']
+              and report['kumo_defer_generation'] and not report['deferred_spool'] and report['local_disk_flush'] == 'default'
+              and files['bloodmta'] == build and files['runner'] == HTTP_RUNNER
+              and files['kumod'] == '03ee404e3f5bf083a79ab99a319324d8705742d258669d9dc0b70856cf7f2923'
+              and files['pilot'] == sha256((HERE / 'code' / driver).read_bytes()).hexdigest()
+              and report['http_transport'] == ('preframed_blocking_socket' if prebuilt else 'stream'), path)
+        if prebuilt:
+            for field, helper in [('prebuilt', 'pilot_prebuilt'), ('transport', 'epyc_framed'),
+                                  ('base_client', 'epyc_client'), ('split_receiver', 'epyc_split')]:
+                check(files[field] == sha256((HERE / 'code' / (helper + '.py')).read_bytes()).hexdigest(), path)
+        trials = {(t['case'], t['round'], t['role']): t for t in report['trials']}
+        check(len(trials) == len(report['trials']) == 18, path)
+        for body, label in HTTP_CASES.items():
+            case = f'{body}:{signatures}'
+            by_role = {role: [] for role in HTTP_ROLES}
+            ratios = []
+            for i in range(1, 4):
+                for role, name in HTTP_ROLES.items():
+                    r = trials[case, i, role]
+                    elapsed, cpu = r['confirmed_seconds'], r['cpu_s']
+                    check(r['ok'] and not r['errors'] and r['posts'] == r['responses'] == r['verified_deliveries'] == n
+                          and r['verified_signatures'] == n * signatures and r['verified_ids'] == (n if role == 'bloodmta' else 0)
+                          and r['pending_responses'] == r['receipt_requests'] == 0
+                          and isclose(cpu, r['cpu_ticks'] / report['clock_ticks_per_s'])
+                          and isclose(r['cpu_us'], cpu * 1e6 / n) and isclose(r['cpu_cores'], cpu / elapsed)
+                          and isclose(r['confirmed_per_s'] * elapsed, n), (path, case, i, role))
+                    if role == 'bloodmta':
+                        check(r['recovered_accepted'] == r['recovered_delivered'] == len(r['receipts']) == n, path)
+                    by_role[role].append(r)
+                    output.writerow((HOSTS['server']['label'], protocol, case, '', i, name, n, '',
+                                     r['confirmed_per_s'], r['peak_mib'], cpu, '', r['cpu_cores'], r['cpu_us'], elapsed,
+                                     signatures, 0, 0, r['verified_ids'], n, r['verified_signatures'], '', '', r['request_bytes'], ''))
+                ratios.append(by_role['bloodmta'][-1]['confirmed_per_s'] / by_role['kumod'][-1]['confirmed_per_s'])
+            rows.append({'label': f"{label} · {signatures} DKIM signature{'s' if signatures == 2 else ''}",
+                         'blood': http_summary(by_role['bloodmta'], 4),
+                         policy: dict(**http_summary(by_role['kumod'], 4), ratio=round(median(ratios), 2),
+                                      hits=sum(r >= 2 for r in ratios))})
+    return rows
+
+
 def dataset(host, folder, output, http_folder=None):
     machine = HOSTS[host]
     workloads = []
@@ -247,12 +318,15 @@ def main():
     writer.writerow(COLUMNS.split(','))
     data = {host: dataset(host, getattr(args, host), writer, getattr(args, host + '_http') or getattr(args, host))
             for host in HOSTS}
+    for version, prebuilt in [('v8', False), ('v9', False), ('v9', True)]:
+        key = 'http201' + version + ('prebuilt' if prebuilt else '')
+        data['server'][key] = retained_series(args.server_http or args.server, writer, version, prebuilt=prebuilt)
     # Validate both sets completely before touching the files served to visitors.
     (args.output / 'benchmarks.json').write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
     (args.output / 'trials.csv').write_text(stream.getvalue())
     for name in HOSTS:
-        for policy in ('forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'):
-            if policy.startswith('http201v7') and name != 'server':
+        for policy in ('forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed', 'http201v8', 'http201v9', 'http201v9prebuilt'):
+            if policy.startswith('http201v') and name != 'server':
                 continue
             rows = data[name].get(policy, data[name]['rows'])
             print(name, policy, 'paired medians', [r[policy]['ratio'] for r in rows],
