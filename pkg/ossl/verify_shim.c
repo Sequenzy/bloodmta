@@ -124,11 +124,14 @@ int64_t blodmta_rsa_verify_der(const uint8_t *der, size_t der_len, const uint8_t
             ERR_clear_error();
             return TOO_LONG;
         }
-        BIGNUM *e = NULL;
+        BIGNUM *e = NULL, *n = NULL;
         int got_e = EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &e);
+        int got_n = EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &n);
         int bad_e = !got_e || !e || BN_is_negative(e) || BN_num_bits(e) > 64 || !BN_is_odd(e) || BN_is_one(e) || BN_is_zero(e);
+        int bad_n = !got_n || !n || BN_is_negative(n) || !BN_is_odd(n) || BN_num_bits(n) != bits;
         BN_free(e);
-        if (bad_e) {
+        BN_free(n);
+        if (bad_e || bad_n) {
             EVP_PKEY_free(pkey);
             ERR_clear_error();
             return BAD_KEY;
