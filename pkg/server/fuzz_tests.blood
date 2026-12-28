@@ -1,0 +1,230 @@
+/// Fuzzing tests for HTTP/1.1 framing, JSON submission (including fast-path vs
+/// std.json.Pull differential checks), Static /api/inject/v1, Admin API JSON/query,
+/// WebSocket framing, and live trace filter parsing.
+namespace server
+
+@derive(Copy)
+priv struct FzRng { priv s: u64 }
+
+priv fn fz_next(mut r: FzRng) -> u64 {
+    r.s = std.hash.mix64(r.s.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    r.s
+}
+
+priv fn fz_pick(mut r: FzRng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    fz_next(mut r) % n
+}
+
+priv fn fz_mutate(mut r: FzRng, seed: [u8], tokens: [[u8]], max_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(seed.len + 64, max_len))
+    out.push_bytes(seed[0..std.num.min(seed.len, max_len)])
+    let ops = 1 + fz_pick(mut r, 6)
+    for _ in 0..ops {
+        let len = out.len()
+        match fz_pick(mut r, 6) {
+            0 => if len > 0 {
+                let idx = fz_pick(mut r, len)
+                out.set(idx, out.byte(idx) ^ (1u8 << fz_pick(mut r, 8).to_u8()))
+            }
+            1 => if len > 0 {
+                out.set(fz_pick(mut r, len), (fz_next(mut r) & 0xFF).to_u8())
+            }
+            2 => if tokens.len > 0 && len < max_len {
+                let tok = tokens[fz_pick(mut r, tokens.len)]
+                let take = std.num.min(tok.len, max_len - len)
+                let at = fz_pick(mut r, len + 1)
+                let next = std.bytes.Bytes.with_capacity(len + take)
+                next.push_bytes(out.view_range(0, at))
+                next.push_bytes(tok[0..take])
+                next.push_bytes(out.view_range(at, len))
+                out = move next
+            }
+            3 => if len > 1 {
+                let a = fz_pick(mut r, len)
+                let span = 1 + fz_pick(mut r, std.num.min(len - a, 16))
+                let next = std.bytes.Bytes.with_capacity(len - span)
+                next.push_bytes(out.view_range(0, a))
+                next.push_bytes(out.view_range(a + span, len))
+                out = move next
+            }
+            4 => if len > 0 && len < max_len {
+                let a = fz_pick(mut r, len)
+                let take = std.num.min(1 + fz_pick(mut r, std.num.min(len - a, 16)), max_len - len)
+                let copy = out.view_range(a, a + take).to_vec()
+                out.push_bytes(copy.view_of())
+            }
+            _ => if len > 0 { out.truncate(fz_pick(mut r, len)) }
+        }
+    }
+    out
+}
+
+priv const FZ_HTTP_SEEDS: [[u8]; 6] = [
+    b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer test_tok_123\r\n\r\n",
+    b"POST /v1/submissions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test_tok_123\r\nContent-Type: application/json; charset=utf-8\r\nIdempotency-Key: k-1\r\nPrefer: respond-async\r\nContent-Length: 2\r\n\r\n{}",
+    b"POST /api/inject/v1 HTTP/1.1\r\nHost: [::1]:8080\r\nAuthorization: Bearer test_tok_123\r\nContent-Type: application/json\r\nIdempotency-Key: k-2\r\nContent-Length: 2\r\n\r\n{}",
+    b"GET /api/admin/suspend/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_tok_123\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnull",
+    b"DELETE /api/admin/suspend/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_tok_123\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    b"GET /api/admin/trace-smtp-server/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_tok_123\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+]
+
+priv const FZ_HTTP_TOKENS: [[u8]; 10] = [
+    b"\r\n\r\n", b"\r\n", b"Host: ", b"Content-Length: ", b"Transfer-Encoding: chunked",
+    b"Authorization: Bearer ", b"Connection: Upgrade", b"Upgrade: websocket", b"HTTP/1.1", b"null",
+]
+
+test "fuzz http request parser one-shot vs incremental splits" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0x4770_0001) }
+    let compared: u64 = 0
+    for i in 0..300u64 {
+        let wire = fz_mutate(mut rng, FZ_HTTP_SEEDS[i % FZ_HTTP_SEEDS.len], FZ_HTTP_TOKENS, 2048)
+        let raw = wire.view_of()
+
+        // One-shot
+        let p1 = HttpParser {}
+        let r1 = try parse_verified_http(mut p1, raw, { _path, tok => std.bytes.eq(tok, b"test_tok_123") })
+
+        // Incremental prefix feeding (just like real socket appends)
+        let p2 = HttpParser {}
+        let r2: Result<Option<HttpRequest>, HttpError> = .Ok(.None)
+        let pos: u64 = 0
+        while pos < raw.len {
+            let step = 1 + fz_pick(mut rng, 23)
+            pos = std.num.min(pos + step, raw.len)
+            r2 = try parse_verified_http(mut p2, raw[0..pos], { _path, tok => std.bytes.eq(tok, b"test_tok_123") })
+            match r2 {
+                .Ok(.Some(_)) | .Err(_) => break
+                .Ok(.None) => {}
+            }
+        }
+        // Only compare when both saw the full buffer without an early header error on partial prefix
+        if pos == raw.len {
+            compared += 1
+            match (r1, r2) {
+                (.Ok(.Some(a)), .Ok(.Some(b))) => assert a.method == b.method && a.path == b.path && a.body == b.body
+                (.Ok(.None), .Ok(.None)) => {}
+                (.Err(e1), .Err(e2)) => assert e1 == e2
+                _ => assert false
+            }
+        }
+    }
+    assert compared > 0
+}
+
+priv const FZ_SUB_SEEDS: [str; 4] = [
+    r#"{"envelope_sender":"ann@example.org","recipients":[{"email":"bob@example.net"}],"content":{"subject":"Hi","text":"Hello world\r\n"}}"#,
+    r#"{"envelope_sender":"ann@example.org","recipients":[{"email":"bob@example.net"}],"content":"From: ann@example.org\r\nSubject: Hi\r\n\r\nBody\r\n"}"#,
+    r#"{"envelope_sender":"ann@example.org","recipients":[{"email":"bob@example.net"}],"queue_tenant":"t1","queue_campaign":"c1","content":{"subject":"S","text":"T"}}"#,
+    r#"{"envelope_sender":"ann@example.org","recipients":[{"email":"bob@example.net"}],"content":"From: ann@example.org\r\n\r\nBody\n","template_dialect":"Static"}"#,
+]
+
+priv const FZ_JSON_TOKENS: [[u8]; 10] = [
+    b"\\r\\n", b"\\u0000", b"\\uD800", b"\"", b"\\", b"{", b"}", b"[", b"]", b":",
+]
+
+test "fuzz submission and kumo static parsers with fast-vs-pull differential" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0x4770_0002) }
+    let domains: [str; 1] = ["example.org"]
+    assert (try parse_submission(FZ_SUB_SEEDS[0], domains, 65_536)) is .Ok(_)
+    for i in 0..300u64 {
+        let wire = fz_mutate(mut rng, std.bytes.of_str(FZ_SUB_SEEDS[i % FZ_SUB_SEEDS.len]), FZ_JSON_TOKENS, 2048)
+        if (try std.text.from_utf8_slice(wire.view_of())) is .Ok(json) {
+            let labels = i % 2 == 0
+            // Differential: fast_read_submission must agree with std.json.Pull whenever it returns Some!
+            if fast_read_submission(json, domains, labels) is .Some(fast) {
+                let ParsedFast { sender, recipients, content, tenant, campaign, signing_domain } = move fast
+                let fast_res = try render(sender, move content, recipients.len(), 65_536)
+                let p = std.json.Pull.with_surrogates(json, .Reject)
+                let slow_res: Option<Submission> = try read_submission(mut p, json, domains, 65_536, labels)
+                match (fast_res, slow_res) {
+                    (.Ok((fbody, _)), .Some(s)) => {
+                        assert s.sender == sender && s.recipients == recipients
+                        assert s.tenant == tenant && s.campaign == campaign && s.signing_domain == signing_domain
+                        assert std.bytes.eq(fbody.view_of(), s.body.view_of())
+                    }
+                    (.Err(_), .None) => {}
+                    _ => assert false
+                }
+            }
+            let _ = try parse_labeled_submission(json, domains, 65_536, labels)
+            if (try kumo_request(json)) is .Ok(job) {
+                let _ = try kumo_message(move job, domains, 65_536)
+            }
+            let _lk: Option<Vec<str>> = try lookup_keys(json)
+        }
+    }
+}
+
+priv const FZ_ADMIN_SEEDS: [str; 5] = [
+    r#"{"domain":"example.org","reason":"maintenance","duration":"5m 30s"}"#,
+    r#"{"queue_names":["c:t@example.org"],"tenant":null,"domain":null,"campaign":null,"reason":"hold","duration":12.5}"#,
+    r#"{"domain":"example.org","reason":"rebind","data":{"tenant":"t2","egress_pool":"p1","routing_domain":"mx.example.net"},"always_flush":true}"#,
+    r#"{"id":"01234567-89ab-cdef-0123-456789abcdef"}"#,
+    r#"{"name":"pool->mx.example.org@smtp_client","reason":"pause","expires":"2026-12-28T23:30:00Z"}"#,
+]
+
+priv const FZ_TRACE_SEEDS: [str; 3] = [
+    r#"{"source_addr":["127.0.0.1/32"],"terse":true,"only_new":true,"max_events":10}"#,
+    r#"{"mx_host":"mx.example.org","domain":"example.org","tenant":"t1","include_body":false}"#,
+    r#"{}"#,
+]
+
+test "fuzz admin json, inspect queries, websocket frames, and trace filters" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0x4770_0003) }
+    let now_ms: u64 = 1_798_498_000_000
+    let valid_admin: Option<AdminRequest> = try admin_input(FZ_ADMIN_SEEDS[0], .Some(.Suspend), false, now_ms)
+    assert valid_admin is .Some(_)
+    for i in 0..250u64 {
+        let a_wire = fz_mutate(mut rng, std.bytes.of_str(FZ_ADMIN_SEEDS[i % FZ_ADMIN_SEEDS.len]), FZ_JSON_TOKENS, 1024)
+        if (try std.text.from_utf8_slice(a_wire.view_of())) is .Ok(text) {
+            let action: Option<mta.Directive> = match i % 4 {
+                0 => .Some(.Suspend)
+                1 => .Some(.Bounce)
+                2 => .Some(.Ready)
+                _ => .None
+            }
+            let _adm: Option<AdminRequest> = try admin_input(text, action, i % 5 == 0, now_ms)
+        }
+        let t_wire = fz_mutate(mut rng, std.bytes.of_str(FZ_TRACE_SEEDS[i % FZ_TRACE_SEEDS.len]), FZ_JSON_TOKENS, 1024)
+        if (try std.text.from_utf8_slice(t_wire.view_of())) is .Ok(text) {
+            let _tf: Option<TraceFilter> = try parse_trace_filter(text, i % 2 == 0)
+        }
+        let q_seed: [u8] = if i % 2 == 0 {
+            b"/api/admin/inspect-sched-q/v1?queue_name=example.org&limit=20&want_body=false"
+        } else {
+            b"/api/admin/inspect-message/v1?id=42&want_body=false"
+        }
+        let q_tokens: [[u8]; 5] = [b"?", b"&", b"=", b"%", b"+"]
+        let q_wire = fz_mutate(mut rng, q_seed, q_tokens, 512)
+        if (try std.text.from_utf8_slice(q_wire.view_of())) is .Ok(path) {
+            let _ = try inspect_query(path, i % 3 == 0, i % 3 == 1)
+        }
+        // WebSocket client frame parser fuzzing
+        let ws_seed: [u8; 10] = [0x81, 0x84, 0x11, 0x22, 0x33, 0x44, 0x6a, 0x5f, 0x44, 0x39]
+        let ws_tokens: [[u8]; 4] = [b"\x81\x80", b"\x88\x82", b"\x89\xFE", b"\x81\xFF"]
+        let ws_wire = fz_mutate(mut rng, ws_seed, ws_tokens, 512)
+        let _ = ws_parse_client_frame(ws_wire.view_of())
+    }
+}
+
+test "fuzz http and json adversarial complexity" {
+    // 8 KiB header limit is strictly enforced without quadratic scanning.
+    let big_hdr = std.bytes.Bytes.with_capacity(9000)
+    big_hdr.push_str("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+    for _ in 0..300 { big_hdr.push_str("X-H: 012345678901234567890123456789\r\n") }
+    big_hdr.push_str("\r\n")
+    let p = HttpParser {}
+    let res = try parse_verified_http(mut p, big_hdr.view_of(), { _, _ => true })
+    assert res is .Err(HttpError { status: 431, .. })
+
+    // Deeply nested JSON must fail cleanly without stack overflow.
+    let nested = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..256 { nested.push_byte('[') }
+    for _ in 0..256 { nested.push_byte(']') }
+    let s = nested.into_str() ?? ""
+    assert (try parse_submission(s, ["example.org"], 65_536)) is .Err(_)
+    assert (try kumo_request(s)) is .Err(_)
+    let nested_admin: Option<AdminRequest> = try admin_input(s, .Some(.Suspend), false, 1000)
+    assert nested_admin is .None
+}

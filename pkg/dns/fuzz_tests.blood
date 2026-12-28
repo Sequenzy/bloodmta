@@ -1,0 +1,194 @@
+/// Structure-aware fuzzing tests for the DNS wire codec, compression pointers,
+/// address literal parser, and resolv.conf parser.
+namespace dns
+
+@derive(Copy)
+priv struct FzRng { priv s: u64 }
+
+priv fn fz_next(mut r: FzRng) -> u64 {
+    r.s = std.hash.mix64(r.s.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    r.s
+}
+
+priv fn fz_pick(mut r: FzRng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    fz_next(mut r) % n
+}
+
+priv fn fz_mutate(mut r: FzRng, seed: [u8], tokens: [[u8]], max_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(seed.len + 64, max_len))
+    out.push_bytes(seed[0..std.num.min(seed.len, max_len)])
+    let ops = 1 + fz_pick(mut r, 6)
+    for _ in 0..ops {
+        let len = out.len()
+        match fz_pick(mut r, 6) {
+            0 => if len > 0 {
+                let idx = fz_pick(mut r, len)
+                out.set(idx, out.byte(idx) ^ (1u8 << fz_pick(mut r, 8).to_u8()))
+            }
+            1 => if len > 0 {
+                out.set(fz_pick(mut r, len), (fz_next(mut r) & 0xFF).to_u8())
+            }
+            2 => if tokens.len > 0 && len < max_len {
+                let tok = tokens[fz_pick(mut r, tokens.len)]
+                let take = std.num.min(tok.len, max_len - len)
+                let at = fz_pick(mut r, len + 1)
+                let next = std.bytes.Bytes.with_capacity(len + take)
+                next.push_bytes(out.view_range(0, at))
+                next.push_bytes(tok[0..take])
+                next.push_bytes(out.view_range(at, len))
+                out = move next
+            }
+            3 => if len > 1 {
+                let a = fz_pick(mut r, len)
+                let span = 1 + fz_pick(mut r, std.num.min(len - a, 16))
+                let next = std.bytes.Bytes.with_capacity(len - span)
+                next.push_bytes(out.view_range(0, a))
+                next.push_bytes(out.view_range(a + span, len))
+                out = move next
+            }
+            4 => if len > 0 && len < max_len {
+                let a = fz_pick(mut r, len)
+                let take = std.num.min(1 + fz_pick(mut r, std.num.min(len - a, 16)), max_len - len)
+                let copy = out.view_range(a, a + take).to_vec()
+                out.push_bytes(copy.view_of())
+            }
+            _ => if len > 0 { out.truncate(fz_pick(mut r, len)) }
+        }
+    }
+    out
+}
+
+priv fn fz_seed_packets() -> Vec<(Kind, std.bytes.Bytes)> {
+    let out = Vec.new<(Kind, std.bytes.Bytes)>()
+
+    // 1. A record response
+    let a = reply("example.org", .A, 0x8180, 1)
+    record(mut a, "example.org", 1, 300, [192u8, 0, 2, 1])
+    out.push((.A, move a))
+
+    // 2. AAAA record response
+    let aaaa = reply("example.org", .Aaaa, 0x8180, 1)
+    let ip6 = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    record(mut aaaa, "example.org", 28, 300, ip6)
+    out.push((.Aaaa, move aaaa))
+
+    // 3. MX record response with CNAME hop
+    let mx_pkt = reply("example.org", .Mx, 0x8180, 2)
+    record(mut mx_pkt, "example.org", 5, 60, wire("mail.example.org").view_of())
+    let mx_data = std.bytes.Bytes.new()
+    mx_data.push_u16_be(10)
+    mx_data.push_bytes(wire("mx1.example.org").view_of())
+    record(mut mx_pkt, "mail.example.org", 15, 60, mx_data.view_of())
+    out.push((.Mx, move mx_pkt))
+
+    // 4. TXT record response with multi-chunk string
+    let txt = reply("example.org", .Txt, 0x8180, 1)
+    record(mut txt, "example.org", 16, 60, b"\x06v=spf1\x05 -all")
+    out.push((.Txt, move txt))
+
+    // 5. NXDOMAIN with SOA in authority section
+    let nx = reply("example.org", .Mx, 0x8183, 0)
+    nx.set(9, 1) // 1 authority record
+    let soa = std.bytes.Bytes.new()
+    soa.push_bytes(wire("ns1.example.org").view_of())
+    soa.push_bytes(wire("hostmaster.example.org").view_of())
+    for _ in 0..5 { soa.push_u32_be(60) }
+    record(mut nx, "example.org", 6, 60, soa.view_of())
+    out.push((.Mx, move nx))
+
+    // 6. PTR record response
+    let ptr = reply("1.2.0.192.in-addr.arpa", .Ptr, 0x8180, 1)
+    record(mut ptr, "1.2.0.192.in-addr.arpa", 12, 60, wire("mx.example.org").view_of())
+    out.push((.Ptr, move ptr))
+
+    out
+}
+
+priv fn fz_dns_tokens() -> Vec<Vec<u8>> {
+    [
+        [0xC0u8, 0x0C].to_vec(), [0xC0u8, 0x00].to_vec(), [0xC0u8, 0xFF].to_vec(), [0xFFu8, 0xFF].to_vec(),
+        [0x00u8, 0x00].to_vec(), [0x00u8, 0x29].to_vec(), [0x81u8, 0x80].to_vec(), [0x83u8, 0x80].to_vec(),
+    ]
+}
+
+test "fuzz dns wire codec on mutated valid packets" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0xD450_0001) }
+    let seeds = fz_seed_packets()
+    let raw_tokens = fz_dns_tokens()
+    let tokens: [[u8]; 8] = [
+        raw_tokens[0].view_of(), raw_tokens[1].view_of(), raw_tokens[2].view_of(), raw_tokens[3].view_of(),
+        raw_tokens[4].view_of(), raw_tokens[5].view_of(), raw_tokens[6].view_of(), raw_tokens[7].view_of(),
+    ]
+    for (kind, base) in seeds {
+        let qname = if kind == .Ptr { "1.2.0.192.in-addr.arpa" } else { "example.org" }
+        assert is_response_to(base.view_of(), 7, qname, kind)
+        let _ = read_response(base.view_of(), 7, qname, kind)?
+    }
+    for i in 0..450u64 {
+        let (kind, base) = seeds[i % seeds.len()]
+        let wire = fz_mutate(mut rng, base.view_of(), tokens, 1500)
+        let raw = wire.view_of()
+        let qname = if kind == .Ptr { "1.2.0.192.in-addr.arpa" } else { "example.org" }
+        // Fix up ID half the time so we reach deep record/CNAME/SOA parsing instead of rejecting at header ID.
+        if raw.len >= 2 && fz_pick(mut rng, 2) == 0 {
+            wire.set(0, 0)
+            wire.set(1, 7)
+        }
+        let _ = is_response_to(wire.view_of(), 7, qname, kind)
+        let _ = try read_response(wire.view_of(), 7, qname, kind)
+    }
+}
+
+test "fuzz dns names, address literals, and resolv.conf" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0xD450_0002) }
+    let name_seeds: [[u8]; 6] = [
+        b"mx.example.org",
+        b"192.0.2.1",
+        b"IPv6:2001:db8::1",
+        b"nameserver 192.0.2.1\noptions timeout:3 attempts:2\n",
+        b"_dmarc.sub.example.org",
+        b"user+tag@example.org",
+    ]
+    let tokens: [[u8]; 6] = [b".", b":", b"IPv6:", b"nameserver ", b"timeout:", b"\n"]
+    let valid_utf8: u64 = 0
+    for i in 0..300u64 {
+        let wire = fz_mutate(mut rng, name_seeds[i % name_seeds.len], tokens, 512)
+        if (try std.text.from_utf8_slice(wire.view_of())) is .Ok(text) {
+            valid_utf8 += 1
+            let _ = is_host_name(text)
+            let _ = is_qname(text)
+            let _ = canonical_name(text)
+            let _ = parse_address(text)
+            let _ = parse_resolv_conf(text)
+            let q = std.bytes.Bytes.new()
+            let _ = try push_query(mut q, 7, text, .Mx)
+        }
+    }
+    assert valid_utf8 > 0
+}
+
+test "fuzz dns compression pointer bombs and max record limits" {
+    // Self-referential and forward compression pointers must never loop.
+    let self_loop = reply("example.org", .A, 0x8180, 1)
+    let pos = self_loop.len()
+    self_loop.push_u16_be((0xC000 | pos).to_u16())
+    self_loop.push_u16_be(1)
+    self_loop.push_u16_be(1)
+    self_loop.push_u32_be(60)
+    self_loop.push_u16_be(4)
+    self_loop.push_bytes([192u8, 0, 2, 1])
+    assert (try read_response(self_loop.view_of(), 7, "example.org", .A)) is .Err(.Malformed)
+
+    // 257 records exceeds MAX_RECORDS (256) and must reject cleanly.
+    let many = reply("example.org", .A, 0x8180, 257)
+    assert (try read_response(many.view_of(), 7, "example.org", .A)) is .Err(.Malformed)
+
+    // Deep CNAME chain (> MAX_ALIASES) must terminate cleanly as incomplete.
+    let chain = reply("n0.example.org", .A, 0x8180, 12)
+    for k in 0..12u64 {
+        record(mut chain, "n$k.example.org", 5, 60, wire("n${k + 1}.example.org").view_of())
+    }
+    let res = read_response(chain.view_of(), 7, "n0.example.org", .A)?
+    assert res.incomplete && res.data.is_empty()
+}
