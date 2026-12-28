@@ -12,6 +12,7 @@ pub fn min_event_journal_bytes(reserved: bool) -> u64 {
 }
 
 pub struct ApiConfig {
+    pub max_request_bytes: u64 = HTTP_BODY_LIMIT
     pub port: u16
     pub login: Login
     /// Optional queue management. Submission credentials never authorize admin calls.
@@ -24,6 +25,8 @@ pub struct ApiConfig {
     pub journal_receipts: bool = false
     /// Accept raw Static /api/inject/v1 with durable, keyed journal receipts.
     pub kumo_static: bool = false
+    /// Record terminal events without mailing a DSN for new HTTP submissions.
+    pub suppress_dsn: bool = false
     /// Retain events in v10/v11 (or existing v8/v9). Zero keeps the existing layout.
     pub event_journal_bytes: u64 = 0
     /// Optional minimum time in seconds to retain acknowledged events (v10/v11/v15/v16).
@@ -62,6 +65,7 @@ priv const API_CONNECTIONS: u64 = 16
 priv const API_TIMEOUT_MS: u64 = 10_000
 
 priv struct ApiClient {
+    priv reserved: u64 = 0
     priv working: bool = false
     priv prepared: Option<Result<Intent, Answer>> = .None
     priv reuse: bool = false
@@ -123,7 +127,13 @@ priv fn clear_input(mut client: ApiClient) {
     client.parser = HttpParser {}
 }
 
+priv fn release_upload(mut s: Server, i: u64) {
+    s.inbound_bytes -= s.api_clients[i].reserved
+    s.api_clients[i].reserved = 0
+}
+
 priv fn close_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    release_upload(mut s, i)
     clear_input(mut s.api_clients[i])
     s.api_clients[i].request = .None
     close_link(mut s.api_clients[i].link, mut s.poller)
@@ -139,6 +149,7 @@ priv fn flush_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secu
 }
 
 priv fn reply_api(mut s: Server, i: u64, answer: Answer) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    release_upload(mut s, i)
     let phrase = match answer.status {
         200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized",
         403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
@@ -182,6 +193,7 @@ priv fn read_api(mut c: ApiClient) -> Got needs { std.sys.Net } {
 priv fn parse_api_input(mut c: ApiClient, config: Option<ApiConfig>) -> Option<HttpRequest> fails { HttpError } {
     let .Some(api) = config else { fail HttpError { status: 401, code: "unauthorized" } }
     let first = c.parser.start == 0
+    if first { c.parser.submission_limit = api.max_request_bytes }
     let request = parse_verified_http(mut c.parser, c.input.view_of(), { path, bytes =>
         if is_admin_path(path) {
             api.admin_token_sha256 is .Some(digest) && verify_token(digest, bytes)
@@ -215,6 +227,25 @@ priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, se
         }
         let parsed = parse_api_input(mut s.api_clients[i], s.config.api) catch {
             error => { clear_input(mut s.api_clients[i]); reply_api(mut s, i, problem(error.status, error.code, "request", false)); return }
+        }
+        // The fixed first read is already bounded by API_CONNECTIONS. Reserve
+        // request, worker copy, decoder, normalization and staging before growth.
+        let length = s.api_clients[i].parser.length
+        if length > 0 && s.api_clients[i].reserved == 0 {
+            let cost = length * 6
+            if cost > s.config.max_inbound_bytes.saturating_sub(s.inbound_bytes) {
+                clear_input(mut s.api_clients[i])
+                reply_api(mut s, i, problem(503, "inbound_busy", "request", true))
+                return
+            }
+            s.inbound_bytes += cost
+            s.api_clients[i].reserved = cost
+            if length > HTTP_BODY_LIMIT {
+                let total = s.api_clients[i].parser.start + length
+                let buffer = std.bytes.Bytes.with_capacity(total)
+                buffer.push_bytes(s.api_clients[i].input.view_of())
+                s.api_clients[i].input = move buffer
+            }
         }
         if parsed is .Some(_) { break move parsed }
         if !again || s.api_clients[i].parser.start == 0 { return }
