@@ -17,6 +17,7 @@ priv fn finish_seal(mut s: Server, move answer: Sealed, now: u64, running: bool)
     s.sealing -= 1
     let valid = s.outbound[i].link.live && s.outbound[i].link.serial == socket.serial && s.outbound[i].sealing
     if valid { s.outbound[i].sealing = false }
+    else if s.outbound_slot != 0 { s.outbound_bytes -= s.outbound_slot }
     match move result {
         .Err(job) => s.engine.sign_failed(move job, seconds(now))
         .Ok(message) => {
@@ -155,7 +156,7 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
     if !s.seals.is_empty() { fail std.sys.io(.Invalid, "delivery signer") }
 }
 
-@inline priv fn with_sealers(mut s: Server, width: u64, cpus: Vec<u32>, warmer: Warmer, crew: Crew, armed: std.sync.Atomic<bool>, run: |mut Server, std.sync.Channel<Sealed>, Option<std.sys.Waker>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement } fails { std.sys.IoError } {
+@inline priv fn with_sealers(mut s: Server, width: u64, cpus: Vec<u32>, warmer: Warmer, crew: Crew, armed: std.sync.Atomic<bool>, ahead: bool, run: |mut Server, std.sync.Channel<Sealed>, Option<std.sys.Waker>, Prefiller| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement } fails { std.sys.IoError } {
     let wake: Option<std.sys.Waker> = if width > 0 { .Some(s.waker()?) } else { .None }
     let done = std.sync.Channel.new<Sealed>(0)
     let signing = s.config.signing.clone()
@@ -166,11 +167,13 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
     let result: Result<(), std.sys.IoError> = .Ok(())
     let participants = if warmer.cpu is .Some(_) { width + 2 } else { width + 1 }
     let ready = std.sync.Barrier.new(participants)
+    let prefill = Prefiller { jobs: std.sync.Channel.new<spool.Prefill>(1), done: std.sync.Channel.new<spool.Prefill>(1) }
     let failed = std.sync.Atomic.new(false)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let started = true
         let bound = false
+        if ahead { workers.push_linear(fork { run_prefiller(prefill) }) }
         if cpus.is_empty() {
             for i in 0..width { workers.push_linear(fork { sealer(crew, i, done, armed, wake, signing, policy) }) }
         } else {
@@ -207,16 +210,59 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
             started = bound || !strict
         }
         if started {
-            result = run(mut s, done, wake)
+            result = run(mut s, done, wake, prefill)
             if bound && !Placement.unpin() { failed.store(true, .Release) }
         } else { result = .Err(std.sys.io(.Invalid, "api.delivery_cpus")) }
+        std.sync.Channel.close(prefill.jobs)
         stop_warmer(warmer)
         close_crew(crew)
         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
     }
     if failed.load(.Acquire) && result is .Ok(_) { result = .Err(std.sys.io(.Invalid, "restore CPU affinity")) }
+    release_prefiller(mut s, move prefill)
     s.async_seals = false
     match move wake { .Some(w) => w.release(), .None => {} }
     for answer in move std.sync.Channel.into_vec(move done) { finish_seal(mut s, move answer, now_ms(), false) }
     result?
+}
+
+/// One private sibling can be in flight. Its completion never releases a
+/// receipt. If a submission reaches rollover first it uses ordinary setup.
+priv struct Prefiller {
+    priv jobs: std.sync.Channel<spool.Prefill>
+    priv done: std.sync.Channel<spool.Prefill>
+}
+
+priv fn run_prefiller(worker: Prefiller) needs { std.sys.Fs, spool.Hardware } {
+    loop {
+        let job = worker.jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        job.prepare()
+        match worker.done.try_send(move job) {
+            .Ok(_) => {}
+            .Err(error) => match move error {
+                .Full { item } => item.abort()
+                .Closed { item } => item.abort()
+            }
+        }
+    }
+}
+
+priv fn service_prefill(mut s: Server, worker: Prefiller, request: bool) needs { std.sys.Fs } {
+    if worker.done.try_recv() is .Ok(finished) { s.engine.accept_prefill(move finished) }
+    if !request { return }
+    if s.engine.take_prefill() is .Some(job) {
+        match worker.jobs.try_send(move job) {
+            .Ok(_) => {}
+            .Err(error) => match move error {
+                .Full { item } => s.engine.accept_prefill(move item)
+                .Closed { item } => s.engine.accept_prefill(move item)
+            }
+        }
+    }
+}
+
+priv fn release_prefiller(mut s: Server, move prefill: Prefiller) needs { std.sys.Fs } {
+    let Prefiller { jobs, done: completed } = move prefill
+    std.sync.Channel.close_drain(move jobs) { move job => s.engine.accept_prefill(move job) }
+    std.sync.Channel.close_drain(move completed) { move job => s.engine.accept_prefill(move job) }
 }

@@ -1,0 +1,342 @@
+namespace spool
+
+priv fn event_writer_options() -> Options {
+    Options { event_journal_bytes: 1_048_576, ..pipeline_options() }
+}
+
+/// Inspect the byte stream independently of recovery or the event reader.
+priv fn check_outcome(raw: [u8], at: u64, base: u64, kind: Kind, id: u64, due: u32, attempts: u16, event: [u8]) -> u64 {
+    let salt = std.bytes.load_u64_le(raw, 16)
+    let .Some(h) = decode_record_header(raw[at..raw.len], salt) else { assert false; return at }
+    assert h.kind == kind && h.id == id && h.batch.to_u64() == base && !h.bound
+    assert h.due == due && h.attempts == attempts && h.env_len == 0 && h.env_crc == 0
+    assert h.body_len.to_u64() == event.len && record_len(h) == RECORD_HEADER + event.len
+    let start = at + RECORD_HEADER
+    assert h.crc == std.hash.crc32c(event) && std.bytes.eq(raw[start..start + event.len], event)
+    start + event.len
+}
+
+test "v8 writer isolates event records from older layouts and disallows provisional writes" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = event_writer_options()
+        for bad in [Options { reserved: true, segment_bytes: 4097, ..options }, Options { worker: true, ..options },
+                Options { journal: false, ..options }, Options { sign_on_delivery: false, ..options },
+                Options { share_bodies: false, ..options }] {
+            assert (try check_options(bad)) is .Err(.BadOption)
+        }
+        let base: u64 = 0
+        with_store("/legacy", pipeline_options()) { mut s, _ => try {
+            let r = s.append(b"env", b"body", 1)?
+            s.commit()?
+            base = s.disk_bytes()
+            assert s.event_budget_available()
+            assert (try s.finish_event(r, b"event")) is .Err(.BadOption)
+            assert (try s.retry_event(r, 33, 2, b"retry")) is .Err(.BadOption)
+            assert s.staged_bytes() == 0 && s.info(r)?.due == 1
+            s.retry(r, 33, 2)?
+            s.finish(r)?
+        } }?
+        let raw = std.sys.Fs.read(segment_path("/legacy", 1))?
+        let end = check_outcome(raw.view_of(), base, base, .Retry, 1, 33, 2, b"")
+        assert check_outcome(raw.view_of(), end, base, .Finish, 1, 33, 2, b"") == raw.len()
+        with_store("/q", options) { mut s, _ => try {
+            let pair = append_pair(mut s, "a")?
+            assert !s.can_pipeline()
+            assert (try s.write_pending()) is .Err(.BadOption)
+            match try s.begin_pipeline() {
+                .Ok(p) => { let _ = try s.complete_sync(move p); assert false }
+                .Err(why) => assert why is .BatchFull
+            }
+            assert s.disk_bytes() == 0 && !s.pipeline_failed()
+            assert (try s.finish_event(pair[0], b"x")) is .Err(.BadRef)
+            check_private(s, "a", pair)
+            s.commit()?
+            check_published(s, "a", 1)?
+        } }?
+        assert (try with_store("/q", pipeline_options(), { mut _s, _ => .Ok(()) })) is .Err(_)
+        assert (try with_store("/legacy", options, { mut _s, _ => .Ok(()) })) is .Err(_)
+    }
+}
+
+test "v8 writer preserves per-record retry fields and exact binary events within one commit" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let options = event_writer_options()
+        let base: u64 = 0
+        let first = [1u8, 0, 0xff, 9]
+        let last = [4u8, 3, 0, 0]
+        with_store("/q", options) { mut s, _ => try {
+            let pair = append_pair(mut s, "a")?
+            let bad = s.append(b"x", b"quarantine", 8)?
+            s.commit()?
+            base = s.disk_bytes()
+            let r = pair[0]
+            assert (try s.finish(r)) is .Err(.BadOption)
+            assert (try s.finish_event(r, b"")) is .Err(.BadOption)
+            assert (try s.retry_event(r, 13, 1, b"")) is .Err(.BadOption)
+            assert (try s.retry(r, 13, 1)) is .Err(.BadOption)
+            assert (try s.retry_event(r, 13, 0, b"missing increment")) is .Err(.BadOption)
+            assert (try s.retry_event(r, 13, 2, b"skipped attempt")) is .Err(.BadOption)
+            let huge = std.bytes.Bytes.zeroed(MAX_EVENT_BYTES + 1)
+            assert (try s.retry_event(r, 42, 1, huge.view_of())) is .Err(.TooLarge)
+            assert (try s.finish_event(r, huge.view_of())) is .Err(.TooLarge)
+            assert s.staged_bytes() == 0 && s.info(r)?.attempts == 0
+            s.retry_event(r, 41, 1, first)?
+            s.retry_event(r, 83, 2, b"second")?
+            s.finish_event(r, last)?
+            assert (try s.retry_event(r, 100, 3, b"too late")) is .Err(.BadRef)
+            s.retry(pair[1], 97, 0)?
+            s.quarantine(bad)?
+            assert s.staged_bytes() == 5 * RECORD_HEADER + 14
+            s.commit()?
+            assert s.len() == 1 && s.info(pair[1])?.due == 97
+        } }?
+        std.sim.Disk.crash(19)
+        let raw = std.sys.Fs.read(path_of(1))?
+        let at = check_outcome(raw.view_of(), base, base, .Retry, 1, 41, 1, first)
+        at = check_outcome(raw.view_of(), at, base, .Retry, 1, 83, 2, b"second")
+        at = check_outcome(raw.view_of(), at, base, .Finish, 1, 83, 2, last)
+        at = check_outcome(raw.view_of(), at, base, .Retry, 2, 97, 0, b"")
+        assert check_outcome(raw.view_of(), at, base, .Quarantine, 3, 8, 0, b"") == raw.len()
+        with_store("/q", options) { mut s, report => try {
+            assert report.damage.is_empty() && s.len() == 1 && s.proof_count() == 1
+            assert s.proof(test_key("a").name) is .Some(p) && p.first == 1 && p.count == 2
+            let r = s.refs()[0]
+            assert r.id == 2 && s.info(r)?.due == 97 && s.info(r)?.attempts == 0
+            assert (try append_pair(mut s, "a")) is .Err(.BatchFull)
+        } }?
+    }
+}
+
+test "v8 writer gates admissions at the retained byte threshold without blocking outcomes or copying segments" {
+    provide { Hardware, std.sys.MemFs } {
+        let opts = Options { event_journal_bytes: SEGMENT_HEADER + 2 * RECORD_HEADER + 14,
+            segment_bytes: 4096, ..event_writer_options() }
+        let before: u64 = 0
+        with_store("/q", opts) { mut s, _ => try {
+            assert s.event_budget_available()
+            let r = s.append(b"env", b"body", 1)?
+            s.commit()?
+            assert s.event_budget_available()
+            let keep = s.append(b"env", b"body", 1)?
+            assert !s.event_budget_available()
+            s.commit()?
+            assert s.disk_bytes() == opts.event_journal_bytes && !s.event_budget_available()
+            let event = std.bytes.Bytes.zeroed(MAX_EVENT_BYTES)
+            s.retry_event(r, 99, 1, event.view_of())?
+            s.finish_event(r, event.view_of())?
+            s.commit()?
+            let dsn = s.append(b"env", b"return", 3)?
+            s.commit()?
+            assert s.segment_count() == 3 && !s.compact(100)?
+            assert s.entries[keep.slot.to_u64()].segment == 1
+            s.finish_event(keep, b"delivered")?
+            s.finish_event(dsn, b"bounced")?
+            s.commit()?
+            before = s.disk_bytes()
+            assert s.len() == 0 && s.reclaim()? == 0 && !s.reclaim_one()? && !s.compact(100)?
+            assert s.segment_count() == 3 && !s.event_budget_available() && s.disk_bytes() == before
+        } }?
+        let raw = std.sys.Fs.read(path_of(2))?
+        let event = std.bytes.Bytes.zeroed(MAX_EVENT_BYTES)
+        let at = check_outcome(raw.view_of(), SEGMENT_HEADER, SEGMENT_HEADER, .Retry, 1, 99, 1, event.view_of())
+        assert check_outcome(raw.view_of(), at, SEGMENT_HEADER, .Finish, 1, 99, 1, event.view_of()) == raw.len()
+        with_store("/q", opts) { mut s, _ =>
+            assert s.disk_bytes() == before && s.len() == 0 && !s.event_budget_available()
+            .Ok(())
+        }?
+        let history = Vec.new<HistoryItem>()
+        read_events("/q", opts) { item, bytes =>
+            history.push(item)
+            if item is .Retry { .. } || item is .Finish { id: 1 } { assert std.bytes.eq(bytes, event.view_of()) }
+            true
+        }?
+        assert history.len() == 7 && history[2] == .Retry { id: 1, due: 99, attempts: 1 } && history[3] == .Finish { id: 1 }
+        // Even a changed final payload byte in a sealed segment invalidates
+        // the complete stream before the first event can be exported.
+        flip(path_of(2), raw.len() - 1)?
+        let emitted = 0u64
+        let broken = try read_events("/q", opts) { _, _ => emitted += 1; true }
+        assert broken is .Err(_) && emitted == 0
+    }
+}
+
+test "v8 writer keeps a valid interrupted header-only segment and never reuses a failed writer" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = event_writer_options()
+        let _ = std.sim.Disk.run(.Reset)?
+        {
+            let (s, _) = open("/q", options)?
+            defer s.abandon()
+            let _ = append_pair(mut s, "a")?
+            s.commit()?
+            seal_active(mut s)
+            start_segment(mut s)?
+            assert s.segments[1].len == SEGMENT_HEADER
+        }
+        std.sim.Disk.crash(77)
+        {
+            let (s, report) = open("/q", options)?
+            defer s.abandon()
+            assert report.damage.is_empty() && s.segment_count() == 2 && s.len() == 2
+            check_published(s, "a", 1)?
+            let refs = s.refs()
+            s.retry_event(refs[0], 15, 1, b"later")?
+            s.finish_event(refs[1], b"done")?
+            // No space for the next header, let alone the event payloads.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            let failed = try s.commit()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert failed is .Err(.Io { .. }) && s.pipeline_failed()
+            assert s.staged_bytes() == 0 && s.staged.is_empty() && !s.syncing()
+            assert (try s.commit()) is .Err(.Corrupt)
+            assert (try s.retry_event(refs[0], 16, 2, b"later")) is .Err(.Corrupt)
+            assert (try append_pair(mut s, "b")) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "v8 writer latches failed sync and discards all dependent stages without rebuilding empty outcomes" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = event_writer_options()
+        for drop in [false, true] {
+            let failures = 0u64
+            for at in 1..48u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let failed = false
+                let base = 0u64
+                {
+                    let (s, _) = open("/q", options)?
+                    defer s.abandon()
+                    let pair = append_pair(mut s, "a")?
+                    s.commit()?
+                    base = s.disk_bytes()
+                    s.retry_event(pair[0], 10, 1, b"later")?
+                    s.finish_event(pair[1], b"done")?
+                    let pending = s.begin_sync()?
+                    let next = try s.retry_event(pair[0], 23, 2, b"second")
+                    let dsn = try s.append(b"env", b"bounce", 7)
+                    assert (try s.write_tail(pending)) is .Err(.BadOption)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop })
+                    pending.sync()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    pending.sync()
+                    let result = try s.complete_sync(move pending)
+                    next?
+                    let added = dsn?
+                    assert !s.syncing()
+                    if result is .Err(why) {
+                        assert why is .Io { .. }
+                        failures += 1
+                        failed = true
+                        assert s.pipeline_failed() && s.staged_bytes() == 0 && s.staged.is_empty()
+                        assert s.len() == 2 && s.proof_count() == 1
+                        assert (try s.info(added)) is .Err(.BadRef)
+                        assert (try s.commit()) is .Err(.Corrupt)
+                        assert (try s.append(b"", b"fresh", 0)) is .Err(.Corrupt)
+                        assert (try s.finish_event(pair[0], b"done")) is .Err(.Corrupt)
+                    } else {
+                        assert !s.pipeline_failed() && s.staged.len() == 2
+                        s.commit()?
+                    }
+                }
+                std.sim.Disk.crash(at + 3)
+                let raw = std.sys.Fs.read(path_of(1))?
+                let replay = try with_store("/q", options) { mut s, report => try {
+                    assert report.damage.is_empty() && s.proof_count() == 1
+                    assert s.proof(test_key("a").name) is .Some(p) && p.count == 2
+                    let .Some(first) = s.find_live(1) else { fail Error.BadRef }
+                    if s.find_live(2) is .None {
+                        let after = check_outcome(raw.view_of(), base, base, .Retry, 1, 10, 1, b"later")
+                        let end = check_outcome(raw.view_of(), after, base, .Finish, 2, 1, 0, b"done")
+                        if failed { assert end == raw.len() }
+                        else {
+                            let _ = check_outcome(raw.view_of(), end, end, .Retry, 1, 23, 2, b"second")
+                            assert s.info(first)?.attempts == 2 && s.find_live(3) is .Some(_)
+                        }
+                    } else { assert failed }
+                    if failed { assert s.find_live(3) is .None && s.info(first)?.attempts <= 1 }
+                } }
+                // V8 refuses a visibly torn record instead of replaying past it.
+                if !failed || raw.len() == base { replay? }
+            }
+            assert failures == 1
+        }
+    }
+}
+
+test "v8 writer checks every rollover publication failure before retiring a message" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = Options { segment_bytes: 4096, ..event_writer_options() }
+        let event = std.bytes.Bytes.zeroed(4096)
+        let failures = 0u64
+        let successes = 0u64
+        for at in 1..54u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let failed = false
+            {
+                let (s, _) = open("/q", options)?
+                defer s.abandon()
+                let pair = append_pair(mut s, "a")?
+                s.commit()?
+                s.finish_event(pair[0], event.view_of())?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, meta_eio_at: at,
+                    space: 0, drop_dirty_on_sync_eio: true })
+                let result = try s.commit()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if result is .Err(why) {
+                    failed = true
+                    failures += 1
+                    assert why is .Io { .. } && s.pipeline_failed() && s.staged_bytes() == 0 && s.staged.is_empty()
+                    assert (try s.commit()) is .Err(.Corrupt)
+                    assert (try s.finish_event(pair[1], b"another")) is .Err(.Corrupt)
+                } else {
+                    successes += 1
+                    assert s.len() == 1 && s.segment_count() == 2
+                }
+            }
+            std.sim.Disk.crash(at * 7)
+            let path = path_of(2)
+            let raw = if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { Vec.new<u8>() }
+            let replay = try with_store("/q", options) { mut s, report =>
+                assert report.damage.is_empty() && s.proof_count() == 1
+                assert s.find_live(2) is .Some(_)
+                if s.find_live(1) is .None {
+                    assert check_outcome(raw.view_of(), SEGMENT_HEADER, SEGMENT_HEADER, .Finish, 1, 1, 0, event.view_of()) == raw.len()
+                } else { assert failed && raw.len() <= SEGMENT_HEADER }
+                .Ok(())
+            }
+            if !failed { replay? }
+        }
+        assert failures >= 4 && successes > 0
+    }
+}
+
+test "v8 writer distinguishes committed HTTP recipients from SMTP and DSNs after slot reuse and replay" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = event_writer_options()
+        with_store("/q", options) { mut s, _ => try {
+            let smtp = s.append(b"env", b"plain", 1)?
+            let pair = append_pair(mut s, "a")?
+            let dsn = s.append(b"env", b"bounce", 1)?
+            let b = s.append_submission(test_key("b"), [envelope("b")], b"", b"body", 4, "agent", 1)?
+            let c = s.append_submission(test_key("c"), [envelope("c")], b"", b"body", 4, "agent", 1)?
+            let last = s.append(b"env", b"plain", 1)?
+            assert !s.is_submission(pair[0]) && !s.is_submission(c[0])
+            s.commit()?
+            assert !s.is_submission(smtp) && !s.is_submission(dsn) && !s.is_submission(last)
+            assert s.is_submission(pair[0]) && s.is_submission(pair[1])
+            assert s.is_submission(b[0]) && s.is_submission(c[0])
+            s.finish_event(pair[0], b"done")?
+            s.commit()?
+            let reused = s.append(b"env", b"plain", 1)?
+            s.commit()?
+            assert reused.slot == pair[0].slot && !s.is_submission(pair[0]) && !s.is_submission(reused)
+        } }?
+        with_store("/q", options) { mut s, _ =>
+            assert s.len() == 7 && s.proof_count() == 3 && s.find_live(2) is .None
+            for r in s.refs() { assert s.is_submission(r) == (r.id == 3 || r.id == 5 || r.id == 6) }
+            .Ok(())
+        }?
+    }
+}

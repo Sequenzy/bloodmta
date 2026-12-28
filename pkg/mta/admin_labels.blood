@@ -1,0 +1,182 @@
+/// Durable administrative labels are scoped to message IDs under the
+/// spool's writer lock. They never alter receipt ownership or the wire data.
+namespace mta
+
+@derive(std.Json)
+priv struct Labels { priv id: u64, priv campaign: str, priv tenant: str }
+
+priv const MAX_LABEL_BYTES: u64 = 4_194_304
+priv const MAX_LABELS: u64 = 10_000
+
+pub fn valid_label(s: str) -> bool {
+    if s.len() > 255 || s.is_empty() { return false }
+    let bytes: [u8] = s
+    for c in bytes {
+        if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') &&
+            c != '-' && c != '_' && c != '.' && c != '|' { return false }
+    }
+    true
+}
+
+priv fn label_hash(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+
+priv fn label_image(json: str) -> str {
+    // Domain separation distinguishes current snapshots from unmarked
+    // legacy ones, even when the witness file is missing.
+    let digest = label_hash("admin-labels-v1\n$json")
+    "$digest\n$json"
+}
+
+priv fn label_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let bytes: [u8] = s
+    for c in bytes {
+        if (c < '0' || c > '9') && (c < 'a' || c > 'f') { return false }
+    }
+    true
+}
+
+/// Before changing labels, certify the old and new images. A crash can
+/// leave either intact image. Narrow the witness to the new image before
+/// releasing any messages or acknowledging the mutation.
+priv fn publish_labels(mut a: Admin, data: str) needs { std.sys.Fs } fails { spool.Error } {
+    if data.len() > MAX_LABEL_BYTES { fail .TooLarge }
+    let path = a.labels_path.clone()
+    if a.labels_digest.is_empty() {
+        // A crash before the first witness must leave no active override.
+        let empty = "${label_hash("[]")}\n[]"
+        write_control(mut a, path, empty)?
+        a.labels_digest = label_hash(empty)
+    }
+    let next = label_hash(data)
+    let witness = if a.labels_digest == next { next.clone() } else { "${a.labels_digest}\n$next" }
+    write_control(mut a, "$path.required", witness)?
+    write_control(mut a, path, data)?
+    if a.labels_digest != next {
+        // Even a pre-rename error here leaves the visible data ahead of
+        // the in-memory labels. Do no more work until replay.
+        write_control(mut a, "$path.required", next) catch {
+            why => { a.rule_fault = true; fail why }
+        }
+    }
+    a.labels_digest = move next
+}
+
+priv fn load_labels(mut e: Engine, dir: str) needs { std.sys.Fs } fails { spool.Error } {
+    let path = std.path.join(dir, "admin-labels-v1")
+    e.admin.labels_path = path.clone()
+    let marker = read_control("$path.required")?
+    let .Some(raw) = read_control(path)? else {
+        if marker is .Some(_) { fail .Corrupt }
+        return
+    }
+    if (raw.find("\n") ?? 0) != 64 { fail .Corrupt }
+    let json = raw[65..raw.len()]
+    let legacy = raw[0..64] == label_hash(json)
+    if !legacy && (marker is .None || raw != label_image(json)) { fail .Corrupt }
+    let digest = label_hash(raw)
+    if marker is .Some(saved) {
+        if saved.len() != 64 && saved.len() != 129 { fail .Corrupt }
+        let hashes = saved.split("\n")
+        if hashes.len() > 2 || !hashes.contains(digest) || !hashes.all({ h => label_digest(h) }) { fail .Corrupt }
+    }
+    let rows = std.json.decode<Vec<Labels>>(json) catch { _ => fail spool.Error.Corrupt }
+    if rows.len() > MAX_LABELS || std.json.encode(rows) != json { fail .Corrupt }
+    let seen = std.Set.new<u64>()
+    for row in rows {
+        if row.id == 0 || !seen.insert(row.id) || row.campaign.is_empty() && row.tenant.is_empty() ||
+            !valid_label(row.campaign) && !row.campaign.is_empty() ||
+            !valid_label(row.tenant) && !row.tenant.is_empty() { fail .Corrupt }
+    }
+    // At most MAX_LABELS IDs matter, independently of total queue depth.
+    let live = std.Set.new<u64>()
+    if !rows.is_empty() {
+        e.store.visit_live { r =>
+            if seen.contains(r.id) { let _ = live.insert(r.id) }
+            live.len() < rows.len()
+        }
+    }
+    for row in rows { if live.contains(row.id) { e.admin.labels.insert(row.id, row.clone()) } }
+    e.admin.labels_digest = digest.clone()
+    if legacy {
+        // Adopt only a valid private snapshot, preserving all rows. Empty
+        // images can also be left by interrupted first use.
+        if !rows.is_empty() || marker is .Some(_) { publish_labels(mut e.admin, label_image(json))? }
+    } else if marker is .Some(saved) && saved != digest {
+        write_control(mut e.admin, "$path.required", digest)?
+    }
+}
+
+priv fn save_labels(mut a: Admin, labels: Map<u64, Labels>) needs { std.sys.Fs } fails { spool.Error } {
+    let rows = Vec.new<Labels>()
+    for id in labels.keys_view() {
+        let .Some(row) = labels.get_view(id) else { fail .BadRef }
+        rows.push(row.to_owned())
+    }
+    publish_labels(mut a, label_image(std.json.encode(rows)))?
+}
+
+priv fn label_queue(mut e: Engine, labels: Labels, lane: Lane) -> u32 {
+    lane_queue(mut e, "${labels.campaign}\n${labels.tenant}\n${lane.source}\n${lane.domain}", lane)
+}
+
+priv struct Change { priv labels: Labels, priv recipient: str, priv flush: bool }
+
+priv fn plan_changes(e: Engine, items: Vec<queue.Scheduled>, new_campaign: str, new_tenant: str, flush: bool) -> (Map<u64, Labels>, Vec<Change>) needs { std.sys.Fs } fails { spool.Error } {
+    if items.len() > 1024 { fail .BatchFull }
+    let updated = Map.new<u64, Labels>()
+    if e.admin.labels.len() > 0 {
+        e.store.visit_live { r =>
+            if e.admin.labels.get_view(r.id) is .Some(row) { updated.insert(r.id, row.to_owned()) }
+            updated.len() < e.admin.labels.len()
+        }
+    }
+    let changes = Vec.new<Change>()
+    for item in items {
+        let .Some(r) = e.store.by_token(item.token) else { fail .BadRef }
+        let m = inspect_envelope(e, r)?
+        let q = e.admin.names[item.queue.to_u64()]
+        let tenant = if new_tenant.is_empty() { q.tenant.clone() } else { new_tenant.clone() }
+        let campaign = if new_campaign.is_empty() { q.campaign.clone() } else { new_campaign.clone() }
+        if !tenant.is_empty() && !valid_label(tenant) || !campaign.is_empty() && !valid_label(campaign) { fail .BadOption }
+        let immediate = flush || tenant != q.tenant || campaign != q.campaign
+        let labels = Labels { id: r.id, campaign, tenant }
+        updated.insert(r.id, labels.clone())
+        changes.push(Change { labels, recipient: m.recipient, flush: immediate })
+    }
+    if updated.len() > MAX_LABELS { fail .TooLarge }
+    (updated, changes)
+}
+
+pub fn Engine.admin_rebind(mut e: Engine, sel: Selection, campaign: str, tenant: str, reason: str, flush: bool, now: u32) -> u64 needs { std.sys.Fs, spool.Hardware } fails { spool.Error } {
+    if e.admin.rule_fault { fail .Corrupt }
+    if !e.settings.queue_admin || !specific(sel) || tenant.is_empty() && campaign.is_empty() { fail .BadOption }
+    if e.has_pending() { fail .BatchFull }
+    let mask = selection(e, sel)
+    let items = e.scheduler.withdraw(mask, 1025)
+    if items.is_empty() { return 0 }
+    let (labels, changes) = plan_changes(e, items, campaign, tenant, flush) catch {
+        why => { restore(mut e, items); fail why }
+    }
+    save_labels(mut e.admin, labels) catch { why => { restore(mut e, items); fail why } }
+    e.admin.labels = move labels
+    let clean = true
+    for i in 0..items.len() {
+        let item = items[i]
+        let c = changes[i]
+        let lane = e.lanes[item.queue.to_u64()].clone()
+        let q = label_queue(mut e, c.labels, lane)
+        let due = item.due
+        if c.flush && due > now && e.store.by_token(item.token) is .Some(r) {
+            if (try e.store.info(r)) is .Ok(info) {
+                if (try e.store.retry(r, now, info.attempts)) is .Ok(_) { due = now }
+                else { clean = false }
+            } else { clean = false }
+        }
+        e.scheduler.add(q, item.token, due)
+        e.events.push(.AdminRebind { id: c.labels.id, recipient: c.recipient.clone(), why: reason.clone() })
+    }
+    if e.has_pending() { e.commit(now)? }
+    if !clean { fail .Io { kind: .Invalid } }
+    items.len()
+}

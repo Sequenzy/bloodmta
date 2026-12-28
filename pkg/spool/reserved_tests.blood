@@ -1,0 +1,460 @@
+/// An unconfirmed v7 write may leave any subset of the new sectors on
+/// top of the original padding. A recovered key must still identify its
+/// own complete recipient group, and an earlier 201 must remain usable.
+namespace spool
+
+priv fn v7_options() -> Options {
+    Options { reserved: true, segment_bytes: 16_384, ..pipeline_options() }
+}
+
+priv fn v7_submit(mut s: Store, n: u64, size: u64) -> Vec<Ref> fails { Error } {
+    s.append_submission(numbered_binding(n), [envelope("$n-a"), envelope("$n-b")],
+        b"", body_for(n, size).view_of(), 0, "customer", 123)?
+}
+
+priv fn v7_proof(s: Store, n: u64) -> Proof fails { Error } {
+    let key = numbered_binding(n)
+    let .Some(p) = s.proof(key.name) else { fail .BadRef }
+    assert p.first == 2 * n - 1 && p.binding.name == key.name && p.binding.hash == key.hash
+    p
+}
+
+priv fn v7_live(s: Store, n: u64, size: u64) needs { Hardware, std.sys.Fs } fails { Error } {
+    let p = v7_proof(s, n)?
+    assert p.count == 2 && p.slots.len() == 2
+    let body = body_for(n, size)
+    for i in 0..2u64 {
+        let .Some(r) = s.by_token(p.slots[i]) else { fail .BadRef }
+        assert r.id == p.first + i
+        let bytes = std.bytes.Bytes.new()
+        let got = s.load(r, mut bytes)?
+        let want = if i == 0 { envelope("$n-a") } else { envelope("$n-b") }
+        assert std.bytes.eq(bytes.view_range(got.env_from, got.body_from), want.view_of())
+        assert std.bytes.eq(bytes.view_range(got.body_from, got.body_to), body.view_of())
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum V7Tail { Refused, Absent, Unknown, Complete }
+
+/// Only failure of open itself may count as refusing an ambiguous spool.
+/// A read error after successfully opening must fail this test.
+priv fn v7_tail(size: u64) -> V7Tail needs { Hardware, std.sys.Fs } fails { Error } {
+    let (s, _) = open("/q", v7_options()) catch {
+        Error.Io { kind: .Invalid } | Error.Corrupt => return .Refused
+        why => fail why
+    }
+    defer s.abandon()
+    v7_live(s, 1, 128)?
+    assert (try v7_submit(mut s, 1, 256)) is .Err(_)
+    if s.proof(numbered_binding(2).name) is .None {
+        assert s.len() == 2 && s.proof_count() == 1
+        return .Absent
+    }
+    assert s.proof_count() == 2 && (try v7_submit(mut s, 2, 256)) is .Err(_)
+    if v7_proof(s, 2)?.count == 0 {
+        assert s.len() == 2
+        return .Unknown
+    }
+    assert s.len() == 4
+    v7_live(s, 2, size)?
+    .Complete
+}
+
+priv fn v7_replay(size: u64) -> V7Tail needs { Hardware, std.sys.Fs } fails { Error } {
+    let first = v7_tail(size)?
+    assert v7_tail(size)? == first
+    first
+}
+
+priv fn v7_image(data: Vec<u8>, size: u64) -> V7Tail needs { Hardware, std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Every test image starts with a fresh layout. Never inherit a persisted
+    // receipts-uncertain marker or a new segment from the previous case.
+    std.sys.Fs.remove_tree("/q")?
+    with_store("/q", v7_options()) { mut _s, _ => .Ok(()) }?
+    std.sys.Fs.write(segment_path("/q", 1), data)?
+    let tail = v7_replay(size)?
+    if tail != .Refused {
+        // A later segment seals the formerly newest file, with a different
+        // replay limit. A torn group must never become deliverable then.
+        with_store("/q", v7_options()) { mut s, _ => try {
+            let p = v7_proof(s, 1)?
+            let .Some(r) = s.by_token(p.slots[0]) else { fail Error.BadRef }
+            s.retry(r, 555, 3)?
+            s.commit()?
+        } }?
+        assert v7_replay(size)? == tail
+    }
+    tail
+}
+
+priv fn v7_images(size: u64) -> (Vec<u8>, Vec<u8>) needs { Hardware, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = segment_path("/q", 1)
+    let (s, _) = open("/q", v7_options())?
+    defer s.abandon()
+    let _ = v7_submit(mut s, 1, 128)?
+    s.commit()?
+    let old = std.sys.Fs.read(path)?
+    let _ = v7_submit(mut s, 2, size)?
+    s.commit()?
+    let full = std.sys.Fs.read(path)?
+    (move old, move full)
+}
+
+test "v7 each sector may land independently without unbinding a receipt or admitting a partial group" {
+    provide { Hardware, std.sys.MemFs } {
+        for size in [1800u64, 3800] {
+            let (old, full) = v7_images(size)?
+            assert full.len() == 16_384 && old.len() == full.len()
+            assert old.slice(0, 8192) == full.slice(0, 8192)
+            let sectors = if size == 1800 { 8u64 } else { 16u64 }
+            let end = 8192 + 512 * sectors
+            assert old.slice(end, old.len()) == full.slice(end, full.len())
+            assert v7_image(old, size)? == .Absent
+            assert v7_image(full, size)? == .Complete
+
+            // All 256 combinations for a one-block group. Across two blocks
+            // also test prefix, suffix, one dropped sector and one surviving
+            // sector at every boundary, plus alternating persistence.
+            let masks = Vec.new<u64>()
+            if sectors == 8 {
+                for mask in 1..255u64 { masks.push(mask) }
+            } else {
+                for i in 0..16u64 {
+                    let bit = 1u64 << i
+                    for mask in [bit, 65535 - bit, bit - 1, 65536 - bit] { masks.push(mask) }
+                }
+                masks.push(0x5555)
+                masks.push(0xAAAA)
+            }
+            for mask in masks {
+                let torn = old.clone()
+                for sector in 0..sectors {
+                    if mask & (1u64 << sector) == 0 { continue }
+                    let from = 8192 + sector * 512
+                    for pos in from..from + 512 { torn[pos] = full[pos] }
+                }
+                assert v7_image(torn, size)? != .Refused
+            }
+            // Also misdirect adjacent sectors, including the block boundary.
+            for sector in 1..sectors {
+                let reordered = full.clone()
+                let from = 8192 + sector * 512
+                for pos in from..from + 512 { reordered.swap(pos, pos - 512) }
+                assert v7_image(reordered, size)? != .Complete
+            }
+            std.sys.Fs.remove_tree("/q")?
+        }
+    }
+}
+
+test "v7 requires a fresh writer lock and never permits a provisional write or v6 downgrade" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v7_options()
+        for bad in [Options { journal: false, ..options }, Options { share_bodies: false, ..options },
+                    Options { sign_on_delivery: false, ..options }, Options { worker: true, ..options },
+                    Options { segment_bytes: 16_385, ..options }] {
+            assert (try with_store("/bad", bad, { mut _s, _ => .Ok(()) })) is .Err(.BadOption)
+        }
+        let v6 = Options { reserved: false, ..options }
+        with_store("/old", v6) { mut s, _ => try {
+            let _ = v7_submit(mut s, 1, 128)?
+            s.commit()?
+        } }?
+        assert (try with_store("/old", options, { mut _s, _ => .Ok(()) })) is .Err(_)
+        with_store("/old", v6) { mut s, _ => try { v7_live(s, 1, 128)? } }?
+        with_store("/q", options) { mut s, _ => try {
+            let _ = v7_submit(mut s, 1, 128)?
+            assert !s.can_pipeline()
+            assert (try s.write_pending()) is .Err(.BadOption)
+            match try s.begin_pipeline() {
+                .Ok(p) => { let _ = try s.complete_sync(move p); assert false }
+                .Err(_) => {}
+            }
+            assert s.proof_count() == 0 && s.refs().is_empty()
+            s.commit()?
+            v7_live(s, 1, 128)?
+        } }?
+        assert std.sys.Fs.exists("/q/LOCK/v7")?
+        assert (try with_store("/q", v6, { mut _s, _ => .Ok(()) })) is .Err(_)
+        assert v7_replay(128)? == .Absent
+        std.sys.Fs.remove("/q/LOCK/v7")?
+        for writer in [v6, options] {
+            assert (try with_store("/q", writer, { mut _s, _ => .Ok(()) })) is .Err(_)
+        }
+    }
+}
+
+test "v7 truncated reservations and damaged padding cannot masquerade as an empty tail" {
+    provide { Hardware, std.sys.MemFs } {
+        let (old, full) = v7_images(1800)?
+        for cut in [72u64, 4096, 8192, 12288, 16383] {
+            assert v7_image(full.slice(0, cut), 1800)? == .Refused
+        }
+        for at in [120u64, 4095] {
+            let changed = old.clone()
+            changed[at] = changed[at] ^ 1
+            assert v7_image(changed, 1800)? == .Refused
+        }
+        // A torn final reservation or proof is indistinguishable from
+        // post-commit decay. Preserve the earlier key, but never offer
+        // a missing-key verdict or accept a retry for unidentified mail.
+        for at in [8192 + 512u64, 16_383, 8192 + RECORD_HEADER] {
+            let changed = if at == 8192 + RECORD_HEADER { full.clone() } else { old.clone() }
+            changed[at] = changed[at] ^ 1
+            assert v7_image(changed, 1800)? == .Absent
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert report.receipts_uncertain && s.proof_count() == 1
+                v7_live(s, 1, 128)?
+                assert (try v7_submit(mut s, 2, 1800)) is .Err(.Corrupt)
+                assert (try v7_submit(mut s, 3, 1800)) is .Err(.Corrupt)
+            } }?
+        }
+        // A genuine, valid prewritten block can still be in the wrong
+        // place. A later commit certifies that this interior block was used.
+        let hole = full.clone()
+        for i in 4096..8192u64 { hole[i] = old[i + 4096] }
+        assert v7_image(hole, 1800)? == .Refused
+    }
+}
+
+test "v7 alignment preserves exact bodies when there is too little space for a padding header" {
+    provide { Hardware, std.sys.MemFs } {
+        for size in [4047u64, 4048, 4049, 4095, 4096, 4097, 8191] {
+            let bytes = body_for(size, size)
+            let n = size - 2 * RECORD_HEADER - PROOF_BYTES - 1
+            let expected = if size == 4047 || size == 4048 || size == 4096 { 8192u64 }
+                else if size == 8191 { 16_384u64 } else { 12_288u64 }
+            with_store("/q", v7_options()) { mut s, _ => try {
+                let _ = s.append_submission(numbered_binding(1), [envelope("x")], b"", bytes.view_range(0, n), 0, "customer", 1)?
+                assert s.staged_bytes() == size
+                s.commit()?
+                assert s.segments[0].len == expected
+            } }?
+            for _ in 0..2 {
+                with_store("/q", v7_options()) { mut s, report => try {
+                    assert report.damage.is_empty() && !report.receipts_uncertain && s.next_id == 2
+                    let p = v7_proof(s, 1)?
+                    assert p.count == 1 && s.len() == 1
+                    let out = std.bytes.Bytes.new()
+                    let got = s.load(s.refs()[0], mut out)?
+                    assert std.bytes.eq(out.view_range(got.body_from, got.body_to), bytes.view_range(0, n))
+                } }?
+            }
+            std.sys.Fs.remove_tree("/q")?
+        }
+    }
+}
+
+test "v7 rollover salvages retry state and archives completed proofs before releasing a segment" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", v7_options()) { mut s, _ => try {
+            let old = v7_submit(mut s, 1, 128)?
+            s.commit()?
+            let _ = v7_submit(mut s, 2, 256)?
+            s.commit()?
+            s.finish(old[0])?
+            s.retry(old[1], 555, 3)?
+            s.commit()?
+            assert s.segment_count() == 1
+            let _ = v7_submit(mut s, 3, 512)?
+            s.commit()?
+            assert s.segment_count() == 2
+        } }?
+        std.sim.Disk.crash(45)
+        for _ in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain
+                assert s.proof_count() == 3 && s.len() == 5 && s.next_id == 7
+                let p = v7_proof(s, 1)?
+                assert p.count == 2 && p.slots[0] == std.u32.MAX
+                let .Some(r) = s.by_token(p.slots[1]) else { fail Error.BadRef }
+                assert r.id == 2 && s.info(r)?.due == 555 && s.info(r)?.attempts == 3
+                v7_live(s, 2, 256)?
+                v7_live(s, 3, 512)?
+            } }?
+        }
+        with_store("/q", v7_options()) { mut s, _ => try {
+            for r in s.refs() { if r.id <= 4 { s.finish(r)? } }
+            s.commit()?
+            assert s.reclaim()? > 0
+        } }?
+        std.sim.Disk.crash(46)
+        for _ in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain
+                assert s.proof_count() == 3 && s.len() == 2
+                for n in 1..4u64 {
+                    assert v7_proof(s, n)?.count == 2
+                    assert (try v7_submit(mut s, n, 2048)) is .Err(.BatchFull)
+                }
+                v7_live(s, 3, 512)?
+            } }?
+        }
+    }
+}
+
+/// Limit the failure injection to the second data sync. SimDisk numbers
+/// writes and syncs from reset, so require exactly one hit per sweep.
+priv fn v7_sync_fault(at: u64, drop: bool) -> bool needs { Hardware, std.sys.Fs, std.sim.Disk } fails { Error } {
+    let (s, _) = open("/q", v7_options())?
+    defer s.abandon()
+    let _ = v7_submit(mut s, 1, 128)?
+    s.commit()?
+    let group = v7_submit(mut s, 2, 3800)?
+    let pending = s.begin_sync()?
+    assert s.proof_count() == 1 && s.refs().len() == 2
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop })
+    pending.sync()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    pending.sync()
+    let result = try s.complete_sync(move pending)
+    assert !s.syncing()
+    v7_live(s, 1, 128)?
+    if result is .Err(_) {
+        assert result is .Err(.Io { .. })
+        assert s.proof_count() == 1 && s.len() == 2
+        for r in group { assert s.by_token(r.token()) is .None }
+        return false
+    }
+    v7_live(s, 2, 3800)?
+    true
+}
+
+test "v7 a failed sync never publishes a receipt and a second sync cannot mask it" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for drop in [false, true] {
+            let failures = 0u64
+            for at in 1..48u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let ok = v7_sync_fault(at, drop)?
+                std.sim.Disk.crash(23 * at)
+                let tail = v7_replay(3800)?
+                if ok { assert tail == .Complete }
+                else {
+                    failures += 1
+                    if drop { assert tail == .Absent }
+                }
+            }
+            assert failures == 1
+        }
+    }
+}
+
+test "v7 a full disk during preallocation cannot expose a partial segment or discard old receipts" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for limit in [1u64, 20_480] {
+            let _ = std.sim.Disk.run(.Reset)?
+            with_store("/q", v7_options()) { mut s, _ => try {
+                let _ = v7_submit(mut s, 1, 128)?
+                s.commit()?
+                let _ = v7_submit(mut s, 2, 3800)?
+                s.commit()?
+                let group = append_pair(mut s, "a")?
+                // First fail the initial header, then allow one block but
+                // deny the remaining reserved extent of the new segment.
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: limit })
+                let result = try s.commit()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert result is .Err(.Io { .. })
+                assert s.proof_count() == 2 && s.len() == 4
+                check_private(s, "a", group)
+            } }?
+            std.sim.Disk.crash(limit)
+            assert v7_replay(3800)? == .Complete
+            with_store("/q", v7_options()) { mut s, _ => try {
+                let group = append_pair(mut s, "a")?
+                assert group[0].id == 5 && s.entries[group[1].slot.to_u64()].shared
+                s.commit()?
+                check_published(s, "a", 5)?
+            } }?
+            std.sim.Disk.crash(limit + 1)
+            for _ in 0..2 {
+                with_store("/q", v7_options()) { mut s, report => try {
+                    assert report.damage.is_empty() && !report.receipts_uncertain
+                    assert s.proof_count() == 3 && s.len() == 6
+                    v7_live(s, 1, 128)?
+                    v7_live(s, 2, 3800)?
+                    check_published(s, "a", 5)?
+                } }?
+            }
+        }
+    }
+}
+
+/// Simulate loss of power on both sides of each filesystem mutation,
+/// including temporary file publication and receipt archive replacement.
+priv layer V7Sweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } { Witness.reset() }
+    fn run() fails { std.sys.IoError } {
+        with_store("/q", v7_options()) { mut s, _ => try {
+            for n in 1..4u64 {
+                let refs = v7_submit(mut s, n, if n == 2 { 3800 } else { 128 })?
+                commit_and_ack(mut s, refs)?
+            }
+            assert s.compact(100)?
+        } } catch { e => fail as_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let owed = Witness.owed()
+        let previous = Vec.new<u64>()
+        for pass in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert !report.lost_data()
+                let live = Vec.new<u64>()
+                for n in 1..4u64 {
+                    if s.proof(numbered_binding(n).name) is .Some(p) && p.count > 0 {
+                        v7_live(s, n, if n == 2 { 3800 } else { 128 })?
+                        live.push(p.first)
+                        live.push(p.first + 1)
+                    }
+                }
+                assert s.len() == live.len()
+                for id in owed { assert live.contains(id) }
+                if pass == 0 { previous = move live } else { assert previous == live }
+            } } catch { e => fail as_io(e) }
+        }
+        true
+    }
+}
+
+test "v7 power cuts at every filesystem mutation preserve acknowledged mail through compaction" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, V7Sweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 20
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "v7 startup reserves once and an empty journal survives restarting before the first POST" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        {
+            let (s, _) = open("/q", v7_options())?
+            defer s.abandon()
+            for _ in 0..2 {
+                s.reserve_first()?
+                assert s.segment_count() == 1 && s.len() == 0 && s.proof_count() == 0
+                assert s.disk_bytes() == 16_384
+            }
+        }
+        std.sim.Disk.crash(37)
+        {
+            let (s, report) = open("/q", v7_options())?
+            defer s.abandon()
+            assert !report.receipts_uncertain && report.damage.is_empty() && s.next_id == 1
+            s.reserve_first()?
+            assert s.disk_bytes() == 16_384
+            let _ = v7_submit(mut s, 1, 128)?
+            s.commit()?
+            assert s.reclaim()? == 1
+        }
+        std.sim.Disk.crash(38)
+        with_store("/q", v7_options()) { mut s, report => try {
+            assert !report.receipts_uncertain && report.damage.is_empty()
+            v7_live(s, 1, 128)?
+        } }?
+    }
+}

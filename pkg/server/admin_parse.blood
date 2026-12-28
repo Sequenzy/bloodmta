@@ -1,0 +1,174 @@
+/// Administrative requests fail closed. Never ignore a misspelled field or
+/// turn a missing selector into an operation against every queue.
+namespace server
+
+@derive(Copy)
+priv struct BadAdmin {}
+
+priv struct AdminRequest {
+    priv selector: mta.Selection = mta.Selection {}
+    priv reason: str = ""
+    priv id: str = ""
+    priv expires: u64 = 0
+    priv campaign: str = ""
+    priv tenant: str = ""
+    priv flush: bool = false
+}
+
+priv fn admin_text(s: str) -> bool {
+    if s.is_empty() || s.len() > 512 || s.trim().is_empty() { return false }
+    let bytes: [u8] = s
+    for c in bytes { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn admin_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if (c < '0' || c > '9') && (c < 'a' || c > 'f') { return false }
+    }
+    true
+}
+
+priv fn admin_duration(s: str) -> u64 fails { BadAdmin } {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= '0' && s.byte(n) <= '9' { n += 1 }
+    let count = std.num.parse_u64(s[0..n]) ?? 0
+    if count == 0 || count > 86400 { fail BadAdmin {} }
+    let scale = match s[n..s.len()].trim() {
+        "s" | "sec" | "second" | "seconds" => 1000u64
+        "m" | "min" | "minute" | "minutes" => 60000u64
+        "h" | "hour" | "hours" => 3600000u64
+        "d" | "day" | "days" => 86400000u64
+        _ => fail BadAdmin {}
+    }
+    if count * scale > 86_400_000 { fail BadAdmin {} }
+    count * scale
+}
+
+priv fn admin_labels(mut p: std.json.Pull, mut request: AdminRequest) fails { std.json.Bad, BadAdmin } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        let v = p.read_str()?
+        if !mta.valid_label(v) { fail BadAdmin {} }
+        if key == "campaign" && request.campaign.is_empty() { request.campaign = move v }
+        else if key == "tenant" && request.tenant.is_empty() { request.tenant = move v }
+        else { fail BadAdmin {} }
+    }
+    if request.tenant.is_empty() && request.campaign.is_empty() { fail BadAdmin {} }
+}
+
+priv fn admin_input(body: str, action: Option<mta.Directive>, delete: bool, ms: u64) -> AdminRequest fails { std.json.Bad, BadAdmin } {
+    if body.len() > 16_384 { fail BadAdmin {} }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    let request = AdminRequest { expires: ms.saturating_add(300_000) }
+    let seen = std.Set.new<str>()
+    let ready = action is .Some(.Ready)
+    let deadline = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail BadAdmin {} }
+        if delete {
+            if key != "id" { fail BadAdmin {} }
+            request.id = p.read_str()?
+        } else if key == "reason" {
+            request.reason = p.read_str()?
+        } else if key == "name" && ready {
+            let name = p.read_str()?
+            if !admin_text(name) || !name.contains("->") || !name.ends_with("@smtp_client") { fail BadAdmin {} }
+            request.selector.name = move name
+        } else if key == "duration" && action is .Some(_) {
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            if deadline { fail BadAdmin {} }
+            deadline = true
+            request.expires = ms.saturating_add(admin_duration(p.read_str()?)?)
+        } else if key == "expires" && action is .Some(_) {
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            if deadline { fail BadAdmin {} }
+            deadline = true
+            let t = std.time.parse_rfc3339(p.read_str()?) catch { _ => fail BadAdmin {} }
+            if t.ns <= 0 { fail BadAdmin {} }
+            request.expires = t.ns.to_u64() / 1_000_000
+            if request.expires <= ms || request.expires - ms > 86_400_000 { fail BadAdmin {} }
+        } else if key == "queue_names" && !ready && action is .Some(_) {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                let name = p.read_str()?
+                if !admin_text(name) || request.selector.queue_names.len() >= 64 ||
+                    request.selector.queue_names.contains(name) { fail BadAdmin {} }
+                request.selector.queue_names.push(move name)
+            }
+        } else if (key == "tenant" || key == "domain" || key == "campaign") && !ready {
+            if p.peek_kind()? == .Null { p.read_null()?; continue }
+            let value = p.read_str()?
+            if key == "domain" {
+                if !dns.is_host_name(value) { fail BadAdmin {} }
+                request.selector.domain = dns.to_lower(value)
+            } else {
+                if !mta.valid_label(value) { fail BadAdmin {} }
+                if key == "tenant" { request.selector.tenant = move value }
+                else { request.selector.campaign = move value }
+            }
+        } else if key == "routing_domain" && (action is .None || action is .Some(.Bounce)) {
+            p.read_null()?
+        } else if key == "data" && action is .None { admin_labels(mut p, mut request)? }
+        else if key == "always_flush" && action is .None { request.flush = p.read_bool()? }
+        else if (key == "suppress_logging" && (action is .None || action is .Some(.Bounce))) ||
+                (key == "trigger_rebind_event" && action is .None) {
+            if p.read_bool()? { fail BadAdmin {} }
+        } else { fail BadAdmin {} }
+    }
+    if !p.at_end() { fail BadAdmin {} }
+    if delete {
+        if !admin_id(request.id) { fail BadAdmin {} }
+        return request
+    }
+    if !admin_text(request.reason) { fail BadAdmin {} }
+    if action is .None && !seen.contains("data") { fail BadAdmin {} }
+    let by_name = !request.selector.queue_names.is_empty()
+    let by_fields = !request.selector.tenant.is_empty() || !request.selector.campaign.is_empty() || !request.selector.domain.is_empty()
+    if ready {
+        if request.selector.name.is_empty() { fail BadAdmin {} }
+    } else if by_name == by_fields { fail BadAdmin {} }
+    request
+}
+
+priv struct InspectQuery {
+    priv name: str = ""
+    priv id: u64 = 0
+    priv limit: u64 = 20
+    priv include_queues: Option<bool> = .None
+}
+
+priv fn inspect_query(path: str, message: bool) -> InspectQuery fails { BadAdmin } {
+    let .Ok(mark) = try path.find("?") else { fail BadAdmin {} }
+    let q = InspectQuery {}
+    let seen = std.Set.new<str>()
+    for part in path[mark + 1..path.len()].clone().split("&") {
+        let .Ok(eq) = try part.find("=") else { fail BadAdmin {} }
+        let key = part[0..eq].clone()
+        if !seen.insert(key.clone()) { fail BadAdmin {} }
+        let v = ""
+        std.url.decode_component(part[eq + 1..part.len()].clone().replace("+", " "), mut v) catch { _ => fail BadAdmin {} }
+        if key == "id" && message {
+            q.id = std.num.parse_u64(v) ?? 0
+            if q.id == 0 || v != "${q.id}" { fail BadAdmin {} }
+        } else if key == "queue_name" && !message {
+            if !admin_text(v) { fail BadAdmin {} }
+            q.name = move v
+        } else if key == "limit" && !message {
+            q.limit = std.num.parse_u64(v) ?? 101
+            if q.limit > 100 { fail BadAdmin {} }
+        } else if key == "include_scheduled_queues" && !message {
+            if v != "true" && v != "false" { fail BadAdmin {} }
+            q.include_queues = .Some(v == "true")
+        } else if key != "want_body" || v != "false" { fail BadAdmin {} }
+    }
+    if message && q.id == 0 || !message && q.name.is_empty() { fail BadAdmin {} }
+    q
+}

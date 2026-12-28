@@ -1,0 +1,210 @@
+namespace mta
+
+priv fn idle_lane(mut e: Engine, domain: str) -> u32 {
+    lane_queue(mut e, "\n\n\n$domain", Lane { source: "", domain: domain.clone() })
+}
+
+priv fn wide_route(domain: str) -> dns.Route {
+    let names = Vec.new<str>()
+    let targets = Vec.new<dns.Host>()
+    for i in 0..10u64 {
+        let name = "mx$i.$domain"
+        let addresses = Vec.new<dns.Address>()
+        for n in 1..5u32 {
+            addresses.push(.V4 { bits: 0xC000_0200 + n })
+            addresses.push(.V6 { high: 0x2001_0DB8_0000_0000, low: n.to_u64() })
+        }
+        names.push(name.clone())
+        targets.push(dns.Host { name, addresses })
+    }
+    dns.Route { site: std.text.join(names, ","), hosts: targets }
+}
+
+priv fn retained_targets(e: Engine) -> (u64, u64) {
+    let hosts = 0u64
+    let addresses = 0u64
+    for way in e.routes.values_view() {
+        hosts += way.route.hosts.len()
+        if way.route.hosts.is_empty() { assert way.route.hosts.cap() == 0 }
+        for host in way.route.hosts { addresses += host.addresses.len() }
+    }
+    (hosts, addresses)
+}
+
+test "route retention releases idle MX arrays in bounded passes using scheduler time" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", settings(), 7, START)?
+        defer e.abandon()
+        let count = ROUTE_TIDY_STEPS / 2 + 256
+        for i in 0..count {
+            let domain = "destination-$i.example.test"
+            let q = idle_lane(mut e, domain)
+            e.routed(q, wide_route(domain), START)
+        }
+        let expiry = START + e.settings.route_ttl
+        // A wall clock jump without advance must not invalidate live bindings.
+        e.tidy(expiry)?
+        e.tidy(expiry)?
+        assert retained_targets(e) == (10 * count, 80 * count)
+        e.advance(expiry)
+        e.tidy(expiry)?
+        let left = count * 2 - ROUTE_TIDY_STEPS
+        assert retained_targets(e) == (10 * left, 80 * left)
+        e.tidy(expiry)?
+        assert retained_targets(e) == (0, 0)
+        assert e.routes.len() == count && e.lanes.len() == count
+    }
+}
+
+test "route retention protects a refresh during a sweep and does not chase new queues" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", Settings { route_ttl: 1, ..settings() }, 7, START)?
+        defer e.abandon()
+        let a = idle_lane(mut e, "a.test")
+        let b = idle_lane(mut e, "b.test")
+        e.routed(a, route_to("mx.a.test"), START)
+        e.routed(b, route_to("mx.b.test"), START)
+        let site = e.scheduler.bound_site(a)
+        e.advance(START + 1)
+        tidy_routes(mut e, 2)
+        let fresh = route_to("mx.a.test")
+        fresh.hosts[0].addresses = [.V4 { bits: 2 }]
+        e.routed(a, fresh, START + 1)
+        for i in 0..100u64 {
+            let q = idle_lane(mut e, "new$i.test")
+            e.routed(q, route_to("mx.new$i.test"), START + 1)
+        }
+        tidy_routes(mut e, 2)
+        assert retained_targets(e) == (101, 101)
+        e.accept(incoming("", ["user@a.test"]), b"", b"Subject: hi\r\n\r\n", START + 1)?
+        e.commit(START + 1)?
+        assert e.unresolved() is .None
+        assert e.connect((START.to_u64() + 1) * 1000) is .Some((id, way)) && id == site && way.route == fresh
+    }
+}
+
+test "route retention keeps shared paused mail, retries, outstanding lookups and admin names" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", Settings { queue_admin: true, route_ttl: 1, ..settings() }, 7, START)?
+        defer e.abandon()
+        let ms = START.to_u64() * 1000
+        e.accept(incoming("", ["a@done.test", "b@target.test", "c@retry.test", "d@lookup.test"]), b"", b"Subject: hi\r\n\r\n", START)?
+        e.commit(START)?
+        for _ in 0..3 {
+            let .Some((q, domain)) = e.unresolved() else { assert false; return }
+            e.routed(q, route_to(if domain == "retry.test" { "retry.test" } else { "shared.test" }), START)
+        }
+        let .Some((lookup, domain)) = e.unresolved() else { assert false; return }
+        assert domain == "lookup.test" && e.admin_register(admin_rule(.Suspend))?
+        let .Some((shared, _)) = e.connect(ms) else { assert false; return }
+        e.connected(shared)
+        let .Send { message } = e.take(shared, ms) else { assert false; return }
+        assert message.message.recipient == "a@done.test"
+        e.delivered(move message, reply(250, "ok"))
+        e.closed(shared)
+        let .Some((retry, _)) = e.connect(ms) else { assert false; return }
+        e.connect_failed(retry, "timeout", ms)
+        e.commit(START)?
+        e.advance(START + 1)
+        e.tidy(START + 1)?
+        assert retained_targets(e) == (2, 2) && e.unresolved() is .None
+        assert e.scheduler.counts() == (1, 2) && e.held() == 3
+        let label = "unspecified->shared.test@smtp_client"
+        let rows = e.admin_counts()
+        assert rows[1].held && rows[1].ready == 1 && rows[1].ready_name == label
+        assert rows[2].delayed == 1 && rows[2].site == retry
+        assert e.admin_sample(label, true, 10)?[0].recipient == "b@target.test"
+        assert e.admin_delete(.Suspend, "request")?
+        let .Some((q, name)) = e.unresolved() else { assert false; return }
+        assert name == "target.test"
+        e.routed(q, route_to("changed.test"), START + 1)
+        e.routed(lookup, route_to(domain), START + 1)
+        e.advance(START + 61)
+        e.tidy(START + 61)?
+        // Two listed queues are still deliverable past TTL. Both old sites
+        // lost their targets, but even the drained queue retains its label.
+        assert retained_targets(e) == (2, 2) && e.admin_counts()[0].ready_name == label
+        assert e.unresolved() is .Some((_, d)) && d == "retry.test"
+        assert e.connect(ms + 61_000) is .Some((_, way)) && way.route == route_to("changed.test")
+    }
+}
+
+test "route retention protects pending dials and open connections and preserves late verdicts" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", Settings { route_ttl: 1, ..settings() }, 7, START)?
+        defer e.abandon()
+        let ms = START.to_u64() * 1000
+        e.accept(incoming("", ["a@target.test"]), b"", b"Subject: hi\r\n\r\n", START)?
+        e.commit(START)?
+        let .Some((q, _)) = e.unresolved() else { assert false; return }
+        e.routed(q, route_to("first.test"), START)
+        let .Some((first, _)) = e.connect(ms) else { assert false; return }
+        e.advance(START + 1)
+        e.routed(q, route_to("second.test"), START + 1)
+        e.tidy(START + 1)?
+        assert retained_targets(e) == (2, 2)
+        e.connected(first)
+        assert e.take(first, ms + 1000) is .Empty
+        e.closed(first)
+        e.tidy(START + 1)?
+        assert retained_targets(e) == (1, 1)
+        let .Some((second, _)) = e.connect(ms + 1000) else { assert false; return }
+        e.connected(second)
+        let .Send { message } = e.take(second, ms + 1000) else { assert false; return }
+        e.advance(START + 2)
+        e.tidy(START + 2)?
+        assert retained_targets(e) == (1, 1)
+        e.closed(second)
+        e.tidy(START + 2)?
+        assert retained_targets(e) == (0, 0)
+        e.delivered(move message, reply(250, "ok"))
+        e.commit(START + 2)?
+        assert e.held() == 0
+        assert e.take_events().any { event => event is .Delivered { site, .. } && site == "unspecified->second.test@smtp_client" }
+    }
+}
+
+test "route retention preserves site IDs, provider rate and consecutive failure backoff across lookups" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let limits = queue.Limits { connect_rate: queue.Rate { count: 1, per_ms: 3000 }, backoff_ms: 5000 }
+        let p = Provider { name: "big", mx: ["big.test"], limits, per_connection: 7 }
+        // Expire failed bounces immediately so each dial leaves an empty site.
+        let cfg = Settings { route_ttl: 1, providers: [p], retry: queue.RetryPolicy { max_age: 0 }, ..settings() }
+        let (e, _) = Engine.open("/q", move cfg, 7, START)?
+        defer e.abandon()
+        let now = START
+        let original = 0u32
+        // One successful connection spends the provider token. The next
+        // two failures pause the site for five and then ten seconds.
+        for offset in [0u32, 3, 8, 18] {
+            e.advance(now)
+            e.tidy(now)?
+            assert retained_targets(e) == (0, 0)
+            e.accept(incoming("", ["a@big.test"]), b"", b"Subject: hi\r\n\r\n", now)?
+            e.commit(now)?
+            let .Some((q, domain)) = e.unresolved() else { assert false; return }
+            assert q == 0
+            e.routed(q, route_to(domain), now)
+            let dial = START + offset
+            let ms = dial.to_u64() * 1000
+            if dial > now {
+                assert e.connect(now.to_u64() * 1000) is .None
+                assert e.wake_ms() == .Some(ms)
+                e.advance(dial)
+            }
+            let .Some((site, way)) = e.connect(ms) else { assert false; return }
+            if offset == 0 { original = site }
+            assert site == original && way.per_connection == 7
+            if offset == 3 || offset == 8 { e.connect_failed(site, "timeout", ms) }
+            else {
+                e.connected(site)
+                let .Send { message } = e.take(site, ms) else { assert false; return }
+                e.delivered(move message, reply(250, "ok"))
+                e.closed(site)
+            }
+            e.commit(dial)?
+            assert e.held() == 0
+            now = dial + 1
+        }
+    }
+}

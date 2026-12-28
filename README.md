@@ -13,17 +13,34 @@ SMTP `250` after DATA and HTTP `201` wait for a successful disk sync.
 They confirm queue acceptance. Delivery can still fail or repeat after a crash.
 An opt-in [HTTP 202](API.md#pending-responses) is provisional and can be lost.
 
+## Standalone features to try
+
+Start with the [loopback walkthrough](#try-it-on-loopback). The test suite
+runs against a disposable spool and local recipients. No application
+repository or external mail account is required.
+
+- [Queue administration](docs/queue-admin.md) uses a separate token for
+  inspection, holds, cancellation and relabeling. Keep all rule and label
+  files with the spool when restoring a test.
+- [Signing profiles](docs/dkim-identities.md) bind each envelope domain
+  to a visible From domain and up to two DKIM identities.
+- [Delivery limits](docs/configuration.md) bound outbound connections,
+  message buffers and outstanding MX lookups. A fixed relay with
+  `outbound_tls = "verified"` now requires `smart_host_name`.
+- [Retained events](docs/event-atomicity.md) recover committed decisions
+  after a crash. These opt-in formats require a fresh finite spool, retain
+  message bodies and change DSN handling. Stop the relay before export.
+
+The [feature checklist](FEATURES.md) tracks remaining gaps with KumoMTA.
+These features are experimental. Test with synthetic messages only.
+
 ## Loopback benchmarks
 
 ### Linux HTTP 201 with recoverable events
 
-A separate [retained-journal candidate](bench/mta/results/deferred/dkim-stack/RETAINED.md)
-handled three synthetic Sequenzy export notices through a loopback TLS relay.
-After a lost reply and a 503 following acceptance, the test recovered the
-original IDs without resubmitting. It verified three deliveries, six DKIM
-signatures and six signed events after a forced restart. This is a supervised
-QA test. Live worker routing, complaint handling and application event
-processing remain open. Keep customer mail on KumoMTA.
+The [retained-journal benchmark](bench/mta/results/deferred/dkim-stack/RETAINED.md)
+used synthetic messages and a loopback SMTP sink. Follow the pinned build
+instructions to reproduce the measurements.
 
 The server chart uses the v9 stream run. All nine dual-signature pairs
 cleared 2× with a median of **3.026× KumoMTA**. All six single-key text
@@ -42,12 +59,12 @@ the application, TLS and notification delivery. v9 prepares the first
 8 MiB segment before timing. Later segments count toward elapsed time.
 Both formats require a fresh finite spool and keep all history. See
 [all 54 pairs, build patches and limits](bench/mta/results/deferred/dkim-stack/RETAINED.md).
-The default executable is unchanged.
+These results apply to the linked builds. The current source on `main` has
+separate changes and keeps the original RSA implementation and CPU placement.
 
 ### Earlier candidates
 
-**These measurements use an experimental candidate.** The public executable
-is unchanged. The [candidate patch](bench/mta/results/deferred/dkim-stack/candidate.patch)
+**These measurements use an experimental candidate.** The [candidate patch](bench/mta/results/deferred/dkim-stack/candidate.patch)
 applies to [BloodMTA `41b3d01`](https://github.com/Sequenzy/bloodmta/commit/41b3d0142534a36749ff0e3c5b9918a8164914d1)
 with Blood 0.0.23. See [build commands and reproduction steps](bench/mta/results/deferred/dkim-stack/REPRODUCE.md)
 and [download the chart data](site/trials.csv).

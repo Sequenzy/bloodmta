@@ -11,6 +11,16 @@ priv fn load(mut e: Engine, ref: spool.Ref, move bytes: std.bytes.Bytes) -> Load
     if !e.recent.is_empty() && forget(mut e, ref) is .Some(fresh) { return move fresh }
     // Store.load appends. Neither an old message nor a failed read is part of this one.
     bytes.clear()
+    // With a budget use an exact allocation. Growing a reused or shared
+    // message in stages can otherwise leave a buffer twice its size.
+    if e.settings.delivery_buffer != 0 {
+        let info = e.store.info(ref) catch { _ => fail Unreadable {} }
+        let needed = info.load_size()
+        if needed > e.settings.delivery_buffer { fail Unreadable {} }
+        if bytes.cap() < needed || bytes.cap() > e.settings.delivery_buffer {
+            bytes = std.bytes.Bytes.with_capacity(needed)
+        }
+    }
     let at = e.store.load(ref, mut bytes) catch {
         spool.Error.Corrupt => { set_aside(mut e, ref); fail Unreadable {} }
         why => { e.events.push(.DiskTrouble { why: "$why" }); fail Unreadable {} }
@@ -19,6 +29,9 @@ priv fn load(mut e: Engine, ref: spool.Ref, move bytes: std.bytes.Bytes) -> Load
         mail.BadEnvelope {} => { set_aside(mut e, ref); fail Unreadable {} }
     }
     if envelope.packed is .Some(p) {
+        if e.settings.delivery_buffer != 0 && p.prefix.to_u64() + p.original.to_u64() > e.settings.delivery_buffer {
+            fail Unreadable {}
+        }
         let stored = bytes.view_range(at.body_from, at.body_to)
         let unpacked = if p.parts == 0 { spool.unpack_body(stored, p.prefix.to_u64(), p.original.to_u64(), p.crc) }
             else { spool.unpack_parts(stored, p.prefix.to_u64(), p.original.to_u64(), p.crc, p.parts) }
@@ -43,6 +56,7 @@ priv fn load_envelope(mut e: Engine, ref: spool.Ref) -> mail.Envelope needs { st
 }
 
 priv fn set_aside(mut e: Engine, ref: spool.Ref) {
+    if e.settings.event_journal_bytes != 0 { e.event_fault = true }
     e.store.quarantine(ref) catch {
         // It stays held, so the caller schedules it again.
         why => { e.events.push(.DiskTrouble { why: "setting message ${ref.id} aside: $why" }); return }
@@ -51,14 +65,30 @@ priv fn set_aside(mut e: Engine, ref: spool.Ref) {
 }
 
 /// Moves time forward: messages that are due become ready.
-pub fn Engine.advance(mut e: Engine, now: u32) { e.scheduler.advance(now) }
+pub fn Engine.advance(mut e: Engine, now: u32) { e.now = now; e.scheduler.advance(now) }
 
 /// By when to run the loop again, in Unix milliseconds. See [[queue.Scheduler.wake_ms]].
-pub fn Engine.wake_ms(e: Engine) -> Option<u64> { e.scheduler.wake_ms() }
+pub fn Engine.wake_ms(e: Engine) -> Option<u64> {
+    e.wake_for_capacity(true)
+}
+
+/// Include retries, lookups and admin deadlines even if no more connections fit.
+pub fn Engine.wake_for_capacity(e: Engine, can_dial: bool) -> Option<u64> {
+    e.wake_for_work(can_dial, true)
+}
+
+/// A saturated resolver still needs to wake for queue changes and admin deadlines.
+pub fn Engine.wake_for_work(e: Engine, can_dial: bool, can_lookup: bool) -> Option<u64> {
+    let wake = e.scheduler.wake_for_work(can_dial, can_lookup)
+    if e.admin.rules.is_empty() { return wake }
+    let rule = if e.has_pending() { e.admin.next_ms } else { std.num.min(e.admin.next_ms, e.admin.sweep) }
+    .Some(std.num.min(wake ?? std.u64.MAX, rule))
+}
 
 /// A domain whose mail servers must be looked up. Each is returned once: answer with
 /// [[Engine.routed]] or [[Engine.unroutable]], however long it takes.
 pub fn Engine.unresolved(mut e: Engine) -> Option<(u32, str)> {
+    if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .None }
     let id = e.scheduler.unresolved()?
     .Some((id, e.lanes[id.to_u64()].domain.clone()))
 }
@@ -77,7 +107,52 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) {
         e.scheduler.share(id, "$source\n${p.name}", p.limits)
         id
     } else { e.scheduler.bind(queue, "$source\n\n${route.site}", e.settings.limits, until) }
-    e.routes.insert(site, Way { route: route.clone(), source, per_connection })
+    let at = e.routes.put(site, Way { route: route.clone(), source, per_connection })
+    // A DNS answer can rebind a queue already visited in this pass.
+    // New entries are appended outside the pass's snapshot.
+    if at == e.route_sweep.keep.len() { e.route_sweep.keep.push(false) }
+    if at < e.route_sweep.sites { e.route_sweep.keep[at] = true }
+    if !e.admin.rules.is_empty() { refresh_hold(mut e, queue) }
+}
+
+priv const ROUTE_TIDY_STEPS: u64 = 4096
+
+/// Walk a fixed snapshot backwards so new queues cannot delay reclamation.
+/// Map.put replaces in place and entries are never removed, so a mark
+/// stays with its site across growth. Clear each mark as its site is swept.
+priv struct RouteSweep {
+    priv queues: u64 = 0
+    priv sites: u64 = 0
+    priv keep: Vec<bool> = []
+}
+
+priv fn tidy_routes(mut e: Engine, steps: u64) {
+    if e.routes.is_empty() { return }
+    if e.route_sweep.sites == 0 {
+        e.route_sweep.queues = e.lanes.len()
+        e.route_sweep.sites = e.routes.len()
+    }
+    for _ in 0..steps {
+        // All queues sharing a site must be checked before freeing any targets.
+        if e.route_sweep.queues > 0 {
+            e.route_sweep.queues -= 1
+            let site = e.scheduler.needed_route(e.route_sweep.queues.to_u32())
+            if site != 0 && e.routes.index_of_opt(site) is .Some(i) && i < e.route_sweep.sites {
+                e.route_sweep.keep[i] = true
+            }
+            continue
+        }
+        if e.route_sweep.sites == 0 { break }
+        e.route_sweep.sites -= 1
+        let i = e.route_sweep.sites
+        if e.route_sweep.keep[i] { e.route_sweep.keep[i] = false; continue }
+        if e.routes.values_view()[i].route.hosts.is_empty() { continue }
+        let site = e.routes.keys_view()[i]
+        if e.scheduler.connections(site) != 0 || e.scheduler.has_ready(site) { continue }
+        // Replace the vector to release its backing allocation as well as
+        // each host's name and addresses. Keep the scheduler and labels intact.
+        e.routes.with_value_mut(i) { mut way => way.route.hosts = [] }
+    }
 }
 
 pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) needs { spool.Hardware, std.sys.Fs } {
@@ -85,7 +160,7 @@ pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) 
     for token in e.scheduler.drain(queue) {
         let .Some(ref) = e.store.by_token(token) else { continue }
         match why {
-            .Temporary { why: text } => defer_unread(mut e, ref, queue, "4.4.3", text, now)
+            .Temporary { why: text } => defer_unread(mut e, ref, queue, .None, "4.4.3", text, now)
             .NoDomain => give_up_unread(mut e, ref, queue, "5.1.2", "The domain $domain does not exist", now)
             .NullMx => give_up_unread(mut e, ref, queue, "5.1.10", "The domain $domain does not take mail", now)
             .NoAddress => give_up_unread(mut e, ref, queue, "5.4.4", "The mail servers of $domain have no address", now)
@@ -96,8 +171,12 @@ pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) 
 /// A site to open one connection to, and how. Report with [[Engine.connected]] or
 /// [[Engine.connect_failed]], and later [[Engine.closed]].
 pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
+    if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .None }
     let site = e.scheduler.connect(now_ms)?
-    if e.routes.lookup(site) is .Some(way) { .Some((site, way)) } else { .None }
+    let way = e.routes.lookup(site)?
+    // A label-only entry cannot become ready without a new routed call.
+    assert !way.route.hosts.is_empty()
+    .Some((site, way))
 }
 
 pub fn Engine.connected(mut e: Engine, site: u32) { e.scheduler.connected(site) }
@@ -106,14 +185,17 @@ pub fn Engine.connected(mut e: Engine, site: u32) { e.scheduler.connected(site) 
 pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) needs { spool.Hardware, std.sys.Fs } {
     e.scheduler.connect_failed(site, now_ms)
     for d in e.scheduler.drain_site(site) {
-        if e.store.by_token(d.token) is .Some(ref) { defer_unread(mut e, ref, d.queue, "4.4.1", why, (now_ms / 1000).to_u32()) }
+        if e.store.by_token(d.token) is .Some(ref) { defer_unread(mut e, ref, d.queue, .Some(site), "4.4.1", why, (now_ms / 1000).to_u32()) }
     }
 }
 
 pub fn Engine.closed(mut e: Engine, site: u32) { e.scheduler.closed(site) }
 
 /// Only a successfully signed message can enter the SMTP client.
-pub struct Unsigned { priv message: Outbound }
+pub struct Unsigned {
+    priv message: Outbound
+    priv delivery_buffer: u64
+}
 
 pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) -> Result<Outbound, Unsigned> needs { dkim.Signer } {
     let .Some(s) = job.message.envelope.signing else { return .Err(move job) }
@@ -123,6 +205,7 @@ pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) 
     let domain = smtp.domain_of(job.message.envelope.sender)
     let .Ok(top) = try dkim.sign_domain(body, domain, signing, job.message.envelope.received) else { return .Err(move job) }
     if top.is_empty() { return .Err(move job) }
+    if job.delivery_buffer != 0 && job.message.message.size + top.len() > job.delivery_buffer { return .Err(move job) }
     if top.len() <= job.message.body_from {
         // Keep the entire MIME payload in place. Move just the trace into
         // the unused prefix, then install the complete signature set.
@@ -145,7 +228,7 @@ pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy: str) 
 pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) {
     let m = job.message
     let .Some(ref) = held_ref(e, m) else { return }
-    retry_later(mut e, ref, m.queue, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", "4.3.0", "DKIM signing failed", now)
+    retry_later(mut e, ref, m.queue, .None, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", "4.3.0", "DKIM signing failed", now)
 }
 
 pub enum Next {
@@ -165,6 +248,7 @@ pub fn Engine.take(mut e: Engine, site: u32, now_ms: u64) -> Next needs { spool.
 
 /// Like [[Engine.take]], reusing a previous read allocation on a cache miss.
 pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: std.bytes.Bytes) -> Next needs { spool.Hardware, std.sys.Fs } {
+    if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .Empty }
     loop {
         match e.scheduler.take(site, now_ms) {
             .Empty => return .Empty
@@ -180,8 +264,8 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                 }
                 let Loaded { envelope, bytes, body_from } = move got
                 let message = smtp.Outgoing { sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
-                let item = Outbound { token, queue, id: ref.id, message, envelope, bytes, body_from }
-                if item.envelope.signing is .Some(_) { return .Sign { job: Unsigned { message: move item } } }
+                let item = Outbound { token, queue, site, id: ref.id, message, envelope, bytes, body_from }
+                if item.envelope.signing is .Some(_) { return .Sign { job: Unsigned { message: move item, delivery_buffer: e.settings.delivery_buffer } } }
                 return .Send { message: move item }
             }
         }
@@ -195,6 +279,18 @@ priv fn held_ref(e: Engine, m: Outbound) -> Option<spool.Ref> {
     if ref.id == m.id { .Some(ref) } else { .None }
 }
 
+/// Use the actual connection's site, even when a new MX lookup has
+/// already rebound the scheduled queue. Pre-SMTP failures have none.
+priv fn attempt_labels(e: Engine, attempted: Option<u32>) -> (str, str) {
+    let .Some(site) = attempted else { return ("", "") }
+    let .Some(way) = e.routes.get_view(site) else { return ("", "") }
+    // Do not amplify a huge MX list into every event, or truncate a name
+    // into an unrelated queue. The admin API accepts up to 512 bytes.
+    let source_len = if way.source.is_empty() { "unspecified".len() } else { way.source.len() }
+    if source_len + "->@smtp_client".len() + way.route.site.len() > 512 { return (way.source.clone(), "") }
+    (way.source.clone(), ready_label(way))
+}
+
 /// The remote server took the message.
 pub fn Engine.delivered(mut e: Engine, move m: Outbound, reply: smtp.Reply) {
     let _ = e.delivered_buffer(move m, reply)
@@ -204,8 +300,9 @@ pub fn Engine.delivered(mut e: Engine, move m: Outbound, reply: smtp.Reply) {
 /// message. A stale completion must not retire another message or supply data.
 pub fn Engine.delivered_buffer(mut e: Engine, move m: Outbound, reply: smtp.Reply) -> std.bytes.Bytes {
     let .Some(ref) = held_ref(e, m) else { return std.bytes.Bytes.new() }
-    finish(mut e, ref)
-    e.events.push(.Delivered { id: m.id, recipient: move m.message.recipient, reply: reply.summary(), source: e.lanes[m.queue.to_u64()].source.clone() })
+    let (source, site) = attempt_labels(e, .Some(m.site))
+    let now = e.now
+    record_verdict(mut e, ref, m.queue, .Delivered { id: m.id, recipient: move m.message.recipient, reply: reply.summary(), source, site }, now)
     if m.bytes.cap() > 65_536 { return std.bytes.Bytes.new() }
     m.bytes.clear()
     move m.bytes
@@ -217,9 +314,9 @@ pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.
     let status = if !reply.enhanced.is_empty() { reply.enhanced.clone() } else if reply.is_temporary() { "4.0.0" } else { "5.0.0" }
     let content = m.bytes.view_range(m.body_from, m.bytes.len())
     if reply.is_temporary() {
-        retry_later(mut e, ref, m.queue, m.envelope, content, server, status, reply.summary(), now)
+        retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, status, reply.summary(), now)
     } else {
-        close_message(mut e, ref, m.queue, m.envelope, content, server, status, reply.summary(), false, now)
+        close_message(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, status, reply.summary(), false, now)
     }
 }
 
@@ -227,25 +324,31 @@ pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.
 /// so it is sent again.
 pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str, now: u32) {
     let .Some(ref) = held_ref(e, m) else { return }
-    retry_later(mut e, ref, m.queue, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, "4.4.2", why, now)
+    retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, "4.4.2", why, now)
 }
 
 /// [[retry_later]] for a message that is still on disk. Most of these only wait for a server to
 /// come back, so the content is read only when the message has expired and must bounce.
-priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
+priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
     if !e.recent.is_empty() { let _ = forget(mut e, ref) }
     let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    if next_try(e, ref, envelope, now) is .Some(_) {
-        retry_later(mut e, ref, queue, envelope, b"", "", status, why, now)
+    if next_try(e, ref, envelope, now) is .Some(_) || event_only(e, ref) {
+        retry_later(mut e, ref, queue, attempted, envelope, b"", "", status, why, now)
         return
     }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    retry_later(mut e, ref, queue, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, now)
+    retry_later(mut e, ref, queue, attempted, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, now)
 }
 
 priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs } {
+    if event_only(e, ref) {
+        if !e.recent.is_empty() { let _ = forget(mut e, ref) }
+        let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
+        close_message(mut e, ref, queue, .None, envelope, b"", "", status, why, false, now)
+        return
+    }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    close_message(mut e, ref, queue, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, false, now)
+    close_message(mut e, ref, queue, .None, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", status, why, false, now)
 }
 
 /// Schedules a message again in a minute, unless it was set aside.
@@ -265,43 +368,67 @@ priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -
 }
 
 /// Schedules another try, or expires the message.
-priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, now: u32) {
+priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, now: u32) {
     let .Some(due) = next_try(e, ref, envelope, now) else {
-        close_message(mut e, ref, queue, envelope, content, server, "4.4.7", "Too old to try again. The last problem was: $why", true, now)
+        close_message(mut e, ref, queue, attempted, envelope, content, server, "4.4.7", "Too old to try again. The last problem was: $why", true, now)
         return
     }
     let attempts = attempts_after(e, ref)
-    // Not noted on disk, it would only be tried too early after a restart.
-    e.store.retry(ref, due, attempts) catch { trouble => e.events.push(.DiskTrouble { why: "deferring message ${ref.id}: $trouble" }) }
-    e.scheduler.add(queue, ref.token(), due)
-    e.events.push(.Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone() })
+    let (source, site) = attempt_labels(e, attempted)
+    record_verdict(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site }, now)
 }
 
-/// Ends a message without delivery. Its sender gets a bounce, unless it was a bounce itself.
-priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, expired: bool, now: u32) {
-    let recipient = envelope.recipient.clone()
+/// The committed HTTP receipt covers every recipient, including eager
+/// signing and fan-out. SMTP identities and tenant labels can overlap.
+priv fn event_only(e: Engine, ref: spool.Ref) -> bool {
+    e.settings.event_journal_bytes != 0 && e.store.is_submission(ref)
+}
+
+/// HTTP with an event journal reports failures through the retained event. Avoid sending
+/// headers to the return path or making retirement wait for a separate DSN.
+priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, status: str, why: str, expired: bool, now: u32) {
+    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone() } } else {
+        let (source, site) = attempt_labels(e, attempted)
+        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site }
+    }
+    if event_only(e, ref) {
+        record_verdict(mut e, ref, queue, move event, now)
+        return
+    }
     let failure = mail.Failure {
         our_name: e.settings.hostname.clone(), id: ref.id, worker_id: e.settings.worker_id, now,
         remote: server.clone(), status: status.clone(), reason: why.clone(),
     }
     let .Some(bounce) = mail.bounce(envelope, content, failure) else {
-        finish(mut e, ref)
-        e.events.push(.Dropped { id: ref.id, recipient, why: why.clone() })
+        record_verdict(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone() }, now)
         return
     }
     let wide = mail.bounce_is_utf8(envelope)
     let back = mail.Envelope { sender: "", recipient: envelope.sender.clone(), received: now, eight_bit: wide, utf8: wide, tenant: envelope.tenant.clone(), campaign: envelope.campaign.clone() }
-    stage(mut e, [back], b"", bounce.view_of(), bounce.len(), "", now, .None) catch {
-        // No room for the bounce: keep the message, or its sender would never know.
+    stage_bounce(mut e, ref, queue, move event, PendingBounce { envelopes: [back], body: move bounce }, now)
+}
+
+/// Keep an unstaged bounce off the delivery scheduler in event journals. When the current
+/// batch fills, retry only this staging step using the original decision.
+priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Event, move bounce: PendingBounce, decided: u32) {
+    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None) catch {
         problem => {
-            e.events.push(.DiskTrouble { why: "no room for the bounce of message ${ref.id}: $problem" })
-            keep(mut e, ref, queue, now)
+            if e.settings.event_journal_bytes == 0 {
+                e.events.push(.DiskTrouble { why: "no room for the bounce of message ${ref.id}: $problem" })
+                keep(mut e, ref, queue, decided)
+                return
+            }
+            let failed = problem != .Busy || e.staged_bytes() == 0 || e.store.pipeline_failed()
+            if failed {
+                e.event_fault = true
+                e.events.push(.DiskTrouble { why: "staging bounce of message ${ref.id}: $problem" })
+            }
+            e.closing.push(Closing { ref, queue, decided, failed, event: .Some(move event), bounce: .Some(move bounce) })
             return
         }
     }
-    // Finished only after the commit that makes the bounce safe.
-    let event: Event = if expired { .Expired { id: ref.id, recipient, why: why.clone() } } else { .Bounced { id: ref.id, recipient, why: why.clone() } }
-    e.closing.push(Closing { ref, queue, event: .Some(event) })
+    // Finish only after the commit that makes this bounce safe.
+    e.closing.push(Closing { ref, queue, decided, event: .Some(move event) })
 }
 
 /// A connection closed before the preceding DATA had its verdict. The

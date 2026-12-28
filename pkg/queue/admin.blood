@@ -1,0 +1,153 @@
+/// Administrative selection covers both the retry wheel and the ready list.
+/// A token handed to a connection is in neither and cannot be cancelled.
+namespace queue
+
+@derive(Copy)
+pub struct Scheduled { pub queue: u32, pub token: u32, pub due: u32 }
+
+/// Keep suspended mail and its retry time in place. It still counts as
+/// scheduled, but must never contribute to a site's demand for connections.
+pub fn Scheduler.hold(mut s: Scheduler, id: u32, paused: bool) {
+    if id.to_u64() >= s.queues.len() { return }
+    let q = s.queues[id.to_u64()]
+    if q.paused == paused { return }
+    s.queues[id.to_u64()].paused = paused
+    if paused {
+        if q.place == .Listed { unlist(mut s, id) }
+        s.sites[q.site.to_u64()].ready -= q.ready
+    } else {
+        if q.place == .Idle && s.wheel.now >= q.bound_until { s.queues[id.to_u64()].site = 0 }
+        let site = s.queues[id.to_u64()].site
+        s.sites[site.to_u64()].ready += q.ready
+        if q.ready > 0 && q.place == .Idle { list_queue(mut s, id) }
+    }
+}
+
+pub fn Scheduler.bound_site(s: Scheduler, id: u32) -> u32 { s.queues[id.to_u64()].site }
+
+/// Delayed and ready counts include suspended mail, excluding active deliveries.
+pub fn Scheduler.queue_counts(s: Scheduler, id: u32) -> (u64, u64) {
+    let q = s.queues[id.to_u64()]
+    (q.delayed.to_u64(), q.ready.to_u64())
+}
+
+/// Includes connections currently being established.
+pub fn Scheduler.connections(s: Scheduler, site: u32) -> u32 { s.sites[site.to_u64()].meter.open }
+
+/// When the site or provider last spent the slot or connection token that
+/// prevents another dial. Reading a snapshot never spends a token.
+@derive(Copy, Eq)
+pub struct DialLimits {
+    pub connections: Option<u64> = .None
+    pub rate: Option<u64> = .None
+}
+
+priv fn add_dial_limits(mut result: DialLimits, m: Meter, now_ms: u64) {
+    let since = std.num.min(m.last_open_ms, now_ms)
+    if m.open >= m.limits.max_connections {
+        result.connections = .Some(std.num.min(result.connections ?? since, since))
+    }
+    if bucket_wait(m.connects, m.limits.connect_rate, now_ms) is .Some(_) {
+        result.rate = .Some(std.num.min(result.rate ?? since, since))
+    }
+}
+
+pub fn Scheduler.dial_limits(s: Scheduler, site: u32, now_ms: u64) -> DialLimits {
+    let result = DialLimits {}
+    if site == 0 || site.to_u64() >= s.sites.len() { return result }
+    let x = s.sites[site.to_u64()]
+    if x.ready <= x.starting { return result }
+    add_dial_limits(mut result, x.meter, now_ms)
+    if x.group != NIL { add_dial_limits(mut result, s.groups[x.group.to_u64()].meter, now_ms) }
+    result
+}
+
+/// Preserve visit order while skipping unrelated ready queues. The retry
+/// wheel is shared. Walk it only if selected retries can fill the sample.
+pub fn Scheduler.sample(s: Scheduler, selected: Vec<bool>, ready_only: bool, limit: u64) -> Vec<u32> {
+    let tokens = Vec.new<u32>()
+    if limit == 0 || selected.len() != s.queues.len() { return tokens }
+    let delayed: u64 = 0
+    for i in 0..selected.len() {
+        if !selected[i] { continue }
+        delayed += s.queues[i].delayed.to_u64()
+        let n = s.queues[i].head
+        while n != NIL {
+            let item = s.wheel.items[n.to_u64()]
+            tokens.push(item.token)
+            if tokens.len() == limit { return tokens }
+            n = item.next
+        }
+    }
+    if ready_only || delayed == 0 { return tokens }
+    for head in s.wheel.heads {
+        let n = head
+        while n != NIL {
+            let item = s.wheel.items[n.to_u64()]
+            if selected[item.queue.to_u64()] {
+                tokens.push(item.token)
+                delayed -= 1
+                if tokens.len() == limit || delayed == 0 { return tokens }
+            }
+            n = item.next
+        }
+    }
+    tokens
+}
+
+/// Iterate only reachable entries. A free wheel slot can retain a stale token.
+pub fn Scheduler.visit(s: Scheduler, visit: |Scheduled, bool| -> ()) {
+    for q in s.queues {
+        let n = q.head
+        while n != NIL {
+            let item = s.wheel.items[n.to_u64()]
+            visit(Scheduled { queue: item.queue, token: item.token, due: item.due }, true)
+            n = item.next
+        }
+    }
+    for head in s.wheel.heads {
+        let n = head
+        while n != NIL {
+            let item = s.wheel.items[n.to_u64()]
+            visit(Scheduled { queue: item.queue, token: item.token, due: item.due }, false)
+            n = item.next
+        }
+    }
+}
+
+/// Caller must reschedule or finish every returned token. Keep DNS lookups
+/// in progress, so a response never resolves the wrong queue.
+pub fn Scheduler.withdraw(mut s: Scheduler, selected: Vec<bool>, limit: u64) -> Vec<Scheduled> {
+    let out = Vec.new<Scheduled>()
+    if selected.len() != s.queues.len() { return out }
+    for i in 0..selected.len() {
+        if !selected[i] { continue }
+        while s.queues[i].head != NIL && out.len() < limit {
+            let due = s.wheel.items[s.queues[i].head.to_u64()].due
+            let .Some(token) = pop_message(mut s, i.to_u32()) else { break }
+            out.push(Scheduled { queue: i.to_u32(), token, due })
+        }
+        if s.queues[i].ready == 0 && s.queues[i].place == .Listed { unlist(mut s, i.to_u32()) }
+        if out.len() == limit { return out }
+    }
+    for slot in 0..s.wheel.heads.len() {
+        let prev = NIL
+        let n = s.wheel.heads[slot]
+        while n != NIL {
+            let item = s.wheel.items[n.to_u64()]
+            if selected[item.queue.to_u64()] {
+                if prev == NIL { s.wheel.heads[slot] = item.next }
+                else { s.wheel.items[prev.to_u64()].next = item.next }
+                s.wheel.waiting -= 1
+                s.queues[item.queue.to_u64()].delayed -= 1
+                wheel_free(mut s.wheel, n)
+                out.push(Scheduled { queue: item.queue, token: item.token, due: item.due })
+                if out.len() == limit { return out }
+            } else { prev = n }
+            n = item.next
+        }
+    }
+    out
+}
+
+pub fn Scheduler.is_held(s: Scheduler, id: u32) -> bool { s.queues[id.to_u64()].paused }

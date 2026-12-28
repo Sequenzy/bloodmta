@@ -1,0 +1,109 @@
+namespace mta
+
+priv fn admin_rule(action: Directive) -> Rule {
+    Rule { id: "request", selector: Selection { domain: "target.test" }, action,
+        reason: "operator action", expires_ms: (START.to_u64() + 10) * 1000 }
+}
+
+test "an administrative bounce only retires scheduled work and never a message in flight" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", Settings { queue_admin: true, ..settings() }, 1, START)?
+        let m = incoming("from@origin.test", ["one@target.test", "two@target.test"])
+        let _ = try e.accept(m, b"", b"Subject: hi\r\n\r\nbody\r\n", START)
+        let _ = try e.commit(START)
+        if next_out(mut e, START) is .Some((site, message)) {
+            assert (try e.admin_register(admin_rule(.Bounce))) is .Ok(true)
+            assert (try e.admin_tick(START.to_u64() * 1000)) is .Ok(_)
+            assert e.held() == 1 && e.admin_rules()[0].total == 1
+            assert e.take_events().any { event => event is .AdminBounce { recipient, .. } && recipient == "two@target.test" }
+            e.delivered(message, reply(250, "ok"))
+            e.closed(site)
+            assert (try e.commit(START)) is .Ok(_) && e.held() == 0
+            assert e.take_events().any { event => event is .Delivered { recipient, .. } && recipient == "one@target.test" }
+        } else { assert false }
+        e.close(START)?
+        let (again, _) = Engine.open("/q", Settings { queue_admin: true, ..settings() }, 2, START)?
+        assert again.held() == 0
+        again.close(START)?
+    }
+}
+
+test "unsafe selectors cannot operate on all queues through public engine methods" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed } {
+        let (e, _) = Engine.open("/q", Settings { queue_admin: true, ..settings() }, 1, START)?
+        let m = incoming("from@origin.test", ["one@target.test"])
+        let _ = try e.accept(m, b"", b"Subject: hi\r\n\r\nbody\r\n", START)
+        let _ = try e.commit(START)
+        assert (try e.admin_register(Rule { selector: Selection {}, ..admin_rule(.Bounce) })) is .Ok(false)
+        assert (try e.admin_rebind(Selection {}, "new", "", "reason", false, START)) is .Err(.BadOption)
+        assert (try e.admin_finish(Selection {}, "reason", START)) is .Err(.BadOption)
+        assert e.held() == 1
+        e.close(START)?
+    }
+}
+
+test "admin bounce reports cancellations only after durable commit across write and sync faults" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let failures: u64 = 0
+        let successes: u64 = 0
+        for at in 1..40u64 {
+            for retry in [false, true] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let (e, _) = Engine.open("/q", Settings { queue_admin: true, journal: true, ..settings() }, 1, START)?
+                let m = incoming("from@origin.test", ["one@target.test", "two@other.test"])
+                assert (try e.accept(m, b"", b"Subject: hi\r\n\r\nbody\r\n", START)) is .Ok(_)
+                assert (try e.commit(START)) is .Ok(_)
+                assert (try e.admin_register(admin_rule(.Bounce))) is .Ok(true)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+                let done = (try e.admin_tick(START.to_u64() * 1000)) is .Ok(_)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert e.admin_rules()[0].failed == !done
+                assert e.admin_rules()[0].total == if done { 1 } else { 0 }
+                assert e.take_events().any({ event => event is .AdminBounce { .. } }) == done
+                if done { successes += 1 } else { failures += 1 }
+                let recovered = !done && retry && e.has_pending()
+                if recovered {
+                    assert (try e.commit(START)) is .Ok(_)
+                    assert e.take_events().any { event => event is .AdminBounce { .. } }
+                }
+                e.abandon()
+                std.sim.Disk.crash(at * 7)
+                let (again, _) = Engine.open("/q", Settings { queue_admin: true, journal: true, ..settings() }, 2, START)?
+                assert again.admin_counts().any { q => q.name == "other.test" && q.count == 1 }
+                if done || recovered { assert again.held() == 1 }
+                again.close(START)?
+            }
+        }
+        assert failures > 0 && successes > 0
+    }
+}
+
+test "admin rebind keeps acknowledged labels and preserves every queued ID across disk faults" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let failures: u64 = 0
+        let successes: u64 = 0
+        for at in 1..40u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (e, _) = Engine.open("/q", Settings { queue_admin: true, journal: true, ..settings() }, 1, START)?
+            let m = incoming("from@origin.test", ["one@target.test", "two@other.test"])
+            assert (try e.accept(m, b"", b"Subject: hi\r\n\r\nbody\r\n", START)) is .Ok(_)
+            assert (try e.commit(START)) is .Ok(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, meta_eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            let done = (try e.admin_rebind(Selection { domain: "target.test" }, "review", "tenant", "operator", false, START)) is .Ok(1)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if done { successes += 1 } else { failures += 1 }
+            assert e.scheduler.counts() == (0, 2)
+            e.abandon()
+            std.sim.Disk.crash(at * 7)
+            let (again, _) = Engine.open("/q", Settings { queue_admin: true, journal: true, ..settings() }, 2, START)?
+            assert again.held() == 2 && again.scheduler.counts() == (0, 2)
+            assert (try again.admin_lookup(2)) is .Ok(.Some(m)) && m.recipient == "two@other.test" && m.campaign == ""
+            if done {
+                assert (try again.admin_lookup(1)) is .Ok(.Some(m)) && m.recipient == "one@target.test" && m.campaign == "review"
+                assert again.admin_counts().any { q => q.name == "review:tenant@target.test" && q.count == 1 }
+            }
+            again.close(START)?
+        }
+        assert failures > 0 && successes > 0
+    }
+}

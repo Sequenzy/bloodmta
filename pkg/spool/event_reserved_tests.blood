@@ -1,0 +1,364 @@
+/// V9 retains the entire event history in prewritten, checksummed blocks.
+/// A reservation is never a receipt, a delivery decision or a sync boundary.
+namespace spool
+
+priv fn v9_options() -> Options {
+    Options { reserved: true, segment_bytes: 4 * BLOCK_BYTES, ..event_writer_options() }
+}
+
+/// Neither recovery nor the offline exporter may silently skip a corrupt
+/// frame. In particular no callback may observe an otherwise valid prefix.
+priv fn v9_refuse(options: Options) needs { std.sys.Fs } {
+    match try open("/q", options) {
+        .Ok((s, _)) => { s.abandon(); assert false }
+        .Err(why) => assert why is .Io { kind: .Invalid } || why is .Corrupt
+    }
+    let count = 0u64
+    let history = try read_events("/q", options) { _, _ => count += 1; true }
+    assert history is .Err(_) && count == 0
+}
+
+test "v9 requires its own layout and a barrier even with a one-block segment target" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { segment_bytes: BLOCK_BYTES, ..v9_options() }
+        for previous in [v7_options(), event_writer_options()] {
+            with_store("/old", previous) { mut s, _ => try {
+                let _ = v7_submit(mut s, 1, 128)?
+            } }?
+            assert (try with_store("/old", options, { mut _s, _ => .Ok(()) })) is .Err(_)
+            std.sys.Fs.remove_tree("/old")?
+        }
+        with_store("/q", options) { mut s, _ => try {
+            let pair = append_pair(mut s, "a")?
+            assert !s.can_pipeline()
+            assert (try s.write_pending()) is .Err(.BadOption)
+            match try s.begin_pipeline() {
+                .Ok(p) => { let _ = try s.complete_sync(move p); assert false }
+                .Err(why) => assert why is .BatchFull
+            }
+            let p = s.begin_sync()?
+            assert (try s.write_tail(p)) is .Err(.BadOption)
+            assert (try append_pair(mut s, "b")) is .Err(.BatchFull)
+            check_private(s, "a", pair)
+            p.sync()
+            check_private(s, "a", pair)
+            s.complete_sync(move p)?
+            check_published(s, "a", 1)?
+            assert s.entries[pair[1].token().to_u64()].shared
+            assert s.segment_count() == 1 && s.disk_bytes() > BLOCK_BYTES && s.disk_bytes() % BLOCK_BYTES == 0
+            assert (try s.finish(pair[0])) is .Err(.BadOption)
+            s.finish_event(pair[0], b"sent")?
+            s.retry_event(pair[1], 510, 1, b"later")?
+            s.commit()?
+            assert s.segment_count() == 2 && s.segments[1].allocation == 2 * BLOCK_BYTES
+        } }?
+        assert std.sys.Fs.exists("/q/LOCK/v9")?
+        for previous in [v7_options(), event_writer_options()] {
+            assert (try with_store("/q", previous, { mut _s, _ => .Ok(()) })) is .Err(_)
+        }
+        with_store("/q", options) { mut s, report => try {
+            assert report.damage.is_empty() && !report.receipts_uncertain && s.len() == 1 && s.proof_count() == 1
+            let r = s.refs()[0]
+            assert r.id == 2 && s.info(r)?.due == 510 && s.info(r)?.attempts == 1
+            let data = std.bytes.Bytes.new()
+            let got = s.load(r, mut data)?
+            let want = envelope("trace")
+            want.push_bytes(bulk_body(1).view_of())
+            assert std.bytes.eq(data.view_range(got.body_from, got.body_to), want.view_of())
+            assert (try append_pair(mut s, "a")) is .Err(.BatchFull)
+        } }?
+        let expected = ["first", "second", "sent", "later"]
+        let count = 0u64
+        read_events("/q", options) { _, bytes =>
+            assert count < expected.len() && std.bytes.eq(bytes, std.bytes.of_str(expected[count]))
+            count += 1
+            true
+        }?
+        assert count == expected.len()
+    }
+}
+
+test "v9 prefilled rollover keeps each retry, fanout and retirement in order with no padding in export" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let options = Options { event_journal_bytes: 8 * BLOCK_BYTES, ..v9_options() }
+        {
+            let (s, _) = open("/q", options)?
+            defer s.abandon()
+            s.reserve_first()?
+            let pair = v7_submit(mut s, 1, 128)?
+            s.commit()?
+            s.retry_event(pair[0], 200, 1, b"temporary")?
+            s.finish_event(pair[1], b"delivered")?
+            s.commit()?
+            assert s.event_budget_available() && s.segments[0].len == 3 * BLOCK_BYTES
+            let .Some(job) = s.take_prefill() else { assert false; return }
+            let identity = job.identity
+            job.prepare()
+            assert job.ready
+            s.accept_prefill(move job)
+            assert !std.sys.Fs.exists(path_of(2))?
+            // The final link must include this administrative reschedule
+            // despite the speculative worker having already finished.
+            s.retry(pair[0], 250, 1)?
+            s.commit()?
+            let next = v7_submit(mut s, 2, 128)?
+            s.retry_event(pair[0], 400, 2, b"again")?
+            s.finish_event(pair[0], b"expired")?
+            s.commit()?
+            assert s.segment_count() == 2 && s.prefill is .None
+            assert std.sys.Fs.lstat(path_of(2))?.file_id() == .Some(identity)
+            assert !s.event_budget_available() && s.disk_bytes() == options.event_journal_bytes
+            s.retry_event(next[0], 500, 1, b"busy")?
+            s.finish_event(next[1], b"ok")?
+            s.commit()?
+            assert !s.reclaim_one()? && s.reclaim()? == 0 && !s.compact(100)?
+        }
+        std.sim.Disk.crash(440)
+        let second = std.sys.Fs.read(path_of(2))?
+        assert std.sys.Fs.read("/q/event-tip-v1")? == second.slice(0, SEGMENT_HEADER)
+        assert decode_segment_header(second.view_of()) is .Some(h) && h.prev_len == 4 * BLOCK_BYTES && h.next_id == 5
+        let expected: Vec<HistoryItem> = [
+            .Envelope { id: 1 }, .Envelope { id: 2 }, .Retry { id: 1, due: 200, attempts: 1 }, .Finish { id: 2 },
+            .Envelope { id: 3 }, .Envelope { id: 4 }, .Retry { id: 1, due: 400, attempts: 2 }, .Finish { id: 1 },
+            .Retry { id: 3, due: 500, attempts: 1 }, .Finish { id: 4 },
+        ]
+        let payloads = ["1-a", "1-b", "temporary", "delivered", "2-a", "2-b", "again", "expired", "busy", "ok"]
+        for _ in 0..2 {
+            with_store("/q", options) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain && s.len() == 1 && s.next_id == 5
+                assert s.proof_count() == 2 && s.disk_bytes() == options.event_journal_bytes && !s.event_budget_available()
+                let r = s.refs()[0]
+                assert r.id == 3 && s.is_submission(r) && s.info(r)?.attempts == 1 && s.info(r)?.due == 500
+                assert v7_proof(s, 1)?.slots.is_empty()
+                assert v7_proof(s, 2)?.slots == [r.token(), std.u32.MAX]
+                for n in 1..3u64 { assert (try v7_submit(mut s, n, 128)) is .Err(.BatchFull) }
+            } }?
+            let count = 0u64
+            read_events("/q", options) { item, bytes =>
+                assert count < expected.len() && item == expected[count] && std.bytes.eq(bytes, std.bytes.of_str(payloads[count]))
+                count += 1
+                true
+            }?
+            assert count == expected.len()
+        }
+    }
+}
+
+test "v9 interrupted segment publication accepts only empty successors beyond the durable tip" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        let tip = "/q/event-tip-v1"
+        {
+            let (s, _) = open("/q", options)?
+            defer s.abandon()
+            s.reserve_first()?
+            s.reserve_first()?
+            assert s.segment_count() == 1 && s.disk_bytes() == options.segment_bytes
+        }
+        // Rename persisted, tip replacement did not. No data has been
+        // written to the reservation and no envelope should be exported.
+        std.sys.Fs.remove(tip)?
+        read_events("/q", options) { _, _ => assert false; false }?
+        with_store("/q", options) { mut s, report => try {
+            assert report.damage.is_empty() && s.len() == 0 && s.proof_count() == 0 && s.next_id == 1
+            let _ = v7_submit(mut s, 1, 128)?
+        } }?
+        let old = std.sys.Fs.read(tip)?
+        let last = 0u64
+        with_store("/q", options) { mut s, _ => try {
+            v7_live(s, 1, 128)?
+            start_segment(mut s) catch { why => fail io_error(why) }
+            last = s.last_segment
+        } }?
+        let empty = std.sys.Fs.read(path_of(last))?
+        let latest = std.sys.Fs.read(tip)?
+        assert latest != old && latest == empty.slice(0, SEGMENT_HEADER)
+        std.sys.Fs.write(tip, old)?
+        let count = 0u64
+        read_events("/q", options) { _, _ => count += 1; true }?
+        assert count == 2
+        with_store("/q", options) { mut s, _ => try {
+            v7_live(s, 1, 128)?
+            let _ = v7_submit(mut s, 2, 128)?
+        } }?
+        let restored = std.sys.Fs.read(tip)?
+        std.sys.Fs.write(tip, old)?
+        v9_refuse(options)
+        std.sys.Fs.remove(tip)?
+        v9_refuse(options)
+        std.sys.Fs.write(tip, restored)?
+        with_store("/q", options) { mut s, _ => try {
+            v7_live(s, 1, 128)?
+            v7_live(s, 2, 128)?
+        } }?
+    }
+}
+
+/// Replay both before and after restoring the original image. The key
+/// verdict, retry state, live recipients and event history must all agree.
+priv fn v9_image_state(size: u64, retry: [u8], finish: [u8], complete: bool) needs { std.sys.Fs, Hardware } fails { Error } {
+    let options = v9_options()
+    with_store("/q", options) { mut s, report => try {
+        assert report.damage.is_empty() && !report.receipts_uncertain
+        assert (try v7_submit(mut s, 1, 128)) is .Err(.BatchFull)
+        let .Some(first) = s.find_live(1) else { fail Error.BadRef }
+        if complete {
+            assert s.proof_count() == 2 && s.len() == 3 && s.find_live(2) is .None
+            assert s.info(first)?.attempts == 1 && s.info(first)?.due == 321
+            assert (try v7_submit(mut s, 2, size)) is .Err(.BatchFull)
+            v7_live(s, 2, size)?
+        } else {
+            assert s.proof_count() == 1 && s.len() == 2 && s.proof(numbered_binding(2).name) is .None
+            assert s.info(first)?.attempts == 0 && s.info(first)?.due == 123
+            v7_live(s, 1, 128)?
+        }
+    } }?
+    let count = 0u64
+    read_events("/q", options) { item, bytes =>
+        if count < 4 { assert item == .Envelope { id: count + 1 } }
+        else if count == 4 { assert item == .Retry { id: 1, due: 321, attempts: 1 } && std.bytes.eq(bytes, retry) }
+        else { assert item == .Finish { id: 2 } && std.bytes.eq(bytes, finish) }
+        count += 1
+        true
+    }?
+    assert count == (if complete { 6 } else { 2 })
+}
+
+test "v9 detects sector tears in a mixed receipt and verdict group and reopens only intact history" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = v9_options()
+        let retry = body_for(55, 512)
+        let finish = body_for(56, BLOCK_BYTES)
+        for blocks in [1u64, 2] {
+            let size = if blocks == 1 { 1024u64 } else { 3152u64 }
+            let old = Vec.new<u8>()
+            let n = 0u64
+            {
+                let (s, _) = open("/q", options)?
+                defer s.abandon()
+                let first = v7_submit(mut s, 1, 128)?
+                s.commit()?
+                old = std.sys.Fs.read(path_of(1))?
+                let _ = v7_submit(mut s, 2, size)?
+                s.retry_event(first[0], 321, 1, retry.view_of())?
+                // Fill every sector with changed bytes. The two-block case
+                // splits the second member of the new fanout across pages.
+                n = blocks * BLOCK_BYTES - s.staged_bytes() - RECORD_HEADER
+                s.finish_event(first[1], finish.view_range(0, n))?
+                assert s.staged_bytes() == blocks * BLOCK_BYTES
+                s.commit()?
+            }
+            let path = path_of(1)
+            let full = std.sys.Fs.read(path)?
+            let at = 2 * BLOCK_BYTES
+            let end = at + blocks * BLOCK_BYTES
+            assert full.len() == options.segment_bytes && old.len() == full.len()
+            assert old.slice(0, at) == full.slice(0, at) && old.slice(end, old.len()) == full.slice(end, full.len())
+            let masks = Vec.new<u64>()
+            if blocks == 1 {
+                for mask in 1..255u64 { masks.push(mask) }
+            } else {
+                // A single missing or present sector, all prefixes and
+                // suffixes, and alternating sectors on both sides of 4 KiB.
+                for i in 0..16u64 {
+                    let bit = 1u64 << i
+                    for mask in [bit, 65535 - bit, bit - 1, 65536 - bit] {
+                        if mask != 0 && mask != 65535 { masks.push(mask) }
+                    }
+                }
+                masks.push(0x5555)
+                masks.push(0xaaaa)
+            }
+            for mask in masks {
+                let torn = old.clone()
+                for sector in 0..blocks * 8 {
+                    if mask & (1u64 << sector) == 0 { continue }
+                    let from = at + 512 * sector
+                    for i in from..from + 512 { torn[i] = full[i] }
+                }
+                assert torn != old && torn != full
+                std.sys.Fs.write(path, torn)?
+                v9_refuse(options)
+            }
+            // No sector landed, then the whole write landed. Repeated
+            // reads must leave both the file and receipt verdict unchanged.
+            for complete in [false, true] {
+                if complete { std.sys.Fs.write(path, full)? } else { std.sys.Fs.write(path, old)? }
+                for _ in 0..2 { v9_image_state(size, retry.view_of(), finish.view_range(0, n), complete)? }
+                let observed = std.sys.Fs.read(path)?
+                assert if complete { observed == full } else { observed == old }
+            }
+            // A successor certifies the previous length. Restoring even
+            // checksum-valid reservation pages now loses a known decision.
+            with_store("/q", options) { mut s, _ => try {
+                let .Some(r) = s.find_live(3) else { fail Error.BadRef }
+                s.finish_event(r, b"sent")?
+            } }?
+            std.sys.Fs.write(path, old)?
+            v9_refuse(options)
+            std.sys.Fs.write(path, full)?
+            for pos in [SEGMENT_HEADER + RECORD_HEADER, at + 512, full.len() - 1] {
+                flip(path, pos)?
+                v9_refuse(options)
+                flip(path, pos)?
+            }
+            let count = 0u64
+            read_events("/q", options) { _, _ => count += 1; true }?
+            assert count == 7
+            std.sys.Fs.remove_tree("/q")?
+        }
+    }
+}
+
+test "v9 rollover faults cannot publish a failed group or discard an earlier receipt" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let options = v9_options()
+        let failures = 0u64
+        let successes = 0u64
+        for at in 1..64u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let failed = false
+            {
+                let (s, _) = open("/q", options)?
+                defer s.abandon()
+                let first = v7_submit(mut s, 1, 128)?
+                s.commit()?
+                // Two administrative records fill the reservation without
+                // introducing any additional exportable decisions.
+                s.retry(first[0], 234, 0)?
+                s.commit()?
+                let .Some(job) = s.take_prefill() else { assert false; return }
+                job.prepare()
+                assert job.ready
+                s.accept_prefill(move job)
+                s.retry(first[0], 123, 0)?
+                s.commit()?
+                let next = v7_submit(mut s, 2, 128)?
+                s.retry_event(first[0], 321, 1, b"busy")?
+                s.finish_event(first[1], b"done")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, meta_eio_at: at,
+                    space: 0, drop_dirty_on_sync_eio: true })
+                let result = try s.commit()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if result is .Err(why) {
+                    failed = true
+                    failures += 1
+                    assert why is .Io { .. } && s.pipeline_failed() && s.staged_bytes() == 0
+                    assert s.proof_count() == 1 && s.proof(numbered_binding(2).name) is .None
+                    for r in next { assert s.by_token(r.token()) is .None }
+                    assert (try s.commit()) is .Err(.Corrupt)
+                    assert (try v7_submit(mut s, 2, 128)) is .Err(.Corrupt)
+                } else {
+                    successes += 1
+                    assert s.segment_count() == 2 && s.proof_count() == 2 && s.len() == 3
+                }
+            }
+            std.sim.Disk.crash(371 * at)
+            // Dirty pages are explicitly lost on sync EIO in this sweep.
+            // Every failure must therefore leave a clean, reusable prefix.
+            for _ in 0..2 { v9_image_state(128, b"busy", b"done", !failed)? }
+        }
+        assert failures >= 6 && successes > 0
+    }
+}

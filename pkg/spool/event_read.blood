@@ -1,0 +1,141 @@
+/// V8 and v9 keep the complete history for a finite batch. No archive or
+/// compaction may replace the envelopes that prove reception.
+namespace spool
+
+/// Publish the immutable header before writing any records. The back-links
+/// alone cannot identify a deleted final segment.
+priv fn save_event_tip(dir: str, id: u64, header: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(decode_segment_header(header) is .Some(h) && h.id == id) { fail std.sys.io(.Invalid, dir) }
+    let file = std.sys.AtomicFile.create(std.path.join(dir, "event-tip-v1"), 384)?
+    file.write_all(header) catch { why => { file.abort(); fail why } }
+    file.commit_durable(.Stable)?
+}
+
+priv fn event_layout(o: Options) -> str { if o.reserved { "v9" } else { "v8" } }
+
+priv fn verify_event_chain(dir: str, files: Vec<File>, reserved: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if has_archives(dir)? { fail std.sys.io(.Invalid, dir) }
+    let path = std.path.join(dir, "event-tip-v1")
+    let tip = 0u64
+    let stat = try std.sys.Fs.lstat(path)
+    if stat is .Ok(st) {
+        if st.kind != .File || st.len != SEGMENT_HEADER || st.nlink > 1 { fail std.sys.io(.Invalid, path) }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SEGMENT_HEADER)?
+        let .Some(h) = decode_segment_header(bytes.view_of()) else { fail std.sys.io(.Invalid, path) }
+        if h.id == 0 || h.id > files.len() || files[h.id - 1].header != .Some(h) { fail std.sys.io(.Invalid, path) }
+        tip = h.id
+    } else if stat is .Err(why) && why.kind != .NotFound { fail why.clone() }
+    let size = 0u64
+    let next = 1u64
+    for i in 0..files.len() {
+        let f = files[i]
+        let .Some(h) = f.header else { fail std.sys.io(.Invalid, dir) }
+        // A reserved segment's prev_len certifies used bytes, not allocation.
+        // replay verifies that every sector past this offset is still padding.
+        let previous = if reserved && i != 0 {
+            h.prev_len >= BLOCK_BYTES && h.prev_len % BLOCK_BYTES == 0 && h.prev_len <= size
+        } else { h.prev_len == size }
+        if f.id != i + 1 || h.prev_id != i || !previous || h.prev_torn != NOT_TORN ||
+            h.prev_sound != 0 || h.next_id < next || h.next_id == std.u64.MAX ||
+            f.size < SEGMENT_HEADER || f.size > std.u32.MAX.to_u64() { fail std.sys.io(.Invalid, dir) }
+        size = f.size
+        next = h.next_id
+    }
+    tip
+}
+
+priv fn check_event_frames(found: Vec<Found>, reserved: bool) fails { std.sys.IoError } {
+    let batch = if reserved { BLOCK_BYTES } else { SEGMENT_HEADER }
+    let padded = false
+    for x in found {
+        let .Some(r) = x.record else { fail std.sys.io(.Invalid, "event journal gap") }
+        if reserved && x.from == SEGMENT_HEADER { continue }
+        if r.batch.to_u64() != batch {
+            if r.batch.to_u64() != x.from || (reserved && x.from % BLOCK_BYTES != 0) {
+                fail std.sys.io(.Invalid, "event journal boundary")
+            }
+            batch = x.from
+            padded = false
+        }
+        if padded { fail std.sys.io(.Invalid, "event journal padding") }
+        if reserved && r.kind == .Padding && x.from > batch && r.batch != 0 {
+            padded = true
+            continue
+        }
+        if !x.sound || r.id == 0 || r.id == std.u64.MAX || r.kind == .Padding {
+            fail std.sys.io(.Invalid, "event journal frame")
+        }
+        if r.kind == .Message || r.kind == .Shared { continue }
+        if r.bound || r.env_len != 0 || r.env_crc != 0 || r.body_len.to_u64() > MAX_EVENT_BYTES ||
+            (r.kind == .Finish && r.body_len == 0) ||
+            ((r.kind == .Receipt || r.kind == .Quarantine) && r.body_len != 0) {
+            fail std.sys.io(.Invalid, "event journal length")
+        }
+    }
+}
+
+priv fn check_event_transition(s: Store, slots: Map<u64, u32>, r: Record, mut highest: u64) fails { std.sys.IoError } {
+    if r.kind == .Message || r.kind == .Shared {
+        if r.id <= highest || r.attempts != 0 { fail std.sys.io(.Invalid, "event journal id") }
+        highest = r.id
+        return
+    }
+    let .Some(slot) = slots.lookup(r.id) else { fail std.sys.io(.Invalid, "event journal target") }
+    let old = s.entries[slot.to_u64()]
+    let expected = if r.kind == .Retry && r.body_len > 0 { old.attempts.saturating_add(1) } else { old.attempts }
+    if r.attempts != expected || (r.kind != .Retry && r.due != old.due) { fail std.sys.io(.Invalid, "event journal attempts") }
+}
+
+/// The callback receives the original envelope or a stored decision.
+/// A retry without a payload is an administrative reschedule.
+@derive(Copy, Eq, Show)
+pub enum HistoryItem {
+    Envelope { id: u64 },
+    Retry { id: u64, due: u32, attempts: u16 },
+    Finish { id: u64 },
+}
+
+/// Offline only. Take the normal exclusive lock and run full recovery
+/// before emitting anything. Discard all output on any error.
+pub fn read_events(dir: str, move options: Options, visit: |HistoryItem, [u8]| -> bool) needs { std.sys.Fs } fails { Error } {
+    if options.event_journal_bytes == 0 { fail .BadOption }
+    try {
+        private_dir(dir, false)?
+        layout_marker(std.path.join(dir, "LOCK"), event_layout(options), false)?
+    } catch { e => fail io_error(e) }
+    let (s, report) = open(dir, move options)?
+    defer s.abandon()
+    if report.receipts_uncertain || !report.damage.is_empty() { fail .Corrupt }
+    for seg in s.segments {
+        if seg.damaged { fail .Corrupt }
+        read_segment_events(dir, seg, visit) catch { e => fail io_error(e) }
+    }
+}
+
+priv fn read_segment_events(dir: str, seg: Segment, visit: |HistoryItem, [u8]| -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = segment_path(dir, seg.id)
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? != std.num.max(seg.allocation, seg.len) { fail std.sys.io(.Invalid, path) }
+    let w = Window { base: 0, bytes: std.bytes.Bytes.new() }
+    let at = SEGMENT_HEADER
+    let last = 0u64
+    while at < seg.len {
+        let .Some(r) = record_at(mut w, fd, seg.salt, at, seg.len, mut last)? else { fail std.sys.io(.Invalid, path) }
+        let start = at + RECORD_HEADER
+        at += record_len(r)
+        if r.kind == .Receipt || r.kind == .Padding || (r.kind == .Retry && r.body_len == 0) { continue }
+        let id = r.id
+        let (item, len, sum): (HistoryItem, u64, u32) = match r.kind {
+            .Message => (.Envelope { id }, r.env_len.to_u64(), r.env_crc)
+            .Shared => (.Envelope { id }, r.env_len.to_u64() & 65535, r.env_crc)
+            .Retry => (.Retry { id, due: r.due, attempts: r.attempts }, r.body_len.to_u64(), r.crc)
+            .Finish => (.Finish { id }, r.body_len.to_u64(), r.crc)
+            _ => fail std.sys.io(.Invalid, path)
+        }
+        if len > MAX_EVENT_BYTES { fail std.sys.io(.Invalid, path) }
+        let (a, b) = fill(mut w, fd, start, len, at)?
+        let bytes = w.bytes.view_range(a, b)
+        if b - a != len || std.hash.crc32c(bytes) != sum || !visit(item, bytes) { fail std.sys.io(.Invalid, path) }
+    }
+}

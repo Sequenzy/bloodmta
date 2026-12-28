@@ -15,19 +15,42 @@ priv layer CaptureJournal(): Journal, JournalReader {
     }
 }
 
+priv layer FailLargeWrite: Journal needs { Journal } {
+    fn write(lines: [u8]) fails { std.sys.IoError } {
+        Journal.write(lines)?
+        if lines.len >= 32_768 { fail std.sys.io(.Invalid, "event log") }
+    }
+}
+
+test "a failed event batch is never retried and a later success cannot clear the gap" {
+    provide { CaptureJournal, FailLargeWrite } {
+        let failed = false
+        let large = std.text.repeat("x", 33_000)
+        write_events([.DiskTrouble { why: large.clone() }, .Damaged { id: 2 }], 7, 0, mut failed)
+        assert failed
+        write_events([.Damaged { id: 3 }], 8, 0, mut failed)
+        assert failed
+        let calls = JournalReader.batches()
+        assert calls.len() == 3 && calls[0].len() >= 32_768
+        assert calls[1].ends_with("\"id\":\"2\"}\n") && calls[2].ends_with("\"id\":\"3\"}\n")
+    }
+}
+
 test "journal writes whole ordered JSON lines across 32 KiB batches" {
     provide { CaptureJournal } {
-        write_events([], 7, 0)
+        let failed = false
+        write_events([], 7, 0, mut failed)
         assert JournalReader.batches().is_empty()
         let events = Vec.new<mta.Event>()
         for i in 0..1000 {
-            events.push(.Delivered { id: i, recipient: "to$i@mx.test", reply: "ok \"é\"\r\nnext", source: "local" })
+            events.push(.Delivered { id: i, recipient: "to$i@mx.test", reply: "ok \"é\"\r\nnext", source: "local", site: "local->mx.test@smtp_client" })
         }
         // A single record longer than the batch threshold must not be split.
         let large = std.text.repeat("x", 33_000)
         events.push(.DiskTrouble { why: large.clone() })
         events.push(.Damaged { id: std.u64.MAX })
-        write_events(events, 7, 0)
+        write_events(events, 7, 0, mut failed)
+        assert !failed
         let batches = JournalReader.batches()
         assert batches.len() >= 4
         let n: u64 = 0
@@ -39,7 +62,7 @@ test "journal writes whole ordered JSON lines across 32 KiB batches" {
             for line in lines.split("\n") {
                 let _ = std.json.Value.parse(line)?
                 if n < 1000 {
-                    assert line == "{\"ms\":7,\"event\":\"delivered\",\"id\":\"$n\",\"to\":\"to$n@mx.test\",\"reply\":\"ok \\\"é\\\"\\r\\nnext\",\"source\":\"local\"}"
+                    assert line == "{\"ms\":7,\"event\":\"delivered\",\"id\":\"$n\",\"to\":\"to$n@mx.test\",\"reply\":\"ok \\\"é\\\"\\r\\nnext\",\"source\":\"local\",\"site\":\"local->mx.test@smtp_client\"}"
                 } else if n == 1000 {
                     assert line == "{\"ms\":7,\"event\":\"disk_trouble\",\"why\":\"$large\"}"
                 } else {
@@ -49,5 +72,49 @@ test "journal writes whole ordered JSON lines across 32 KiB batches" {
             }
         }
         assert n == 1002
+    }
+}
+
+test "event log failure blocks fresh groups but preserves receipts, conflicts and validation" {
+    for cfg in [group_config(4), journal_config(4, 0)] {
+        provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+            let (s, _) = Server.start(cfg.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer { s.api_clients.clear(); s.stop_now() }
+            let prior = route_api(mut s, submit_request("committed"), 1000)
+            assert prior.status == 201
+            s.event_log_failed = true
+            ready_post(mut s, submit_request("fresh"))
+            ready_post(mut s, submit_request("committed"))
+            let conflict = submit_request("committed")
+            conflict.body.push(" ")
+            assert submission_count(s, 1000) == 2
+            let results = submit_group(mut s, 2, 1000)
+            assert results[0].status == 503 && results[0].body == log_unavailable().body
+            assert results[1].status == 200 && results[1].body == prior.body
+            let changed = route_api(mut s, conflict, 1000)
+            assert changed.status == 409 && changed.body.contains("idempotency_conflict")
+            let validate = HttpRequest { path: "/v1/validate", ..submit_request("fresh") }
+            assert route_api(mut s, validate, 1000).status == 200
+            let query = HttpRequest { method: "GET", path: "/v1/submissions/fresh", authorized: true }
+            assert route_api(mut s, query, 1000).status == 404
+            assert s.held() == 1 && s.receipt_count == 1
+        }
+    }
+}
+
+test "event log failure blocks prepared work before journal stage and SMTP debit" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(journal_config(4, 1), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let prepared = try prepare_request(mut s, submit_request("first"), 1000)
+        assert prepared is .Ok(_)
+        let client = waiting_sender(mut s, 0)?
+        defer std.sys.Net.close_quiet(std.os.from_raw(client))
+        s.event_log_failed = true
+        let replies = submit_journal(mut s, [move prepared], 1000)
+        assert replies[0].status == 503 && replies[0].body == log_unavailable().body
+        assert store_for_login(mut s, 0, b"", 1000) is .Err(why) && why.code == 451
+        assert s.held() == 0 && s.receipt_count == 0 && s.quotas[0].credit == 60_000
+        assert !s.engine.has_pending()
     }
 }

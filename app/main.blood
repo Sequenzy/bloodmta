@@ -2,16 +2,17 @@
 ///
 ///     bloodmta serve CONFIG    take mail and deliver it
 ///     bloodmta check CONFIG    only check the configuration
+///     bloodmta export-events CONFIG    read a stopped v8 or v9 journal
 ///     bloodmta sink ADDRESS    a test server that takes everything and throws it away
 namespace bloodmta
 
 /// Sends all domains to one fixed address.
 priv struct Pending { priv found: Vec<server.Found> }
 
-priv layer SmartHost(address: dns.Address): server.Lookup {
+priv layer SmartHost(address: dns.Address, name: str): server.Lookup {
     let pending: std.sync.Shared<std.sync.Mutex<Pending>> = std.sync.Shared.new_mutex<Pending>(Pending { found: [] })
     fn start(queue: u32, _domain: str) {
-        std.sync.Shared.with_mutex(pending, { mut p => p.found.push(fixed_route(queue, address)) })
+        std.sync.Shared.with_mutex(pending, { mut p => p.found.push(fixed_route(queue, address, name)) })
     }
     fn finished() -> Vec<server.Found> {
         let out = Vec.new<server.Found>()
@@ -20,15 +21,18 @@ priv layer SmartHost(address: dns.Address): server.Lookup {
     }
 }
 
-priv fn fixed_route(queue: u32, address: dns.Address) -> server.Found {
-    server.Found { queue, result: .Ok(dns.Route { hosts: [dns.Host { name: "smart-host", addresses: [address] }], site: "smart-host" }) }
+priv fn fixed_route(queue: u32, address: dns.Address, name: str) -> server.Found {
+    server.Found { queue, result: .Ok(dns.Route { hosts: [dns.Host { name: name.clone(), addresses: [address] }], site: "smart-host" }) }
+}
+
+priv fn report_log_failure() needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(b"BloodMTA: event log write failed\n")
 }
 
 priv layer StdoutJournal: server.Journal needs { std.sys.Stdio } {
-    fn write(lines: [u8]) {
-        if (try std.sys.Stdio.write_out_no_sigpipe(lines)) is .Err(_) {
-            let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(b"BloodMTA: event log write failed\n")
-        }
+    fn write(lines: [u8]) fails { std.sys.IoError } {
+        errdefer report_log_failure()
+        std.sys.Stdio.write_out_no_sigpipe(lines)?
     }
 }
 
@@ -87,19 +91,25 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 nee
 priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Journal, std.tasks.Tasks } {
     let width = lookup_width()
     if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
-    let jobs = std.sync.Channel.new<Job>(0)
-    let answers = std.sync.Channel.new<server.Found>(0)
+    // One slot covers the entire request, including time on either channel.
+    // Fixed relays bypass this pool and its limit.
+    settings.server.lookup_slots = LOOKUP_SLOTS
+    let jobs = std.sync.Channel.new<Job>(LOOKUP_SLOTS)
+    let answers = std.sync.Channel.new<server.Found>(LOOKUP_SLOTS)
     let config = settings.resolver.clone()
     let allow_local = settings.allow_local
     let code: u8 = provide { SocketTransport(stop) } {
         scope {
             // Not `par_for`: that runs only as many at once as there are CPUs.
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..width { workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local) }) }
+            for i in 0..width {
+                workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width)) })
+            }
             let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher) }
-            std.sync.Channel.close(jobs)
             // A lookup in progress could take many seconds more, and nobody waits for it now.
             stop.store(true, .Relaxed)
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(answers)
             std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
             code
         }
@@ -115,8 +125,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     if args.len() == 2 && args[0] == "init" && args[1] != "--api" { return init_local(args[1], false) }
     if args.len() == 3 && args[0] == "init" && args[1] != "--api" && args[2] == "--api" { return init_local(args[1], true) }
     let json = args.len() == 3 && args[0] == "check" && args[2] == "--json"
-    if !json && (args.len() != 2 || !(args[0] == "serve" || args[0] == "check")) {
-        std.sys.Stdio.eprintln("usage: bloodmta init CONFIG [--api] | check CONFIG [--json] | serve CONFIG | sink ADDRESS")
+    let exporting = args.len() == 2 && args[0] == "export-events"
+    if !json && !exporting && (args.len() != 2 || !(args[0] == "serve" || args[0] == "check")) {
+        std.sys.Stdio.eprintln("usage: bloodmta init CONFIG [--api] | check CONFIG [--json] | serve CONFIG | export-events CONFIG | sink ADDRESS")
         return 2
     }
     let source = std.sys.Fs.read_text(args[1]) catch {
@@ -139,6 +150,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let keys = std.mem.replace(mut settings.keys, Vec.new<ossl.NamedKey>())
     let identity = std.mem.replace(mut settings.identity, .None)
     let host = settings.smart_host
+    let relay_name = settings.smart_host_name.clone()
     let stop = std.sync.Atomic.new(false)
     try {
         provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
@@ -148,8 +160,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                 say(problem)
                 return 1
             }
-            if only_check {
+            if only_check || exporting {
                 provide { ossl.Tls(move identity) } {
+                    if exporting { return export_journal(settings) }
                     if json { return diagnostic(true, "ok", "Configuration is valid") }
                     say("the configuration is fine")
                     return 0
@@ -165,7 +178,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             } else {
                 provide { ossl.Tls(move identity) } {
                     match host {
-                        .Some(address) => provide { SmartHost(address) } { serve(move settings, watcher) }
+                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher) }
                         .None => serve_with_lookups(move settings, watcher, stop)
                     }
                 }

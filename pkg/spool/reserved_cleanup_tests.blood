@@ -1,0 +1,165 @@
+/// v7 reservation cleanup under a held writer lock.
+namespace spool
+
+/// Keep the same sibling file a killed AtomicFile writer would leave.
+priv fn orphan_prefill(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    let (tmp, fd) = file.into_parts()
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, b"unfinished")?
+    tmp.display_safe()
+}
+
+test "v7 startup cleans only abandoned private segment and archive siblings" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/q", v7_options()) { mut s, _ => try {
+            let _ = v7_submit(mut s, 1, 128)?
+        } }?
+        let segment = orphan_prefill(segment_path("/q", 2))?
+        let archive = orphan_prefill(file_path("/q", "receipts-", 1))?
+        let keep = [
+            "/q/.seg-0000000000000002.log.blood-tmp-1-2.extra",
+            "/q/.seg-0000000000000002.log.blood-tmp-1-02",
+            "/q/.seg-0000000000000000.log.blood-tmp-1-2",
+            "/q/.seg-000000000000000g.log.blood-tmp-1-2",
+            "/q/.receipts-uncertain.blood-tmp-1-2",
+            "/q/.backup.blood-tmp-1-2",
+        ]
+        for path in keep { std.sys.Fs.write(path, [41u8])? }
+        let link = "/q/.seg-0000000000000003.log.blood-tmp-1-2"
+        std.sys.Fs.symlink(segment_path("/q", 1), link)?
+        for _ in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain
+                v7_live(s, 1, 128)?
+            } }?
+            assert !std.sys.Fs.exists(segment)? && !std.sys.Fs.exists(archive)?
+            for path in keep { assert std.sys.Fs.read(path)? == [41u8] }
+            assert std.sys.Fs.lstat(link)?.kind == .Symlink
+        }
+        let v6 = Options { reserved: false, ..v7_options() }
+        with_store("/legacy", v6) { mut _s, _ => .Ok(()) }?
+        let old = orphan_prefill(segment_path("/legacy", 1))?
+        with_store("/legacy", v6) { mut _s, _ => .Ok(()) }?
+        assert std.sys.Fs.exists(old)?
+    }
+}
+
+test "v7 a preexisting segment path never becomes an owned stray" {
+    provide { Hardware, std.sys.MemFs } {
+        let (s, _) = open("/q", v7_options())?
+        defer s.abandon()
+        let path = segment_path("/q", 1)
+        std.sys.Fs.write(path, [9u8])?
+        for _ in 0..2 {
+            let _ = v7_submit(mut s, 1, 128)?
+            assert (try s.commit()) is .Err(.Io { kind: .Exists })
+            assert s.strays.is_empty() && s.last_segment == 0
+            assert s.reclaim()? == 0 && std.sys.Fs.read(path)? == [9u8]
+        }
+    }
+}
+
+test "v7 only a post-rename failure leaves a stray and retry removes it durably" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for cleanup_first in [true, false] {
+            let published = 0u64
+            for at in 1..32u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                {
+                    let (s, _) = open("/q", v7_options())?
+                    defer s.abandon()
+                    let _ = v7_submit(mut s, 1, 128)?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                    let result = try s.commit()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    if s.segment_count() != 0 { assert s.strays.is_empty(); continue }
+                    assert result is .Err(.Io { .. }) && s.last_segment == 0
+                    assert s.len() == 0 && s.proof_count() == 0
+                    let path = segment_path("/q", 1)
+                    if !std.sys.Fs.exists(path)? { assert s.strays.is_empty(); continue }
+                    published += 1
+                    assert s.strays == [1u64]
+                    if cleanup_first {
+                        assert !s.reclaim_one()?
+                        assert !std.sys.Fs.exists(path)? && s.strays.is_empty()
+                    }
+                    let again = v7_submit(mut s, 1, 128)?
+                    s.commit()?
+                    assert again[0].id == 3 && s.strays.is_empty() && s.last_segment == 1
+                }
+                std.sim.Disk.crash(at)
+                with_store("/q", v7_options()) { mut s, report =>
+                    assert report.damage.is_empty() && s.len() == 2 && s.proof_count() == 1
+                    assert s.proof(numbered_binding(1).name) is .Some(p) && p.first == 3 && p.count == 2
+                    .Ok(())
+                }?
+            }
+            assert published == 1
+        }
+    }
+}
+
+test "v7 compaction counts the full sealed allocation after a restart" {
+    provide { Hardware, std.sys.MemFs } {
+        let options = Options { segment_bytes: 65_536, ..v7_options() }
+        with_store("/q", options) { mut s, _ => try {
+            let _ = v7_submit(mut s, 1, 3800)?
+        } }?
+        with_store("/q", options) { mut s, _ => try {
+            let _ = v7_submit(mut s, 2, 128)?
+            s.commit()?
+            let oldest = s.segments[0]
+            assert oldest.live_bytes * 4 > oldest.len && oldest.live_bytes * 4 < oldest.allocation
+            assert s.disk_bytes() == 131_072 && s.compact(25)?
+            assert s.segment_count() == 1 && s.disk_bytes() == 65_536
+        } }?
+        with_store("/q", options) { mut s, report => try {
+            assert report.damage.is_empty() && s.proof_count() == 2
+            v7_live(s, 1, 3800)?
+            v7_live(s, 2, 128)?
+        } }?
+    }
+}
+
+test "v7 repeated failed prefills retain finishes and let maintenance release an empty prefix" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        with_store("/q", v7_options()) { mut s, _ => try {
+            let old = v7_submit(mut s, 1, 3800)?
+            s.commit()?
+            for r in old { s.finish(r)? }
+            s.commit()?
+            let next = v7_submit(mut s, 2, 3800)?
+            s.commit()?
+            let _ = v7_submit(mut s, 3, 128)?
+            s.commit()?
+            assert s.segment_count() == 2 && s.disk_bytes() == 32_768
+            s.finish(next[0])?
+            // Enough for the header or a proof archive, too little for a
+            // new reservation until the first segment has been retired.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 36_864 })
+            for _ in 0..24 {
+                assert (try s.commit()) is .Err(.Io { .. })
+                assert s.last_segment == 2 && s.strays.is_empty()
+                assert s.staged_bytes() == RECORD_HEADER && s.len() == 4
+            }
+            let _ = s.compact(0)?
+            assert s.staged_bytes() == 0 && s.last_segment == 3 && s.len() == 3
+            assert s.segment_count() == 2 && s.proof_count() == 3
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        } }?
+        std.sim.Disk.crash(32)
+        for _ in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain
+                assert s.len() == 3 && s.proof_count() == 3
+                assert v7_proof(s, 1)?.count == 2
+                let p = v7_proof(s, 2)?
+                assert p.count == 2 && p.slots[0] == std.u32.MAX
+                assert s.by_token(p.slots[1]) is .Some(r) && r.id == 4
+                v7_live(s, 3, 128)?
+            } }?
+        }
+    }
+}

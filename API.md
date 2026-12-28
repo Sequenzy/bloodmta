@@ -1,8 +1,12 @@
 # Local submission and the KumoMTA API review
 
 Use the [local setup and client guide](tools/README.md) to submit to a test sink.
-The [OpenAPI document](openapi.yaml) describes the eight implemented endpoints. This is an
-experimental contract. KumoMTA clients need an adapter.
+The [OpenAPI document](openapi.yaml) covers eight native `/v1` endpoints. This is
+an experimental contract. Use synthetic mail and keep all listeners on loopback.
+
+Optional [queue controls](docs/queue-admin.md) require a separate admin
+credential. See [static DKIM profiles](docs/dkim-identities.md) and
+[retained events](#retained-event-journal) for additional opt-in settings.
 
 ## What we learned from KumoMTA
 
@@ -26,7 +30,8 @@ response cannot infer the original result from those counts alone.
 | Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
 | Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. No templates, deferred generation or per-recipient substitutions |
 | Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
-| Observe deliveries | Inspect one receipt's remaining queue entries, match IDs to JSON events and read Prometheus gauges | No delivery-history API, unrestricted queue browsing or administrative controls |
+| Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional v8/v9 journals support offline export | No live delivery-history API. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
+| Manage queued mail | An optional admin token permits inspection, suspension, bounce and label changes | Temporary rules persist until removed or expired. Assigned work can still finish. No live trace or routing changes |
 | Operate from an agent | The client validates by default, submits explicitly, returns JSON, and never resends automatically | No privilege separation between validation, read access and submission |
 
 A [client-side attachment builder](tools/README.md#add-local-attachments) turns a
@@ -40,6 +45,8 @@ one commit. The loop gives parsing, signing and receipt writes to available Bloo
 and waits for the group before replying. Slow storage can still delay SMTP clients.
 An optional [pending response](#pending-responses) lets a cooperating client
 send the next request while the previous write awaits a shared sync.
+The [native HTTP benchmark](bench/mta/results/deferred/dkim-stack/HTTP.md)
+times submission through SMTP delivery and confirmation of pending receipts.
 
 ## Configure an existing local test instance
 
@@ -65,7 +72,8 @@ Send `Authorization: Bearer <token>` on every request. SMTP and HTTP credentials
 The username identifies the queue tenant and scopes receipts. Keeping it unchanged across
 token rotations preserves lookup access. Configure `relay_from = []` at the top level to
 disable independent IP-based SMTP relay. Domain permissions govern the envelope sender.
-Raw message authors control the visible From field and any other headers, including Bcc.
+By default raw message authors control headers including From and Bcc.
+[Static DKIM profiles](docs/dkim-identities.md) impose additional restrictions.
 Only give the account to a trusted sender. Prefer structured content when headers are untrusted.
 
 ## Per-account limits
@@ -105,6 +113,14 @@ unknown properties and repeated JSON keys fail validation. A missing Date and Me
 are added before signing. Normalized message bytes including Date, multiplied by the number
 of recipients, must fit in 32 MiB. Queue records have separate space for trace, signatures
 and envelope metadata.
+
+With `queue_labels = true` in `[api]`, a trusted client may also specify
+`queue_tenant` and `queue_campaign` as [queue labels](docs/queue-admin.md).
+The optional `queue_metadata_sha256` binds a 64-digit hexadecimal digest
+to the request. The client keeps the metadata. `queue_signing_domain`
+asserts an exact customer signing domain. It cannot select another signer.
+These four fields are rejected when labels are off. They all participate
+in the receipt hash.
 
 ## Submission and recovery
 
@@ -168,7 +184,10 @@ keep_alive = true
 ```
 
 Set `workers = 1` or leave the worker setting out. Omit `group_receipts`.
-The journal uses `LOCK/v5` by default, or `LOCK/v6` for [signing on delivery](#sign-on-delivery).
+The journal uses `LOCK/v5` by default, `LOCK/v6` for [signing on delivery](#sign-on-delivery)
+and `LOCK/v7` for the experimental [reserved journal](#reserved-journal).
+Enabling the [retained event journal](#retained-event-journal) instead
+selects `LOCK/v8` for append or `LOCK/v9` for reserved storage.
 It refuses an existing file-based spool and
 prevents an older writer from opening the new queue. No in-place upgrade or downgrade
 is provided. Switching to an empty directory resets the idempotency history. Keep
@@ -177,8 +196,9 @@ Never resubmit an old key to a new queue to resolve an uncertain outcome.
 
 Each submission stores the account/key digest, request digest, first ID and recipient
 count immediately before the recipient records. HTTP 201 follows a successful sync
-of the whole batch. A replay returns the same IDs even after delivery. Before deleting
-an old segment, the server writes a checksummed `receipts-*.log` archive. Back up
+of the whole batch. A replay returns the same IDs even after delivery. In v5–v7,
+before deleting an old segment the server writes a checksummed `receipts-*.log`
+archive. V8 and v9 retain all original segments. Back up
 the entire directory, including locks, segments, archives and any recovery markers,
 as a single consistent snapshot. The receipt limit still applies. Plan memory for
 an in-process index of all retained keys and recipient slot hints. The 64-entry
@@ -186,7 +206,8 @@ first-attempt message cache holds up to another 4 MiB of payloads.
 
 A failed queue sync returns 409 and blocks new keys until restart. Recovery can still
 find a whole submission whose sender never saw a reply. A surviving receipt marker
-with missing recipients reserves that key as unknown. Only complete groups can enter
+with missing recipients reserves that key as unknown in v5–v7. V8 and v9
+refuse recovery on incomplete submissions. Only complete groups can enter
 delivery. A damaged marker with identifiable recipients, a broken archive chain or
 detected permanent segment corruption can prevent startup. If an unreadable gap
 could conceal an entire key, the server persists `receipts-uncertain`, reports itself
@@ -215,8 +236,9 @@ sign_on_delivery = true
 ```
 
 `sign_on_delivery` defaults to false. It requires the journal. Connection reuse
-is independent. The resulting `LOCK/v6` queue cannot be opened in v5 mode, even
-after draining. Do not edit the marker. Preserve the entire old spool for replay.
+is independent. These settings create a `LOCK/v6` queue unless reserved
+storage or event retention is enabled. A v6 queue cannot be opened in v5 mode, even after
+draining. Do not edit the marker. Preserve the entire old spool for replay.
 
 HTTP 201 still waits for the receipt and message to reach the same durable commit.
 For single-recipient messages with up to 8 KiB of normalized headers before any
@@ -235,6 +257,77 @@ configuration, including the exact PEM file bytes, on restart. A mismatch blocks
 startup with `BadOption`. Restore the original keys and configuration to drain
 the queue. Back them up separately from the spool.
 
+### Reserved journal
+
+For a disposable **new empty private spool** only, add `reserved_journal = true`
+under `[api]` alongside the signing settings above. The default is false.
+It requires `journal_receipts = true`, `sign_on_delivery = true` and all their
+prerequisites. Leave `group_receipts`, `async_submissions` and `async_pipeline`
+off. Omit `async_group` and `async_delay_ms`. This mode never returns 202.
+
+A new spool reserves its first segment before announcing readiness.
+The server initializes and syncs each segment with checksummed padding.
+Submissions overwrite unused space in whole 4 KiB blocks. Each commit
+still waits for disk sync before returning 201. Budget for **8 MiB per
+segment**, more for an oversized group, plus receipt archives in v7. Initialization
+and padding increase bytes written and can delay segment rollover. The
+receipt limit and recovery rules still apply. Physical power loss has not
+been tested.
+
+In v7 and v9, `prefill_journal = true` optionally prepares the next
+segment in the background once the active segment is three fifths full.
+It defaults to false and requires `reserved_journal = true`. Budget for an
+additional 8 MiB of temporary disk space. The helper uses a spare runtime
+thread and writes only checksummed padding. The locked writer still finalizes
+the header, syncs and publishes the segment. If no worker is available or
+the new segment is not ready at rollover, the writer prepares it inline.
+An I/O error can still prevent a commit.
+
+Keep the `LOCK/v7` or `LOCK/v9` marker in the spool. Preserve the matching configuration
+and signing keys separately. There is no in-place conversion or downgrade
+to v6. Never delete the marker or switch spools to retry a submission whose
+outcome is unknown.
+
+### Retained event journal
+
+For a finite local batch, use a **new empty private spool** and the
+[sign-on-delivery prerequisites](#sign-on-delivery). Add this threshold
+under `[api]` before the first start. Omit it to keep event retention off.
+
+```toml
+journal_receipts = true
+sign_on_delivery = true
+event_journal_bytes = 268435456
+```
+
+The threshold is an integer byte count. The append layout (`LOCK/v8`)
+accepts 1 MiB through 1 TiB inclusive. Adding `reserved_journal = true`
+selects `LOCK/v9` and requires **more than 8 MiB**, up to 1 TiB.
+Only v9 supports `prefill_journal = true` with retention. Use one worker.
+Omit `group_receipts`, `async_submissions`, `async_pipeline`, `async_group`
+and `async_delay_ms`. Both layouts wait for a successful sync before HTTP
+201, including when a client sends `Prefer: respond-async`.
+
+**Failure handling changes for HTTP submissions.** Every recipient bound
+to a committed HTTP receipt reports a permanent failure or expiry through
+its retained event. The relay sends no separate SMTP DSN for that failure.
+Plan to consume and reconcile the events. Delivery to a peer can remain
+ambiguous after a lost final response.
+
+The threshold controls admission. It includes segment allocations, pending
+reservations and staged bytes. At or above it, health returns 503 and
+fresh keys receive HTTP 503 `event_journal_full`. Exact replays, conflicts,
+receipt reads and validation remain available. A crossing group and later
+delivery decisions can consume more disk. No segments are archived,
+compacted or reclaimed, including after drain and export. Check [receipt capacity](docs/receipt-capacity.md)
+and monitor free disk space separately.
+
+Stop the relay before running `bloodmta export-events CONFIG` with the
+original configuration. It takes the exclusive lock, runs full recovery
+and streams all retained acceptance, deferral and terminal events as JSONL.
+Discard any partial output on error. Keep `serve` stdout separate. Preserve
+the marker, all segments and `event-tip-v1` together. See
+[recovery and limits](docs/event-atomicity.md) before relying on this mode.
 
 ### Optional CPU placement on Linux
 
@@ -356,7 +449,6 @@ The server stops processing that spool and requires recovery on restart.
 Preserve the spool and all unresolved requests. Never switch spools to
 retry an uncertain key.
 
-
 ## Batch receipt lookup
 
 `POST /v1/receipts/lookup` reads up to 128 receipts for the authenticated
@@ -428,8 +520,27 @@ returns 503 `queue_unavailable`. Only retry the read if `retryable` is true.
 ## Monitoring
 
 `GET /v1/health` returns JSON with `live` and `ready`. Readiness is false on detected spool
-damage at startup, the last failed commit or receipt write, or exhausted receipt capacity.
-It is an observation of local state, not an active probe of the next hop.
+damage at startup, the last failed commit or receipt write, exhausted receipt capacity,
+a full retained journal or a detected failure writing the event log. It describes local state only.
 `GET /v1/metrics` returns Prometheus text gauges for held messages, SMTP connections by
 direction, SMTP input buffer bytes and their limit, and receipt count. Neither endpoint
-includes message content or credentials.
+includes message content or credentials. The metric prefix retains its original spelling.
+
+| Gauge | Meaning |
+|---|---|
+| `blodmta_receipts`, `blodmta_receipt_limit` | Persistent HTTP keys in use and their ceiling. Draining mail does not free keys. |
+| `blodmta_outbound_connection_limit` | Global outbound socket cap for a single worker. A zero reading means the setting was omitted. |
+| `blodmta_outbound_reserved_bytes`, `blodmta_outbound_buffer_limit_bytes` | Reserved outbound message buffers and their configured cap in bytes. A zero limit indicates no cap. These exclude TLS, signing scratch space and other resident memory. |
+| `blodmta_event_log_failed` | Stays at 1 after a detected event write failure until restart. Health then returns HTTP 503. |
+| `blodmta_event_journal_full` | V8 and v9 only. A 1 indicates that the threshold currently prevents fresh admissions. |
+| `blodmta_event_journal_limit_bytes` | V8 and v9 only. Configured admission threshold in bytes. Check actual disk headroom separately. |
+
+A detected write failure stops new submissions on the native loop
+until restart. HTTP returns 503 `event_log_unavailable` for fresh keys.
+Retry the same request and key only after recovery. Receipt lookups, exact
+replays, conflict detection and validation remain available. SMTP can
+return 451 after DATA or the final BDAT chunk. Already staged requests
+can still commit and already accepted mail can still leave.
+The spool and live log have separate writes. A restart clears the alarm
+without replaying lost stdout lines. On v8 and v9, recover committed
+decisions by offline export. Reconcile all affected IDs before resuming.

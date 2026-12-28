@@ -1,0 +1,98 @@
+namespace mta
+
+priv fn export_options() -> spool.Options {
+    spool.Options { salt: 8, share_bodies: true, journal: true, sign_on_delivery: true, event_journal_bytes: 1048576 }
+}
+
+priv fn check_export(dir: str) -> str needs { std.sys.Fs } fails { spool.Error } {
+    let output = std.bytes.Bytes.new()
+    export_events(dir, export_options()) { bytes => output.push_bytes(bytes); true }?
+    std.text.from_utf8_slice(output.view_of()) ?? "invalid text"
+}
+
+test "v8 replays committed acceptance and outcome without observing stdout after either sync" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let now = 1_800_000_000u32
+        let settings = Settings { hostname: "mx.test", queue_admin: true, journal: true,
+            signing_policy: "a".repeat(64), event_journal_bytes: 1048576 }
+        let binding = spool.Binding { name: "b".repeat(64), hash: "c".repeat(64) }
+        let submission = Incoming { binding: .Some(binding.clone()), tenant: "owner", sender: "a@origin.test",
+            recipients: ["b@target.test"], eight_bit: false, helo: "client.test", client_ip: "127.0.0.1", protocol: "HTTP" }
+        let first = "{\"ms\":1800000000000,\"event\":\"accepted\",\"id\":\"1\",\"to\":\"b@target.test\",\"from\":\"a@origin.test\"}\n"
+        for delivered in [true, false] {
+            let _ = std.sim.Disk.run(.Reset)?
+            assert (try check_export("/q")) is .Err(_) && !std.sys.Fs.exists("/q")?
+            {
+                let (e, _) = Engine.open("/q", settings.clone(), 7, now)?
+                defer e.abandon()
+                let _ = e.accept_with_ids(submission, b"", b"From: a@origin.test\r\n\r\n", now)?
+                e.commit(now)?
+                assert (try check_export("/q")) is .Err(.Locked)
+            }
+            std.sim.Disk.crash(41)
+            assert check_export("/q")? == first
+            let expected = std.bytes.Bytes.new()
+            expected.push_str(first)
+            {
+                let (e, _) = Engine.open("/q", settings.clone(), 11, now)?
+                defer e.abandon()
+                if delivered {
+                    e.advance(now)
+                    let .Some((q, domain)) = e.unresolved() else { assert false; return }
+                    e.routed(q, dns.Route { hosts: [dns.Host { name: domain.clone(), addresses: [.V4 { bits: 1 }] }], site: domain }, now)
+                    let ms = now.to_u64() * 1000
+                    let .Some((site, _)) = e.connect(ms) else { assert false; return }
+                    e.connected(site)
+                    let .Send { message } = e.take(site, ms) else { assert false; return }
+                    e.delivered(move message, smtp.Reply { code: 250, enhanced: "", lines: ["fixture"] })
+                    e.closed(site)
+                    e.commit(now)?
+                    assert e.events.len() == 1 && e.events[0] is .Delivered { id: 1, reply, .. } && reply == "250 fixture"
+                } else {
+                    assert e.admin_finish(Selection { domain: "target.test" }, "fixture expiry", now)? == 1
+                    assert e.events.len() == 1 && e.events[0] is .Expired { id: 1, .. }
+                }
+                append_event(mut expected, e.events[0], now.to_u64() * 1000)
+                assert e.held() == 0 && !e.has_pending()
+            }
+            for seed in [42u64, 43u64] {
+                std.sim.Disk.crash(seed)
+                assert check_export("/q")? == (std.text.from_utf8_slice(expected.view_of()) ?? "")
+                assert (try export_events("/q", export_options(), { _ => false })) is .Err(_)
+                let (e, report) = Engine.open("/q", settings.clone(), 13, now)?
+                defer e.abandon()
+                assert report.messages == 0 && e.store.reclaim()? == 0
+                assert e.receipt(binding.name) is .Some(p) && p.first == 1 && p.count == 1
+            }
+        }
+    }
+}
+
+test "v8 export binds every decision to the recipient, metadata and transition on disk" {
+    let id = 13u64
+    let recipient = "b@example.test"
+    let finish = spool.HistoryItem.Finish { id }
+    let retry = spool.HistoryItem.Retry { id, attempts: 2, due: 345 }
+    let cases: Vec<Event> = [
+        .Delivered { id, recipient: recipient.clone(), reply: "250 ok", source: "", site: "mx" },
+        .Bounced { id, recipient: recipient.clone(), why: "550 user unknown", source: "a", site: "mx" },
+        .Dropped { id, recipient: recipient.clone(), why: "no sender" },
+        .Expired { id, recipient: recipient.clone(), why: "expired" },
+        .AdminBounce { id, recipient: recipient.clone(), why: "admin\nquoted \"reply\"" },
+        .Deferred { id, recipient: recipient.clone(), why: "451 try later", source: "", site: "mx", attempts: 2, until: 345 },
+    ]
+    for event in cases {
+        let line = std.bytes.Bytes.new()
+        append_event(mut line, event, 1000)
+        let is_retry = event is .Deferred { .. }
+        let item = if is_retry { retry } else { finish }
+        assert decision_matches(item, line.view_of(), recipient)
+        assert !decision_matches(if is_retry { finish } else { retry }, line.view_of(), recipient)
+        assert !decision_matches(item, line.view_of(), "a@example.test")
+        assert !decision_matches(.Finish { id: 12 }, line.view_of(), recipient)
+        assert !decision_matches(.Retry { id, attempts: 2, due: 346 }, line.view_of(), recipient)
+        assert !decision_matches(.Retry { id, attempts: 3, due: 345 }, line.view_of(), recipient)
+        append_event(mut line, event, 1000)
+        assert !decision_matches(item, line.view_of(), recipient)
+    }
+}

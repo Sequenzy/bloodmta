@@ -36,7 +36,11 @@ priv struct Queue {
     priv prev: u32
     /// Messages in the ready list.
     priv ready: u32
+    /// Retry tokens across all wheel levels. Moving a token between levels
+    /// does not change this count.
+    priv delayed: u32 = 0
     priv place: Place
+    priv paused: bool = false
 }
 
 /// Connections and rates, and how much of them is used.
@@ -44,6 +48,7 @@ priv struct Queue {
 priv struct Meter {
     priv limits: Limits
     priv open: u32
+    priv last_open_ms: u64 = 0
     priv connects: Bucket
     priv messages: Bucket
     /// Runs at the message rate, but counts connections. When messages may go only now and then,
@@ -65,6 +70,7 @@ priv fn connect_time(m: Meter, now_ms: u64) -> u64 {
 
 priv fn count_connection(mut m: Meter, now_ms: u64) {
     m.open += 1
+    m.last_open_ms = now_ms
     bucket_spend(mut m.connects, m.limits.connect_rate, now_ms)
     // A connection can carry many messages. Those that went are no longer there for new ones.
     m.visits.full_at = std.num.max(m.visits.full_at, m.messages.full_at)
@@ -172,14 +178,21 @@ pub fn Scheduler.queue(mut s: Scheduler, name: str) -> u32 {
 /// [[Scheduler.take]]. A message leaves the scheduler when taken: to retry it, add it again.
 pub fn Scheduler.add(mut s: Scheduler, queue: u32, token: u32, due: u32) {
     let at = wheel_alloc(mut s.wheel, token, queue, due)
-    if due <= s.wheel.now { make_ready(mut s, at) } else { wheel_insert(mut s.wheel, at) }
+    if due <= s.wheel.now { make_ready(mut s, at) } else {
+        s.queues[queue.to_u64()].delayed += 1
+        wheel_insert(mut s.wheel, at)
+    }
 }
 
 /// Moves time forward. Messages that became due are ready.
 pub fn Scheduler.advance(mut s: Scheduler, now: u32) {
     let due = std.mem.replace(mut s.due, Vec.new<u32>())
     wheel_advance(mut s.wheel, now, mut due)
-    for i in 0..due.len() { make_ready(mut s, due[i]) }
+    for at in due {
+        let queue = s.wheel.items[at.to_u64()].queue
+        s.queues[queue.to_u64()].delayed -= 1
+        make_ready(mut s, at)
+    }
     due.clear()
     s.due = due
 }
@@ -194,6 +207,7 @@ priv fn make_ready(mut s: Scheduler, at: u32) {
     if q.place == .Idle && s.wheel.now >= q.bound_until { q.site = 0 }
     s.queues[id.to_u64()] = q
     s.ready += 1
+    if q.paused { return }
     s.sites[q.site.to_u64()].ready += 1
     if q.place == .Idle { list_queue(mut s, id) } else { seek(mut s, q.site) }
 }
@@ -223,6 +237,7 @@ priv fn unlist(mut s: Scheduler, id: u32) {
 /// Moves a queue that is in no turn list, with its ready mail, to another site.
 priv fn move_queue(mut s: Scheduler, id: u32, site: u32) {
     let q = s.queues[id.to_u64()]
+    if q.paused { s.queues[id.to_u64()].site = site; return }
     s.sites[q.site.to_u64()].ready -= q.ready
     s.sites[site.to_u64()].ready += q.ready
     s.queues[id.to_u64()].site = site
@@ -275,6 +290,10 @@ pub fn Scheduler.share(mut s: Scheduler, site: u32, group: str, limits: Limits) 
     }
     s.sites[site.to_u64()].group = id
     s.groups[id.to_u64()].meter.open += s.sites[site.to_u64()].meter.open
+    if s.sites[site.to_u64()].meter.open > 0 {
+        s.groups[id.to_u64()].meter.last_open_ms = std.num.max(
+            s.groups[id.to_u64()].meter.last_open_ms, s.sites[site.to_u64()].meter.last_open_ms)
+    }
 }
 
 /// Replaces a site's limits. When a rate changes, a wait from the old one ends.
@@ -284,7 +303,7 @@ priv fn set_limits(mut s: Scheduler, id: u32, limits: Limits) {
         s.sites[id.to_u64()].meter.limits = limits
         return
     }
-    let fresh = Meter { open: old.open, ..new_meter(limits) }
+    let fresh = Meter { open: old.open, last_open_ms: old.last_open_ms, ..new_meter(limits) }
     if limits.message_rate == old.limits.message_rate { fresh.messages = old.messages; fresh.visits = old.visits }
     if limits.connect_rate == old.limits.connect_rate { fresh.connects = old.connects }
     s.sites[id.to_u64()].meter = fresh
@@ -316,6 +335,7 @@ priv fn unpark_group(mut s: Scheduler, group: u32) {
 pub fn Scheduler.drain(mut s: Scheduler, queue: u32) -> Vec<u32> {
     let out = Vec.new<u32>()
     if s.queues[queue.to_u64()].site != 0 { return out }
+    if s.queues[queue.to_u64()].paused { unlist(mut s, queue); return out }
     while pop_message(mut s, queue) is .Some(token) { out.push(token) }
     unlist(mut s, queue)
     out
@@ -330,7 +350,7 @@ priv fn pop_message(mut s: Scheduler, queue: u32) -> Option<u32> {
     wheel_free(mut s.wheel, at)
     s.queues[queue.to_u64()].ready -= 1
     s.ready -= 1
-    s.sites[s.queues[queue.to_u64()].site.to_u64()].ready -= 1
+    if !s.queues[queue.to_u64()].paused { s.sites[s.queues[queue.to_u64()].site.to_u64()].ready -= 1 }
     .Some(item.token)
 }
 
@@ -471,11 +491,24 @@ pub fn Scheduler.take(mut s: Scheduler, site: u32, now_ms: u64) -> Take {
 /// early, never late. It is `0` while [[Scheduler.unresolved]] or [[Scheduler.connect]] may still
 /// have something to return, so call both until they return `.None` before sleeping.
 pub fn Scheduler.wake_ms(s: Scheduler) -> Option<u64> {
-    if s.sites[0].first != NIL || !s.hungry.is_empty() { return .Some(0) }
+    s.wake_for_capacity(true)
+}
+
+/// A full global connection budget blocks only dials. A queued site or
+/// expired connect timer must not force a zero-timeout poll in that case.
+/// DNS resolution and retry timers can still feed already open connections.
+pub fn Scheduler.wake_for_capacity(s: Scheduler, can_dial: bool) -> Option<u64> {
+    s.wake_for_work(can_dial, true)
+}
+
+/// Suppress only the work that cannot start. A saturated DNS pool must
+/// not spin on an unresolved queue or delay a dial or a scheduled retry.
+pub fn Scheduler.wake_for_work(s: Scheduler, can_dial: bool, can_lookup: bool) -> Option<u64> {
+    if (can_lookup && s.sites[0].first != NIL) || (can_dial && !s.hungry.is_empty()) { return .Some(0) }
     let timer = wheel_next(s.wheel)
     let wake: u64 = std.u64.MAX
     if timer is .Some(t) { wake = t.to_u64() * 1000 }
-    if s.parked.len() > 0 { wake = std.num.min(wake, s.parked[0].until) }
+    if can_dial && s.parked.len() > 0 { wake = std.num.min(wake, s.parked[0].until) }
     if wake == std.u64.MAX { .None } else { .Some(wake) }
 }
 

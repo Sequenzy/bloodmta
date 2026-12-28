@@ -43,6 +43,15 @@ class Receiver(socketserver.ThreadingTCPServer):
 
 
 class Handler(socketserver.StreamRequestHandler):
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            # STARTTLS moves the descriptor to a new socket. The server
+            # only closes the original request socket after this handler.
+            if self.connection is not self.request:
+                self.connection.close()
+
     def say(self, line):
         self.wfile.write(line.encode() + b"\r\n")
 
@@ -781,6 +790,48 @@ def test_tls_required_and_verified():
     got, why = outcome("ver-wrong", "verified", wrong, trust)
     assert got == [] and "certificate" in why, (got, why)
     assert outcome("off", "off", good)[0] == [False]
+
+
+def test_verified_relay():
+    name = "edge.relay.test"
+    good = server_context(name)
+    wrong = server_context("wrong.relay.test")
+    trust = os.path.join(WORK, "relay-trust.pem")
+    with open(trust, "wb") as target:
+        for host in (name, "wrong.relay.test"):
+            with open(os.path.join(WORK, host + ".cert"), "rb") as cert:
+                shutil.copyfileobj(cert, target)
+
+    def trial(label, context, anchors, workers, reason=None):
+        names = []
+        if context:
+            context.set_servername_callback(lambda conn, host, ctx: names.append(host))
+        top = f'workers = {workers}\noutbound_tls = "verified"\nsmart_host_name = "EDGE.Relay.Test"\n'
+        with Receiver(0, context) as sink:
+            m = Mta("relay-" + label, sink.server_address[1], top=top, env={"SSL_CERT_FILE": anchors})
+            try:
+                m.send("ann@example.org", ["bob@recipient.test"], message(label))
+                if reason:
+                    deadline = time.monotonic() + 5
+                    while not m.events("deferred") and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    assert not sink.mail and not m.events("delivered"), m.text()
+                    assert any(reason in event["why"] for event in m.events("deferred")), m.text()
+                else:
+                    assert without_trace(sink.wait_for(1)[0][2]) == message(label).encode()
+                    assert sink.secured == ["TLSv1.3"]
+                if context:
+                    assert names and set(names) == {name}, names
+            finally:
+                m.stop()
+                m.log.close()
+                sink.shutdown()
+
+    trial("ok", good, trust, 1)
+    trial("workers", good, trust, 2)
+    trial("mismatch", wrong, trust, 1, "certificate")
+    trial("untrusted", good, "/dev/null", 1, "certificate")
+    trial("no-tls", None, trust, 1, "does not offer TLS")
 
 
 def test_bad_configurations():

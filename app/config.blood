@@ -11,6 +11,8 @@ pub struct Settings {
     pub spool: str
     /// Deliver everything to this address instead of using MX records.
     pub smart_host: Option<dns.Address>
+    /// DNS identity for a fixed TLS peer. Never used to resolve its address.
+    pub smart_host_name: str = "smart-host"
     pub resolver: dns.ResolverConfig
     /// Deliver to this machine too when MX records say so. For tests.
     pub allow_local: bool
@@ -184,11 +186,124 @@ priv fn parse_sources(doc: toml.Value, hostname: str) -> (Vec<server.Source>, Ve
     (sources, pools)
 }
 
+priv fn identity_host(name: str) -> bool {
+    dns.is_host_name(name) && !name.contains("_") && !name.starts_with("-") && !name.ends_with("-") &&
+        !name.contains(".-") && !name.contains("-.")
+}
+
+/// Keep the existing matching rule. The authorized envelope domain picks a
+/// static set of signatures, even for retries and rebinds. A visible From
+/// header can only disqualify that set.
+priv fn signing_setup(t: toml.Value) -> dkim.Setup fails { ConfigError } {
+    only(t, "dkim.", ["domain", "selector", "key_file", "profile", "from_domain", "signing_domain"])?
+    let (domain, selector) = (text(t, "domain", "")?, text(t, "selector", "")?)
+    if !dns.is_host_name(domain) || !dns.is_host_name(selector) { fail bad("[[dkim]] needs a `domain` and a `selector`") }
+    if t.get("profile").is_none() {
+        if t.get("from_domain").is_some() || t.get("signing_domain").is_some() {
+            fail bad("[[dkim]] requires a profile for from_domain or signing_domain")
+        }
+        let key = dns.to_lower("$selector._domainkey.$domain")
+        return dkim.Setup { key, domain, selector, headers: dkim.default_headers(), oversign: ["from"] }
+    }
+    let platform = match text(t, "profile", "")? {
+        "customer" => false
+        "platform" => true
+        _ => fail bad("dkim.profile must be customer or platform")
+    }
+    let from_domain = dns.to_lower(text(t, "from_domain", domain)?)
+    let signing_domain = dns.to_lower(text(t, "signing_domain", if platform { "" } else { from_domain })?)
+    let key = dns.to_lower("$selector._domainkey.$signing_domain")
+    if !identity_host(domain) || !identity_host(selector) || !identity_host(from_domain) ||
+        !identity_host(signing_domain) || !dns.is_host_name(key) {
+        fail bad("[[dkim]] requires valid From, signing and selector domains")
+    }
+    if !platform && signing_domain != from_domain &&
+        (!signing_domain.contains(".") || !from_domain.ends_with(".$signing_domain")) {
+        fail bad("customer dkim.signing_domain must be the From domain or its parent")
+    }
+    let headers: Vec<str> = ["from", "reply-to", "subject", "date", "to", "cc", "message-id",
+                             "list-id", "list-unsubscribe", "list-unsubscribe-post"]
+    if platform { headers.push("feedback-id") }
+    dkim.Setup {
+        key, domain, selector, identity: .Some(dkim.Identity { from_domain, signing_domain, platform }),
+        oversign: headers.clone(), headers, lifetime: if platform { 604_800 } else { 0 },
+    }
+}
+
+/// A strict envelope has one customer and at most one platform signature.
+/// A single key may serve several separately configured envelopes.
+priv fn check_profiles(signing: Vec<dkim.Setup>, max_age: u32) fails { ConfigError } {
+    let customers = Map.new<str, u64>()
+    let platforms = Map.new<str, u64>()
+    let legacy = Set.new<str>()
+    for i in 0..signing.len() {
+        let domain = dns.to_lower(signing[i].domain)
+        let .Some(identity) = signing[i].identity else { let _ = legacy.insert(domain); continue }
+        if identity.platform {
+            if platforms.contains(domain) { fail bad("duplicate platform profile for a DKIM envelope domain") }
+            if max_age >= signing[i].lifetime { fail bad("retry.give_up_seconds must be below the platform DKIM lifetime of 604800 seconds") }
+            platforms.insert(domain, i)
+        } else {
+            if customers.contains(domain) { fail bad("duplicate customer profile for a DKIM envelope domain") }
+            customers.insert(domain, i)
+        }
+    }
+    for domain in customers.keys_view() {
+        if legacy.contains(domain) { fail bad("cannot mix legacy and profiled DKIM signatures on one envelope domain") }
+    }
+    for domain in platforms.keys_view() {
+        let customer = customers.get(domain) catch { _ => fail bad("a platform DKIM profile requires a customer profile on the same envelope domain") }
+        let platform = platforms.get(domain) catch { _ => fail bad("missing platform DKIM profile") }
+        let .Some(c) = signing[customer].identity else { fail bad("missing customer DKIM identity") }
+        let .Some(p) = signing[platform].identity else { fail bad("missing platform DKIM identity") }
+        if c.from_domain != p.from_domain || c.signing_domain == p.signing_domain ||
+            c.signing_domain.ends_with(".${p.signing_domain}") || p.signing_domain.ends_with(".${c.signing_domain}") {
+            fail bad("platform DKIM requires the same visible From domain and a separate signing domain")
+        }
+    }
+}
+
+priv fn policy_headers(mut bytes: std.bytes.Bytes, names: Vec<str>) {
+    bytes.push_u64_le(names.len())
+    for name in names { bytes.push_str(name); bytes.push_byte(0) }
+}
+
+/// Preserve the original fingerprint byte-for-byte for ordinary signing.
+/// Pin every option affecting profiled signatures, including key order.
+priv fn delivery_policy(signing: Vec<dkim.Setup>, hashes: Map<str, [u8; 32]>) -> str fails { ConfigError } {
+    let profiled = signing.any({ setup => setup.identity.is_some() })
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(if profiled { "relaxed-rsa-v2:identity" } else { "relaxed-rsa-v1:oversign-from" })
+    for field in dkim.default_headers() { bytes.push_byte(0); bytes.push_str(field) }
+    for setup in signing {
+        bytes.push_byte(0)
+        bytes.push_str(setup.domain)
+        bytes.push_byte(0)
+        bytes.push_str(setup.selector)
+        bytes.push_byte(0)
+        if profiled {
+            if setup.identity is .Some(identity) {
+                bytes.push_byte(if identity.platform { 2 } else { 1 })
+                bytes.push_str(identity.from_domain)
+                bytes.push_byte(0)
+                bytes.push_str(identity.signing_domain)
+                bytes.push_byte(0)
+            } else { bytes.push_byte(0) }
+            bytes.push_u32_le(setup.lifetime)
+            policy_headers(mut bytes, setup.headers)
+            policy_headers(mut bytes, setup.oversign)
+        }
+        let digest = hashes.get(setup.key) catch { _ => fail bad("missing DKIM key") }
+        bytes.push_bytes(digest)
+    }
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
 /// Reads and checks a whole configuration. Key files are read too, so that a bad path shows up
 /// at the start and not with the first message.
 pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
-    only(doc, "", ["workers", "hostname", "listen", "relay_from", "spool", "smart_host", "remote_port", "dns", "tls", "outbound_tls", "max_message", "max_inbound", "max_inbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api"])?
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "outbound_tls", "max_message", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api"])?
     let hostname = text(doc, "hostname", "")?
     if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
     let listen = texts(doc, "listen")?
@@ -230,6 +345,7 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
         "verified" => .Verified
         _ => fail bad("`outbound_tls` must be \"opportunistic\", \"required\", \"verified\" or \"off\"")
     }
+    let smart_host_name = relay_identity(doc, smart_host.is_some(), outbound_tls)?
     let identity: Option<ossl.Identity> = .None
     if doc.get("tls") is .Some(t) {
         only(t, "tls.", ["cert_file", "key_file"])?
@@ -256,18 +372,20 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
     }
     let keys = Vec.new<ossl.NamedKey>()
     let signing = Vec.new<dkim.Setup>()
-    if doc.get("dkim") is .Some(_) {
-        let entries = doc.get_array("dkim") ?? { fail bad("write each signature as a [[dkim]] section") }
-        for t in entries {
-            only(t, "dkim.", ["domain", "selector", "key_file"])?
-            let (domain, selector, path) = (text(t, "domain", "")?, text(t, "selector", "")?, text(t, "key_file", "")?)
-            if !dns.is_host_name(domain) || !dns.is_host_name(selector) { fail bad("[[dkim]] needs a `domain` and a `selector`") }
-            let pem = read_file(path, "key")?
-            let name = "$selector._domainkey.$domain"
-            signing.push(dkim.Setup { key: name.clone(), domain, selector, headers: dkim.default_headers(), oversign: ["from"] })
-            keys.push(ossl.NamedKey { name, pem })
+    let hashes = Map.new<str, [u8; 32]>()
+    for t in sections(doc, "dkim")? {
+        let setup = signing_setup(t)?
+        let pem = read_file(text(t, "key_file", "")?, "key")?
+        let digest = std.crypto.sha256(pem)
+        if hashes.lookup(setup.key) is .Some(known) {
+            if known != digest { fail bad("conflicting key files for one DKIM selector and signing domain") }
+        } else {
+            hashes.insert(setup.key.clone(), digest)
+            keys.push(ossl.NamedKey { name: setup.key.clone(), pem })
         }
+        signing.push(setup)
     }
+    check_profiles(signing, retry.max_age)?
     let (sources, pools) = parse_sources(doc, hostname)?
     let auth = parse_logins(doc, identity is .Some(_))?
     let api = parse_api(doc, auth)?
@@ -288,25 +406,16 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
                 fail bad("api.sign_on_delivery requires a DKIM key for each sender domain")
             }
         }
-        // Pin the ordered setup and keys across restart. A policy change
-        // requires a drained queue. No key material goes into the spool.
-        let identity_bytes = std.bytes.Bytes.new()
-        identity_bytes.push_str("relaxed-rsa-v1:oversign-from")
-        for field in dkim.default_headers() { identity_bytes.push_byte(0); identity_bytes.push_str(field) }
-        for i in 0..keys.len() {
-            identity_bytes.push_byte(0)
-            identity_bytes.push_str(signing[i].domain)
-            identity_bytes.push_byte(0)
-            identity_bytes.push_str(signing[i].selector)
-            identity_bytes.push_byte(0)
-            identity_bytes.push_bytes(std.crypto.sha256(keys[i].pem))
-        }
-        signing_policy = std.enc.hex_str(std.crypto.sha256(identity_bytes.view_of()))
+        signing_policy = delivery_policy(signing, hashes)?
     }
     let workers = number(doc, "workers", 1, 1, 8)?
+    let max_message = number(doc, "max_message", 52_428_800, 1024, server.MAX_MESSAGE)?
     let max_inbound = number(doc, "max_inbound", 2000, 1, 1_000_000)?
     let max_inbound_bytes = number(doc, "max_inbound_bytes", server.DEFAULT_INBOUND_BYTES, 1024, std.i64.MAX.to_u64())?
+    let max_outbound = number(doc, "max_outbound", 0, 1, 1_000_000)?
+    let max_outbound_bytes = number(doc, "max_outbound_bytes", 0, server.outbound_reservation(max_message), std.i64.MAX.to_u64())?
     if workers > 1 {
+        if max_outbound > 0 || max_outbound_bytes > 0 { fail bad("max_outbound and max_outbound_bytes require a single worker") }
         if smart_host is .None { fail bad("multiple workers require smart_host") }
         if doc.get("provider") is .Some(_) || limits.connect_rate.count > 0 || limits.message_rate.count > 0 {
             fail bad("multiple workers do not support provider overrides or outbound rate limits")
@@ -322,12 +431,30 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
             sources,
             api, auth,
             listen, relay_from, hostname: hostname.clone(),
-            max_message: number(doc, "max_message", 52_428_800, 1024, server.MAX_MESSAGE)?,
-            max_inbound, max_inbound_bytes,
+            max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
             outbound_tls, signing, signing_policy,
             remote_port: number(doc, "remote_port", 25, 1, 65_535)?.to_u16(),
         },
         engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools },
-        spool: spool_dir, smart_host, resolver, allow_local, keys, identity,
+        spool: spool_dir, smart_host, smart_host_name, resolver, allow_local, keys, identity,
     }
+}
+
+/// Numeric literals and the synthetic queue label cannot identify a DNS peer.
+priv fn relay_identity(doc: toml.Value, fixed: bool, mode: server.OutboundTls) -> str fails { ConfigError } {
+    if !fixed || mode != .Verified {
+        if doc.get("smart_host_name").is_some() { fail bad("`smart_host_name` requires `smart_host` and verified outbound TLS") }
+        return "smart-host"
+    }
+    let name = dns.to_lower(text(doc, "smart_host_name", "")?)
+    if identity_host(name) && name.contains(".") {
+        let alpha = false
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if c == '.' { alpha = false }
+            if c >= 'a' && c <= 'z' { alpha = true }
+        }
+        if alpha { return name }
+    }
+    fail bad("verified outbound TLS with `smart_host` requires a DNS name in `smart_host_name`")
 }

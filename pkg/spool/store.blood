@@ -8,6 +8,11 @@ pub struct Options {
     pub journal: bool = false
     /// v6 can store envelopes that must be signed before delivery.
     pub sign_on_delivery: bool = false
+    /// v7 prewritten blocks for synchronous journal submissions only.
+    pub reserved: bool = false
+    /// Positive for v8 (append) or v9 (reserved). Pause fresh admissions at this many
+    /// retained bytes. Delivery outcomes must still be able to commit.
+    pub event_journal_bytes: u64 = 0
     /// Open a versioned subspool prepared by [[lock_workers]]. Always enables shared records.
     pub worker: bool = false
     /// Enable same-tenant bulk storage for a new or v2 spool.
@@ -43,6 +48,12 @@ pub struct Info {
     pub attempts: u16
     pub env_len: u32
     pub body_len: u32
+}
+
+/// Bytes appended by [[Store.load]], including its record header.
+/// A shared suffix is counted at full size.
+pub fn Info.load_size(info: Info) -> u64 {
+    RECORD_HEADER + info.env_len.to_u64() + info.body_len.to_u64()
 }
 
 /// Where [[Store.load]] put a message inside the output buffer.
@@ -86,6 +97,7 @@ priv struct Segment {
     priv salt: u64
     /// Committed bytes. Anything after them was never acknowledged.
     priv len: u64
+    priv allocation: u64 = 0
     priv live: u64
     priv live_bytes: u64
     /// Where a last commit with holes starts, or [[NOT_TORN]]. Passed to the next segment's header.
@@ -118,8 +130,14 @@ pub linear struct Store {
     priv active: Option<std.os.Fd>
     priv segments: Vec<Segment>
     priv last_segment: u64
+    /// One explicitly requested, unpublished v7 reservation at a time.
+    priv prefill: Option<Reservation> = .None
+    priv prefill_tried: u64 = 0
     /// Files left by a segment that could not be created. They hold no mail.
     priv strays: Vec<u64>
+    /// v7 removes strays before each publication, so only one renamed
+    /// reservation can still be waiting for a durable removal.
+    priv reserved_stray: u64 = 0
     /// The oldest segment was removed or quarantined, but the directory
     /// still needs a successful sync before any newer file can go.
     priv removed_oldest: bool = false
@@ -139,8 +157,8 @@ pub linear struct Store {
     priv pipeline: bool = false
     /// Records in this group written before the previous sync completed.
     priv provisional: u64 = 0
-    /// A failed overlap can leave either group on disk. Keep the segment
-    /// unsealed and refuse new writes until replay resolves both groups.
+    /// A failed overlap or v8 journal commit has an uncertain outcome.
+    /// Keep the segment unsealed and refuse new writes until replay.
     priv pipeline_error: Option<Error> = .None
     priv shared: bool
     priv multipart: bool
@@ -154,6 +172,8 @@ priv const MAX_BATCH: u64 = 1_073_741_824
 priv const KEEP_BUFFER: u64 = 16_777_216
 
 priv fn check_options(o: Options) fails { Error } {
+    if o.event_journal_bytes != 0 && (!o.sign_on_delivery || !o.journal) { fail .BadOption }
+    if o.reserved && (!o.sign_on_delivery || o.segment_bytes % BLOCK_BYTES != 0) { fail .BadOption }
     if o.sign_on_delivery && !o.journal { fail .BadOption }
     if o.journal && (o.worker || !o.share_bodies) { fail .BadOption }
     if o.segment_bytes < 4096 || o.segment_bytes > MAX_BATCH { fail .BadOption }
@@ -177,14 +197,25 @@ priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// Messages held, including staged ones. A finished message counts until its commit.
 pub fn Store.len(s: Store) -> u64 { s.live }
 
-/// Bytes in segment files, live or not.
+/// Bytes in segment files, live or not. Charge an in-progress v7
+/// reservation at its full size before the worker starts writing.
 pub fn Store.disk_bytes(s: Store) -> u64 {
-    let total: u64 = 0
-    for g in s.segments { total += g.len }
-    total
+    let total = if s.prefill is .Some(_) { s.options.segment_bytes } else { 0 }
+    for g in s.segments { total += std.num.max(g.len, g.allocation) }
+    total + s.reserved_stray
+}
+
+/// Admission hint only. Already accepted mail, delivery outcomes and DSNs
+/// continue to use the journal after the threshold is reached.
+pub fn Store.event_budget_available(s: Store) -> bool {
+    s.options.event_journal_bytes == 0 || s.disk_bytes().saturating_add(s.staged_bytes()) < s.options.event_journal_bytes
 }
 
 pub fn Store.segment_count(s: Store) -> u64 { s.segments.len() }
+
+/// Quarantine can be a sound record about an unreadable message. The
+/// recovery report alone does not capture those damaged segments.
+pub fn Store.has_damaged_segment(s: Store) -> bool { s.segments.any { seg => seg.damaged } }
 
 /// Whether the worker layout excludes readers without multipart support.
 pub fn Store.allows_multipart(s: Store) -> bool { s.multipart }
@@ -192,10 +223,7 @@ pub fn Store.allows_multipart(s: Store) -> bool { s.multipart }
 /// Every message that can be loaded, in no useful order. Call once after [[open]].
 pub fn Store.refs(s: Store) -> Vec<Ref> {
     let out = Vec.with_capacity<Ref>(s.live)
-    for i in 0..s.entries.len() {
-        let e = s.entries[i]
-        if e.state == .Live { out.push(Ref { slot: i.to_u32(), id: e.id }) }
-    }
+    s.visit_live { r => out.push(r); true }
     out
 }
 
@@ -211,6 +239,23 @@ pub fn Store.by_token(s: Store, token: u32) -> Option<Ref> {
     if token.to_u64() >= s.entries.len() { return .None }
     let e = s.entries[token.to_u64()]
     if e.state == .Live { .Some(Ref { slot: token, id: e.id }) } else { .None }
+}
+
+/// True for a live recipient of a committed v8 HTTP submission. The
+/// append-only proof log is in first-ID order. Gaps are SMTP mail or DSNs.
+/// Check the slot as well as the ID to exclude stale and uncommitted refs.
+pub fn Store.is_submission(s: Store, r: Ref) -> bool {
+    if s.options.event_journal_bytes == 0 || s.by_token(r.slot) != .Some(r) { return false }
+    let rows = s.book.rows.values_view()
+    let lo = 0u64
+    let hi = rows.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.id < rows[mid].first { hi = mid }
+        else if r.id - rows[mid].first < rows[mid].count.to_u64() { return true }
+        else { lo = mid + 1 }
+    }
+    false
 }
 
 /// The entry of a message that is committed and not finished.
@@ -263,6 +308,7 @@ pub fn Store.append(mut s: Store, envelope: [u8], body: [u8], due: u32) -> Ref f
 priv fn append_one(mut s: Store, envelope: [u8], prefix: [u8], body: [u8], due: u32) -> Ref fails { Error } {
     if s.pipeline_error is .Some(_) { fail .Corrupt }
     let size = prefix.len + body.len
+    if s.options.event_journal_bytes != 0 && envelope.len > MAX_EVENT_BYTES { fail .TooLarge }
     if envelope.len > s.options.max_message || size > s.options.max_message - envelope.len {
         fail .TooLarge
     }
@@ -304,6 +350,7 @@ pub fn Store.append_bulk(mut s: Store, envelopes: [std.bytes.Bytes], prefix: [u8
     let total = s.buf.len()
     let ready = source is .Some(_)
     for e in envelopes {
+        if s.options.event_journal_bytes != 0 && e.len() > MAX_EVENT_BYTES { fail .TooLarge }
         if e.len() > s.options.max_message || size > s.options.max_message - e.len() { fail .TooLarge }
         let can_share = eligible && e.len() <= 65535
         let payload = if ready && can_share { prefix.len + split + 8 } else { size }
@@ -345,18 +392,54 @@ priv fn add_entry(mut s: Store, e: Entry) -> u32 {
 
 /// Stages the end of a message: delivered, bounced or expired. The message is gone for this
 /// process at once. If a crash comes before the commit, it returns and is tried again.
-pub fn Store.finish(mut s: Store, r: Ref) fails { Error } { end(mut s, r, .Finish)? }
+pub fn Store.finish(mut s: Store, r: Ref) fails { Error } {
+    if s.options.event_journal_bytes != 0 { fail .BadOption }
+    end(mut s, r, .Finish, b"")?
+}
 
-priv fn end(mut s: Store, r: Ref, kind: Kind) fails { Error } {
+priv fn check_event(s: Store, event: [u8]) fails { Error } {
+    if s.options.event_journal_bytes == 0 || event.len == 0 { fail .BadOption }
+    if event.len > MAX_EVENT_BYTES { fail .TooLarge }
+}
+
+/// The terminal event and the retirement are a single v8 record.
+pub fn Store.finish_event(mut s: Store, r: Ref, event: [u8]) fails { Error } {
+    check_event(s, event)?
+    end(mut s, r, .Finish, event)?
+}
+
+priv fn end(mut s: Store, r: Ref, kind: Kind, event: [u8]) fails { Error } {
     let e = live_entry(s, r)?
-    stage(mut s, kind, r.slot, b"", b"", b"", false)?
+    stage(mut s, kind, r.slot, b"", b"", event, false)?
     s.entries[r.slot.to_u64()] = Entry { state: .Finishing, ..e }
 }
 
-/// Stages a new due time and attempt count. Losing it in a crash only means an early retry.
+/// A payload-free v8 retry may only reschedule an existing attempt, as
+/// when an operator changes labels and flushes the retry queue.
 pub fn Store.retry(mut s: Store, r: Ref, due: u32, attempts: u16) fails { Error } {
+    stage_retry(mut s, r, due, attempts, b"")?
+}
+
+/// The new due time, attempt count and retry event share one v8 record.
+pub fn Store.retry_event(mut s: Store, r: Ref, due: u32, attempts: u16, event: [u8]) fails { Error } {
+    check_event(s, event)?
+    stage_retry(mut s, r, due, attempts, event)?
+}
+
+priv fn stage_retry(mut s: Store, r: Ref, due: u32, attempts: u16, event: [u8]) fails { Error } {
     let e = live_entry(s, r)?
-    stage(mut s, .Retry, r.slot, b"", b"", b"", false)?
+    if s.options.event_journal_bytes != 0 {
+        let expected = if event.len == 0 { e.attempts } else { e.attempts.saturating_add(1) }
+        if attempts != expected { fail .BadOption }
+    }
+    let at = s.buf.len()
+    stage(mut s, .Retry, r.slot, b"", b"", event, false)?
+    if s.options.event_journal_bytes != 0 {
+        // Another retry can change the entry again before commit. Use the
+        // reserved header as scratch until its single encode_pending pass.
+        s.buf.put_u32_le(at, due)
+        s.buf.put_u32_le(at + 4, attempts.to_u32())
+    }
     s.entries[r.slot.to_u64()] = Entry { due, attempts, ..e }
 }
 
@@ -366,8 +449,8 @@ pub fn Store.staged_bytes(s: Store) -> u64 { s.buf.len() }
 /// Makes everything staged durable, with one write and one sync.
 ///
 /// On failure no staged message was accepted, and their refs are dead. Staged finishes and
-/// retries are kept for the next commit. If an overlapping write or sync failed,
-/// reopen the store for recovery before writing again.
+/// retries normally survive for the next commit. A failed overlap or v8
+/// journal write requires reopening the store before another attempt.
 pub fn Store.commit(mut s: Store) needs { Hardware, std.sys.Fs } fails { Error } {
     if s.syncing != 0 { fail .BatchFull }
     if s.pipeline_error is .Some(_) { fail .Corrupt }
@@ -393,13 +476,13 @@ pub struct Pending {
 /// Whether another commit must wait.
 pub fn Store.syncing(s: Store) -> bool { s.syncing != 0 }
 
-/// An overlapping group failed. Its dependent arrivals were also withdrawn.
+/// A failed overlapping group or v8 commit requires recovery.
 pub fn Store.pipeline_failed(s: Store) -> bool { s.pipeline_error is .Some(_) }
 
 /// Stop overlapping at the segment target. A prewritten group stays on
 /// this segment, then a later group can roll over normally.
 pub fn Store.can_pipeline(s: Store) -> bool {
-    if !s.options.sign_on_delivery || s.syncing != 0 || s.book.pending.is_empty() ||
+    if s.options.event_journal_bytes != 0 || s.options.reserved || !s.options.sign_on_delivery || s.syncing != 0 || s.book.pending.is_empty() ||
         s.book.uncertain || s.pipeline_error is .Some(_) { return false }
     s.written_records == 0 || s.segments[s.segments.len() - 1].len + s.buf.len() + RECORD_HEADER <= s.options.segment_bytes
 }
@@ -460,7 +543,8 @@ priv fn owns_writer(s: Store, p: Pending) -> bool {
 }
 
 /// Publishes just the written prefix. Later finishes, retries and bounces stay staged
-/// even if this sync failed. Runs the sync itself if it wasn't done in parallel.
+/// on ordinary layouts. A failed v8 sync poisons the entire writer. Runs
+/// the sync itself if it wasn't done in parallel.
 pub fn Store.complete_sync(mut s: Store, move pending: Pending) needs { std.sys.Fs } fails { Error } {
     let valid = owns_writer(s, pending)
     let Pending { lock, fd, bytes, result, mode, .. } = move pending
@@ -480,7 +564,7 @@ pub fn Store.complete_sync(mut s: Store, move pending: Pending) needs { std.sys.
         // The kernel may have lost dirty bytes while marking the file clean.
         // Never trust this segment past its last successful commit.
         std.sys.close_quiet(move fd)
-        if pipeline || s.provisional != 0 {
+        if pipeline || s.provisional != 0 || s.options.event_journal_bytes != 0 {
             // Either group may be present after restart. Never roll over
             // with a stale committed length and hide recoverable receipts.
             if s.pipeline_error is .None { s.pipeline_error = .Some(.Corrupt) }
@@ -511,7 +595,7 @@ pub fn Store.complete_sync(mut s: Store, move pending: Pending) needs { std.sys.
 /// Recovery sees the same batch boundary as for a single large write.
 pub fn Store.write_pending(mut s: Store) needs { Hardware, std.sys.Fs } fails { Error } {
     if s.pipeline_error is .Some(_) { fail .Corrupt }
-    if !s.options.sign_on_delivery || s.book.pending.is_empty() || s.syncing != 0 { fail .BadOption }
+    if s.options.event_journal_bytes != 0 || s.options.reserved || !s.options.sign_on_delivery || s.book.pending.is_empty() || s.syncing != 0 { fail .BadOption }
     write_or_withdraw(mut s, false)?
 }
 
@@ -566,11 +650,12 @@ priv fn write_batch(mut s: Store, barrier: bool) needs { Hardware, std.sys.Fs } 
     }
     let from = s.staged[s.written_records].at
     let total = s.buf.len()
+    let stored = if s.options.reserved { padded_size(total) } else { total }
     // Never split one open commit at a segment boundary. As with a large
     // first commit, the segment size is a rollover target, not a hard cap.
     let fits = if s.written_records > 0 { true } else if s.active is .Some(_) {
         let len = s.segments[s.segments.len() - 1].len
-        len == SEGMENT_HEADER || len + total <= s.options.segment_bytes
+        len == SEGMENT_HEADER || len + stored <= s.options.segment_bytes
     } else { false }
     if !fits {
         seal_active(mut s)
@@ -579,6 +664,7 @@ priv fn write_batch(mut s: Store, barrier: bool) needs { Hardware, std.sys.Fs } 
     let segment = s.segments[s.segments.len() - 1]
     let first = s.written_records
     encode_pending(mut s, segment, first)
+    if s.options.reserved { pad_to(mut s.buf, stored, segment.salt, segment.len.to_u32(), 0) }
     let .Some(fd) = s.active else { fail std.sys.io(.Invalid, s.dir) }
     write_range(s, fd, segment.len, from)?
     s.written_records = s.staged.len()
@@ -605,13 +691,17 @@ priv fn encode_pending(mut s: Store, segment: Segment, first: u64) needs { Hardw
             continue
         }
         let e = s.entries[st.slot.to_u64()]
+        let start = st.at + RECORD_HEADER
+        let end = if i + 1 == s.staged.len() { total } else { s.staged[i + 1].at }
         let (env_len, body_len): (u32, u32) = match st.kind {
             .Message => (envelope_length(e), e.body_len)
             .Shared => (e.env_len, e.body_len)
+            .Finish | .Retry => (0, (end - start).to_u32())
             _ => (0, 0)
         }
-        let start = st.at + RECORD_HEADER
-        let end = if i + 1 == s.staged.len() { total } else { s.staged[i + 1].at }
+        let (due, attempts) = if st.kind == .Retry && s.options.event_journal_bytes != 0 {
+            (std.bytes.load_u32_le(s.buf.view_of(), st.at), std.bytes.load_u16_le(s.buf.view_of(), st.at + 4))
+        } else { (e.due, e.attempts) }
         if st.kind == .Shared {
             let back = std.bytes.load_u32_le(s.buf.view_of(), end - 8).to_u64()
             let from = st.at - back
@@ -624,7 +714,7 @@ priv fn encode_pending(mut s: Store, segment: Segment, first: u64) needs { Hardw
         }
         let crc = checksum(s.buf.view_range(start, end))
         let r = Record {
-            kind: st.kind, bound: st.bound, id: e.id, env_len, body_len, due: e.due, attempts: e.attempts,
+            kind: st.kind, bound: st.bound, id: e.id, env_len, body_len, due, attempts,
             batch: segment.len.to_u32(), crc, env_crc: st.env_crc,
         }
         put_record_header(mut s.buf, st.at, r, segment.salt)
@@ -633,32 +723,59 @@ priv fn encode_pending(mut s: Store, segment: Segment, first: u64) needs { Hardw
 
 /// Creates the next segment. Its header records how much of the previous one was committed.
 priv fn start_segment(mut s: Store) needs { std.sys.Fs, Hardware } fails { std.sys.IoError } {
-    s.last_segment += 1
-    let id = s.last_segment
+    let id = s.last_segment + 1
+    if !s.options.reserved { s.last_segment = id }
     if id > std.u32.MAX.to_u64() { fail std.sys.io(.Invalid, s.dir) }
     let salt = std.hash.mix64(s.options.salt.wrapping_add(id))
     let (prev_id, prev_len, prev_torn, prev_sound): (u64, u64, u64, u64) = if s.segments.is_empty() { (0, 0, NOT_TORN, 0) } else {
         let prev = s.segments[s.segments.len() - 1]
         (prev.id, prev.len, prev.torn, prev.sound)
     }
-    let header = encode_segment_header(SegmentHeader { id, salt, next_id: s.next_id, prev_id, prev_len, prev_torn, prev_sound })
+    let metadata = SegmentHeader { id, salt, next_id: s.next_id, prev_id, prev_len, prev_torn, prev_sound }
+    let header = encode_segment_header(metadata)
     let path = segment_path(s.dir, id)
-    s.strays.push(id)
-    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
-    errdefer std.sys.close_quiet(move fd)
-    if (s.options.worker || s.options.journal) && std.sys.Fs.native_fd(fd) is .Some(_) {
-        Hardware.packed_file(fd.borrow().raw_fd())
+    let allocation = if s.options.reserved { std.num.max(s.options.segment_bytes, BLOCK_BYTES + padded_size(s.buf.len())) } else { 0 }
+    let fd = if s.options.reserved {
+        // Only a published file belongs to us. A failed prefill cannot
+        // consume IDs or leave phantom strays blocking reclamation.
+        drop_strays(mut s)?
+        let file = next_reserved(mut s, path, move header, salt, allocation)?
+        file.commit_durable_staged(.Stable) catch { why => {
+            if why is .SyncDir { .. } { s.strays.push(id); s.reserved_stray = allocation }
+            fail why.into_io_error()
+        } }
+        s.strays.push(id)
+        s.reserved_stray = allocation
+        let fresh = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        errdefer std.sys.close_quiet(move fresh)
+        if s.options.event_journal_bytes != 0 {
+            let committed = encode_segment_header(metadata)
+            save_event_tip(s.dir, id, committed.view_of())?
+        }
+        s.reserved_stray = 0
+        s.last_segment = id
+        move fresh
+    } else {
+        s.strays.push(id)
+        let fresh = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        errdefer std.sys.close_quiet(move fresh)
+        if (s.options.worker || s.options.journal) && std.sys.Fs.native_fd(fresh) is .Some(_) {
+            Hardware.packed_file(fresh.borrow().raw_fd())
+        }
+        if std.sys.Fs.write_at(fresh, 0, header.view_of())? != SEGMENT_HEADER { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.sync(fresh, .Stable)?
+        sync_dir(s.dir)?
+        if s.options.event_journal_bytes != 0 { save_event_tip(s.dir, id, header.view_of())? }
+        move fresh
     }
-    if std.sys.Fs.write_at(fd, 0, header.view_of())? != SEGMENT_HEADER { fail std.sys.io(.Invalid, path) }
-    std.sys.Fs.sync(fd, .Stable)?
-    sync_dir(s.dir)?
     let old = std.mem.replace(mut s.active, .Some(move fd))
     match move old {
         .Some(stale) => std.sys.close_quiet(move stale)
         .None => {}
     }
     s.strays.truncate(s.strays.len() - 1)
-    s.segments.push(Segment { id, salt, previous: prev_id, first_proof: s.book.rows.len(), len: SEGMENT_HEADER, live: 0, live_bytes: 0, torn: NOT_TORN, sound: 0, damaged: false })
+    s.segments.push(Segment { id, salt, previous: prev_id, first_proof: s.book.rows.len(), allocation,
+        len: if s.options.reserved { BLOCK_BYTES } else { SEGMENT_HEADER }, live: 0, live_bytes: 0, torn: NOT_TORN, sound: 0, damaged: false })
 }
 
 priv fn seal_active(mut s: Store) needs { std.sys.Fs } {
@@ -721,7 +838,7 @@ priv fn apply(mut s: Store, count: u64, bytes: u64) {
                 release(mut s, e)
                 free_slot(mut s, st.slot)
             }
-            .Retry | .Receipt => {}
+            .Retry | .Receipt | .Padding => {}
         }
     }
     if !s.book.inflight.is_empty() {
@@ -738,6 +855,9 @@ priv fn apply(mut s: Store, count: u64, bytes: u64) {
 /// Discard an unwritten batch. Once a sync has started the buffer
 /// already contains only the next batch, even on failure.
 priv fn withdraw(mut s: Store) {
+    // Even an error creating the segment must not turn a v8 outcome into
+    // a payload-free header. Only replay can determine what reached disk.
+    if s.options.event_journal_bytes != 0 { s.pipeline_error = .Some(.Corrupt) }
     clear_buffer(mut s)
     let count = s.staged.len()
     withdraw_prefix(mut s, count)
@@ -753,8 +873,8 @@ priv fn withdraw_prefix(mut s: Store, count: u64) {
         if st.kind == .Receipt { continue }
         if st.kind == .Message || st.kind == .Shared {
             if !st.moved { free_slot(mut s, st.slot) }
-        } else {
-            // Finish, quarantine and retry have no payload. Their headers
+        } else if s.options.event_journal_bytes == 0 {
+            // Legacy finish, quarantine and retry have no payload. Their headers
             // will be regenerated with the new segment salt on the next try.
             s.staged.push(Staged { at: s.staged.len() * RECORD_HEADER, ..st })
         }
@@ -835,12 +955,13 @@ priv fn read_checked(fd: std.os.Fd, e: Entry, salt: u64, mut out: std.bytes.Byte
     checksum(out.view_range(end, out.len())) == crc
 }
 
-/// Ends a message that failed [[Store.load]] with [[Error.Corrupt]]. Its segment file is
-/// renamed to `bad-...` instead of deleted, so a person can look at what is left.
+/// Ends a message that failed [[Store.load]] with [[Error.Corrupt]]. On
+/// reclaim, a damaged segment is renamed to `bad-...` for inspection.
+/// V8 retains the entire history in place.
 pub fn Store.quarantine(mut s: Store, r: Ref) fails { Error } {
     let e = live_entry(s, r)?
     let i = segment_index(s, e.segment.to_u64())?
-    end(mut s, r, .Quarantine)?
+    end(mut s, r, .Quarantine, b"")?
     s.segments[i].damaged = true
 }
 
@@ -857,12 +978,14 @@ pub fn Store.reclaim(mut s: Store) -> u64 needs { std.sys.Fs } fails { Error } {
 /// message slots. Leave exceptional startup cleanup to the full pass.
 pub fn Store.reclaim_one(mut s: Store) -> bool needs { std.sys.Fs } fails { Error } {
     if s.syncing != 0 { fail .BatchFull }
-    if !s.strays.is_empty() { return false }
+    if !s.options.reserved && !s.strays.is_empty() { return false }
     reclaim_prefix(mut s, 1)? > 0
 }
 
 priv fn reclaim_prefix(mut s: Store, limit: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     if s.syncing != 0 { fail .BatchFull }
+    // A v8 segment can carry events even when no messages remain live.
+    if s.options.event_journal_bytes != 0 { return 0 }
     let gone: u64 = 0
     // Recovery tells a lost segment from a reclaimed one by whether older files remain, so a
     // stray must go before any segment newer than it.
@@ -890,6 +1013,7 @@ priv fn drop_strays(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError }
         // The name can already be absent after a failed directory sync.
         sync_dir(s.dir)?
         s.strays.truncate(s.strays.len() - 1)
+        s.reserved_stray = 0
     }
 }
 
@@ -911,13 +1035,22 @@ priv fn remove_segment(dir: str, id: u64, damaged: bool) needs { std.sys.Fs } fa
 /// When the oldest segment is mostly dead, copies its live messages forward so it can go.
 /// `percent` is the most live data, by size, that is worth copying. Commits staged work first: if that fails,
 /// staged messages are gone, as after a failed [[Store.commit]].
-/// Returns whether a segment was emptied.
+/// Returns whether a segment was emptied. V8 commits without copying or
+/// reclaiming any history.
 pub fn Store.compact(mut s: Store, percent: u64) -> bool needs { Hardware, std.sys.Fs } fails { Error } {
+    // A failed v7 rollover retains finishes and retries. Release any
+    // empty prefix before asking for another complete reservation.
+    if s.options.reserved && s.active is .None && s.syncing == 0 && !s.staged.is_empty() &&
+        s.staged.all({ item => item.kind == .Finish || item.kind == .Retry || item.kind == .Quarantine }) {
+        let _ = s.reclaim()?
+    }
     s.commit()?
+    if s.options.event_journal_bytes != 0 { return false }
     let _ = s.reclaim()?
     if s.segments.len() < 2 { return false }
     let oldest = s.segments[0]
-    if percent < 100 && oldest.live_bytes * 100 > oldest.len * percent { return false }
+    let occupied = std.num.max(oldest.len, oldest.allocation)
+    if percent < 100 && oldest.live_bytes * 100 > occupied * percent { return false }
     try { move_messages(mut s, oldest.id)? } catch {
         // Copies that were not committed are dropped. The originals are still in place.
         e => { withdraw(mut s); fail e }
@@ -952,7 +1085,8 @@ pub fn Store.close(move s: Store) needs { Hardware, std.sys.Fs } fails { Error }
 /// Closes without committing, as a crash would. Staged work is dropped.
 pub fn Store.abandon(move s: Store) needs { std.sys.Fs } {
     seal_active(mut s)
-    let Store { lock, active, .. } = move s
+    let Store { lock, active, prefill, .. } = move s
+    match move prefill { .Some(r) => discard_reservation(move r), .None => {} }
     match move active {
         .Some(fd) => std.sys.close_quiet(move fd)
         .None => {}

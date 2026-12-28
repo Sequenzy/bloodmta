@@ -84,6 +84,26 @@ static void substitutions(void) {
     }
 }
 
+/* A vector decoder can collect errors across the entire run. An invalid
+ * byte must still reject the run after hundreds of subsequent valid lines. */
+static void long_run(void) {
+    uint8_t src[37500], wire[(sizeof(src) + 56) / 57 * 78], out[sizeof(src)];
+    length = sizeof(src);
+    for (size_t i = 0; i < length; ++i) src[i] = (uint8_t)rand();
+    size_t m = encode(src, length, wire);
+    CHECK(m <= sizeof(wire));
+    const size_t lines = (m - 1) / 78;
+    for (size_t line = 0; line < lines; ++line) {
+        size_t pos = line * 78 + line % 78;
+        uint8_t saved = wire[pos];
+        wire[pos] |= 0x80;
+        CHECK(blodmta_pack(wire, m, out, length) == -1);
+        wire[pos] = saved;
+    }
+    CHECK(blodmta_pack(wire, m, out, length) == (int64_t)length);
+    CHECK(!memcmp(src, out, length));
+}
+
 /* End each buffer at an inaccessible page, even for one-byte-short output.
  * Vary the starting alignment across small inputs and real attachment sizes. */
 static void boundaries(void) {
@@ -132,6 +152,7 @@ int main(void) {
     srand(7349);
     substitutions();
     boundaries();
+    long_run();
     printf("ok   packing (%zu checks)\n", checks);
     return 0;
 }

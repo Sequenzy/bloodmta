@@ -1,0 +1,372 @@
+namespace spool
+
+priv fn expect_no_prefill(mut s: Store) needs { std.sys.Fs } {
+    if s.take_prefill() is .Some(job) { job.abort(); assert false }
+}
+
+priv fn prefill_start(mut s: Store) -> Prefill needs { Hardware, std.sys.Fs } fails { Error } {
+    expect_no_prefill(mut s)
+    for i in 1..3u64 {
+        expect_no_prefill(mut s)
+        let _ = v7_submit(mut s, i, 128)?
+        s.commit()?
+    }
+    assert s.disk_bytes() == 16_384
+    let .Some(job) = s.take_prefill() else { fail .BadRef }
+    expect_no_prefill(mut s)
+    assert s.disk_bytes() == 32_768 && s.segment_count() == 1
+    move job
+}
+
+priv fn prefill_finish(mut s: Store) needs { Hardware, std.sys.Fs } fails { Error } {
+    for n in 3..5u64 {
+        let _ = v7_submit(mut s, n, 128)?
+        s.commit()?
+    }
+    assert s.segment_count() == 2 && s.disk_bytes() == 32_768 && s.prefill is .None
+    for n in 1..5u64 { v7_live(s, n, 128)? }
+}
+
+test "v7 prefill waits for rollover before linking the exact last committed length and next ID" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        {
+            let (s, _) = open("/q", v7_options())?
+            defer s.abandon()
+            let job = prefill_start(mut s)?
+            let identity = job.identity
+            job.prepare()
+            assert job.ready
+            s.accept_prefill(move job)
+            assert s.prefill is .Some(r) && r.done is .Some(_)
+            assert !std.sys.Fs.exists(segment_path("/q", 2))?
+            assert s.proof_count() == 2 && s.disk_bytes() == 32_768
+            prefill_finish(mut s)?
+            assert std.sys.Fs.lstat(segment_path("/q", 2))?.file_id() == .Some(identity)
+            assert !std.sys.Fs.list("/q")?.any { item => reserved_temp(item.name) }
+        }
+        std.sim.Disk.crash(221)
+        for _ in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert s.next_id == 9 && s.proof_count() == 4 && report.damage.is_empty() && !report.receipts_uncertain
+                for n in 1..5u64 { v7_live(s, n, 128)? }
+            } }?
+        }
+    }
+}
+
+test "v7 prefill rejects a wrong spool and closes unpublished files on abandon or worker abort" {
+    provide { Hardware, std.sys.MemFs } {
+        {
+            let (a, _) = open("/a", v7_options())?
+            defer a.abandon()
+            let (b, _) = open("/b", v7_options())?
+            defer b.abandon()
+            let foreign = prefill_start(mut a)?
+            let own = prefill_start(mut b) catch { why => { foreign.abort(); fail why } }
+            foreign.prepare()
+            b.accept_prefill(move foreign)
+            assert b.prefill is .Some(r) && r.done is .None
+            let identity = own.identity
+            own.prepare()
+            b.accept_prefill(move own)
+            prefill_finish(mut b)?
+            assert std.sys.Fs.stat(segment_path("/b", 2))?.file_id() == .Some(identity)
+            assert !std.sys.Fs.exists(segment_path("/a", 2))?
+        }
+        with_store("/c", v7_options()) { mut s, _ => try {
+            let job = prefill_start(mut s)?
+            job.prepare()
+            job.abort()
+        } }?
+        with_store("/d", v7_options()) { mut s, _ => try {
+            let job = prefill_start(mut s)?
+            job.prepare()
+            s.accept_prefill(move job)
+        } }?
+        for dir in ["/a", "/b", "/c", "/d"] {
+            assert !std.sys.Fs.list(dir)?.any { item => reserved_temp(item.name) }
+            with_store(dir, v7_options()) { mut s, report => try {
+                assert report.damage.is_empty() && !report.receipts_uncertain
+                v7_live(s, 1, 128)?
+                v7_live(s, 2, 128)?
+            } }?
+        }
+    }
+}
+
+test "v7 prefill stays optional on old layouts and refuses unprepared or mismatched jobs" {
+    provide { Hardware, std.sys.MemFs } {
+        with_store("/old", Options { reserved: false, ..v7_options() }) { mut s, _ => try {
+            let _ = v7_submit(mut s, 1, 12_000)?
+            s.commit()?
+            expect_no_prefill(mut s)
+        } }?
+        for variant in 0..5u64 {
+            with_store("/q$variant", v7_options()) { mut s, _ => try {
+                let job = prefill_start(mut s)?
+                if variant != 0 { job.prepare() }
+                match variant {
+                    1 => job.id += 1
+                    2 => job.allocation += BLOCK_BYTES
+                    3 => job.salt += 1
+                    4 => job.dir = "/another"
+                    _ => {}
+                }
+                s.accept_prefill(move job)
+                assert s.prefill is .None && s.disk_bytes() == 16_384
+                expect_no_prefill(mut s)
+                prefill_finish(mut s)?
+            } }?
+        }
+        with_store("/large", v7_options()) { mut s, _ => try {
+            let job = prefill_start(mut s)?
+            job.prepare()
+            s.accept_prefill(move job)
+            let _ = v7_submit(mut s, 3, 24_000)?
+            s.commit()?
+            assert s.segment_count() == 2 && s.prefill is .None && s.segments[1].allocation > 16_384
+            assert s.disk_bytes() == 16_384 + s.segments[1].allocation
+            v7_live(s, 3, 24_000)?
+        } }?
+    }
+}
+
+test "v7 prefill never replaces an existing target or publishes a truncated or substituted extent" {
+    provide { Hardware, std.sys.MemFs } {
+        for variant in 0..4u64 {
+            let dir = "/q$variant"
+            let (s, _) = open(dir, v7_options())?
+            defer s.abandon()
+            let job = prefill_start(mut s)?
+            job.prepare()
+            let path = segment_path(dir, 2)
+            s.accept_prefill(move job)
+            if variant == 0 { std.sys.write_text(path, "keep")? }
+            else if variant == 1 {
+                if s.prefill is .Some(r) && r.done is .Some(ready) { std.sys.Fs.truncate(ready.fd, BLOCK_BYTES)? }
+            } else {
+                for entry in std.sys.Fs.list(dir)? {
+                    if !reserved_temp(entry.name) { continue }
+                    let name = std.path.join(dir, entry.name)
+                    std.sys.Fs.remove(name)?
+                    if variant == 2 { std.sys.Fs.symlink(segment_path(dir, 1), name)? }
+                    else { std.sys.Fs.write(name, std.sys.Fs.read(segment_path(dir, 1))?)? }
+                }
+            }
+            let _ = v7_submit(mut s, 3, 3800)?
+            assert (try s.commit()) is .Err(.Io { .. })
+            assert s.proof_count() == 2 && s.prefill is .None && s.disk_bytes() == 16_384
+            if variant == 0 {
+                assert std.sys.Fs.read_text(path)? == "keep"
+                std.sys.Fs.remove(path)?
+            } else { assert !std.sys.Fs.exists(path)? }
+            let _ = append_pair(mut s, "a")?
+            s.commit()?
+            v7_live(s, 1, 128)?
+            v7_live(s, 2, 128)?
+            check_published(s, "a", 7)?
+        }
+    }
+}
+
+test "v7 prefill a stale native descriptor has no authority after abandon even with identical options" {
+    provide { Hardware, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("v7-stale")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "spool")
+        let stale = {
+            let (s, _) = open(dir, v7_options())?
+            defer s.abandon()
+            prefill_start(mut s)?
+        }
+        let current = try {
+            // Recreate a fresh private test spool under the same name.
+            std.sys.Fs.rename(dir, std.path.join(tmp.path(), "previous"))?
+            open(dir, v7_options()) catch { error => fail as_io(error) }
+        }
+        let .Ok((s, _)) = move current else { stale.abort(); assert false; return }
+        defer s.abandon()
+        let job = prefill_start(mut s) catch { error => { stale.abort(); fail error } }
+        assert job.id == stale.id && job.salt == stale.salt && job.identity != stale.identity
+        let identity = job.identity
+        stale.prepare()
+        s.accept_prefill(move stale)
+        assert s.prefill is .Some(r) && r.done is .None
+        job.prepare()
+        s.accept_prefill(move job)
+        prefill_finish(mut s)?
+        assert std.sys.Fs.stat(segment_path(dir, 2))?.file_id() == .Some(identity)
+        assert !std.sys.Fs.list(dir)?.any { item => reserved_temp(item.name) }
+    }
+}
+
+test "v7 prefill accounts a renamed reservation until its removal is durable" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let hits: u64 = 0
+        for at in 1..48u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = open("/q", v7_options())?
+            defer s.abandon()
+            let job = prefill_start(mut s)?
+            job.prepare()
+            s.accept_prefill(move job)
+            let _ = v7_submit(mut s, 3, 3800)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let committed = try s.commit()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if s.strays.is_empty() {
+                assert s.disk_bytes() == s.segment_count() * 16_384
+                continue
+            }
+            hits += 1
+            assert committed is .Err(.Io { .. }) && s.strays == [2u64] && s.segment_count() == 1
+            assert s.disk_bytes() == 32_768 && s.proof_count() == 2 && s.len() == 4
+            assert !s.reclaim_one()? && s.disk_bytes() == 16_384 && s.strays.is_empty()
+            assert !std.sys.Fs.exists(segment_path("/q", 2))?
+            v7_live(s, 1, 128)?
+            v7_live(s, 2, 128)?
+        }
+        assert hits == 1
+    }
+}
+
+test "v7 prefill a late completion cannot replace a successful foreground rollover" {
+    provide { Hardware, std.sys.MemFs } {
+        let (s, _) = open("/q", v7_options())?
+        defer s.abandon()
+        let job = prefill_start(mut s)?
+        let identity = job.identity
+        let pending = try {
+            for n in 3..6u64 {
+                let _ = v7_submit(mut s, n, 128)?
+                s.commit()?
+            }
+        }
+        assert pending is .Ok(_)
+        assert s.segment_count() == 2 && s.disk_bytes() == 49_152
+        expect_no_prefill(mut s)
+        job.prepare()
+        s.accept_prefill(move job)
+        assert s.prefill is .None && s.disk_bytes() == 32_768
+        assert std.sys.Fs.stat(segment_path("/q", 2))?.file_id() != .Some(identity)
+        assert !std.sys.Fs.list("/q")?.any { item => reserved_temp(item.name) }
+        for n in 1..6u64 { v7_live(s, n, 128)? }
+        let .Some(fresh) = s.take_prefill() else { assert false; return }
+        assert fresh.id == 3
+        s.accept_prefill(move fresh)
+    }
+}
+
+test "v7 prefill a completed reservation lets a quiet spool retry a finish after ENOSPC" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        {
+            let (s, _) = open("/q", v7_options())?
+            defer s.abandon()
+            let job = prefill_start(mut s)?
+            job.prepare()
+            assert job.ready
+            let staged = try {
+                let _ = v7_submit(mut s, 3, 128)?
+                s.commit()?
+                s.finish(s.refs()[0])?
+            }
+            assert staged is .Ok(_)
+            // Enough disk for the active and speculative reservation,
+            // but insufficient for a second synchronous prefill.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 32_768 })
+            assert (try s.commit()) is .Err(.Io { .. })
+            assert s.active is .None && s.staged.len() == 1 && s.len() == 6
+            s.accept_prefill(move job)
+            assert s.prefill is .Some(r) && r.done is .Some(_)
+            s.commit()?
+            assert s.disk_bytes() == 32_768 && s.len() == 5 && s.staged.is_empty()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        }
+        std.sim.Disk.crash(782)
+        with_store("/q", v7_options()) { mut s, report => try {
+            assert s.len() == 5 && s.proof_count() == 3 && !report.receipts_uncertain && report.damage.is_empty()
+            assert v7_proof(s, 1)?.slots[0] == std.u32.MAX
+            v7_live(s, 2, 128)?
+            v7_live(s, 3, 128)?
+        } }?
+    }
+}
+
+test "v7 prefill failed writes and syncs are retired without retrying a dirty reservation" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        let failures: u64 = 0
+        for at in 0..48u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = open("/q", v7_options())?
+            defer s.abandon()
+            let job = prefill_start(mut s)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: if at == 0 { 20_480 } else { 0 }, drop_dirty_on_sync_eio: true })
+            job.prepare()
+            let ok = job.ready
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            job.prepare()
+            assert job.ready == ok
+            s.accept_prefill(move job)
+            if at == 0 { assert !ok }
+            if !ok {
+                failures += 1
+                assert s.prefill is .None && s.disk_bytes() == 16_384
+                assert !std.sys.Fs.list("/q")?.any { entry => reserved_temp(entry.name) }
+                expect_no_prefill(mut s)
+            }
+            prefill_finish(mut s)?
+        }
+        assert failures >= 3
+    }
+}
+
+/// Cut before and after each mutation, including the speculative sync,
+/// final header, rename, directory sync, group write and final barrier.
+priv layer PrefillSweep: std.sim.CutSweepTarget needs { Hardware, std.sys.Fs, Witness } {
+    fn setup() fails { std.sys.IoError } { Witness.reset() }
+    fn run() fails { std.sys.IoError } {
+        with_store("/q", v7_options()) { mut s, _ => try {
+            for n in 1..5u64 {
+                let refs = v7_submit(mut s, n, 128)?
+                commit_and_ack(mut s, refs)?
+                if n == 2 && s.take_prefill() is .Some(job) {
+                    job.prepare()
+                    s.accept_prefill(move job)
+                }
+            }
+        } } catch { e => fail as_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let owed = Witness.owed()
+        let previous = Vec.new<u64>()
+        for pass in 0..2 {
+            with_store("/q", v7_options()) { mut s, report => try {
+                assert !report.lost_data()
+                let live = Vec.new<u64>()
+                for n in 1..5u64 {
+                    if s.proof(numbered_binding(n).name) is .Some(p) && p.count > 0 {
+                        v7_live(s, n, 128)?
+                        live.push(p.first)
+                        live.push(p.first + 1)
+                    }
+                }
+                assert s.len() == live.len()
+                for id in owed { assert live.contains(id) }
+                if pass == 0 { previous = move live } else { assert previous == live }
+            } } catch { e => fail as_io(e) }
+            assert !std.sys.Fs.list("/q")?.any { entry => reserved_temp(entry.name) }
+        }
+        true
+    }
+}
+
+test "v7 prefill simulated cuts across preparation and publication preserve every acknowledged group" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs, MemWitness, PrefillSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 20
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

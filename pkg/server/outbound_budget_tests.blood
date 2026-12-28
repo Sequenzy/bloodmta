@@ -1,0 +1,76 @@
+namespace server
+
+test "outbound capacity follows the signer through a disconnect and a reused socket" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let slot = outbound_reservation(1024)
+        let config = Config { max_message: 1024, max_outbound_bytes: slot, max_outbound: 2, ..delivery_config() }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        assert can_dial(s)
+        assert route_api(mut s, submit_request("key"), now).status == 201
+        let .Some((q, domain)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let .Some((site, _)) = s.engine.connect(now) else { assert false; return }
+        s.engine.connected(site)
+        let peer = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move peer)
+        assert s.sealing == 1 && s.outbound_bytes == slot && !can_dial(s)
+        let work = s.seals.pop()?
+        lose_outbound(mut s, 0, "closed", now)
+        assert s.connections().1 == 0 && s.outbound_bytes == slot && !can_dial(s)
+        // Make room for a different connection in the vacated slot.
+        s.config.max_outbound_bytes = 2 * slot
+        assert can_dial(s) && s.free_outbound.pop()? == 0
+        let (fd, replacement) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move replacement)
+        s.outbound[0].link = new_link(std.os.into_raw(move fd), 2, now + REPLY_MS)
+        s.outbound[0].sealing = false
+        s.outbound[0].ready = false
+        assert reserve_outbound(mut s, 0) && !can_dial(s)
+        let done = seal_work(move work, s.config.signing, s.config.signing_policy)
+        assert done.result is .Ok(_)
+        finish_seal(mut s, move done, now, true)
+        assert s.sealing == 0 && s.outbound_bytes == slot && can_dial(s)
+        assert s.outbound[0].held_bytes == slot && s.outbound[0].flight is .None
+        assert s.outbound[0].link.out.is_empty()
+        close_link(mut s.outbound[0].link, mut s.poller)
+        free_outbound(mut s, 0)
+        assert s.outbound_bytes == 0 && can_dial(s)
+        assert s.engine.has_ready(site) && s.held() == 1
+        assert s.engine.take(site, now) is .Sign { .. }
+        assert s.engine.take(site, now) is .Empty
+    }
+}
+
+test "outbound allocation pressure closes an idle session before taking a token" {
+    provide { SigningEnv } {
+        let slot = outbound_reservation(1024)
+        let config = Config { hostname: "mx.test", listen: [], relay_from: [], reuse_relay: true,
+            max_message: 1024, max_outbound_bytes: slot * 2, max_outbound: 2 }
+        let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        let (site, mail) = prime_relays(mut s, now, 2)?
+        let first = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = idle_relay(mut s, site, now)?
+        defer std.sys.Net.close_quiet(move second)
+        assert s.outbound_bytes == slot * 2 && !can_dial(s)
+        // The first flight now needs less memory, but another dialing
+        // connection would need room for its whole first delivery.
+        charge_outbound(mut s, 0, 2048)
+        assert !can_dial(s)
+        s.config.max_outbound_bytes = slot + 2048
+        s.engine.accept(mail, b"", b"Subject: hi\r\n\r\nbody\r\n", seconds(now))?
+        s.engine.commit(seconds(now))?
+        resume_paused(mut s, now + 5)
+        assert read_replies(first)? == "QUIT\r\n"
+        assert read_replies(second)? == "MAIL FROM:<>\r\n"
+        assert s.outbound_bytes > 0 && s.outbound_bytes < slot && !can_dial(s)
+        assert s.outbound[1].flight is .Some(m) && m.bytes.cap() == s.outbound_bytes
+        lose_outbound(mut s, 1, "interrupted", now)
+        assert s.outbound_bytes == 0 && can_dial(s)
+        assert s.held() == 1 && !s.engine.has_ready(site)
+    }
+}
