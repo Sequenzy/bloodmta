@@ -197,8 +197,11 @@ for CRLF injection** across every recipient, and stages compact `BLODTPL1`
 records under one atomic durable receipt:
 
 - Each recipient record stores its own `Envelope` (with `deferred_trace_bytes`
-  and optional `Signing` policy fingerprint when `sign_on_delivery = true`),
-  `Received` trace header, and small per-recipient substitution prefix.
+  and a pinned `Signing` policy fingerprint whenever DKIM applies, regardless of
+  whether `sign_on_delivery` is enabled), `Received` trace header, and small
+  per-recipient substitution prefix. Changing or removing matching DKIM keys
+  before a restart causes startup to refuse the incompatible configuration until
+  the required signing setup is restored.
 - All recipients in the batch share one canonical template suffix (including
   the acceptance hostname so generated `Message-ID` values stay immutable across
   restarts). Whenever the shared template payload (including HTML and

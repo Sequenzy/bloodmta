@@ -85,7 +85,7 @@ priv enum PrecheckedHttp {
 
 /// Runs fast admission checks (replay, schema, suppression) before offloading
 /// Hook 2 (`on_message`) to a background worker when `async_inbound` is true.
-priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> PrecheckedHttp needs { std.sys.Fs } fails { Answer } {
+priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest, now_sec: u32) -> PrecheckedHttp needs { std.sys.Fs } fails { Answer } {
     let validate = request.path == "/v1/validate"
     let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
     if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
@@ -107,7 +107,9 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
             fail result
         }
         require_events(event_status(s))?
-        if s.receipt_count + s.pending_api.len() >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+        if s.receipt_count + s.pending_api.len() >= api.max_receipts {
+            fail receipt_limit_answer(receipt_state(s, now_sec))
+        }
     }
     let kumo_success: Option<u64> = .None
     if kumo && api.templates {
@@ -132,19 +134,16 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
             error => fail problem(422, error.code, error.field, false)
         }
         message = .Some(Submission { sender, recipients, body, headers, tenant, campaign, signing_domain })
-    } else {
-        match try parse_legacy_pull(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels) {
-            .Ok(msg) => message = .Some(move msg)
-            .Err(error) => {
-                if api.templates && error.code == "invalid_schema" {
-                    match prepare_eager_batch_for_policy(s.config, api, request.body, false, validate)? {
-                        .Some(batch) => return .TemplateEager { batch: move batch }
-                        .None => return .Deferred
-                    }
-                }
-                fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
-            }
+    } else if api.templates && has_template_fields(request.body) {
+        match prepare_eager_batch_for_policy(s.config, api, request.body, false, validate)? {
+            .Some(batch) => return .TemplateEager { batch: move batch }
+            .None => return .Deferred
         }
+    } else {
+        let msg = parse_legacy_pull(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
     }
     let .Some(msg) = move message else { fail problem(422, "invalid_schema", "request", false) }
     if api.suppressed_recipients is .Some(supp) {
@@ -169,7 +168,7 @@ priv fn finish_template_after_policy(mut s: Server, request: HttpRequest, move b
     let hash = if validate { "" } else { fingerprint(request.body) }
     let intent = finish_template_batch_intent(
         s.config, s.receipt_count + s.pending_api.len(), s.quotas,
-        request, journal_lookup(s, request, ""), event_status(s),
+        request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, seconds(at_ms)),
         move name, move path, move hash, move batch,
         s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
     ) catch { answer => return answer }
@@ -205,7 +204,7 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
     let hash = if validate { "" } else { fingerprint(request.body) }
     let intent = finish_submit_intent(
         s.config, s.receipt_count + s.pending_api.len(), s.quotas,
-        request, journal_lookup(s, request, ""), event_status(s),
+        request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, seconds(at_ms)),
         move name, move path, move hash, true,
         move message, kumo_success, meta, pool, tenant_override,
         s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
@@ -357,6 +356,14 @@ priv fn receipt_state(s: Server, now: u32) -> ReceiptState {
     ReceiptState { expirable: true, retry_after: wait }
 }
 
+priv fn receipt_limit_answer(receipts: ReceiptState) -> Answer {
+    if receipts.expirable {
+        Answer { retry_after: receipts.retry_after, ..problem(503, "receipt_limit", "idempotency_key", true) }
+    } else {
+        problem(503, "receipt_limit", "idempotency_key", false)
+    }
+}
+
 /// An early answer (including replay and successful validation) never stages
 /// mail. Every new key must have its own durable intent before entering the log.
 priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, receipts: ReceiptState, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
@@ -388,12 +395,7 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         // Keep replays and conflicts authoritative, even after losing a log
         // record. Refuse fresh keys before writing an intent or charging quota.
         require_events(events)?
-        if counted >= api.max_receipts {
-            if receipts.expirable {
-                fail Answer { retry_after: receipts.retry_after, ..problem(503, "receipt_limit", "idempotency_key", true) }
-            }
-            fail problem(503, "receipt_limit", "idempotency_key", false)
-        }
+        if counted >= api.max_receipts { fail receipt_limit_answer(receipts) }
     }
     let kumo_success: Option<u64> = .None
     let message: Option<Submission> = .None
@@ -416,17 +418,14 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
             error => fail problem(422, error.code, error.field, false)
         }
         message = .Some(Submission { sender, recipients, body, headers, tenant, campaign, signing_domain })
+    } else if api.templates && has_template_fields(request.body) {
+        return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, false, round, now, ticks)?
     } else {
         // Preserve exact legacy behavior for ordinary Unicode / \u-escaped raw & simple-text submissions.
-        match try parse_legacy_pull(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels) {
-            .Ok(msg) => message = .Some(move msg)
-            .Err(error) => {
-                if api.templates && error.code == "invalid_schema" {
-                    return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, false, round, now, ticks)?
-                }
-                fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
-            }
+        let msg = parse_legacy_pull(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
         }
+        message = .Some(move msg)
     }
     let .Some(message) = move message else { fail problem(422, "invalid_schema", "request", false) }
     // A changed policy cannot revoke a receipt. A fresh batch is all or
@@ -450,10 +449,10 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         pool = move p
         tenant_override = move t
     }
-    finish_submit_intent(config, counted, quotas, request, known, events, move name, move path, move hash, false, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
+    finish_submit_intent(config, counted, quotas, request, known, events, receipts, move name, move path, move hash, false, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
 }
 
-priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move name: str, move path: str, move hash: str, check_replay: bool, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, receipts: ReceiptState, move name: str, move path: str, move hash: str, check_replay: bool, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let bucket = api.login.message_rate.count
@@ -473,7 +472,7 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
             fail result
         }
         require_events(events)?
-        if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+        if counted >= api.max_receipts { fail receipt_limit_answer(receipts) }
     }
     if !message.signing_domain.is_empty() {
         let domain = smtp.domain_of(message.sender)
