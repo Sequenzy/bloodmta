@@ -1,5 +1,6 @@
-/// A reader that lost its response must revalidate the prefix from zero.
-/// No external cursor can address a byte inside an envelope or body.
+/// A reader that lost its response must revalidate the retained prefix from the
+/// journal floor (zero before cleanup). No external cursor can address a byte
+/// inside an envelope or body.
 namespace server
 
 priv fn retained_page(mut s: Server, cursor: str) -> Answer needs { std.sys.Fs } {
@@ -8,7 +9,15 @@ priv fn retained_page(mut s: Server, cursor: str) -> Answer needs { std.sys.Fs }
     }
     let start = std.num.parse_u64(cursor) ?? std.u64.MAX
     if start == std.u64.MAX || "$start" != cursor { return problem(400, "invalid_cursor", "cursor", false) }
-    if start == 0 { s.history = .Some(mta.event_feed()) }
+    let floor = s.engine.event_floor()
+    if start < floor.first_retained_cursor {
+        let .Some(stream) = s.engine.event_stream() else {
+            return problem(503, "events_unavailable", "request", true)
+        }
+        let body = "{\"code\":\"events_reclaimed\",\"field\":\"cursor\",\"retryable\":false,\"stream\":\"$stream\",\"floor\":${floor.first_retained_cursor},\"reclaimed_events\":${floor.reclaimed_events}}"
+        return Answer { status: 410, body }
+    }
+    if start == floor.first_retained_cursor { s.history = .Some(s.engine.event_feed()) }
     if !(s.history is .Some(current) && current.position() == start) {
         return problem(409, "cursor_lost", "cursor", false)
     }
@@ -19,4 +28,125 @@ priv fn retained_page(mut s: Server, cursor: str) -> Answer needs { std.sys.Fs }
     }
     s.history = .Some(move reader)
     Answer { status: 200, body: move body }
+}
+
+priv struct AckInput {
+    priv stream: str = ""
+    priv consumer: str = ""
+    priv cursor: u64 = 0
+    priv has_stream: bool = false
+    priv has_consumer: bool = false
+    priv has_cursor: bool = false
+}
+
+priv fn parse_ack_input(body: str, require_cursor: bool, require_consumer: bool) -> AckInput fails { std.json.Bad, Answer } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if p.peek_kind()? != .Object { fail problem(400, "invalid_ack_request", "request", false) }
+    p.enter_object()?
+    let out = AckInput {}
+    while p.next_field_key()? is .Some(raw_key) {
+        let key = std.json.key_str(raw_key)?
+        if key == "stream" {
+            if out.has_stream || p.peek_kind()? != .Str { fail problem(400, "invalid_ack_request", "stream", false) }
+            let val = p.read_str()?
+            if val.len() != 64 || !std.enc.is_lower_hex(val) { fail problem(400, "invalid_ack_request", "stream", false) }
+            out.stream = move val
+            out.has_stream = true
+        } else if key == "cursor" {
+            if !require_cursor || out.has_cursor || p.peek_kind()? != .Number {
+                fail problem(400, "invalid_ack_request", "cursor", false)
+            }
+            let val = p.read_u64()?
+            if val == std.u64.MAX { fail problem(400, "invalid_ack_request", "cursor", false) }
+            out.cursor = val
+            out.has_cursor = true
+        } else if key == "consumer" {
+            if out.has_consumer || p.peek_kind()? != .Str { fail problem(400, "invalid_ack_request", "consumer", false) }
+            let val = p.read_str()?
+            if !spool.valid_consumer_name(val) { fail problem(422, "invalid_consumer", "consumer", false) }
+            out.consumer = move val
+            out.has_consumer = true
+        } else {
+            fail problem(400, "invalid_ack_request", "request", false)
+        }
+    }
+    if !p.at_end() { fail problem(400, "invalid_ack_request", "request", false) }
+    if !out.has_stream { fail problem(400, "invalid_ack_request", "stream", false) }
+    if require_cursor && !out.has_cursor { fail problem(400, "invalid_ack_request", "cursor", false) }
+    if require_consumer && !out.has_consumer { fail problem(400, "invalid_ack_request", "consumer", false) }
+    if !out.has_consumer { out.consumer = "default" }
+    out
+}
+
+priv fn ack_answer(s: Server) -> Answer {
+    let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    let .Some(stream) = s.engine.event_stream() else {
+        return problem(503, "events_unavailable", "request", true)
+    }
+    let floor = s.engine.event_floor()
+    let head = s.engine.event_head_cursor()
+    let acked = s.engine.event_ack_position()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"stream\":\"$stream\",\"acknowledged\":$acked,\"floor\":${floor.first_retained_cursor},\"head\":$head,\"reclaimed_events\":${floor.reclaimed_events},\"retention_seconds\":${api.event_retention_seconds},\"consumers\":[")
+    let acks = s.engine.event_acks()
+    for i in 0..acks.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, acks[i].name)
+        out.push_str(",\"cursor\":${acks[i].cursor},\"updated\":${acks[i].updated}}")
+    }
+    out.push_str("]}")
+    Answer { status: 200, body: out.into_str() ?? "{}" }
+}
+
+priv fn ack_error_answer(why: spool.AckError) -> Answer {
+    match why {
+        .NotSupported => problem(409, "layout_not_reclaimable", "request", false)
+        .Unavailable => problem(503, "events_unavailable", "request", true)
+        .InvalidConsumer => problem(422, "invalid_consumer", "consumer", false)
+        .StreamMismatch => problem(409, "stream_mismatch", "stream", false)
+        .Regression => problem(409, "ack_not_monotonic", "cursor", false)
+        .OutOfRange => problem(409, "cursor_out_of_range", "cursor", false)
+        .Reclaimed => problem(409, "events_reclaimed", "cursor", false)
+        .NotFound => problem(404, "not_found", "consumer", false)
+        .Io { .. } => problem(503, "events_unavailable", "request", true)
+    }
+}
+
+priv fn retained_ack_status(s: Server) -> Answer {
+    if !(s.config.api is .Some(api) && api.event_journal_bytes != 0) {
+        return problem(404, "not_found", "path", false)
+    }
+    if s.engine.pipeline_failed() { return problem(503, "events_unavailable", "request", true) }
+    ack_answer(s)
+}
+
+priv fn retained_ack_post(mut s: Server, body: str, now: u64) -> Answer needs { std.sys.Fs } {
+    if !(s.config.api is .Some(api) && api.event_journal_bytes != 0) {
+        return problem(404, "not_found", "path", false)
+    }
+    if s.engine.pipeline_failed() { return problem(503, "events_unavailable", "request", true) }
+    let input = parse_ack_input(body, true, false) catch {
+        std.json.Bad { .. } => return problem(400, "invalid_ack_request", "request", false)
+        answer => return answer
+    }
+    s.engine.record_event_ack(input.stream, input.consumer, input.cursor, now) catch {
+        why => return ack_error_answer(why)
+    }
+    ack_answer(s)
+}
+
+priv fn retained_ack_delete(mut s: Server, body: str) -> Answer needs { std.sys.Fs } {
+    if !(s.config.api is .Some(api) && api.event_journal_bytes != 0) {
+        return problem(404, "not_found", "path", false)
+    }
+    if s.engine.pipeline_failed() { return problem(503, "events_unavailable", "request", true) }
+    let input = parse_ack_input(body, false, true) catch {
+        std.json.Bad { .. } => return problem(400, "invalid_ack_request", "request", false)
+        answer => return answer
+    }
+    s.engine.delete_event_ack(input.stream, input.consumer) catch {
+        why => return ack_error_answer(why)
+    }
+    ack_answer(s)
 }

@@ -13,8 +13,13 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   ipv4 = "192.0.2.10"         # and `ipv6`
     #   ehlo = "a.out.example.org"  # `hostname` if left out
     #   [[pool]]
+    #   name = "primary"             # optional name for inspection and rebind (`egress_pool`)
     #   sources = { a = 1, b = 3 }
     #   sender_domains = ["news.example.org"]  # without it, the pool is for everybody else
+    #   [[pool]]
+    #   name = "backup"
+    #   sources = { b = 1 }
+    #   default = false              # named standby pool, used only when mail is rebound to it
     # Google, Microsoft, Yahoo and Apple have careful limits of their own, for each source. Change
     # them, or add other providers. [limits] is for each set of mail servers outside of these.
     #   [limits]
@@ -113,6 +118,23 @@ individual addresses.
 The SMTP and HTTP lists are independent. Set both to enforce the same
 policy on both paths. Neither changes message headers, recalls queued
 mail, filters internally generated bounces or updates from feedback.
+
+## Inbound authentication (SPF, DKIM and DMARC)
+
+Inbound SPF, DKIM and DMARC checks are off by default and configured per
+listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
+`"reject"`). See [inbound authentication](inbound-auth.md) for all settings,
+Public Suffix List setup and license notes, `Authentication-Results` handling
+and event log fields.
+
+## Bounce classification, VERP, and report processing
+
+Bounce classification (`[bounce_classifier]`), VERP return-path rewriting and
+decoding (`[verp]`), authenticated outbound tracking headers
+(`[tracking_header]`), and inbound DSN/ARF report intake (`[[report_receiver]]`)
+are all off by default. See [bounce classification and report processing](bounces-feedback.md)
+for rule file syntax, forgery protection, unparseable mail handling, event
+schemas, and spool compatibility.
 
 ## SMTP memory limits
 
@@ -277,6 +299,8 @@ Keep a new spool for each [journal format](../API.md#inline-receipt-journal).
 The [retained event formats](event-atomicity.md) require a full spool backup.
 Keep [administrative snapshots and companions](queue-admin.md#restore-controls-with-the-spool)
 with the spool. Older executables may ignore holds and cancellations.
+[Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
+files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
 Messages without policy `pool` or `meta` keep the original on-disk envelope

@@ -31,7 +31,7 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo}" }
         }
         if request.path == "/v1/health" { return health(s, api.max_receipts) }
-        if request.path == "/v1/metrics" { return metrics(s, at_ms) }
+        if request.path == "/v1/metrics" { return metrics_at(s, at_ms) }
         if (try request.path.strip_prefix("/v1/submissions/")) is .Ok(rest) {
             let key = rest.strip_suffix("/queue") ?? rest
             if !valid_key(key) { return problem(400, "invalid_key", "idempotency_key", false) }
@@ -130,9 +130,14 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
         let _ = commit_journal(mut s, at_ms)
     }
     s.rounds = s.rounds.wrapping_add(1)
+    let validate = request.path == "/v1/validate"
+    let name = receipt_name(api.login.username, request.key)
+    let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
+    let hash = if validate { "" } else { fingerprint(request.body) }
     let intent = finish_submit_intent(
-        s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas,
+        s.config, s.receipt_count + s.pending_api.len(), s.quotas,
         request, journal_lookup(s, request, ""), event_status(s),
+        move name, move path, move hash, true,
         move message, kumo_success, meta, pool, tenant_override,
         s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
     ) catch { answer => return answer }
@@ -311,20 +316,17 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         pool = move p
         tenant_override = move t
     }
-    finish_submit_intent(config, directory, counted, quotas, request, known, events, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
+    finish_submit_intent(config, counted, quotas, request, known, events, move name, move path, move hash, false, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
 }
 
-priv fn finish_submit_intent(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move name: str, move path: str, move hash: str, check_replay: bool, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let bucket = api.login.message_rate.count
     let max_rcpt = recipient_limit(bucket)
     let validate = request.path == "/v1/validate"
     let kumo = kumo_success is .Some(_)
-    let name = receipt_name(api.login.username, request.key)
-    let path = if api.journal_receipts { "" } else { std.path.join(directory, name) }
-    let hash = if validate { "" } else { fingerprint(request.body) }
-    if !validate {
+    if check_replay && !validate {
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
         if prior is .Some(result) {
             if kumo && result.status == 200 && known is .Some(receipt) {
@@ -378,35 +380,55 @@ priv fn finish_submit_intent(config: Config, directory: str, counted: u64, quota
             if !std.text.is_ascii(config.hostname) { eight_bit = true }
         }
     }
-    // Account names cannot contain '/'. Keep the authenticated namespace
-    // unless a compiled policy hook explicitly overrides the tenant label.
-    let tenant = match tenant_override {
-        .Some(t) => t.clone()
-        .None => if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
+    if config.tracking is .Some(tcfg) {
+        if reports.strip_header(message.body.view_of(), tcfg.header_name) is .Some(cleaned) {
+            message.body = move cleaned
+        }
     }
     let body = message.body.view_of()
+    // Account names cannot contain '/'. Keep HTTP tenant labels scoped under the
+    // authenticated account so queue lookup and body sharing stay isolated.
+    let tenant = match tenant_override {
+        .Some(t) => if t.is_empty() {
+            api.login.username.clone()
+        } else if t == api.login.username || t.starts_with("${api.login.username}/") {
+            t.clone()
+        } else if t.contains("/") {
+            fail problem(422, "policy_rejected", "tenant", false)
+        } else {
+            "${api.login.username}/$t"
+        }
+        .None => if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
+    }
+    let single_rcpt = if count == 1 { message.recipients[0].clone() } else { "" }
+    let tracking_id = ""
     let top = if later {
         if policy.Policy.active().dkim {
             let chosen = choose_dkim_setups(config.signing, message.sender, message.recipients, tenant, message.campaign, meta, body)
             if !chosen.is_empty() {
-                dkim.check_delivery_headers(body, message.sender, chosen) catch { _ => fail problem(422, "invalid_headers", "content", false) }
+                dkim.check_selected_delivery_headers(body, chosen) catch { _ => fail problem(422, "invalid_headers", "content", false) }
             }
         } else {
             dkim.check_delivery_headers(body, message.sender, config.signing) catch { _ => fail problem(422, "invalid_headers", "content", false) }
         }
         std.bytes.Bytes.new()
     } else {
-        prepare_with_dkim_policy(config, "$round.api", message.sender, message.recipients, tenant, message.campaign, meta, body, now) catch {
+        let (prepared_top, tid) = prepare_with_dkim_policy_tracking(
+            config, "$round.api", message.sender, message.recipients, single_rcpt,
+            tenant, message.campaign, meta, body, now,
+        ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
             _ => fail problem(422, "invalid_headers", "content", false)
         }
+        tracking_id = tid
+        move prepared_top
     }
     if validate { fail Answer { status: 200, body: "{\"state\":\"valid\",\"recipient_count\":$count}" } }
     let incoming = mta.Incoming {
         sign_on_delivery: later,
         binding: if api.journal_receipts { .Some(spool.Binding { name: name.clone(), hash: hash.clone() }) } else { .None },
         sender: move message.sender, recipients: move message.recipients, utf8: true,
-        eight_bit,
+        eight_bit, tracking_id,
         helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant, campaign: move message.campaign,
         pool: pool.clone(), meta: meta.clone(),
     }
@@ -453,7 +475,9 @@ priv fn health(s: Server, limit: u64) -> Answer {
     Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
 }
 
-priv fn metrics(s: Server, at_ms: u64) -> Answer {
+priv fn metrics(s: Server) -> Answer { metrics_at(s, 0) }
+
+priv fn metrics_at(s: Server, now: u64) -> Answer {
     let (a, b) = s.connections()
     let held = s.engine.held()
     let count = s.receipt_count
@@ -472,14 +496,31 @@ priv fn metrics(s: Server, at_ms: u64) -> Answer {
     out.push_str("# TYPE blodmta_event_log_failed gauge\nblodmta_event_log_failed $log_failed\n")
     if s.config.api is .Some(api) {
         out.push_str("# TYPE blodmta_receipt_limit gauge\nblodmta_receipt_limit ${api.max_receipts}\n")
+        if api.parallel_dkim {
+            out.push_str("# TYPE blodmta_parallel_dkim_pairs gauge\nblodmta_parallel_dkim_pairs ${s.parallel_pairs}\n")
+            out.push_str("# TYPE blodmta_parallel_dkim_backoffs gauge\nblodmta_parallel_dkim_backoffs ${s.parallel_backoffs}\n")
+        }
         if api.event_journal_bytes != 0 {
             let charge = s.engine.event_charge()
             let full: u64 = if charge >= api.event_journal_bytes { 1 } else { 0 }
+            let jbytes = s.engine.event_journal_bytes()
+            let reclaimable = s.engine.event_reclaimable_bytes(seconds(now))
+            let oldest = s.engine.oldest_retained_event_time()
+            let acked = s.engine.event_ack_position()
+            let floor = s.engine.event_floor().first_retained_cursor
+            let head = s.engine.event_head_cursor()
             out.push_str("# TYPE blodmta_event_journal_full gauge\nblodmta_event_journal_full $full\n")
             out.push_str("# TYPE blodmta_event_journal_charged_bytes gauge\nblodmta_event_journal_charged_bytes $charge\n")
             out.push_str("# TYPE blodmta_event_journal_limit_bytes gauge\nblodmta_event_journal_limit_bytes ${api.event_journal_bytes}\n")
+            out.push_str("# TYPE blodmta_event_journal_bytes gauge\nblodmta_event_journal_bytes $jbytes\n")
+            out.push_str("# TYPE blodmta_event_journal_reclaimable_bytes gauge\nblodmta_event_journal_reclaimable_bytes $reclaimable\n")
+            out.push_str("# TYPE blodmta_event_journal_oldest_event_seconds gauge\nblodmta_event_journal_oldest_event_seconds $oldest\n")
+            out.push_str("# TYPE blodmta_event_journal_acked_cursor gauge\nblodmta_event_journal_acked_cursor $acked\n")
+            out.push_str("# TYPE blodmta_event_journal_floor_cursor gauge\nblodmta_event_journal_floor_cursor $floor\n")
+            out.push_str("# TYPE blodmta_event_journal_head_cursor gauge\nblodmta_event_journal_head_cursor $head\n")
         }
     }
-    append_shaping_metrics(mut out, s, at_ms)
+    append_webhook_metrics(mut out, s, now)
+    append_shaping_metrics(mut out, s, now)
     Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }
 }

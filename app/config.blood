@@ -21,6 +21,8 @@ pub struct Settings {
     pub identity: Option<ossl.Identity>
     /// Optional ordered list of KumoMTA-compatible TOML traffic shaping files.
     pub shaping_files: Vec<str> = []
+    /// Public suffix list used for DMARC organizational domain discovery.
+    pub psl: mailauth.Psl = mailauth.Psl.builtin()
 }
 
 priv fn bad(why: str) -> ConfigError { ConfigError { why: why.clone() } }
@@ -160,10 +162,10 @@ priv fn parse_sources(doc: toml.Value, hostname: str) -> (Vec<server.Source>, Ve
     let pools = Vec.new<mta.Pool>()
     let has_default = false
     for t in sections(doc, "pool")? {
-        only(t, "pool.", ["name", "sources", "sender_domains"])?
+        only(t, "pool.", ["name", "sources", "sender_domains", "default"])?
         let pool_name = text(t, "name", "")?
         if t.get("name") is .Some(_) {
-            if !mta.valid_label(pool_name) { fail bad("`pool.name`: \"$pool_name\" is not a valid pool name") }
+            if !mta.valid_label(pool_name) { fail bad("`pool.name` must be 1 to 255 letters, digits, '.', '_', '-' or '|'") }
             if pools.any({ p => p.name == pool_name }) { fail bad("two pools are called \"$pool_name\"") }
         }
         let .Some(.Table(shares)) = t.get("sources") else { fail bad("each [[pool]] needs its `sources` with their shares, such as { a = 1, b = 3 }") }
@@ -182,12 +184,20 @@ priv fn parse_sources(doc: toml.Value, hostname: str) -> (Vec<server.Source>, Ve
             for p in pools { if p.sender_domains.any({ x => x == domain }) { fail bad("two pools have the sender domain \"$domain\"") } }
             domains.push(domain)
         }
-        if domains.is_empty() && pool_name.is_empty() {
-            if t.get("sender_domains") is .Some(_) { fail bad("`pool.sender_domains` is empty. Leave it out if the pool is for everybody else") }
-            if has_default { fail bad("only one [[pool]] can be without `sender_domains`") }
-            has_default = true
+        let is_default = true
+        if t.get("default") is .Some(_) {
+            is_default = t.get_bool("default") ?? { fail bad("`pool.default` must be true or false") }
+            if !domains.is_empty() { fail bad("`pool.default` cannot be combined with `sender_domains`") }
+            if !is_default && pool_name.is_empty() { fail bad("`pool.default = false` requires `pool.name`") }
         }
-        pools.push(mta.Pool { name: pool_name, members, sender_domains: domains })
+        if domains.is_empty() {
+            if t.get("sender_domains") is .Some(_) { fail bad("`pool.sender_domains` is empty. Leave it out if the pool is for everybody else") }
+            if is_default {
+                if has_default { fail bad("only one [[pool]] can be without `sender_domains`") }
+                has_default = true
+            }
+        }
+        pools.push(mta.Pool { name: pool_name, members, sender_domains: domains, is_default })
     }
     if !sources.is_empty() && pools.is_empty() { fail bad("a [[source]] is used only through a [[pool]], and there is none") }
     (sources, pools)
@@ -277,10 +287,15 @@ priv fn policy_headers(mut bytes: std.bytes.Bytes, names: Vec<str>) {
 
 /// Preserve the original fingerprint byte-for-byte for ordinary signing.
 /// Pin every option affecting profiled signatures, including key order.
-priv fn delivery_policy(signing: Vec<dkim.Setup>, hashes: Map<str, [u8; 32]>) -> str fails { ConfigError } {
+priv fn delivery_policy(signing: Vec<dkim.Setup>, hashes: Map<str, [u8; 32]>, tracking_header: str) -> str fails { ConfigError } {
     let profiled = signing.any({ setup => setup.identity.is_some() })
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(if profiled { "relaxed-rsa-v2:identity" } else { "relaxed-rsa-v1:oversign-from" })
+    if !tracking_header.is_empty() {
+        bytes.push_byte(0)
+        bytes.push_str("track:")
+        bytes.push_str(tracking_header)
+    }
     for field in dkim.default_headers() { bytes.push_byte(0); bytes.push_str(field) }
     for setup in signing {
         bytes.push_byte(0)
@@ -309,8 +324,12 @@ priv fn delivery_policy(signing: Vec<dkim.Setup>, hashes: Map<str, [u8; 32]>) ->
 /// Reads and checks a whole configuration. Key files are read too, so that a bad path shows up
 /// at the start and not with the first message.
 pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { ConfigError } {
+    parse_config_env(source, { _ => .None })?
+}
+
+pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
-    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "outbound_tls", "max_message", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api", "shaping_files"])?
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "outbound_tls", "max_message", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "shaping_files"])?
     let hostname = text(doc, "hostname", "")?
     if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
     let listen = texts(doc, "listen")?
@@ -396,11 +415,23 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
     let (sources, pools) = parse_sources(doc, hostname)?
     let auth = parse_logins(doc, identity is .Some(_))?
     let api = parse_api(doc, auth)?
+    let webhooks = parse_webhooks(doc, get_env)?
     if api is .Some(a) {
         for address in addresses {
             if address is .V4 { ip, port } && port == a.port && (ip.addr == 0 || ip.addr == 0x7F00_0001) {
                 fail bad("api.port conflicts with an SMTP listener")
             }
+        }
+    }
+    let classifier = parse_bounce_classifier(doc)?
+    let verp = parse_verp(doc)?
+    let tracking = parse_tracking_header(doc)?
+    let report_receivers = parse_report_receivers(doc, listen)?
+    if tracking is .Some(tcfg) && tcfg.dkim_sign {
+        let hdr = dns.to_lower(tcfg.header_name)
+        for i in 0..signing.len() {
+            if !signing[i].headers.contains(hdr) { signing[i].headers.push(hdr.clone()) }
+            if !signing[i].oversign.contains(hdr) { signing[i].oversign.push(hdr.clone()) }
         }
     }
     let signing_policy = ""
@@ -413,7 +444,8 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
                 fail bad("api.sign_on_delivery requires a DKIM key for each sender domain")
             }
         }
-        signing_policy = delivery_policy(signing, hashes)?
+        let track_tag = if tracking is .Some(tcfg) && tcfg.dkim_sign { dns.to_lower(tcfg.header_name) } else { "" }
+        signing_policy = delivery_policy(signing, hashes, track_tag)?
     }
     let shaping_files = texts(doc, "shaping_files")?
     if !shaping_files.is_empty() {
@@ -421,6 +453,7 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
             shaping.Error { why } => fail bad("`shaping_files`: $why")
         }
     }
+    let (inbound_auth, psl) = parse_inbound_auth(doc, listen, hostname)?
     let workers = number(doc, "workers", 1, 1, 8)?
     let max_message = number(doc, "max_message", 52_428_800, 1024, server.MAX_MESSAGE)?
     let max_inbound = number(doc, "max_inbound", 2000, 1, 1_000_000)?
@@ -435,22 +468,34 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
             fail bad("multiple workers do not support provider overrides or outbound rate limits")
         }
         if api is .Some(_) { fail bad("multiple workers do not support HTTP") }
+        if inbound_auth.any({ a => a.mode != .Off }) { fail bad("multiple workers do not support inbound_auth") }
+        if !report_receivers.is_empty() { fail bad("multiple workers do not support report_receiver") }
+        if !webhooks.is_empty() { fail bad("multiple workers do not support webhooks") }
         if max_inbound < workers || limits.max_connections.to_u64() < workers || max_inbound_bytes / workers < 1024 {
             fail bad("each worker needs at least one inbound and outbound connection and 1024 bytes of input capacity")
         }
     }
+    let remote_port = number(doc, "remote_port", 25, 1, 65_535)?.to_u16()
+    let smart_host_addr = if !host_text.is_empty() { "$host_text:${remote_port.to_u64()}" } else { "" }
     Settings {
         workers,
         server: server.Config {
-            sources,
+            sources, webhooks,
+            smart_host_name: if smart_host is .Some(_) { smart_host_name.clone() } else { "" },
+            smart_host_addr,
             api, auth, smtp_suppressed_recipients: parse_suppressions(doc, "smtp_suppressed_recipients", "")?,
+            inbound_auth,
+            classifier: classifier.clone(),
+            verp: verp.clone(),
+            tracking: tracking.clone(),
+            report_receivers,
             listen, relay_from, hostname: hostname.clone(),
             max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
             outbound_tls, signing, signing_policy,
-            remote_port: number(doc, "remote_port", 25, 1, 65_535)?.to_u16(),
+            remote_port,
         },
-        engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools },
-        spool: spool_dir, smart_host, smart_host_name, resolver, allow_local, keys, identity, shaping_files,
+        engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools, classifier, verp, tracking },
+        spool: spool_dir, smart_host, smart_host_name, resolver, allow_local, keys, identity, shaping_files, psl,
     }
 }
 

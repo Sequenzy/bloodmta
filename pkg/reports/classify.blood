@@ -1,0 +1,378 @@
+/// SMTP bounce and deferral classification from reply code, enhanced status code, and text.
+///
+/// Operator-editable TOML rule files are evaluated in order; the first matching rule wins.
+/// Unmatched failures return `"Uncategorized"`. Hostile reply text is bounded to 2048 bytes
+/// and matched with our linear-time Thompson NFA engine.
+namespace reports
+
+pub const MAX_CLASSIFY_INPUT: u64 = 2048
+pub const MAX_RULE_FILE_BYTES: u64 = 1_048_576
+pub const MAX_RULES: u64 = 4096
+pub const MAX_TOTAL_STATES: u64 = 65_536
+pub const UNCATEGORIZED: str = "Uncategorized"
+
+@derive(Eq, Show)
+pub struct RuleError { pub why: str }
+
+priv fn rule_err(why: str) -> RuleError { RuleError { why: why.clone() } }
+
+priv struct Rule {
+    priv category: str
+    /// Optional exact SMTP code filter (0 = any).
+    priv code: u16 = 0
+    /// Optional SMTP code range (inclusive; 0 = unbounded).
+    priv code_min: u16 = 0
+    priv code_max: u16 = 0
+    /// Optional exact enhanced code filter (e.g. "5.1.1" or wildcard class "x.1.1").
+    priv enhanced: str = ""
+    /// Optional fast substring filter (lowercased when case-insensitive).
+    priv contains: Vec<u8> = []
+    priv contains_icase: bool = true
+    /// Optional compiled Thompson NFA regex.
+    priv regex: Option<Regex> = .None
+}
+
+/// Compiled bounce classifier. Cloneable and read-only during matching.
+pub struct Classifier {
+    priv rules: Vec<Rule> = []
+    /// Index of pure enhanced-code rules (e.g. "5.1.1" -> rule index) when no earlier
+    /// rule can shadow them, plus general ordered rules.
+    priv total_states: u64 = 0
+}
+
+pub fn Classifier.rule_count(c: Classifier) -> u64 { c.rules.len() }
+
+/// Original default rule set derived from IANA SMTP Enhanced Status Codes
+/// (RFC 3463, RFC 5248, RFC 7372, RFC 7505) and standard RFC 5321 reply codes.
+pub const DEFAULT_IANA_RULES: str = """
+# Default BloodMTA bounce classification rules based on the IANA SMTP Enhanced
+# Status Codes registry (RFC 3463, RFC 5248, RFC 7372, RFC 7505) and RFC 5321.
+# Rules are evaluated top-to-bottom; the first match wins.
+
+# 1. Unambiguous IANA Enhanced Status Codes anchored to the primary leading
+#    status code so specific codes (5.1.1, 5.1.2, 4.4.7, 4.2.2, etc.) are never
+#    shadowed by incidental keywords or embedded historical failure text.
+
+# X.1.x: Addressing status
+[[rule]]
+category = "InvalidRecipient"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(1\\.[1346]|2\\.1)(?:\\s|$)'
+
+[[rule]]
+category = "DNSFailure"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(1\\.(2|10)|4\\.3)(?:\\s|$)'
+
+[[rule]]
+category = "BadConfiguration"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(1\\.[78]|3\\.5|7\\.27)(?:\\s|$)'
+
+# X.2.x / X.3.x: Mailbox and mail system storage/quota status
+[[rule]]
+category = "QuotaIssues"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(2\\.2|3\\.1)(?:\\s|$)'
+
+# X.4.x: Network, connection, routing, and expiry status
+[[rule]]
+category = "Expired"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.4\\.7(?:\\s|$)'
+
+[[rule]]
+category = "NoAnswerFromHost"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(4\\.[12]|3\\.2)(?:\\s|$)'
+
+[[rule]]
+category = "RoutingErrors"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(2\\.4|4\\.[456])(?:\\s|$)'
+
+# X.5.x / X.6.x: Protocol status
+[[rule]]
+category = "TooManyRecipients"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.5\\.3(?:\\s|$)'
+
+[[rule]]
+category = "ProtocolErrors"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.(5\\.[01245]|6\\.[0-9]+)(?:\\s|$)'
+
+# X.7.x: Explicit authentication enhanced status codes
+[[rule]]
+category = "AuthenticationFailed"
+pattern = '^(?:(?:smtp;\\s*)?[45][0-9]{2}[\\s-]+)?[45]\\.7\\.(8|9|14|20|21|22|23|24|25|26)(?:\\s|$)'
+
+# 2. Specific text refinements for overloaded 5.7.1 / 4.7.1 / 5.0.0 / bare replies
+#    before falling through to broad policy or RFC 5321 reply-code defaults.
+[[rule]]
+category = "RelayingIssues"
+enhanced = "x.7.1"
+contains = "relay"
+
+[[rule]]
+category = "VirusRelated"
+pattern = '\\b(virus|malware|infected|trojan|ransomware)\\b'
+
+[[rule]]
+category = "SpamRelated"
+pattern = '\\b(spam|blocklist|blacklist|dnsbl|rbl|spamhaus|unsolicited|junk mail)\\b'
+
+[[rule]]
+category = "AuthenticationFailed"
+pattern = '\\b(dmarc|dkim|spf|ptr record|reverse dns|rdns|authentication required|auth failed)\\b'
+
+[[rule]]
+category = "TooManyRecipients"
+pattern = '\\b(too many recipients|recipient limit)\\b'
+
+[[rule]]
+category = "QuotaIssues"
+pattern = '\\b(quota|mailbox full|over quota|storage full|insufficient storage)\\b'
+
+[[rule]]
+category = "InvalidRecipient"
+pattern = '\\b(user unknown|no such user|unknown user|mailbox unavailable|mailbox not found|user does not exist|mailbox does not exist|account does not exist|recipient does not exist|recipient rejected|invalid recipient|address rejected)\\b'
+
+# 3. Remaining IANA policy/size codes and RFC 5321 fallback reply codes
+[rules]
+InvalidRecipient = [
+    '^551(?:\\s|$)',
+]
+
+ProtocolErrors = [
+    '^50[0-4](?:\\s|$)',
+]
+
+PolicyRelated = [
+    '(?:^|\\s)[45]\\.2\\.3(?:\\s|$)',
+    '(?:^|\\s)[45]\\.3\\.4(?:\\s|$)',
+    '(?:^|\\s)[45]\\.7\\.[0-9]+(?:\\s|$)',
+]
+"""
+
+/// Returns the built-in default classifier based on IANA enhanced status codes.
+pub fn Classifier.builtin_iana() -> Classifier fails { RuleError } {
+    Classifier.from_sources([], true)?
+}
+
+/// Builds a classifier from ordered TOML rule sources (earliest has highest priority),
+/// optionally appending the built-in IANA rule set at the end.
+pub fn Classifier.from_sources(sources: Vec<str>, include_builtin_iana: bool) -> Classifier fails { RuleError } {
+    let c = Classifier {}
+    for src in sources {
+        c.append_toml(src)?
+    }
+    if include_builtin_iana {
+        c.append_toml(DEFAULT_IANA_RULES)?
+    }
+    c
+}
+
+priv fn valid_category_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_enhanced_filter(code: str) -> bool {
+    // Matches `4.1.1`, `5.7.26`, or wildcard class `x.1.1` / `X.7.1`.
+    let parts = code.split(".")
+    if parts.len() != 3 { return false }
+    let c0 = parts[0]
+    if c0 != "2" && c0 != "4" && c0 != "5" && c0 != "x" && c0 != "X" { return false }
+    for idx in 1..3u64 {
+        let p = parts[idx]
+        if p.is_empty() || p.len() > 3 { return false }
+        for b in std.bytes.of_str(p) { if b < '0' || b > '9' { return false } }
+    }
+    true
+}
+
+priv fn only_keys(table: toml.Value, place: str, known: [str]) fails { RuleError } {
+    let .Table(entries) = table else { fail rule_err("`$place` must be a TOML table") }
+    for e in entries {
+        let ok = false
+        for k in known { if e.key == k { ok = true; break } }
+        if !ok { fail rule_err("unknown setting `$place.${e.key}`") }
+    }
+}
+
+priv fn Classifier.push_rule(mut c: Classifier, move r: Rule) fails { RuleError } {
+    if c.rules.len() >= MAX_RULES { fail rule_err("rule count exceeds limit of $MAX_RULES") }
+    if r.regex is .Some(rx) {
+        c.total_states += rx.states.len()
+        if c.total_states > MAX_TOTAL_STATES { fail rule_err("compiled regex states exceed budget") }
+    }
+    c.rules.push(move r)
+}
+
+/// Parses one TOML rule file and appends its rules to `c`.
+/// Supports structured `[[rule]]` entries and KumoMTA-style `[rules]` regex lists.
+pub fn Classifier.append_toml(mut c: Classifier, source: str) fails { RuleError } {
+    if source.len() > MAX_RULE_FILE_BYTES { fail rule_err("rule file exceeds size limit") }
+    let doc = toml.parse(source) catch { e => fail rule_err("line ${e.line}: ${e.msg}") }
+    only_keys(doc, "bounce_rules", ["rule", "rules"])?
+    if doc.get("rule") is .Some(arr) {
+        let items = match arr {
+            .Array(list) => list
+            _ => fail rule_err("`rule` must be an array of [[rule]] tables")
+        }
+        for item in items {
+            only_keys(item, "rule", ["category", "code", "code_min", "code_max", "enhanced", "contains", "pattern", "case_sensitive"])?
+            let category = item.get_str("category") ?? { fail rule_err("each [[rule]] requires a string `category`") }
+            if !valid_category_name(category) { fail rule_err("invalid category name \"$category\"") }
+            let code: u16 = 0
+            let code_min: u16 = 0
+            let code_max: u16 = 0
+            if item.get("code") is .Some(_) {
+                let n = item.get_int("code") ?? { fail rule_err("`rule.code` must be an integer") }
+                if n < 200 || n > 599 { fail rule_err("`rule.code` must be between 200 and 599") }
+                code = n.to_u16()
+            }
+            if item.get("code_min") is .Some(_) {
+                let n = item.get_int("code_min") ?? { fail rule_err("`rule.code_min` must be an integer") }
+                if n < 200 || n > 599 { fail rule_err("`rule.code_min` must be between 200 and 599") }
+                code_min = n.to_u16()
+            }
+            if item.get("code_max") is .Some(_) {
+                let n = item.get_int("code_max") ?? { fail rule_err("`rule.code_max` must be an integer") }
+                if n < 200 || n > 599 { fail rule_err("`rule.code_max` must be between 200 and 599") }
+                code_max = n.to_u16()
+            }
+            if code != 0 && (code_min != 0 || code_max != 0) {
+                fail rule_err("`rule.code` cannot be combined with `code_min`/`code_max`")
+            }
+            if code_min != 0 && code_max != 0 && code_min > code_max {
+                fail rule_err("`rule.code_min` cannot exceed `rule.code_max`")
+            }
+            let enhanced = ""
+            if item.get("enhanced") is .Some(_) {
+                enhanced = item.get_str("enhanced") ?? { fail rule_err("`rule.enhanced` must be a string") }
+                if !valid_enhanced_filter(enhanced) { fail rule_err("invalid `rule.enhanced` value \"$enhanced\"") }
+                enhanced = dns.to_lower(enhanced)
+            }
+            let case_sensitive = false
+            if item.get("case_sensitive") is .Some(_) {
+                case_sensitive = item.get_bool("case_sensitive") ?? { fail rule_err("`rule.case_sensitive` must be true or false") }
+            }
+            let contains = Vec.new<u8>()
+            if item.get("contains") is .Some(_) {
+                let sub = item.get_str("contains") ?? { fail rule_err("`rule.contains` must be a string") }
+                if sub.is_empty() || sub.len() > MAX_PATTERN_LEN { fail rule_err("`rule.contains` must be 1..$MAX_PATTERN_LEN bytes") }
+                for b in std.bytes.of_str(sub) {
+                    contains.push(if !case_sensitive { ascii_lower(b) } else { b })
+                }
+            }
+            let regex: Option<Regex> = .None
+            if item.get("pattern") is .Some(_) {
+                let pat = item.get_str("pattern") ?? { fail rule_err("`rule.pattern` must be a string") }
+                let compiled = Regex.compile(pat, !case_sensitive) catch {
+                    RegexError { why } => fail rule_err("invalid `rule.pattern` for \"$category\": $why")
+                }
+                regex = .Some(compiled)
+            }
+            if code == 0 && code_min == 0 && code_max == 0 && enhanced.is_empty() && contains.is_empty() && regex is .None {
+                fail rule_err("each [[rule]] must specify at least one condition")
+            }
+            c.push_rule(Rule {
+                category, code, code_min, code_max, enhanced,
+                contains, contains_icase: !case_sensitive, regex,
+            })?
+        }
+    }
+    if doc.get("rules") is .Some(tbl) {
+        let .Table(entries) = tbl else { fail rule_err("`rules` must be a TOML table") }
+        for entry in entries {
+            if !valid_category_name(entry.key) { fail rule_err("invalid category name \"${entry.key}\"") }
+            let .Array(patterns) = entry.value else {
+                fail rule_err("`rules.${entry.key}` must be a list of regex strings")
+            }
+            for pat_val in patterns {
+                let .Str(pat) = pat_val else {
+                    fail rule_err("`rules.${entry.key}` must contain only strings")
+                }
+                let compiled = Regex.compile(pat, true) catch {
+                    RegexError { why } => fail rule_err("invalid regex in `rules.${entry.key}`: $why")
+                }
+                c.push_rule(Rule { category: entry.key.clone(), regex: .Some(compiled) })?
+            }
+        }
+    }
+}
+
+priv fn enhanced_matches(filter: str, actual: str) -> bool {
+    if filter.is_empty() { return true }
+    if actual.is_empty() { return false }
+    if filter.starts_with("x.") {
+        let fb = std.bytes.of_str(filter)
+        let ab = std.bytes.of_str(actual)
+        if ab.len() != fb.len() || ab[0] < '0' || ab[0] > '9' { return false }
+        return std.bytes.eq(ab.view_range(1, ab.len()), fb.view_range(1, fb.len()))
+    }
+    actual == filter
+}
+
+/// Formats `code`, `enhanced`, and `text` into canonical `<code> <enhanced> <text>` order
+/// without duplicating leading `code` or `enhanced` already present in `text`.
+priv fn format_subject(code: u16, enhanced: str, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(text.len() + 24, MAX_CLASSIFY_INPUT))
+    let has_code = code >= 200 && code <= 599
+    let code_str = if has_code { "${code.to_u64()}" } else { "" }
+    let rest = text.trim()
+    if has_code && rest.starts_with(code_str) && (rest.len() == 3 || rest.byte(3) == ' ' || rest.byte(3) == '-') {
+        rest = if rest.len() > 3 { rest[4..rest.len()].trim() } else { "" }
+    }
+    if !enhanced.is_empty() && rest.starts_with(enhanced) &&
+        (rest.len() == enhanced.len() || rest.byte(enhanced.len()) == ' ' || rest.byte(enhanced.len()) == '\t') {
+        rest = rest[enhanced.len()..rest.len()].trim()
+    }
+    if has_code { out.push_str(code_str) }
+    if !enhanced.is_empty() {
+        if !out.is_empty() { out.push_byte(' ') }
+        out.push_str(enhanced)
+    }
+    if !rest.is_empty() {
+        if !out.is_empty() { out.push_byte(' ') }
+        let room = MAX_CLASSIFY_INPUT.saturating_sub(out.len())
+        let raw = std.bytes.of_str(rest)
+        let take = std.num.min(raw.len(), room)
+        out.push_bytes(raw.view_of()[0..take])
+    }
+    out
+}
+
+/// Classifies an SMTP refusal, temporary failure, or DSN diagnostic into a category name.
+/// Always runs in bounded time and returns `"Uncategorized"` if no rule matches.
+pub fn Classifier.classify(c: Classifier, code: u16, enhanced: str, text: str) -> str {
+    if c.rules.is_empty() { return UNCATEGORIZED.clone() }
+    let subject = format_subject(code, enhanced, text)
+    let bytes = subject.view_of()
+    for r in c.rules {
+        if r.code != 0 && code != r.code { continue }
+        if r.code_min != 0 && code < r.code_min { continue }
+        if r.code_max != 0 && code > r.code_max { continue }
+        if !r.enhanced.is_empty() && !enhanced_matches(r.enhanced, enhanced) { continue }
+        if !r.contains.is_empty() && !contains_literal(bytes, r.contains.view_of(), r.contains_icase) { continue }
+        if r.regex is .Some(rx) && !rx.is_match(bytes) { continue }
+        return r.category.clone()
+    }
+    UNCATEGORIZED.clone()
+}
+
+/// Extracts an optional leading 3-digit SMTP reply code (200..599) from a diagnostic string
+/// such as `"smtp; 550 5.1.1 User unknown"` or `"550 5.1.1 User unknown"`.
+pub fn extract_smtp_code(diagnostic: str) -> u16 {
+    let s = diagnostic.trim()
+    if (try s.find(";")) is .Ok(semi) {
+        let head = dns.to_lower(s[0..semi].trim())
+        if head == "smtp" {
+            s = s[semi + 1..s.len()].trim()
+        }
+    }
+    if s.len() < 3 { return 0 }
+    let b0 = s.byte(0)
+    let b1 = s.byte(1)
+    let b2 = s.byte(2)
+    if b0 < '2' || b0 > '5' || b1 < '0' || b1 > '9' || b2 < '0' || b2 > '9' { return 0 }
+    if s.len() > 3 && s.byte(3) != ' ' && s.byte(3) != '-' { return 0 }
+    ((b0 - '0').to_u16() * 100) + ((b1 - '0').to_u16() * 10) + (b2 - '0').to_u16()
+}

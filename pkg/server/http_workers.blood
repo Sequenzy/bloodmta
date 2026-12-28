@@ -8,21 +8,39 @@ priv struct HttpJob {
     priv known: Option<Receipt>
     priv counted: u64
     priv events: EventStatus
+    priv quotas: Vec<Quota>
+    priv ticks: u64
     priv round: u64
     priv now: u32
 }
 
 priv struct HttpResult { priv client: Waiting, priv result: Result<Intent, Answer> }
 
-priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
+priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, armed: std.sync.Atomic<bool>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        // Only an unmetered journal account can reach this pool. Its
-        // receipt lookup already happened on the loop, under the spool lock.
-        let result = try prepare_submit(config, "", job.counted, [], job.request, job.known, job.events, job.round, job.now, 0)
+        // The loop reserves worst-case quota for the whole working prefix.
+        // This snapshot is only for preparation. Actual debits stay on the loop.
+        let result = try prepare_submit(config, "", job.counted, job.quotas, job.request, job.known, job.events, job.round, job.now, job.ticks)
         if done.try_send(HttpResult { client: job.client, result: move result }) is .Err(_) { return }
-        if wake is .Some(signal) { signal.wake() }
+        if wake is .Some(signal) && claim_wake(armed) { signal.wake() }
     }
+}
+
+priv fn http_worker_chan(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, wake_armed: std.sync.Channel<u8>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let result = try prepare_submit(config, "", job.counted, job.quotas, job.request, job.known, job.events, job.round, job.now, job.ticks)
+        if done.try_send(HttpResult { client: job.client, result: move result }) is .Err(_) { return }
+        if wake is .Some(signal) && wake_armed.try_recv() is .Ok(_) { signal.wake() }
+    }
+}
+
+priv fn http_worker_wait(done: std.sync.Channel<HttpResult>, wake_armed: std.sync.Channel<u8>, wait: u64) -> u64 {
+    if wait == 0 || done.len() > 0 { return 0 }
+    let _ = wake_armed.try_send(1u8)
+    if done.len() > 0 { let _ = wake_armed.try_recv(); return 0 }
+    wait
 }
 
 priv struct InboundChannels {
@@ -30,16 +48,34 @@ priv struct InboundChannels {
     priv done: std.sync.Channel<HttpResult>
     priv policy_jobs: std.sync.Channel<PolicyJob>
     priv policy_done: std.sync.Channel<PolicyDone>
+    priv wake_armed: std.sync.Channel<u8>
+    priv ready: std.sync.Channel<u8>
+    priv go: std.sync.Channel<u8>
+    priv unpin_err: std.sync.Channel<bool>
 }
 
-priv fn inbound_worker(policy_mode: bool, config: Config, ch: InboundChannels, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
-    if policy_mode { policy_worker(ch.policy_jobs, ch.policy_done, wake) }
-    else { http_worker(config, ch.jobs, ch.done, wake) }
+priv fn inbound_worker(mode: u8, config: Config, ch: InboundChannels, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, Placement, policy.Policy } {
+    if mode == 2 {
+        // Acquire an unpinned carrier before the loop enters with_sealers/with_signers.
+        let _ = ch.ready.try_send(1u8)
+        policy_worker(ch.policy_jobs, ch.policy_done, wake)
+        return
+    }
+    let bound = false
+    if mode == 1 {
+        let _ = ch.ready.try_send(1u8)
+        if (try ch.go.recv()) is .Err(_) { return }
+        bound = Placement.pin_fast()
+        let _ = ch.ready.try_send(1u8)
+    }
+    http_worker_chan(config, ch.jobs, ch.done, wake, ch.wake_armed)
+    if bound && !Placement.unpin() { let _ = ch.unpin_err.try_send(true) }
 }
 
-@inline priv fn with_http(mut s: Server, width: u64, policy_width: u64, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>, std.sync.Channel<PolicyJob>, std.sync.Channel<PolicyDone>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, dkim.Signer, policy.Policy } fails { std.sys.IoError } {
+@inline priv fn with_http(mut s: Server, width: u64, policy_width: u64, fast_only: bool, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>, std.sync.Channel<u8>, std.sync.Channel<PolicyJob>, std.sync.Channel<PolicyDone>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, Placement, policy.Policy } fails { std.sys.IoError } {
     let policy_mode = policy_width > 0
     let workers_n = if policy_mode { policy_width } else { width }
+    let mode: u8 = if policy_mode { 2 } else if fast_only && workers_n > 0 { 1 } else { 0 }
     let wake: Option<std.sys.Waker> = if workers_n > 0 { .Some(s.waker()?) } else { .None }
     let config = s.config.clone()
     let ch = InboundChannels {
@@ -47,35 +83,60 @@ priv fn inbound_worker(policy_mode: bool, config: Config, ch: InboundChannels, w
         done: std.sync.Channel.new<HttpResult>(0),
         policy_jobs: std.sync.Channel.new<PolicyJob>(0),
         policy_done: std.sync.Channel.new<PolicyDone>(0),
+        wake_armed: std.sync.Channel.new<u8>(1),
+        ready: std.sync.Channel.new<u8>(0),
+        go: std.sync.Channel.new<u8>(0),
+        unpin_err: std.sync.Channel.new<bool>(0),
     }
     s.async_policy = policy_mode
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if workers_n > 0 {
-            for _ in 0..workers_n { workers.push_linear(fork { inbound_worker(policy_mode, config, ch, wake) }) }
+            for _ in 0..workers_n { workers.push_linear(fork { inbound_worker(mode, config, ch, wake) }) }
+            if mode == 2 {
+                for _ in 0..workers_n { let _ = try ch.ready.recv() }
+            } else if mode == 1 {
+                // The socket loop can spawn a writer on demand. Wait until every
+                // worker has its carrier before narrowing any mask, then wait
+                // until all binds complete before starting work.
+                for _ in 0..workers_n { let _ = try ch.ready.recv() }
+                for _ in 0..workers_n { let _ = ch.go.try_send(1u8) }
+                for _ in 0..workers_n { let _ = try ch.ready.recv() }
+            }
         }
-        result = run(mut s, ch.jobs, ch.done, wake, ch.policy_jobs, ch.policy_done)
+        result = run(mut s, ch.jobs, ch.done, wake, ch.wake_armed, ch.policy_jobs, ch.policy_done)
         std.sync.Channel.close(ch.jobs)
         std.sync.Channel.close(ch.policy_jobs)
+        std.sync.Channel.close(ch.go)
         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
     }
-    let InboundChannels { jobs, done, policy_jobs, policy_done } = move ch
+    let InboundChannels { jobs, done, policy_jobs, policy_done, wake_armed, ready, go, unpin_err } = move ch
+    let failed = unpin_err.len() > 0
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move done)
+    std.sync.Channel.release(move wake_armed)
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move go)
+    std.sync.Channel.release(move unpin_err)
     // An early return can resume with Server.turn. No job in either
     // channel has staged anything, so the original requests remain valid.
     s.api_active = false
     for c in mut s.api_clients { c.working = false; c.prepared = .None }
     finish_policy_workers(mut s, move wake, move policy_jobs, move policy_done)
     result?
+    if failed { fail std.sys.io(.Invalid, "restore CPU affinity") }
 }
 
 /// Extend only a prefix of independent requests. An observation, duplicate
 /// key, quota, or capacity barrier waits until all earlier work resolves.
-priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) fails { std.sys.IoError } {
+priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    // Jobs always cover a prefix. A completion alone cannot extend it
+    // when the last waiting request is already assigned.
+    if s.api_ready.is_empty() || s.api_clients[s.api_ready[s.api_ready.len() - 1].at].working { return }
     let count = submission_count(s, now)
     let events = event_status(s)
+    let ticks = if s.quotas.is_empty() { 0u64 } else { std.sys.Clock.now() / 1_000_000 }
     for i in 0..count {
         let w = s.api_ready[i]
         if s.api_clients[w.at].working { continue }
@@ -83,7 +144,7 @@ priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) fai
         s.rounds = s.rounds.wrapping_add(1)
         let job = HttpJob {
             client: w, request: req.clone(), known: journal_lookup(s, req, ""), counted: s.receipt_count,
-            events, round: s.rounds, now: seconds(now),
+            events, quotas: s.quotas.clone(), ticks, round: s.rounds, now: seconds(now),
         }
         if jobs.try_send(move job) is .Err(_) { fail std.sys.io(.Invalid, "submission worker") }
         s.api_clients[w.at].working = true
@@ -99,19 +160,30 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
             s.api_clients[w.at].prepared = .Some(move result)
         }
     }
+    // Only the contiguous prepared prefix may spend quota. An unmetered
+    // account can still commit jobs that completed out of order.
+    let ordered = !s.quotas.is_empty()
     let group = 0u64
     let ready = 0u64
     for w in s.api_ready {
         let c = s.api_clients[w.at]
         if !c.working || c.link.serial != w.serial { break }
         group += 1
-        if c.prepared is .Some(_) { ready += 1 }
+        if c.prepared is .Some(_) && (!ordered || ready + 1 == group) { ready += 1 }
     }
     s.api_active = group > 0
-    if ready < std.num.min(6, group) || ready == 0 { return }
+    // Aim for two batches plus a returning client. Eight live clients
+    // can start a sync at three results, sixteen at six. Always take
+    // all eligible results and never wait for an undispatched request.
+    if ready == 0 { return }
+    let live = 0u64
+    for client in s.api_clients { if client.link.live { live += 1 } }
+    let goal = std.num.min(6, std.num.max(3, live.saturating_sub(1) / 2))
+    if ready < std.num.min(goal, group) { return }
     let clients = Vec.with_capacity<Waiting>(ready)
     let items = Vec.with_capacity<Result<Intent, Answer>>(ready)
     for w in s.api_ready {
+        if clients.len() == ready { break }
         if s.api_clients[w.at].link.serial == w.serial && s.api_clients[w.at].working {
             if std.mem.replace(mut s.api_clients[w.at].prepared, .None) is .Some(value) {
                 clients.push(w)
@@ -123,13 +195,12 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
     // reads still see their keys, request byte charges and receipt reservations.
     let (answers, pending) = stage_journal_tail(mut s, move items, now)
     let problem: Option<std.sys.IoError> = .None
-    if pending is .Some(first) {
-        let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len())
+    if !pending.is_empty() {
+        let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len(), live)
         problem = move error
-        if !safe {
-            for i in first..answers.len() { if answers[i].status == 201 { answers[i] = unknown() } }
-        }
+        resolve_journal(mut answers, pending, safe)
     }
+    publish_webhooks(mut s)
     let until = now_ms() + API_TIMEOUT_MS
     for i in 0..clients.len() {
         let w = clients[i]
@@ -152,8 +223,9 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
 /// Keep the queue writer on one carrier until completion. Only complete
 /// earlier deliveries and prepare requests while it runs. The caller
 /// publishes this batch's exact replies even on a concurrent poll error.
-priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks, policy.Policy } {
-    if count < 3 || wake is .None || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
+priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64, live: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks, policy.Policy } {
+    // Even a small tail can overlap reads from the preceding group.
+    if (count < 3 && count >= live) || wake is .None || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
         return (commit_journal(mut s, now), .None)
     }
     s.last_commit_ms = now
@@ -187,4 +259,16 @@ priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<s
     s.disk_error = !ok
     if ok { s.receipt_count = s.engine.receipt_count() } else { s.receipt_error = true }
     (ok, move problem)
+}
+
+/// Only use the pool when HTTP is the sole submission path. On hybrid
+/// machines leave one fast core available for the loop and disk writes.
+priv fn http_plan(config: Config, budget: u64) -> (u64, bool) needs { Placement } {
+    let .Some(api) = config.api else { return (0, false) }
+    if budget == 0 || api.sign_on_delivery || !api.journal_receipts ||
+        (api.login.message_rate.count != 0 && api.login.message_rate.count.to_u64() < 2 * MAX_SUBMISSION_RECIPIENTS) ||
+        !config.relay_from.is_empty() || !config.auth.is_empty() { return (0, false) }
+    let slots = std.num.min(budget, API_CONNECTIONS)
+    let fast = if config.signing.is_empty() { 0u64 } else { Placement.fast_cores() }
+    if fast >= 3 { (std.num.min(slots, fast - 1), true) } else { (slots, false) }
 }

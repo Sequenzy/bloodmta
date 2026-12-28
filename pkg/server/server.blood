@@ -15,12 +15,25 @@ pub struct Config {
     /// Per-loop share of the process signing budget in dispatch mode.
     /// Zero prepares inline, including on runtimes without spare carriers.
     pub worker_signers: u64 = 0
+    /// Per-loop share of background policy workers in dispatch mode.
+    /// Zero runs policy hooks inline, including on runtimes without spare carriers.
+    pub worker_policy: u64 = 0
     /// Where to take mail, such as `0.0.0.0:25`.
     pub listen: Vec<str>
     /// Clients that may send through us, as addresses or IPv4 ranges such as `10.0.0.0/8`.
     pub relay_from: Vec<str>
     /// Optional per-recipient policy for SMTP only, checked after relay authorization.
     pub smtp_suppressed_recipients: Option<RecipientPolicy> = .None
+    /// Optional per-listener inbound SPF, DKIM and DMARC verification. Off by default.
+    pub inbound_auth: Vec<ListenerAuth> = []
+    /// Optional bounce classifier for SMTP refusals, deferrals, expiry and OOB DSNs.
+    pub classifier: Option<reports.Classifier> = .None
+    /// Optional VERP configuration for outbound rewriting and inbound decoding.
+    pub verp: Option<reports.VerpConfig> = .None
+    /// Optional outbound tracking header (inserted before DKIM signing, decoded from reports).
+    pub tracking: Option<reports.TrackingConfig> = .None
+    /// Optional inbound report receivers (RFC 3464 DSN and RFC 5965 ARF). Off by default.
+    pub report_receivers: Vec<ReportReceiver> = []
     /// Login over TLS can also grant relay rights.
     pub auth: Vec<Login> = []
     pub api: Option<ApiConfig> = .None
@@ -40,6 +53,11 @@ pub struct Config {
     pub outbound_tls: OutboundTls = .Opportunistic
     /// Our addresses to send from. The engine's pools use their names.
     pub sources: Vec<Source> = []
+    /// Optional remote webhook endpoints for committed mail events.
+    pub webhooks: Vec<webhook.EndpointConfig> = []
+    /// Fixed relay name and address, for enriching smart-host webhook events.
+    pub smart_host_name: str = ""
+    pub smart_host_addr: str = ""
 }
 
 pub struct Source {
@@ -169,11 +187,18 @@ priv struct Outbound {
     /// stays separate until the preceding verdict has been consumed.
     priv following: Option<mta.Outbound> = .None
     priv promoted: bool = false
+    priv body_traced: bool = false
     priv carried: u32
     /// How many messages it may carry.
     priv most: u32
     /// Optional per-site idle/rate-wait timeout in milliseconds (`0` keeps server default).
     priv idle_timeout_ms: u32 = 0
+    /// Connection statistics for live ready-queue inspection.
+    priv started_ms: u64 = 0
+    priv phase_ms: u64 = 0
+    priv delivered: u64 = 0
+    priv transfailed: u64 = 0
+    priv failed: u64 = 0
     /// Until when to hold still because of a rate limit, or 0.
     priv resume_ms: u64
     priv idle_until_ms: u64 = 0
@@ -197,7 +222,11 @@ pub linear struct Server {
     priv api_clients: Vec<ApiClient>
     priv api_ready: Vec<Waiting>
     priv api_active: bool = false
+    priv tracers: Vec<Tracer> = []
+    priv trace_in: u64 = 0
+    priv trace_out: u64 = 0
     priv history: Option<mta.EventFeed> = .None
+    priv webhooks: Option<WebhookState> = .None
     /// Unconfirmed keys on the single HTTP writer, bounded by the configured async group.
     priv pending_api: Vec<str> = []
     priv pending_by: u64 = 0
@@ -235,6 +264,11 @@ pub linear struct Server {
     priv preparing: u64 = 0
     priv seals: Vec<Seal> = []
     priv sealing: u64 = 0
+    priv serial_seals: u64 = 0
+    priv pair_cooldown: u64 = 2
+    priv pair_pending: bool = false
+    priv parallel_pairs: u64 = 0
+    priv parallel_backoffs: u64 = 0
     priv async_seals: bool = false
     /// Long-lived DNS and signing tasks occupy carrier threads even when blocked.
     priv reserved: u64 = 0
@@ -252,10 +286,19 @@ pub linear struct Server {
     priv raw: std.bytes.Bytes
     /// Lookups that have not ended.
     priv looking: u64
+    priv auth_pool: Option<AuthPool> = .None
+    priv auth_slots: Vec<InboundAuthSlot> = []
+    priv authenticating: u64 = 0
+    priv auth_counter: u64 = 0
+    priv report_store: Option<ReportStore> = .None
+    priv report_listeners: Vec<u64> = []
+    priv tracking_ids: Vec<str> = []
     priv next_second_ms: u64
     priv next_tidy_ms: u64
     priv next_trim_ms: u64 = 0
     priv last_commit_ms: u64
+    priv total_in_connections: u64 = 0
+    priv total_out_connections: u64 = 0
     priv stopping: bool
 }
 
@@ -301,11 +344,20 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     let now = now_ms()
     settings.max_stored = config.max_message + HEADROOM
     settings.worker_id = config.worker
+    if settings.classifier is .None && config.classifier is .Some(c) { settings.classifier = .Some(c.clone()) }
+    if settings.verp is .None && config.verp is .Some(v) { settings.verp = .Some(v.clone()) }
+    if settings.tracking is .None && config.tracking is .Some(t) { settings.tracking = .Some(t.clone()) }
+    if !config.report_receivers.is_empty() && config.worker != 0 { fail .Spool { why: .BadOption } }
+    settings.record_details = !config.webhooks.is_empty()
     settings.queue_admin = config.api is .Some(admin) && admin.admin_token_sha256 is .Some(_)
     settings.journal = config.api is .Some(a) && a.journal_receipts
     settings.reserved_journal = config.api is .Some(a) && a.reserved_journal
     let event_bytes = if config.api is .Some(a) { a.event_journal_bytes } else { 0 }
+    let event_retention = if config.api is .Some(a) { a.event_retention_seconds } else { 0 }
     if settings.event_journal_bytes != 0 && settings.event_journal_bytes != event_bytes {
+        fail .Spool { why: .BadOption }
+    }
+    if event_retention != 0 && (event_bytes == 0 || event_retention > spool.MAX_EVENT_RETENTION_SECONDS) {
         fail .Spool { why: .BadOption }
     }
     if event_bytes > 0 && (event_bytes < min_event_journal_bytes(settings.reserved_journal) || event_bytes > MAX_EVENT_JOURNAL_BYTES ||
@@ -314,10 +366,11 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
         fail .Spool { why: .BadOption }
     }
     settings.event_journal_bytes = event_bytes
+    settings.event_retention_seconds = event_retention
     if config.api is .Some(a) && (a.async_group < 2 || a.async_group > 64 || a.async_delay_ms < 1 || a.async_delay_ms > 10 ||
         (a.prefill_journal && !a.reserved_journal) ||
         (a.reserved_journal && (!a.journal_receipts || !a.sign_on_delivery || a.async_submissions || a.async_pipeline)) ||
-        (a.async_submissions && !a.sign_on_delivery) ||
+        ((a.async_submissions || a.parallel_dkim) && !a.sign_on_delivery) ||
         (!a.async_submissions && (a.async_pipeline || a.async_group != ASYNC_GROUP || a.async_delay_ms != ASYNC_DELAY_MS))) {
         fail .Spool { why: .BadOption }
     }
@@ -338,13 +391,23 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     }
     let salt = std.bytes.load_u64_le(salt_bytes, 0)
     let (engine, report) = mta.Engine.open(dir, move settings, salt, seconds(now)) catch { why => fail .Spool { why } }
-    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => { engine.abandon(); fail .Listen { kind } } }
+    let report_store: Option<ReportStore> = if config.report_receivers.is_empty() { .None } else {
+        let opened = open_report_store(dir) catch { std.sys.IoError { kind, .. } => { engine.abandon(); fail .Spool { why: .Io { kind } } } }
+        .Some(move opened)
+    }
+    let webhooks = start_webhooks(config, dir, engine) catch { why => { engine.abandon(); fail why } }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => {
+        match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
+        engine.abandon()
+        fail .Listen { kind }
+    } }
     let quotas = login_quotas(config)
+    let rounds = std.bytes.load_u64_le(salt_bytes, 8)
     let s = Server {
-        config: move config, started_ms: now, quotas, engine: move engine, poller, listeners: [], api_clients: [], api_ready: [],
+        config: move config, started_ms: now, quotas, engine: move engine, webhooks: move webhooks, poller, listeners: [], api_clients: [], api_ready: [],
         receipts: std.path.join(dir, "receipts"), receipt_count: 0, damaged: report.lost_data(), disk_error: false,
-        inbound: [], outbound: [], outbound_slot, serial: 0, rounds: std.bytes.load_u64_le(salt_bytes, 8), arrived: [], waiting: [], paused: [],
-        free_inbound: [], free_outbound: [],
+        inbound: [], outbound: [], outbound_slot, serial: 0, rounds, arrived: [], waiting: [], paused: [],
+        free_inbound: [], free_outbound: [], report_store: move report_store,
         buf: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new(), looking: 0, next_second_ms: now, next_tidy_ms: now + 10_000, last_commit_ms: now, stopping: false,
     }
     for i in 0..s.config.listen.len() {
@@ -360,6 +423,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
         else { s.receipt_count = open_receipts(dir, s.receipts) catch { std.sys.IoError { kind, .. } => { s.stop_now(); fail .Receipts { kind } } } }
         listen_on(mut s, address, API_LISTENER) catch { why => { s.stop_now(); fail why } }
     }
+    sync_initial_webhook_acks(mut s) catch { why => { s.stop_now(); fail why } }
     (move s, report)
 }
 

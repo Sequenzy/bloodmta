@@ -46,3 +46,70 @@ test "retained event reader is absent on ordinary journals and requires administ
         assert route_api(mut other, req, 1000).status == 404
     }
 }
+
+test "admin ack endpoint records monotonic positions, enforces multi-consumer slowest-wins and exposes metrics" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let .Some(api) = retained_config().api else { assert false; return }
+        let cfg = Config { api: .Some(ApiConfig { admin_token_sha256: .Some([42u8; 32]), ..api }), ..retained_config() }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        // Empty spool has no stream yet.
+        let get_ack = HttpRequest { method: "GET", path: "/api/admin/events/v1/ack", authorized: true }
+        assert route_api(mut s, HttpRequest { authorized: false, ..get_ack.clone() }, 1000).status == 401
+        assert route_api(mut s, get_ack, 1000).status == 503
+        // Submit one message so stream and head cursor exist.
+        assert route_api(mut s, pending_post("a"), 1_000_000).status == 201
+        let status = route_api(mut s, get_ack, 1_000_000)
+        assert status.status == 200 && status.body.contains("\"acknowledged\":0") && status.body.contains("\"floor\":0")
+        let .Some(stream) = s.engine.event_stream() else { assert false; return }
+        let head = s.engine.event_head_cursor()
+        assert head > 0
+        // Invalid ack requests rejected.
+        let bad_post = HttpRequest { method: "POST", path: "/api/admin/events/v1/ack", authorized: true,
+            body: "{\"stream\":\"$stream\",\"cursor\":${head + 1}}" }
+        assert route_api(mut s, bad_post, 1_001_000).status == 409
+        let wrong_stream = HttpRequest { method: "POST", path: "/api/admin/events/v1/ack", authorized: true,
+            body: "{\"stream\":\"${"0".repeat(64)}\",\"cursor\":$head}" }
+        assert route_api(mut s, wrong_stream, 1_001_000).status == 409
+        // Record fast and slow consumers: slowest decides.
+        let fast = HttpRequest { method: "POST", path: "/api/admin/events/v1/ack", authorized: true,
+            body: "{\"stream\":\"$stream\",\"cursor\":$head,\"consumer\":\"fast\"}" }
+        let r1 = route_api(mut s, fast, 1_001_000)
+        assert r1.status == 200 && r1.body.contains("\"acknowledged\":$head")
+        // Safe to repeat.
+        assert route_api(mut s, fast, 1_002_000).status == 200
+        let slow = HttpRequest { method: "POST", path: "/api/admin/events/v1/ack", authorized: true,
+            body: "{\"stream\":\"$stream\",\"cursor\":1,\"consumer\":\"slow\"}" }
+        let r2 = route_api(mut s, slow, 1_002_000)
+        assert r2.status == 200 && r2.body.contains("\"acknowledged\":1")
+        // Regression refused.
+        let regress = HttpRequest { method: "POST", path: "/api/admin/events/v1/ack", authorized: true,
+            body: "{\"stream\":\"$stream\",\"cursor\":0,\"consumer\":\"slow\"}" }
+        assert route_api(mut s, regress, 1_003_000).status == 409
+        // Metrics expose all journal gauges.
+        let m = route_api(mut s, HttpRequest { method: "GET", path: "/v1/metrics", authorized: true }, 1_003_000)
+        assert m.status == 200
+        assert m.body.contains("blodmta_event_journal_bytes ")
+        assert m.body.contains("blodmta_event_journal_reclaimable_bytes 0\n")
+        assert m.body.contains("blodmta_event_journal_oldest_event_seconds 1000\n")
+        assert m.body.contains("blodmta_event_journal_acked_cursor 1\n")
+        assert m.body.contains("blodmta_event_journal_floor_cursor 0\n")
+        assert m.body.contains("blodmta_event_journal_head_cursor $head\n")
+        // Deleting slow consumer advances effective ack to fast.
+        let del = HttpRequest { method: "DELETE", path: "/api/admin/events/v1/ack", authorized: true,
+            body: "{\"stream\":\"$stream\",\"consumer\":\"slow\"}" }
+        let r3 = route_api(mut s, del, 1_004_000)
+        assert r3.status == 200 && r3.body.contains("\"acknowledged\":$head")
+        assert route_api(mut s, del, 1_005_000).status == 404
+        // Admin /metrics includes both Kumo monitoring families and journal gauges,
+        // and /api/machine-info returns the redacted MachineInfoV1 payload.
+        let km = route_api(mut s, HttpRequest { method: "GET", path: "/metrics", authorized: true }, 1_006_000)
+        assert km.status == 200
+        assert km.body.contains("blodmta_event_journal_acked_cursor $head\n")
+        assert km.body.contains("blodmta_event_journal_floor_cursor 0\n")
+        assert km.body.contains("total_messages_received{service=\"http_listener\"} 1\n")
+        assert km.body.contains("scheduled_count_total 1\n")
+        let info = route_api(mut s, HttpRequest { method: "GET", path: "/api/machine-info", authorized: true }, 1_006_000)
+        assert info.status == 200 && info.body.contains("\"process_kind\":\"bloodmta\"") && info.body.contains("\"online_since\":")
+    }
+}

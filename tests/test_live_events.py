@@ -48,6 +48,15 @@ class Feed(BaseHTTPRequestHandler):
         if isinstance(step, int):
             self.send_error(step)
             return
+        if isinstance(step, tuple) and isinstance(step[0], int):
+            code, payload = step
+            raw = notify.encode(payload)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         raw, extra = step if isinstance(step, tuple) else (notify.encode(step), [])
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -55,6 +64,27 @@ class Feed(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
         for name, value in extra:
             self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        self.server.requests.append(self.path)
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        self.server.acks.append(json.loads(body.decode("utf-8")))
+        if self.headers.get_all("Authorization") != ["Bearer " + TOKEN]:
+            self.send_error(403)
+            return
+        if self.server.ack_steps:
+            code = self.server.ack_steps.popleft()
+            if code != 200:
+                self.send_error(code)
+                return
+        ack = self.server.acks[-1]
+        raw = notify.encode({"stream": ack["stream"], "acknowledged": ack["cursor"]})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
@@ -76,7 +106,7 @@ class LiveEvents(unittest.TestCase):
         self.state = self.root / "outbox"
         self.env = dict(os.environ, BLOODMTA_NOTIFY_SECRET=SECRET, BLOODMTA_ADMIN_TOKEN=TOKEN)
         self.feed = HTTPServer(("127.0.0.1", 0), Feed)
-        self.feed.steps, self.feed.requests = deque(), []
+        self.feed.steps, self.feed.requests, self.feed.acks, self.feed.ack_steps = deque(), [], [], deque()
         self.inbox = event_receiver.Receiver(("127.0.0.1", 0), Inbox)
         self.inbox.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.addCleanup(self.inbox.db.close)
@@ -310,6 +340,37 @@ class LiveEvents(unittest.TestCase):
         with db:
             db.execute("UPDATE feed SET cursor=?", (str(2**64 - 1),))
         self.assertEqual(self.cli(options=["--status"], env={}, code=2), {"error": "invalid_checkpoint"})
+
+    def test_ack_and_410_reclaimed_rewind_reject_unacknowledged_truncation(self):
+        opts = ["--api-port", str(self.feed.server_port), "--port", str(self.inbox.server_port),
+                "--once", "--ack", "--ack-consumer", "sender1", "--init"]
+        report = self.cli(page(0, 2, ACCEPT, more=True), page(2, 4, RETRY), options=opts)
+        self.assertEqual((report["cursor"], report["sent"]), (4, 2))
+        self.assertEqual(self.feed.acks, [
+            {"stream": STREAM, "cursor": 2, "consumer": "sender1"},
+            {"stream": STREAM, "cursor": 4, "consumer": "sender1"},
+        ])
+        # A valid 410 Gone at floor=2, reclaimed_events=1 resumes from floor=2 and advances.
+        reclaimed = (410, {"code": "events_reclaimed", "field": "cursor", "retryable": False,
+                           "stream": STREAM, "floor": 2, "reclaimed_events": 1})
+        run_opts = opts[:-1]
+        report = self.cli(reclaimed, page(2, 4, RETRY, more=True), page(4, 5, DONE), options=run_opts)
+        self.assertEqual((report["cursor"], report["sent"], report["active"]), (5, 3, 0))
+        self.assertEqual(self.records(), [ACCEPT, RETRY, DONE])
+        self.assertEqual(self.feed.acks[-1], {"stream": STREAM, "cursor": 5, "consumer": "sender1"})
+        # Reject 410 claiming floor past mark, reclaimed_events past sent, or wrong stream.
+        for bad in (
+            (410, {"code": "events_reclaimed", "stream": STREAM, "floor": 6, "reclaimed_events": 1}),
+            (410, {"code": "events_reclaimed", "stream": STREAM, "floor": 5, "reclaimed_events": 4}),
+            (410, {"code": "events_reclaimed", "stream": secrets.token_hex(32), "floor": 2, "reclaimed_events": 1}),
+        ):
+            self.cli(bad, options=run_opts, code=2)
+        # --once --ack must exit 1 (ack_pending=True) when /ack returns 503, then exit 0 on retry.
+        self.feed.ack_steps.append(503)
+        failed = self.cli(reclaimed, page(2, 5, RETRY, DONE), options=run_opts, code=1)
+        self.assertTrue(failed["ack_pending"] and failed["caught_up"] and failed["pending"] == 0)
+        ok = self.cli(reclaimed, page(2, 5, RETRY, DONE), options=run_opts, code=0)
+        self.assertNotIn("ack_pending", ok)
 
 
 if __name__ == "__main__":

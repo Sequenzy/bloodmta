@@ -1,0 +1,151 @@
+namespace server
+
+/// Return each selector's digest so swapping the two results changes the wire.
+priv layer SplitTestSigner(reject_second: bool): dkim.Signer {
+    fn algorithm(_key: str) -> dkim.Algorithm { .RsaSha256 }
+    fn sign(key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } {
+        if reject_second && key == "second" { fail dkim.SignError.Key { why: "offline" } }
+        digest.to_vec()
+    }
+}
+
+priv fn split_test_config() -> Config {
+    let c = delivery_config()
+    c.signing.push(dkim.Setup { key: "second", selector: "next", ..c.signing[0].clone() })
+    c
+}
+
+priv fn split_test_relay(mut s: Server) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, std.sys.Fs, spool.Hardware, dkim.Signer, policy.Policy } fails { std.sys.IoError } {
+    let now = now_ms()
+    assert route_api(mut s, submit_request("key"), now).status == 201
+    let .Some((q, domain)) = s.engine.unresolved() else { fail std.sys.io(.Invalid, "missing route") }
+    s.engine.routed(q, dns.Route { site: domain, hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+    let .Some((site, _)) = s.engine.connect(now) else { fail std.sys.io(.Invalid, "missing site") }
+    s.engine.connected(site)
+    idle_relay(mut s, site, now)?
+}
+
+priv fn split_test_wire(m: mta.Outbound) -> [u8] from { m } {
+    m.bytes.view_range(m.body_from, m.bytes.len())
+}
+
+test "a split delivery drains its queued digest after shutdown and produces one result" {
+    provide { SigningEnv, SplitTestSigner(false) } {
+        let (s, _) = Server.start(split_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let peer = split_test_relay(mut s)?
+        defer std.sys.Net.close_quiet(move peer)
+        let crew = new_crew(2)
+        defer release_crew(move crew)
+        let work = s.seals.pop()?
+        let .Ok(expected) = work.job.clone().sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+        // The helper has advertised its lane and is waiting in recv.
+        crew.idle.store(2, .SeqCst)
+        assert perform(crew, .Message { work: move work, split: true }, s.config.signing, s.config.signing_policy) is .None
+        assert crew.lanes[1].len() == 1 && crew.idle.load(.SeqCst) == 0
+        close_crew(crew)
+        let digest = crew.lanes[1].recv()?
+        assert digest is .Digest { input } && input.key == "second"
+        let .Some(answer) = perform(crew, move digest, s.config.signing, s.config.signing_policy) else { assert false; return }
+        assert answer.result is .Ok(m) && std.bytes.eq(split_test_wire(m), split_test_wire(expected))
+        assert crew.lanes[1].try_recv() is .Err(.Closed)
+        assert crew.join.with { mut slot => slot.first is .None && slot.second is .None }
+        let site = s.outbound[0].site
+        finish_seal(mut s, move answer, now_ms(), false)
+        assert s.sealing == 0 && !s.outbound[0].link.live
+        s.engine.advance(seconds(now_ms()))
+        assert s.engine.take(site, now_ms()) is .Sign { .. }
+        assert s.engine.take(site, now_ms()) is .Empty
+    }
+}
+
+test "a split delivery completes locally if shutdown or a busy lane prevents handoff" {
+    provide { SigningEnv, SplitTestSigner(false) } {
+        let (s, _) = Server.start(split_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let peer = split_test_relay(mut s)?
+        defer std.sys.Net.close_quiet(move peer)
+        let work = s.seals.pop()?
+        let .Ok(expected) = work.job.clone().sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+        // Only lane 1 free, only lane 2 free, then both advertised just
+        // before shutdown closes the helper channel.
+        for idle in [2u64, 4, 6] {
+            let crew = new_crew(3)
+            defer release_crew(move crew)
+            crew.idle.store(idle, .SeqCst)
+            if idle == 6 { close_crew(crew) }
+            let task = Assignment.Message { work: work.clone(), split: true }
+            let .Some(answer) = perform(crew, move task, s.config.signing, s.config.signing_policy) else { assert false; return }
+            assert answer.result is .Ok(m) && std.bytes.eq(split_test_wire(m), split_test_wire(expected))
+            assert crew.lanes[1].len() == 0 && crew.lanes[2].len() == 0
+            assert crew.join.with { mut slot => slot.first is .None && slot.second is .None }
+            if idle != 6 { assert crew.idle.load(.SeqCst) == idle; close_crew(crew) }
+        }
+    }
+}
+
+test "a split delivery joins a helper arriving first without cooling down even when the owner lags" {
+    for rejected in [false, true] {
+        provide { SigningEnv, SplitTestSigner(rejected) } {
+            let (s, _) = Server.start(split_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let peer = split_test_relay(mut s)?
+            defer std.sys.Net.close_quiet(move peer)
+            let crew = new_crew(2)
+            defer release_crew(move crew)
+            let Seal { socket, job } = s.seals.pop()?
+            let expected = job.clone().sign(s.config.signing, s.config.signing_policy)
+            let .Ok((pair, a, b)) = job.prepare_pair(s.config.signing, s.config.signing_policy) else { assert false; return }
+            let started = std.sys.Clock.now()
+            std.sim.ClockCtrl.advance(1000)
+            assert perform(crew, .Digest { input: move b }, s.config.signing, s.config.signing_policy) is .None
+            assert crew.join.with { mut slot => slot.first is .None && slot.second is .Some(result) && result.is_none() == rejected }
+            std.sim.ClockCtrl.advance(10_000)
+            let first = First { socket, pair: move pair, signature: a.sign(), started }
+            let .Some(answer) = collect_pair(crew, .Some(move first), .None) else { assert false; return }
+            assert crew.join.with { mut slot => slot.first is .None && slot.second is .None }
+            if rejected { assert answer.result is .Err(_) }
+            else {
+                assert answer.result is .Ok(m) && expected is .Ok(want) && std.bytes.eq(split_test_wire(m), split_test_wire(want))
+            }
+            finish_seal(mut s, move answer, now_ms(), false)
+            assert s.sealing == 0 && s.held() == 1
+            assert s.serial_seals == 0
+            let deferred = 0u64
+            for event in s.engine.take_events() {
+                if event is .Deferred { attempts, why, .. } {
+                    assert attempts == 1 && why == "DKIM signing failed"
+                    deferred += 1
+                }
+            }
+            assert deferred == if rejected { 1 } else { 0 }
+            close_crew(crew)
+        }
+    }
+}
+
+test "a split delivery cools down only when the helper takes more than twice the owner's time" {
+    for lag in [1000u64, 1001] {
+        provide { SigningEnv, SplitTestSigner(false) } {
+            let (s, _) = Server.start(split_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let peer = split_test_relay(mut s)?
+            defer std.sys.Net.close_quiet(move peer)
+            let crew = new_crew(2)
+            defer release_crew(move crew)
+            let Seal { socket, job } = s.seals.pop()?
+            let .Ok((pair, a, b)) = job.prepare_pair(s.config.signing, s.config.signing_policy) else { assert false; return }
+            let started = std.sys.Clock.now()
+            std.sim.ClockCtrl.advance(1000)
+            let first = First { socket, pair: move pair, signature: a.sign(), started }
+            assert collect_pair(crew, .Some(move first), .None) is .None
+            std.sim.ClockCtrl.advance(lag)
+            let digest = Assignment.Digest { input: move b }
+            let .Some(answer) = perform(crew, move digest, s.config.signing, s.config.signing_policy) else { assert false; return }
+            assert answer.result is .Ok(_)
+            finish_seal(mut s, move answer, now_ms(), false)
+            assert s.serial_seals == if lag == 1000 { 0 } else { 2 }
+            close_crew(crew)
+        }
+    }
+}

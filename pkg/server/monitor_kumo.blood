@@ -2,6 +2,11 @@
 /// No monitoring request loads an envelope, reads the log or resolves a name.
 namespace server
 
+/// Cap distinct dynamic Prometheus label values per metric family so high
+/// domain or site churn cannot grow scrape output or memory unboundedly.
+priv const MAX_METRIC_LABELS: u64 = 256
+priv const METRIC_OVERFLOW: str = "__other__"
+
 /// MachineInfoV1 has required strings and integers even for private host
 /// details. Empty strings, null options and zero capacities mean withheld.
 @derive(std.Json)
@@ -37,34 +42,61 @@ priv fn traffic_metrics(mut out: std.bytes.Bytes, traffic: mta.Traffic) {
     out.push_str("# TYPE total_messages_fail counter\ntotal_messages_fail{service=\"smtp_client\"} ${traffic.permanent}\n")
 }
 
+/// Track up to MAX_METRIC_LABELS distinct dynamic labels per family, folding
+/// overflow into a separate accumulator so a literal "__other__" label never
+/// steals a tracked slot or duplicates a Prometheus series.
+priv struct BoundedGauge {
+    priv values: Map<str, u64> = Map.new<str, u64>()
+    priv overflow: u64 = 0
+}
+
 /// Even the shortest series costs at least 24 bytes besides its label.
-/// Stop growing the maps when a complete reply is already impossible.
-priv fn add_gauge(mut values: Map<str, u64>, key: str, amount: u64, mut minimum: u64) {
-    if values.index_of_opt(key) is .Some(i) {
-        values.with_value_mut(i) { mut count => count += amount }
-    } else {
+/// Stop growing the maps when a complete reply is already impossible, and
+/// fold excess dynamic labels into `overflow` past `MAX_METRIC_LABELS`.
+priv fn add_gauge(mut gauge: BoundedGauge, key: str, amount: u64, mut minimum: u64) {
+    if gauge.values.index_of_opt(key) is .Some(i) {
+        gauge.values.with_value_mut(i) { mut count => count += amount }
+        return
+    }
+    if gauge.values.len() < MAX_METRIC_LABELS {
         minimum += key.len() + 24
-        values.insert(key.clone(), amount)
+        gauge.values.insert(key.clone(), amount)
+    } else if amount > 0 {
+        if gauge.overflow == 0 && gauge.values.index_of_opt(METRIC_OVERFLOW) is .None {
+            minimum += METRIC_OVERFLOW.len() + 24
+        }
+        gauge.overflow = gauge.overflow.saturating_add(amount)
     }
 }
 
-priv fn gauge_rows(mut out: std.bytes.Bytes, name: str, field: str, prefix: str, values: Map<str, u64>) {
-    for key in values.keys_view() {
+priv fn gauge_rows(mut out: std.bytes.Bytes, name: str, field: str, prefix: str, gauge: BoundedGauge) {
+    let emitted_other = false
+    for key in gauge.values.keys_view() {
         if out.len() > HTTP_BODY_LIMIT { break }
-        let count = values.get(key) ?? 0
+        let count = gauge.values.get(key) ?? 0
+        if key == METRIC_OVERFLOW {
+            count = count.saturating_add(gauge.overflow)
+            emitted_other = true
+        }
         let label = key.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
         out.push_str("$name{$field=\"$prefix$label\"} $count\n")
     }
+    if gauge.overflow > 0 && !emitted_other && out.len() <= HTTP_BODY_LIMIT {
+        out.push_str("$name{$field=\"$prefix$METRIC_OVERFLOW\"} ${gauge.overflow}\n")
+    }
 }
 
-priv fn queue_metrics(s: Server, at_ms: u64) -> Answer {
-    let answer = metrics(s, at_ms)
+priv fn queue_metrics(s: Server) -> Answer { queue_metrics_at(s, 0) }
+
+priv fn queue_metrics_at(s: Server, now: u64) -> Answer {
+    let answer = metrics_at(s, now)
     let out = std.bytes.Bytes.new()
     out.push_str(answer.body)
+    out.push_str("# TYPE blodmta_metrics_label_limit gauge\nblodmta_metrics_label_limit $MAX_METRIC_LABELS\n")
     traffic_metrics(mut out, s.engine.admin_traffic())
-    let queues = Map.new<str, u64>()
-    let sites = Map.new<str, u64>()
-    let providers = Map.new<str, u64>()
+    let queues = BoundedGauge {}
+    let sites = BoundedGauge {}
+    let providers = BoundedGauge {}
     let scheduled = 0u64
     let ready = 0u64
     let minimum = out.len()
@@ -80,8 +112,8 @@ priv fn queue_metrics(s: Server, at_ms: u64) -> Answer {
         minimum <= HTTP_BODY_LIMIT
     }
     if minimum > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
-    let connections = Map.new<str, u64>()
-    let by_provider = Map.new<str, u64>()
+    let connections = BoundedGauge {}
+    let by_provider = BoundedGauge {}
     s.engine.visit_connections() { name, provider, count =>
         add_gauge(mut connections, name, count, mut minimum)
         add_gauge(mut by_provider, provider, count, mut minimum)
@@ -98,6 +130,9 @@ priv fn queue_metrics(s: Server, at_ms: u64) -> Answer {
     out.push_str("# TYPE connection_count gauge\nconnection_count{service=\"esmtp_listener\"} $incoming\n")
     out.push_str("connection_count{service=\"smtp_client\"} $outgoing\n")
     gauge_rows(mut out, "connection_count", "service", "smtp_client:", connections)
+    out.push_str("# TYPE total_connection_count counter\n")
+    out.push_str("total_connection_count{service=\"esmtp_listener\"} ${s.total_in_connections}\n")
+    out.push_str("total_connection_count{service=\"smtp_client\"} ${s.total_out_connections}\n")
     out.push_str("# TYPE queued_count_by_provider gauge\n")
     gauge_rows(mut out, "queued_count_by_provider", "provider", "", providers)
     out.push_str("# TYPE connection_count_by_provider gauge\n")

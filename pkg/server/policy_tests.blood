@@ -221,6 +221,11 @@ test "HTTP on_message mutates headers, attaches metadata and maps policy rejecti
         let ans = route_api(mut s, ok_req, 1_800_000_000_000)
         assert ans.status == 201 && s.held() == 1
 
+        // High #4 regression: policy tenant override stays scoped under the authenticated account,
+        // so GET /v1/submissions/<key>/queue succeeds with 200 instead of 409 queue_state_unknown.
+        let q_ans = route_api(mut s, HttpRequest { method: "GET", path: "/v1/submissions/k-ok/queue", authorized: true }, 1_800_000_000_000)
+        assert q_ans.status == 200 && q_ans.body.contains("\"state\":\"queued\"")
+
         let rej_perm = HttpRequest {
             method: "POST", path: "/v1/submissions", authorized: true, key: "k-perm",
             body: "{\"envelope_sender\":\"a@example.org\",\"recipients\":[{\"email\":\"u@example.net\"}],\"content\":\"From: a@example.org\\r\\nX-Reject: yes\\r\\n\\r\\nno\\r\\n\"}",
@@ -344,5 +349,287 @@ test "run_ready lowers with stateful async policy layer" {
     } {
         assert policy.Policy.active().async_inbound
         if false { run_once()? }
+    }
+}
+
+test "async policy enforces backpressure, preserves working HTTP request across stop, disables pipeline overlap, and drains on early exit" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, true)
+    } {
+        // High #5: pipelined provisional HTTP sync must not overlap while async policy is active.
+        {
+            let pipe_cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: [],
+                signing: [dkim.Setup { key: "k1", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] }],
+                signing_policy: "a".repeat(64),
+                api: .Some(ApiConfig {
+                    port: 8001,
+                    login: Login { username: "api", token_sha256: [0u8; 32], sender_domains: ["example.org"] },
+                    max_receipts: 16, journal_receipts: true, sign_on_delivery: true, async_submissions: true, async_pipeline: true,
+                }),
+            }
+            let (ps, _) = Server.start(move pipe_cfg, "/q-pipe", mta.Settings { hostname: "mx.example.org" })?
+            defer ps.stop_now()
+            ps.async_policy = true
+            ps.async_seals = true
+            ps.pending_api.push("k-pend")
+            assert !can_overlap(ps)
+        }
+
+        let cfg = Config {
+            hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"], max_inbound: 4,
+            signing: [dkim.Setup { key: "k1", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] }],
+            api: .Some(ApiConfig {
+                port: 8000,
+                login: Login { username: "api", token_sha256: [0u8; 32], sender_domains: ["example.org"] },
+                max_receipts: 16, journal_receipts: true,
+            }),
+        }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+        s.async_policy = true
+
+        // High #1: dispatch_policy_jobs keeps api_clients[i].request populated while working,
+        // and Server.stop() leaves the working client open for drain_policy_done to reply 503.
+        let (c_peer, c_sock) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c_peer)
+        assert (try std.sys.Net.set_nonblocking(c_peer, true)) is .Ok(_)
+        let req = HttpRequest {
+            method: "POST", path: "/v1/submissions", authorized: true, key: "k-async-1",
+            body: "{\"envelope_sender\":\"a@example.org\",\"recipients\":[{\"email\":\"u@example.net\"}],\"content\":\"From: a@example.org\\r\\n\\r\\nhi\\r\\n\"}",
+        }
+        s.serial += 1
+        let ser = s.serial
+        s.api_clients.push(ApiClient {
+            working: true,
+            link: new_link(std.os.into_raw(move c_sock), ser, 999_999),
+            input: std.bytes.Bytes.new(),
+            request: .Some(req.clone()),
+        })
+        let w = Waiting { at: 0, serial: ser }
+        s.api_policy_pending.push(w)
+        let fd_bp = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move fd_bp)
+        let jobs = std.sync.Channel.new<PolicyJob>(0)
+        errdefer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.new<PolicyDone>(0)
+        errdefer std.sync.Channel.release(move done)
+        dispatch_policy_jobs(mut s, jobs, 1000)
+        assert s.policy_in_flight == 1 && jobs.len() == 1
+        assert s.api_clients[0].working && s.api_clients[0].request is .Some(_)
+
+        // High #3: at max_policy_in_flight, new SMTP/HTTP jobs receive immediate backpressure.
+        std.sys.Net.send(fd_bp, b"EHLO client.example.org\r\nMAIL FROM:<a@example.org>\r\nRCPT TO:<ok@example.net>\r\n")?
+        s.turn(0)?
+        assert s.rcpt_pending.len() == 1
+        let saved_in_flight = s.policy_in_flight
+        s.policy_in_flight = max_policy_in_flight(s)
+        dispatch_policy_jobs(mut s, jobs, 1000)
+        assert jobs.len() == 1
+        assert read_replies(fd_bp)?.contains("451 4.3.0 Policy worker busy")
+        s.policy_in_flight = saved_in_flight
+
+        // Queue one more RCPT on fd_bp so Medium #9 can verify finish_policy_workers drains it cleanly.
+        std.sys.Net.send(fd_bp, b"RCPT TO:<drain@example.net>\r\n")?
+        s.turn(0)?
+        assert s.rcpt_pending.len() == 1
+
+        // High #1 shutdown: Server.stop() must NOT close working api_clients[0]; drain_policy_done replies 503.
+        s.stop()
+        assert s.api_clients[0].link.live && s.api_clients[0].working
+        let .Ok(job) = jobs.try_recv() else { std.sync.Channel.release(move jobs); std.sync.Channel.release(move done); assert false; return }
+        let .HttpMessage { client, request, kumo_success, message, .. } = move job else { std.sync.Channel.release(move jobs); std.sync.Channel.release(move done); assert false; return }
+        assert done.try_send(.HttpMessage { client, request, kumo_success, outcome: .Ok((move message, [], "", .None)) }) is .Ok(_)
+        drain_policy_done(mut s, done, 1000)
+        assert s.policy_in_flight == 0 && !s.api_clients[0].working && s.api_clients[0].request is .None
+        assert s.held() == 0
+        assert read_replies(c_peer)?.contains("503 Service Unavailable")
+
+        // Medium #9: finish_policy_workers drains pending queues & channels without stranding sessions.
+        // Low #2 (Round 3): dispatch_policy_jobs skips HTTP policy work when s.stopping is already true
+        // (only the earlier queued RCPT job enters `jobs`; the stopping HTTP client gets immediate 503).
+        let (stop_peer, stop_sock) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move stop_peer)
+        assert (try std.sys.Net.set_nonblocking(stop_peer, true)) is .Ok(_)
+        s.serial += 1
+        let stop_ser = s.serial
+        let stop_at = s.api_clients.len()
+        s.api_clients.push(ApiClient {
+            working: true,
+            link: new_link(std.os.into_raw(move stop_sock), stop_ser, 999_999),
+            input: std.bytes.Bytes.new(),
+            request: .Some(req.clone()),
+        })
+        s.api_policy_pending.push(Waiting { at: stop_at, serial: stop_ser })
+        dispatch_policy_jobs(mut s, jobs, 1000)
+        assert s.policy_in_flight == 1 && jobs.len() == 1 && !s.api_clients[stop_at].working && s.api_clients[stop_at].request is .None
+        assert read_replies(stop_peer)?.contains("503 Service Unavailable")
+
+        let wake: Option<std.sys.Waker> = .None
+        finish_policy_workers(mut s, move wake, move jobs, move done)
+        assert !s.async_policy && s.rcpt_pending.is_empty() && s.msg_pending.is_empty() && s.api_policy_pending.is_empty()
+        let drain_reply = read_replies(fd_bp) catch { _ => "" }
+        assert drain_reply.contains("451 4.3.0 Policy check interrupted")
+    }
+}
+
+test "plan_async_workers splits tight carrier budgets without starving policy workers" {
+    // Stock mode: zero policy workers, full sealer budget.
+    assert plan_async_workers(true, true, true, false, 6, 8, 0, 0, 0) == (6, 0)
+    // Tight 8-carrier container with sign_on_delivery + async_inbound: both get 3 workers (leaving 2 for loop + disk).
+    let (sealers, pol) = plan_async_workers(true, true, true, true, 6, 8, 0, 0, 0)
+    assert sealers == 3 && pol == 3 && sealers + pol + 2 <= 8
+    // Explicit delivery_cpus (4 sealers) on 12 carriers: policy gets remaining 6 without halving for unused SMTP signers.
+    let (pinned_sealers, pinned_pol) = plan_async_workers(true, false, true, true, 4, 12, 0, 0, 0)
+    assert pinned_sealers == 4 && pinned_pol == 6 && pinned_sealers + pinned_pol + 2 <= 12
+    // Non-late SMTP with signing keys on 10 carriers: splits 8 free carriers -> 4 policy workers, leaving 4 for signers.
+    let (smtp_sealers, smtp_pol) = plan_async_workers(false, true, true, true, 8, 10, 0, 0, 0)
+    assert smtp_sealers == 0 && smtp_pol == 4
+    // HTTP-only relay (no SMTP admission) does not reserve carriers for idle SMTP signers.
+    let (http_only_sealers, http_only_pol) = plan_async_workers(false, true, false, true, 8, 10, 0, 0, 0)
+    assert http_only_sealers == 0 && http_only_pol == 8
+    // signer_room_for must not subtract I/O-bound policy_width from CPU-core budget.
+    assert signer_room_for(7, 0, 0, 8, 64, 0, 0) == 7
+    assert signer_room_for(7, 0, 0, 4, 10, 0, 0) == 4
+    assert signer_room_for(3, 0, 0, 4, 10, 0, 0) == 3
+    assert signer_room_for(6, 0, 3, 3, 8, 0, 0) == 0
+}
+
+test "inbound_auth routes to async policy msg_pending and clears auth state on policy rejection" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, true)
+    } {
+        let cfg = Config {
+            hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+            inbound_auth: [ListenerAuth { listener: 0, mode: .Check }],
+        }
+        let (s, _) = Server.start(move cfg, "/q-auth-pol", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+        s.async_policy = true
+
+        let auth_jobs = std.sync.Channel.new<AuthRequest>(8)
+        let auth_answers = std.sync.Shared.new_mutex<Vec<AuthDone>>([])
+        s.use_inbound_auth(auth_jobs.sink(), auth_answers, 8)
+        defer {
+            std.sync.Channel.release(move auth_jobs)
+            std.sync.Shared.release_mutex(move auth_answers)
+        }
+
+        let client = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_replies(client)?
+        let p_jobs = std.sync.Channel.new<PolicyJob>(8)
+        let p_done = std.sync.Channel.new<PolicyDone>(8)
+        defer {
+            std.sync.Channel.release(move p_jobs)
+            std.sync.Channel.release(move p_done)
+        }
+        std.sys.Net.send(client, b"EHLO peer.example.org\r\nMAIL FROM:<a@example.org>\r\nRCPT TO:<b@example.net>\r\nDATA\r\nFrom: a@example.org\r\nX-Deny: yes\r\n\r\nhello\r\n.\r\n")?
+        assert poll_once(mut s, 0)?
+        // First, async on_rcpt pauses on rcpt_pending.
+        assert s.rcpt_pending.len() == 1 && s.authenticating == 0
+        dispatch_policy_jobs(mut s, p_jobs, 1000)
+        let .Ok(.Rcpt { client: rcpt_w, .. }) = p_jobs.try_recv() else { assert false; return }
+        assert p_done.try_send(.Rcpt { client: rcpt_w, decision: .Accept }) is .Ok(_)
+        drain_policy_done(mut s, p_done, 1000)
+        // Accepting RCPT pumps the pipelined DATA into inbound_auth first (async on_message waits).
+        assert s.authenticating == 1 && s.msg_pending.is_empty() && s.arrived.is_empty()
+
+        let .Ok(req) = auth_jobs.try_recv() else { assert false; return }
+        let res = mailauth.MessageAuth {
+            authserv_id: "mx.example.org", client_ip: "127.0.0.1", helo: "peer.example.org", mail_from: "a@example.org",
+            spf: mailauth.SpfResult { result: .Pass, domain: "example.org", identity: "mailfrom" },
+            dkim: [], dkim_overall: .None,
+            dmarc: mailauth.DmarcResult { result: .None, disposition: .None },
+        }
+        std.sync.Shared.with_mutex(auth_answers, { mut q =>
+            q.push(AuthDone { at: req.at, serial: req.serial, listener: req.listener, body: move req.body, result: move res })
+        })
+        drain_inbound_auth(mut s, 1000)
+        // Must enqueue to msg_pending (not arrived) and store auth header/result.
+        assert s.authenticating == 0 && s.arrived.is_empty() && s.msg_pending.len() == 1
+        assert !s.auth_slots[0].header.is_empty() && s.auth_slots[0].result is .Some(_)
+
+        // Now run through the async policy worker path; X-Deny triggers 554 rejection and must clear auth state.
+        dispatch_policy_jobs(mut s, p_jobs, 1000)
+        assert s.policy_in_flight == 1 && p_jobs.len() == 1
+        let .Ok(.SmtpMessage { client: w, body, orig_cap, .. }) = p_jobs.try_recv() else { assert false; return }
+        assert p_done.try_send(.SmtpMessage {
+            client: w, body: move body, orig_cap,
+            outcome: .Err(smtp.Refusal { code: 554, enhanced: "5.7.1", text: "Denied by hook" }),
+        }) is .Ok(_)
+        drain_policy_done(mut s, p_done, 1000)
+        assert s.policy_in_flight == 0 && s.arrived.is_empty()
+        assert s.auth_slots[0].header.is_empty() && s.auth_slots[0].result is .None
+        assert read_replies(client)?.contains("554 5.7.1 Denied by hook")
+    }
+}
+
+test "durable policy metadata propagates to webhook DetailedEvent and retained JournalProjector" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        // 1. WAL / DetailedEvent path
+        {
+            let (eng, _) = mta.Engine.open("/q-wh-wal", mta.Settings { hostname: "mx.example.org", record_details: true }, 1, 100)?
+            defer eng.abandon()
+            eng.accept(mta.Incoming {
+                sender: "a@example.org", recipients: ["b@example.net"], eight_bit: false,
+                meta: [mail.Meta { key: "env", value: "test" }, mail.Meta { key: "trace", value: "wal-1" }],
+                helo: "client.example.org", client_ip: "127.0.0.1", protocol: "ESMTP",
+            }, b"", b"From: a@example.org\r\n\r\nhi\r\n", 100)?
+            eng.commit(100)?
+            let acc = eng.take_detailed()
+            assert acc.len() == 1 && acc[0].kind == "accepted"
+            assert acc[0].meta == [mta.MetaField { key: "env", value: "test" }, mta.MetaField { key: "trace", value: "wal-1" }]
+
+            let .Some((q, _)) = eng.unresolved() else { assert false; return }
+            eng.routed(q, dns.Route { hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }], site: "mx.example.net" }, 100)
+            let .Some((site, _)) = eng.connect(100_000) else { assert false; return }
+            eng.connected(site)
+            let .Send { message } = eng.take(site, 100_000) else { assert false; return }
+            let _ = eng.delivered_buffer_from(move message, "mx.example.net", "127.0.0.1:25", smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+            eng.commit(101)?
+            let del = eng.take_detailed()
+            assert del.len() == 1 && del[0].kind == "delivered"
+            assert del[0].meta == [mta.MetaField { key: "env", value: "test" }, mta.MetaField { key: "trace", value: "wal-1" }]
+        }
+
+        // 2. Retained v8 JournalProjector path
+        {
+            let (eng, _) = mta.Engine.open("/q-wh-ret", mta.Settings {
+                hostname: "mx.example.org", journal: true, signing_policy: "a".repeat(64), event_journal_bytes: 1_048_576,
+            }, 2, 200)?
+            defer eng.abandon()
+            eng.accept(mta.Incoming {
+                binding: .Some(spool.Binding { name: "1".repeat(64), hash: "2".repeat(64) }),
+                sender: "a@example.org", recipients: ["c@example.net"], eight_bit: false,
+                meta: [mail.Meta { key: "trace", value: "ret-9" }],
+                helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP",
+            }, b"", b"From: a@example.org\r\n\r\nhi\r\n", 200)?
+            eng.commit(200)?
+            let .Some((q, _)) = eng.unresolved() else { assert false; return }
+            eng.routed(q, dns.Route { hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }], site: "mx.example.net" }, 200)
+            let .Some((site, _)) = eng.connect(200_000) else { assert false; return }
+            eng.connected(site)
+            let .Send { message } = eng.take(site, 200_000) else { assert false; return }
+            eng.delivered(move message, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+            eng.commit(201)?
+
+            let (stream, marks) = eng.event_marks()
+            let proj = webhook.JournalProjector.new([], "", "")
+            let batch = proj.read_batch("/q-wh-ret", stream, marks.view_of(), 0, 0, 0, 16, 65_536, false, [])?
+            assert batch.events.len() == 2
+            assert batch.events[0].kind == "accepted" && batch.events[0].meta == [webhook.MetaField { key: "trace", value: "ret-9" }]
+            assert batch.events[1].kind == "delivered" && batch.events[1].meta == [webhook.MetaField { key: "trace", value: "ret-9" }]
+        }
     }
 }
