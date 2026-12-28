@@ -64,13 +64,14 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
     let place = s.free_outbound.pop() ?? s.outbound.len()
     let link = new_link(-1, 0, 0)
     link.live = false
+    let started = now_ms()
     let fresh = Outbound {
         link, client: smtp.Client.new("", .Off, false), ehlo: source.ehlo.clone(), site, targets, at: 0, dialing: false,
-        ready: false, plain: false, flight: .None, carried: 0, most: way.per_connection, resume_ms: 0, trouble,
+        ready: false, plain: false, flight: .None, carried: 0, most: way.per_connection, started_ms: started, phase_ms: started, resume_ms: 0, trouble,
     }
     if place == s.outbound.len() { s.outbound.push(fresh) } else { s.outbound[place] = fresh }
     if s.outbound_slot != 0 { charge_outbound(mut s, place, s.outbound_slot) }
-    dial_next(mut s, place, now_ms())
+    dial_next(mut s, place, started)
 }
 
 /// Tries the targets from `at` on until one starts to connect. When none is left, the site is
@@ -143,6 +144,7 @@ priv fn server_name(s: Server, i: u64) -> str {
 /// The connection is gone, or must go. What it carried is sorted out.
 priv fn lose_outbound(mut s: Server, i: u64, why: str, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
     if !s.outbound[i].link.live { return }
+    if s.trace_out > 0 { trace_outbound_event(mut s, i, "Closed", why, now) }
     close_link(mut s.outbound[i].link, mut s.poller)
     if !s.outbound[i].ready {
         note_trouble(mut s, i, why)
@@ -180,6 +182,7 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
         if !problem.is_empty() { lose_outbound(mut s, i, problem, now); return }
         s.outbound[i].dialing = false
         s.outbound[i].link.deadline_ms = now + REPLY_MS
+        if s.trace_out > 0 { trace_outbound_event(mut s, i, "Connected", "", now) }
     }
     if (ev.error || ev.hangup) && !ev.readable { lose_outbound(mut s, i, "connection lost", now); return }
     // If both directions are ready the reply arrived BEFORE this write. A premature 250
@@ -209,9 +212,26 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
             lose_outbound(mut s, i, s.outbound[i].link.problem.clone(), now)
             return
         }
-        .Secured => s.outbound[i].client.tls_started(mut s.outbound[i].link.out)
+        .Secured => {
+            let from = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
+            s.outbound[i].client.tls_started(mut s.outbound[i].link.out)
+            if s.trace_out > 0 {
+                trace_outbound_event(mut s, i, "TlsStarted", "", now)
+                if s.outbound[i].link.out.len() > from {
+                    let sent = std.bytes.Bytes.new()
+                    sent.push_bytes(s.outbound[i].link.out.view_range(from, s.outbound[i].link.out.len()))
+                    trace_outbound_event(mut s, i, "Write", sanitize_wire(sent.view_of(), TRACE_LINE_LIMIT), now)
+                }
+            }
+        }
         .Closed => { lose_outbound(mut s, i, "the server closed the connection", now); return }
-        .Bytes => if sending { lose_outbound(mut s, i, "server replied before the message was sent", now); return }
+        .Bytes => {
+            if sending { lose_outbound(mut s, i, "server replied before the message was sent", now); return }
+            if s.trace_out > 0 {
+                let text = sanitize_wire(s.buf.view_of(), TRACE_LINE_LIMIT)
+                trace_outbound_event(mut s, i, "Read", text, now)
+            }
+        }
     }
     s.outbound[i].client.feed(s.buf.view_of())
     pump_outbound(mut s, i, now)
@@ -249,7 +269,14 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
     let spare = std.bytes.Bytes.new()
     let parts: u64 = 0
     loop {
-        match s.outbound[i].client.step(mut s.outbound[i].link.out) {
+        let trace_from = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
+        let step_ev = s.outbound[i].client.step(mut s.outbound[i].link.out)
+        if s.trace_out > 0 && s.outbound[i].link.out.len() > trace_from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.outbound[i].link.out.view_range(trace_from, s.outbound[i].link.out.len()))
+            trace_outbound_event(mut s, i, "Write", sanitize_wire(sent.view_of(), TRACE_LINE_LIMIT), now)
+        }
+        match move step_ev {
             .NeedInput => break
             .Down { why } => {
                 if quitting { s.outbound[i].link.closing = true; break }
@@ -278,6 +305,14 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                         s.outbound[i].carried += 1
                     }
                 }
+                if s.trace_out > 0 && !s.outbound[i].body_traced {
+                    s.outbound[i].body_traced = true
+                    if s.outbound[i].flight is .Some(traced) {
+                        let preview = std.bytes.Bytes.new()
+                        preview.push_bytes(traced.bytes.view_range(traced.body_from, traced.bytes.len()))
+                        trace_outbound_body(mut s, i, preview.view_of(), now)
+                    }
+                }
                 let .Some(m) = s.outbound[i].flight else { lose_outbound(mut s, i, "no message to send", now); return }
                 let body = m.bytes.view_range(m.body_from, m.bytes.len())
                 let blocked = if s.outbound[i].link.tls is .None && is_flushed(s.outbound[i].link) {
@@ -304,8 +339,16 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                     if !is_flushed(s.outbound[i].link) { s.outbound[i].link.deadline_ms = now + REPLY_MS; return }
                 }
             }
-            .Delivered { reply } => if take_verdict(mut s.outbound[i]) is .Some(m) { spare = s.engine.delivered_buffer(move m, reply) }
-            .Refused { reply } => if take_verdict(mut s.outbound[i]) is .Some(m) { s.engine.refused(m, server_name(s, i), reply, seconds(now)) }
+            .Delivered { reply } => {
+                s.outbound[i].delivered += 1
+                s.outbound[i].phase_ms = now
+                if take_verdict(mut s.outbound[i]) is .Some(m) { spare = s.engine.delivered_buffer(move m, reply) }
+            }
+            .Refused { reply } => {
+                if reply.is_temporary() { s.outbound[i].transfailed += 1 } else { s.outbound[i].failed += 1 }
+                s.outbound[i].phase_ms = now
+                if take_verdict(mut s.outbound[i]) is .Some(m) { s.engine.refused(m, server_name(s, i), reply, seconds(now)) }
+            }
         }
     }
     // Neither partial QUIT replies nor a slow TLS close extend the original deadline.
@@ -318,9 +361,14 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
 
 /// Gives an idle connection its next message, or ends it. Returns false when there is nothing to
 /// do now.
-priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Bytes) -> bool needs { spool.Hardware, std.sys.Fs } {
+priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Bytes) -> bool needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     let site = s.outbound[i].site
-    if !s.outbound[i].ready { s.outbound[i].ready = true; s.engine.connected(site) }
+    if !s.outbound[i].ready {
+        s.outbound[i].ready = true
+        s.outbound[i].phase_ms = now
+        s.total_out_connections += 1
+        s.engine.connected(site)
+    }
     let quit = s.stopping || s.outbound[i].carried >= s.outbound[i].most
     // Even with a full signer queue, let an empty site reach its idle
     // deadline instead of rearming a one-millisecond signing wait forever.
@@ -366,20 +414,33 @@ priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Byte
         }
     }
     if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
+    let qfrom = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
     s.outbound[i].client.quit(mut s.outbound[i].link.out)
+    if s.trace_out > 0 && s.outbound[i].link.out.len() > qfrom {
+        let sent = std.bytes.Bytes.new()
+        sent.push_bytes(s.outbound[i].link.out.view_range(qfrom, s.outbound[i].link.out.len()))
+        trace_outbound_event(mut s, i, "Write", sanitize_wire(sent.view_of(), TRACE_LINE_LIMIT), now)
+    }
     // The other end still counts this connection until it handles QUIT.
     s.outbound[i].link.deadline_ms = now + QUIT_MS
     false
 }
 
-priv fn send_envelope(mut s: Server, i: u64, move message: mta.Outbound) {
+priv fn send_envelope(mut s: Server, i: u64, move message: mta.Outbound) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     if s.outbound_slot != 0 { charge_outbound(mut s, i, message.bytes.cap()) }
     s.outbound[i].idle_until_ms = 0
+    s.outbound[i].body_traced = false
     let m = message.message
     if s.config.worker != 0 { s.outbound[i].client.prefer_pipeline() }
+    let trace_from = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
     s.outbound[i].client.send(smtp.Outgoing { sender: m.sender.clone(), recipient: m.recipient.clone(), size: m.size, eight_bit: m.eight_bit, utf8: m.utf8 }, mut s.outbound[i].link.out)
     s.outbound[i].flight = .Some(move message)
     s.outbound[i].carried += 1
+    if s.trace_out > 0 && s.outbound[i].link.out.len() > trace_from {
+        let sent = std.bytes.Bytes.new()
+        sent.push_bytes(s.outbound[i].link.out.view_range(trace_from, s.outbound[i].link.out.len()))
+        trace_outbound_event(mut s, i, "Write", sanitize_wire(sent.view_of(), TRACE_LINE_LIMIT), s.outbound[i].phase_ms)
+    }
 }
 
 priv fn take_verdict(mut c: Outbound) -> Option<mta.Outbound> {

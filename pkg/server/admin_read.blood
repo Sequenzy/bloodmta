@@ -21,12 +21,147 @@ priv fn inspection(mut out: std.bytes.Bytes, m: mta.Inspection) {
     out.push_str(",\"meta\":{\"campaign\":")
     std.json.push_str(mut out, m.campaign)
     field(mut out, "tenant", m.tenant)
+    if !m.egress_pool.is_empty() { field(mut out, "egress_pool", m.egress_pool) }
+    if !m.routing_domain.is_empty() { field(mut out, "routing_domain", m.routing_domain) }
     out.push_str("}}}")
 }
 
-priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool) -> Answer needs { std.sys.Fs } {
-    let .Ok(q) = try inspect_query(path, message, ready) else { return problem(400, "invalid_query", "request", false) }
-    if !ready && q.include_queues is .Some(_) { return problem(400, "invalid_query", "request", false) }
+priv fn format_rate(r: queue.Rate) -> str {
+    if r.count == 0 { return "" }
+    let unit = match r.per_ms {
+        1000 => "s"
+        60_000 => "min"
+        3_600_000 => "h"
+        86_400_000 => "day"
+        _ => "${r.per_ms}ms"
+    }
+    "${r.count}/$unit"
+}
+
+priv fn rate_per_sec(r: queue.Rate) -> f64 {
+    if r.count == 0 || r.per_ms == 0 { return 0.0 }
+    r.count.to_f64() * 1000.0 / r.per_ms.to_f64()
+}
+
+priv fn session_uuid(serial: u32) -> str {
+    let hex = fingerprint("session\n$serial")
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+priv fn dispatcher_phase(c: Outbound) -> str {
+    if c.dialing { return "Connecting" }
+    if c.sealing { return "Signing" }
+    match c.client.waiting_for() {
+        .Greeting | .Hello | .StartTls => "Handshake"
+        .Idle => "Ready"
+        .Mail | .Rcpt | .Data => "Sending"
+        .Accept => "AwaitingReply"
+        .Reset => "Resetting"
+        .Quit => "Quitting"
+        .Closed => "Closing"
+    }
+}
+
+priv fn push_dial_state(mut out: std.bytes.Bytes, name: str, context: str, at: Option<u64>) {
+    out.push_str(",\"$name\":")
+    if at is .Some(start) {
+        out.push_str("{\"context\":")
+        std.json.push_str(mut out, context)
+        field(mut out, "since", admin_stamp(start))
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn push_constraint(mut out: std.bytes.Bytes, key: str, value: f64, display: str, kind: str) {
+    out.push_str("\"$key\":{\"value\":$value,\"display\":")
+    std.json.push_str(mut out, display)
+    out.push_str(",\"source\":{\"kind\":")
+    std.json.push_str(mut out, kind)
+    out.push_str("}}")
+}
+
+priv fn push_ready_extras(mut out: std.bytes.Bytes, s: Server, queue_name: str, detail: Option<mta.ReadyDetail>, ms: u64) {
+    let tls_str = match s.config.outbound_tls {
+        .Off => "Disabled"
+        .Opportunistic => "Opportunistic"
+        .Required => "RequiredInsecure"
+        .Verified => "Required"
+    }
+    let lim = if detail is .Some(d) { d.limits } else { queue.Limits {} }
+    let eff_conns = lim.max_connections
+    let eff_conn_rate = lim.connect_rate
+    let eff_msg_rate = lim.message_rate
+    let source_kind = "primary"
+    if detail is .Some(d) && d.group_limits is .Some(g) {
+        if g.max_connections < eff_conns { eff_conns = g.max_connections; source_kind = "provider" }
+        if g.connect_rate.count > 0 && (eff_conn_rate.count == 0 || rate_per_sec(g.connect_rate) < rate_per_sec(eff_conn_rate)) {
+            eff_conn_rate = g.connect_rate
+        }
+        if g.message_rate.count > 0 && (eff_msg_rate.count == 0 || rate_per_sec(g.message_rate) < rate_per_sec(eff_msg_rate)) {
+            eff_msg_rate = g.message_rate
+        }
+    }
+    let per_conn = if detail is .Some(d) { d.per_connection } else { 100 }
+    out.push_str(",\"path_config\":{\"connection_limit\":$eff_conns,\"max_deliveries_per_connection\":$per_conn")
+    field(mut out, "enable_tls", tls_str)
+    let cr_str = format_rate(eff_conn_rate)
+    if !cr_str.is_empty() { field(mut out, "max_connection_rate", cr_str) }
+    let mr_str = format_rate(eff_msg_rate)
+    if !mr_str.is_empty() { field(mut out, "max_message_rate", mr_str) }
+    out.push_str("},\"constraints\":{")
+    push_constraint(mut out, "max_concurrent_dispatchers", eff_conns.to_f64(), "$eff_conns", source_kind)
+    if !cr_str.is_empty() {
+        out.push_byte(',')
+        push_constraint(mut out, "max_connection_rate", rate_per_sec(eff_conn_rate), cr_str, source_kind)
+    }
+    if !mr_str.is_empty() {
+        out.push_byte(',')
+        push_constraint(mut out, "max_message_rate", rate_per_sec(eff_msg_rate), mr_str, source_kind)
+        field(mut out, "max_message_rate_declared", mr_str)
+    }
+    out.push_str("},\"mx\":")
+    if detail is .Some(d) {
+        out.push_str("{\"site_name\":")
+        std.json.push_str(mut out, d.site_name)
+        let is_mx = d.site_name != "smart-host"
+        out.push_str(",\"is_mx\":$is_mx,\"is_domain_literal\":false,\"is_secure\":false,\"by_preference\":{\"0\":")
+        out.push_str(std.json.encode(d.mx_hosts))
+        out.push_str("}}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"dispatchers\":[")
+    let first = true
+    for i in 0..s.outbound.len() {
+        let c = s.outbound[i]
+        if !c.link.live { continue }
+        let (rq, _, _) = s.engine.site_trace_info(c.site)
+        if rq != queue_name { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let age_s = ms.saturating_sub(c.started_ms) / 1000
+        let phase_s = ms.saturating_sub(c.phase_ms) / 1000
+        let elapsed_s = std.num.max(1u64, ms.saturating_sub(c.started_ms)) .to_f64() / 1000.0
+        let rate = c.delivered.to_f64() / elapsed_s
+        out.push_str("{\"session_id\":\"${session_uuid(c.link.serial)}\"")
+        field(mut out, "started_at", admin_stamp(c.started_ms))
+        field(mut out, "age", "${age_s}s")
+        field(mut out, "phase", dispatcher_phase(c))
+        field(mut out, "time_in_current_phase", "${phase_s}s")
+        out.push_str(",\"delivered_this_connection\":${c.delivered},\"messages_delivered\":${c.delivered},\"messages_transfailed\":${c.transfailed},\"messages_failed\":${c.failed},\"overall_rate_per_sec\":$rate")
+        field(mut out, "detail", server_name(s, i))
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return }
+    }
+    out.push_byte(']')
+}
+
+priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool, at_ms: u64) -> Answer needs { std.sys.Fs } {
+    let q = inspect_query(path, message, ready) catch {
+        BadAdmin { code, field: fld } => return problem(400, code, fld, false)
+    }
     let out = std.bytes.Bytes.new()
     if message {
         let .Ok(found) = try s.engine.admin_lookup(q.id) else { return admin_error() }
@@ -36,6 +171,7 @@ priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool) -> Answe
         let count: u64 = 0
         let delayed: u64 = 0
         let held: u64 = 0
+        let last_changed: u64 = 0
         let sites = std.Set.new<u32>()
         let connections: u64 = 0
         let names = std.Set.new<str>()
@@ -44,7 +180,10 @@ priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool) -> Answe
             if (ready && row.ready_name != q.name) || (!ready && row.name != q.name) { return true }
             let n = if ready { row.ready } else { row.count }
             count += n
-            if !ready { delayed += row.delayed }
+            if !ready {
+                delayed += row.delayed
+                last_changed = std.num.max(last_changed, row.last_changed_ms)
+            }
             if row.held { held += n }
             if ready && sites.insert(row.site) { connections += row.connections.to_u64() }
             if n > 0 && q.include_queues == .Some(true) && names.insert(row.name.clone()) {
@@ -61,7 +200,10 @@ priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool) -> Answe
         let ms = s.engine.admin_clock_ms()
         field(mut out, "now", admin_stamp(ms))
         if ready {
+            let detail = s.engine.admin_ready_detail(q.name, at_ms)
             let source_end = q.name.find("->") ?? q.name.len()
+            let pool_name = if detail is .Some(d) { d.egress_pool.clone() } else { "" }
+            field(mut out, "egress_pool", pool_name)
             field(mut out, "egress_source", q.name[0..source_end].clone())
             field(mut out, "protocol", "smtp_client")
             out.push_str(",\"state\":{\"ready_count\":$count,\"connection_count\":$connections,\"suspended\":")
@@ -73,14 +215,25 @@ priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool) -> Answe
                     break
                 }
             } else { out.push_str("null") }
+            let dl = if detail is .Some(d) { d.dial_limits } else { queue.DialLimits {} }
+            push_dial_state(mut out, "connection_limited", "site or provider connection limit", dl.connections)
+            push_dial_state(mut out, "connection_rate_throttled", "site or provider connection rate", dl.rate)
+            field(mut out, "watchdog_threshold", "${ACCEPT_MS / 1000}s")
             out.push_byte('}')
+            push_ready_extras(mut out, s, q.name, detail, at_ms)
             if q.include_queues == .Some(true) {
                 out.push_str(",\"scheduled_queue_names\":[")
                 out.push_bytes(scheduled.view_of())
                 out.push_byte(']')
             }
+            out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held,\"queue_config\":{},\"messages\":[")
+        } else {
+            let retry = s.engine.default_retry()
+            let changed_at = if last_changed > 0 { last_changed } else { ms }
+            field(mut out, "last_changed", admin_stamp(changed_at))
+            out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held")
+            out.push_str(",\"queue_config\":{\"retry_interval\":\"${retry.first}s\",\"max_retry_interval\":\"${retry.longest}s\",\"max_age\":\"${retry.max_age}s\"},\"messages\":[")
         }
-        out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held,\"queue_config\":{},\"messages\":[")
         for i in 0..sample.len() {
             if i > 0 { out.push_byte(',') }
             inspection(mut out, sample[i])
@@ -110,6 +263,7 @@ priv fn admin_list(s: Server, action: mta.Directive) -> Answer {
         if !sel.campaign.is_empty() { field(mut out, "campaign", sel.campaign) }
         if !sel.tenant.is_empty() { field(mut out, "tenant", sel.tenant) }
         if !sel.domain.is_empty() { field(mut out, "domain", sel.domain) }
+        if !sel.routing_domain.is_empty() { field(mut out, "routing_domain", sel.routing_domain) }
         if !sel.queue_names.is_empty() {
             out.push_str(",\"queue_names\":")
             out.push_str(std.json.encode(sel.queue_names))
@@ -139,28 +293,31 @@ priv fn ready_states(s: Server, path: str, ms: u64) -> Answer {
     let names = std.Set.new<str>()
     let mark = path.find("?") ?? path.len()
     if mark + 1 < path.len() {
-        let args = path[mark + 1..path.len()]
-        if !args.starts_with("queues=") || args.contains("&") { return problem(400, "invalid_query", "request", false) }
-        let decoded = ""
-        if (try std.url.decode_component(args[7..args.len()].clone().replace("+", " "), mut decoded)) is .Err(_) {
-            return problem(400, "invalid_query", "request", false)
-        }
-        // A ready name can contain a comma-separated MX list. The client
-        // encodes the whole filter, including separators between names.
-        let start = 0u64
-        for i in 0..(decoded.len() + 1) {
-            if i < decoded.len() && decoded.byte(i) != ',' { continue }
-            let item = decoded[start..i]
-            if item.contains("->") && !item.ends_with("@smtp_client") {
-                if i < decoded.len() && item.len() < 512 { continue }
-                return problem(400, "invalid_query", "request", false)
+        let args = path[mark + 1..path.len()].clone()
+        for part in args.split("&") {
+            if !part.starts_with("queues=") { return problem(400, "invalid_query", "request", false) }
+            let decoded = ""
+            if (try std.url.decode_component(part[7..part.len()].clone().replace("+", " "), mut decoded)) is .Err(_) {
+                return problem(400, "invalid_query", "queues", false)
             }
-            if !admin_text(item) || names.len() >= 64 || !names.insert(item.clone()) {
-                return problem(400, "invalid_query", "request", false)
+            if decoded.is_empty() { return problem(400, "invalid_query", "queues", false) }
+            // A ready name can contain a comma-separated MX list. The client
+            // encodes the whole filter, including separators between names.
+            let start = 0u64
+            for i in 0..(decoded.len() + 1) {
+                if i < decoded.len() && decoded.byte(i) != ',' { continue }
+                let item = decoded[start..i]
+                if item.contains("->") && !item.ends_with("@smtp_client") {
+                    if i < decoded.len() && item.len() < 512 { continue }
+                    return problem(400, "invalid_query", "queues", false)
+                }
+                if !admin_text(item) || names.len() >= 64 || !names.insert(item.clone()) {
+                    return problem(400, "invalid_query", "queues", false)
+                }
+                start = i + 1
             }
-            start = i + 1
         }
-        if names.len() == 0 { return problem(400, "invalid_query", "request", false) }
+        if names.len() == 0 { return problem(400, "invalid_query", "queues", false) }
     }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"states_by_ready_queue\":{")

@@ -39,6 +39,23 @@ First experimental preview. Use only with local test mail.
   journal receipts. Extend the [Python adapter](docs/kumo-static.md)
   with single-recipient MIME building, attachments and optional simple
   substitutions. Add raw and structured loopback comparisons with KumoMTA.
+- Expand [KumoMTA 2026.12.14 admin API compatibility](docs/queue-admin.md):
+  add `/api/check-liveness/v1`, `last_changed` and `queue_config` on
+  `inspect-sched-q`, pool/constraints/MX/dispatcher details on
+  `inspect-ready-q`, repeated `queues=` filters, case-insensitive UUID
+  cancellation, and explicit field-level errors for unsupported fields.
+- Bound dynamic Prometheus label cardinality on `/metrics` (256 distinct
+  values per family, folding overflow into `__other__`) and export
+  `total_connection_count` and `blodmta_metrics_label_limit`.
+- Support routing changes for already queued mail via
+  `POST /api/admin/rebind/v1` (`data.egress_pool` with named/standby
+  `[[pool]]` sections and `data.routing_domain`) and `routing_domain`
+  selection on bounces and rebinds.
+- Support `suppress_logging` on `POST /api/admin/bounce/v1` and
+  `POST /api/admin/rebind/v1`.
+- Add bounded, filtered WebSocket live SMTP tracing on
+  `/api/admin/trace-smtp-server/v1` and `/api/admin/trace-smtp-client/v1`
+  with credentials always redacted and message bodies hidden by default.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

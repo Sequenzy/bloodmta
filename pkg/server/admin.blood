@@ -2,7 +2,7 @@
 namespace server
 
 priv fn is_admin_path(path: str) -> bool {
-    path.starts_with("/api/admin/") || path == "/metrics" || path == "/api/machine-info"
+    path.starts_with("/api/admin/") || path == "/metrics" || path == "/api/machine-info" || path == "/api/check-liveness/v1"
 }
 
 priv fn rule_id(mut s: Server, ms: u64) -> str {
@@ -13,21 +13,59 @@ priv fn rule_id(mut s: Server, ms: u64) -> str {
     "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
 }
 
+priv fn liveness(s: Server, limit: u64) -> Answer {
+    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error &&
+        event_status(s) == .Ready && s.receipt_count < limit && !s.engine.pipeline_failed()
+    Answer {
+        status: if ready { 200 } else { 503 },
+        media: "text/plain; charset=utf-8",
+        body: if ready { "OK" } else { "service is not currently available" },
+    }
+}
+
 priv fn route_admin(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs } {
     if !request.key.is_empty() { return problem(400, "unexpected_key", "idempotency_key", false) }
+    let mark = request.path.find("?") ?? request.path.len()
+    let path = request.path[0..mark]
     if request.method == "GET" && (try request.path.strip_prefix("/api/admin/events/v1/")) is .Ok(cursor) {
         return retained_page(mut s, cursor)
     }
+    if path == "/api/check-liveness/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let .Some(api) = s.config.api else { return admin_error() }
+        return liveness(s, api.max_receipts)
+    }
+    if path == "/api/machine-info" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return machine_info(s)
+    }
+    if path == "/api/admin/trace-smtp-server/v1" || path == "/api/admin/trace-smtp-client/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        return problem(426, "upgrade_required", "upgrade", false)
+    }
     if (try s.engine.admin_expire(at_ms)) is .Err(_) { return admin_error() }
-    if request.method == "GET" {
-        if request.path == "/api/machine-info" { return machine_info(s) }
-        if request.path == "/metrics" { return queue_metrics(s) }
-        let mark = request.path.find("?") ?? request.path.len()
-        let path = request.path[0..mark]
-        if path == "/api/admin/ready-q-states/v1" { return ready_states(s, request.path, at_ms) }
-        if path == "/api/admin/inspect-message/v1" { return inspect_admin(s, request.path, true, false) }
-        if path == "/api/admin/inspect-sched-q/v1" { return inspect_admin(s, request.path, false, false) }
-        if path == "/api/admin/inspect-ready-q/v1" { return inspect_admin(s, request.path, false, true) }
+    if path == "/metrics" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return queue_metrics(s)
+    }
+    if path == "/api/admin/ready-q-states/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        return ready_states(s, request.path, at_ms)
+    }
+    if path == "/api/admin/inspect-message/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        return inspect_admin(s, request.path, true, false, at_ms)
+    }
+    if path == "/api/admin/inspect-sched-q/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        return inspect_admin(s, request.path, false, false, at_ms)
+    }
+    if path == "/api/admin/inspect-ready-q/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        return inspect_admin(s, request.path, false, true, at_ms)
     }
     let action: Option<mta.Directive> = match request.path {
         "/api/admin/suspend/v1" => .Some(.Suspend)
@@ -41,7 +79,7 @@ priv fn route_admin(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer n
     if request.method != "POST" && !(delete && action is .Some(_)) { return problem(405, "method_not_allowed", "method", false) }
     let input = admin_input(request.body, action, delete, s.engine.admin_clock_ms()) catch {
         std.json.Bad { .. } => return problem(400, "invalid_admin_request", "request", false)
-        BadAdmin {} => return problem(400, "invalid_admin_request", "request", false)
+        BadAdmin { code, field: fld } => return problem(400, code, fld, false)
     }
     if action is .Some(kind) {
         if delete {
@@ -50,8 +88,10 @@ priv fn route_admin(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer n
             return Answer { status: 200, body: "{}" }
         }
         let id = rule_id(mut s, at_ms)
-        let .Ok(accepted) = try s.engine.admin_register(mta.Rule { id: id.clone(), action: kind, selector: input.selector,
-            reason: input.reason, expires_ms: input.expires }) else { return admin_error() }
+        let .Ok(accepted) = try s.engine.admin_register(mta.Rule {
+            id: id.clone(), action: kind, selector: input.selector,
+            reason: input.reason, expires_ms: input.expires, suppress_logging: input.suppress_logging,
+        }) else { return admin_error() }
         if !accepted { return problem(503, "rule_limit", "request", false) }
         if kind == .Bounce {
             return Answer { status: 200, body: "{\"id\":\"$id\",\"bounced\":{},\"total_bounced\":0}" }
@@ -59,16 +99,26 @@ priv fn route_admin(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer n
         return Answer { status: 200, body: "{\"id\":\"$id\"}" }
     }
     let .Some(api) = s.config.api else { return admin_error() }
+    if !input.egress_pool.is_empty() && !s.engine.has_pool(input.egress_pool) {
+        return problem(400, "unknown_pool", "data.egress_pool", false)
+    }
     let .Ok(count) = try {
         if !api.expire_campaign.is_empty() && input.campaign == api.expire_campaign {
             // Terminal operation. Scope to one full queue or fail closed.
-            if !input.tenant.is_empty() || input.selector.campaign.is_empty() ||
-                input.selector.tenant.is_empty() || input.selector.domain.is_empty() {
+            if input.suppress_logging {
+                return problem(400, "unsupported_field", "suppress_logging", false)
+            }
+            if !input.tenant.is_empty() || !input.egress_pool.is_empty() || !input.routing_domain.is_empty() ||
+                input.selector.campaign.is_empty() || input.selector.tenant.is_empty() || input.selector.domain.is_empty() {
                 return problem(400, "exact_queue_required", "request", false)
             }
             s.engine.admin_finish(input.selector, input.reason, seconds(at_ms))?
         } else {
-            s.engine.admin_rebind(input.selector, input.campaign, input.tenant, input.reason, input.flush, seconds(at_ms))?
+            s.engine.admin_rebind_with(input.selector, mta.RebindUpdate {
+                campaign: input.campaign, tenant: input.tenant, egress_pool: input.egress_pool,
+                routing_domain: input.routing_domain, reason: input.reason,
+                flush: input.flush, suppress_logging: input.suppress_logging,
+            }, seconds(at_ms))?
         }
     } else { return problem(503, "queue_state_unknown", "queue", false) }
     Answer { status: 200, body: "{\"rebound\":$count}" }
