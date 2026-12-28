@@ -1,0 +1,276 @@
+/// Authenticated outbound tracking header (inserted before DKIM signing, decoded from
+/// returned ARF complaints and DSN bounces).
+///
+/// Uses AES-256-GCM with a deterministic synthetic IV (HMAC-SHA256 over AAD + plaintext)
+/// so tokens are both unforgeable (128-bit authentication tag) and confidential (opaque
+/// to external relays), while staying pure with no ambient RNG requirement.
+namespace reports
+
+pub const TRACKING_MIN_SECRET_BYTES: u64 = 32
+pub const DEFAULT_TRACKING_HEADER: str = "X-BloodMTA-Ref"
+priv const TRACKING_VERSION_PREFIX: str = "v1."
+priv const MAX_TRACKING_VALUE_LEN: u64 = 900
+priv const MAX_TRACKING_PLAIN_LEN: u64 = 512
+
+pub struct TrackingConfig {
+    pub header_name: str = DEFAULT_TRACKING_HEADER
+    pub secret: Vec<u8> = []
+    pub previous_secret: Vec<u8> = []
+    pub include_recipient: bool = true
+    pub include_tenant: bool = true
+    pub include_campaign: bool = true
+    pub dkim_sign: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrackingPayload {
+    pub id: str = ""
+    pub sender: str = ""
+    pub recipient: str = ""
+    pub tenant: str = ""
+    pub campaign: str = ""
+    pub timestamp: u32 = 0
+    pub worker: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackingStatus {
+    None,
+    Verified,
+    Invalid,
+}
+
+pub fn TrackingStatus.label(s: TrackingStatus) -> str {
+    match s {
+        .None => "none"
+        .Verified => "verified"
+        .Invalid => "invalid"
+    }
+}
+
+pub fn valid_header_name(name: str) -> bool {
+    if name.len() < 2 || name.len() > 64 { return false }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_reserved_header_name(name: str) -> bool {
+    match dns.to_lower(name) {
+        "from" | "sender" | "reply-to" | "to" | "cc" | "bcc" | "date" | "subject" |
+        "message-id" | "in-reply-to" | "references" | "received" | "return-path" |
+        "dkim-signature" | "authentication-results" | "arc-seal" | "arc-message-signature" |
+        "arc-authentication-results" | "mime-version" | "content-type" |
+        "content-transfer-encoding" | "content-disposition" | "content-id" |
+        "content-description" | "resent-from" | "resent-sender" | "resent-to" |
+        "resent-cc" | "resent-bcc" | "resent-date" | "resent-message-id" => true
+        _ => false
+    }
+}
+
+pub fn validate_tracking(cfg: TrackingConfig) -> Result<(), str> {
+    if !valid_header_name(cfg.header_name) {
+        return .Err("`tracking_header.header_name` must be 2..64 ASCII letters, digits or dashes")
+    }
+    if is_reserved_header_name(cfg.header_name) {
+        return .Err("`tracking_header.header_name` cannot be a reserved RFC 5322, MIME or authentication header")
+    }
+    if cfg.secret.len() < TRACKING_MIN_SECRET_BYTES {
+        return .Err("`tracking_header.secret_file` must contain at least 32 bytes")
+    }
+    if !cfg.previous_secret.is_empty() && cfg.previous_secret.len() < TRACKING_MIN_SECRET_BYTES {
+        return .Err("`tracking_header.previous_secret_file` must contain at least 32 bytes")
+    }
+    .Ok(())
+}
+
+priv fn tracking_keys(secret: [u8]) -> ([u8; 32], [u8; 32]) {
+    let enc_in = std.bytes.Bytes.with_capacity(24 + secret.len)
+    enc_in.push_str("bloodmta-track-enc-v1\0")
+    enc_in.push_bytes(secret)
+    let k_enc = std.crypto.sha256(enc_in.view_of())
+
+    let siv_in = std.bytes.Bytes.with_capacity(26 + secret.len)
+    siv_in.push_str("bloodmta-track-nonce-v1\0")
+    siv_in.push_bytes(secret)
+    let k_siv = std.crypto.sha256(siv_in.view_of())
+    (k_enc, k_siv)
+}
+
+priv fn tracking_aad(header_name: str) -> std.bytes.Bytes {
+    let aad = std.bytes.Bytes.with_capacity(20 + header_name.len())
+    aad.push_str("bloodmta-track-v1\0")
+    aad.push_str(dns.to_lower(header_name))
+    aad
+}
+
+priv fn bound_field(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    s[0..s.floor_char_boundary(limit)].clone()
+}
+
+priv fn encode_bounded_payload(cfg: TrackingConfig, payload: TrackingPayload) -> str {
+    let filtered = TrackingPayload {
+        id: bound_field(payload.id, 96),
+        sender: bound_field(payload.sender, 128),
+        recipient: if cfg.include_recipient { bound_field(payload.recipient, 128) } else { "" },
+        tenant: if cfg.include_tenant { bound_field(payload.tenant, 64) } else { "" },
+        campaign: if cfg.include_campaign { bound_field(payload.campaign, 64) } else { "" },
+        timestamp: payload.timestamp,
+        worker: payload.worker,
+    }
+    let plain = std.json.encode(filtered)
+    if plain.len() <= MAX_TRACKING_PLAIN_LEN { return plain }
+    // Progressively drop/shrink optional fields when JSON escaping pushes the plaintext
+    // over 512 bytes so the final `v1.<base64url>` value always stays <= 723 bytes
+    // (well under MAX_TRACKING_VALUE_LEN = 900 and RFC 5322's 998-octet line limit).
+    filtered.campaign = ""
+    plain = std.json.encode(filtered)
+    if plain.len() <= MAX_TRACKING_PLAIN_LEN { return plain }
+    filtered.tenant = ""
+    plain = std.json.encode(filtered)
+    if plain.len() <= MAX_TRACKING_PLAIN_LEN { return plain }
+    filtered.recipient = bound_field(filtered.recipient, 64)
+    filtered.sender = bound_field(filtered.sender, 64)
+    plain = std.json.encode(filtered)
+    if plain.len() <= MAX_TRACKING_PLAIN_LEN { return plain }
+    filtered.recipient = ""
+    filtered.sender = ""
+    plain = std.json.encode(filtered)
+    if plain.len() <= MAX_TRACKING_PLAIN_LEN { return plain }
+    filtered.id = bound_field(filtered.id, 64)
+    std.json.encode(filtered)
+}
+
+/// Encodes an authenticated, encrypted tracking header value (`v1.<base64url>`).
+pub fn encode_tracking_value(cfg: TrackingConfig, payload: TrackingPayload) -> str {
+    let plain = encode_bounded_payload(cfg, payload)
+    let plain_bytes = std.bytes.of_str(plain)
+    let (k_enc, k_siv) = tracking_keys(cfg.secret.view_of())
+    let aad = tracking_aad(cfg.header_name)
+    let mac = std.crypto.HmacSha256.new(k_siv)
+    mac.update(aad.view_of())
+    mac.update(b"\0")
+    mac.update(plain_bytes.view_of())
+    let digest = mac.finish()
+    let nonce = [0u8; 12]
+    for i in 0..12u64 { nonce[i] = digest[i] }
+
+    let sealed = std.bytes.Bytes.with_capacity(12 + plain_bytes.len() + 16)
+    sealed.push_bytes(nonce)
+    let ct = std.bytes.Bytes.with_capacity(plain_bytes.len() + 16)
+    if (try std.crypto.aes_gcm_seal(k_enc, nonce, aad.view_of(), plain_bytes.view_of(), mut ct)) is .Err(_) {
+        return ""
+    }
+    sealed.push_bytes(ct.view_of())
+    let b64 = std.enc.base64_str(sealed.view_of(), .UrlNoPad)
+    "$TRACKING_VERSION_PREFIX$b64"
+}
+
+/// Appends `<header_name>: <token>\r\n` to `out`.
+pub fn push_tracking_header(mut out: std.bytes.Bytes, cfg: TrackingConfig, payload: TrackingPayload) {
+    let value = encode_tracking_value(cfg, payload)
+    if value.is_empty() { return }
+    out.push_str(cfg.header_name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+priv fn try_open_tracking(secret: [u8], aad: [u8], raw: [u8]) -> Option<TrackingPayload> {
+    if secret.len < TRACKING_MIN_SECRET_BYTES || raw.len < 28 { return .None }
+    let (k_enc, _) = tracking_keys(secret)
+    let plain = std.bytes.Bytes.with_capacity(raw.len - 28)
+    if (try std.crypto.aes_gcm_open(k_enc, raw[0..12], aad, raw[12..raw.len], mut plain)) is .Err(_) {
+        return .None
+    }
+    if plain.len() > MAX_TRACKING_PLAIN_LEN * 2 { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(plain.view_of()) else { return .None }
+    let .Ok(payload) = try std.json.decode<TrackingPayload>(text) else { return .None }
+    .Some(payload)
+}
+
+/// Decodes and authenticates a tracking header value returned inside a report.
+/// Any tampering, wrong header name, or bad encoding yields `(.Invalid, .None)`.
+pub fn decode_tracking_value(cfg: TrackingConfig, raw_value: str) -> (TrackingStatus, Option<TrackingPayload>) {
+    let trimmed = raw_value.trim()
+    if trimmed.is_empty() { return (.None, .None) }
+    if trimmed.len() > MAX_TRACKING_VALUE_LEN || !trimmed.starts_with(TRACKING_VERSION_PREFIX) {
+        return (.Invalid, .None)
+    }
+    let body = trimmed[TRACKING_VERSION_PREFIX.len()..trimmed.len()]
+    let .Ok(raw) = try std.enc.base64_decode_vec(std.bytes.of_str(body).view_of(), .UrlNoPad) else {
+        return (.Invalid, .None)
+    }
+    let aad = tracking_aad(cfg.header_name)
+    if try_open_tracking(cfg.secret.view_of(), aad.view_of(), raw.view_of()) is .Some(p) {
+        return (.Verified, .Some(p))
+    }
+    if try_open_tracking(cfg.previous_secret.view_of(), aad.view_of(), raw.view_of()) is .Some(p) {
+        return (.Verified, .Some(p))
+    }
+    (.Invalid, .None)
+}
+
+priv fn line_end_crlf(data: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    while at < data.len {
+        at = std.bytes.find_byte(data, at, data.len, '\n')
+        if at < data.len && at > from && data[at - 1] == '\r' { return (at - 1, at + 1) }
+        at += 1
+    }
+    (data.len, data.len)
+}
+
+priv fn header_matches_name(data: [u8], from: u64, end: u64, lower_name: str) -> bool {
+    if end - from <= lower_name.len() { return false }
+    for i in 0..lower_name.len() {
+        let c = data[from + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != lower_name.byte(i) { return false }
+    }
+    let p = from + lower_name.len()
+    while p < end && (data[p] == ' ' || data[p] == '\t') { p += 1 }
+    p < end && data[p] == ':'
+}
+
+/// Removes any incoming header fields matching `header_name` (case-insensitively) from
+/// a CRLF message's header section. Returns `.None` if no matching header exists (zero copy).
+pub fn strip_header(message: [u8], header_name: str) -> Option<std.bytes.Bytes> {
+    let lower = dns.to_lower(header_name)
+    if lower.is_empty() { return .None }
+    let spans = Vec.new<(u64, u64)>()
+    let at = 0u64
+    let removing = false
+    let span_start = 0u64
+    while at < message.len {
+        let (end, next) = line_end_crlf(message, at)
+        if end == at {
+            if removing { spans.push((span_start, at)); removing = false }
+            break
+        }
+        let is_fold = message[at] == ' ' || message[at] == '\t'
+        if is_fold {
+            // Continuation belongs to current header.
+        } else {
+            if removing { spans.push((span_start, at)); removing = false }
+            if header_matches_name(message, at, end, lower) {
+                removing = true
+                span_start = at
+            }
+        }
+        at = next
+    }
+    if removing { spans.push((span_start, at)) }
+    if spans.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(message.len)
+    let cursor = 0u64
+    for (a, b) in spans {
+        if a > cursor { out.push_bytes(message[cursor..a]) }
+        cursor = b
+    }
+    if cursor < message.len { out.push_bytes(message[cursor..message.len]) }
+    .Some(move out)
+}

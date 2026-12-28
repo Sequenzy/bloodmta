@@ -9,6 +9,7 @@ priv struct Work {
     priv now: u32
     priv sender: str
     priv recipients: Vec<str> = []
+    priv recipient: str = ""
     priv tenant: str = ""
     priv campaign: str = ""
     priv meta: Vec<mail.Meta> = []
@@ -18,18 +19,24 @@ priv struct Work {
 priv struct Prepared {
     priv client: Waiting
     priv top: Result<std.bytes.Bytes, mta.Rejection>
+    priv tracking_id: str = ""
     priv body: std.bytes.Bytes
 }
 
 priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, config: Config, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer, policy.Policy } {
     while !stopping.load(.Acquire) {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let Work { client, worker, round, now, sender, recipients, tenant, campaign, meta, body } = move job
+        let Work { client, worker, round, now, sender, recipients, recipient, tenant, campaign, meta, body } = move job
         let at = client.at
-        let top = prepare_with_dkim_policy(config, message_tag(worker, round, at), sender, recipients, tenant, campaign, meta, body.view_of(), now)
+        let (top, tracking_id): (Result<std.bytes.Bytes, mta.Rejection>, str) = match prepare_with_dkim_policy_tracking(
+            config, message_tag(worker, round, at), sender, recipients, recipient, tenant, campaign, meta, body.view_of(), now,
+        ) {
+            .Ok((bytes, tid)) => (.Ok(move bytes), tid)
+            .Err(why) => (.Err(why), "")
+        }
         // The channel is unbounded, with at most max_inbound jobs charged
         // across both channels. The receiver stays open until workers join.
-        if done.send(Prepared { client, top, body }) is .Err(_) { return }
+        if done.send(Prepared { client, top, tracking_id, body }) is .Err(_) { return }
         let need = threshold.load(.SeqCst)
         if need != 0 && wake is .Some(signal) && done.len() >= need {
             let (_, claimed) = threshold.compare_exchange(need, 0, .AcqRel, .Relaxed)
@@ -256,28 +263,46 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
     if !s.arrived.is_empty() {
         let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
         s.rounds = s.rounds.wrapping_add(1)
+        let has_tracking = s.config.tracking is .Some(_)
         for w in arrived {
             if !is_there(s, w) { continue }
             if active.message && !evaluate_smtp_message_sync(mut s, w, now) { continue }
+            if has_tracking { strip_client_tracking(mut s, w.at) }
             let sender = s.inbound[w.at].session.sender().address
             let domain = smtp.domain_of(sender)
             if !active.dkim && !s.config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, domain) }) {
-                let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at), sender, s.inbound[w.at].session.body(), seconds(now))
-                store_prepared(mut s, w, top, now)
+                if !has_tracking {
+                    let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at), sender, s.inbound[w.at].session.body(), seconds(now))
+                    store_prepared(mut s, w, top, now)
+                    continue
+                }
+                let res = try mta.prepare_with_tracking(
+                    s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at),
+                    sender, single_recipient(s.inbound[w.at].session), s.inbound[w.at].session.identity(), "",
+                    s.inbound[w.at].session.body(), seconds(now), s.config.worker, s.config.tracking,
+                )
+                match res {
+                    .Ok((bytes, tid)) => {
+                        set_tracking_id(mut s, w.at, move tid)
+                        store_prepared(mut s, w, .Ok(bytes), now)
+                    }
+                    .Err(why) => store_prepared(mut s, w, .Err(why), now)
+                }
                 continue
             }
             // Closed sockets can leave jobs behind. Cap those along with live
             // sessions, independent of how fast the socket slots are reused.
             if s.preparing >= s.config.max_inbound { store_prepared(mut s, w, .Err(.Busy), now); continue }
-            let tenant = if active.dkim { match s.inbound[w.at].policy_tenant { .Some(t) => t.clone(), .None => s.inbound[w.at].session.identity() } } else { "" }
-            let campaign = if active.dkim { match s.inbound[w.at].policy_campaign { .Some(c) => c.clone(), .None => "" } } else { "" }
+            let recipient = if has_tracking { single_recipient(s.inbound[w.at].session) } else { "" }
+            let tenant = if active.dkim || has_tracking { match s.inbound[w.at].policy_tenant { .Some(t) => t.clone(), .None => s.inbound[w.at].session.identity() } } else { "" }
+            let campaign = if active.dkim || has_tracking { match s.inbound[w.at].policy_campaign { .Some(c) => c.clone(), .None => "" } } else { "" }
             let meta = if active.dkim { s.inbound[w.at].policy_meta.clone() } else { [] }
             let recipients = if active.dkim { s.inbound[w.at].session.recipients().to_vec() } else { [] }
             let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
             // Move the charge to the job. A disconnect releases only the rest.
             let bytes = body.cap()
             s.inbound[w.at].held_bytes -= bytes
-            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, recipients, tenant, campaign, meta, body }
+            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, recipients, recipient, tenant, campaign, meta, body }
             if jobs.try_send(move work) is .Ok(_) {
                 s.preparing += 1
             } else {
@@ -295,8 +320,11 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
     for _ in 0..ready {
         if !s.waiting.is_empty() && s.engine.batch_full() { break }
         let .Ok(answer) = done.try_recv() else { break }
-        let Prepared { client: w, top, body } = move answer
-        if restore_body(mut s, w, move body) { store_prepared(mut s, w, top, now) }
+        let Prepared { client: w, top, tracking_id, body } = move answer
+        if restore_body(mut s, w, move body) {
+            if !tracking_id.is_empty() { set_tracking_id(mut s, w.at, move tracking_id) }
+            store_prepared(mut s, w, top, now)
+        }
     }
 }
 

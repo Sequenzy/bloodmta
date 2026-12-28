@@ -1,0 +1,263 @@
+/// VERP (Variable Envelope Return Path) generation and decoding.
+///
+/// Supports both BloodMTA-generated authenticated VERP addresses (protected with
+/// 128-bit HMAC-SHA256 against forgery) and client-chosen VERP identifiers.
+/// BloodMTA tokens use lowercase RFC 4648 base32 so remote MTAs that case-fold
+/// bounce addresses never corrupt the identifier.
+namespace reports
+
+pub const VERP_MIN_SECRET_BYTES: u64 = 32
+priv const VERP_PREFIX_TAG: str = "bm1."
+priv const VERP_RAW_BYTES: u64 = 30
+priv const VERP_B32_CHARS: u64 = 48
+pub const VERP_TOKEN_LEN: u64 = 52
+priv const VERP_MAX_LOCAL: u64 = 64
+priv const VERP_MAC_DOMAIN: [u8; 17] = b"bloodmta-verp-v1\0"
+
+/// VERP configuration.
+pub struct VerpConfig {
+    /// Domain receiving VERP bounces (lowercased DNS host name, e.g. `"bounce.example.org"`).
+    pub domain: str
+    /// Local-part prefix before `separator` (e.g. `"bounces"`). May be empty to use the entire local-part.
+    pub prefix: str = "bounces"
+    /// Single ASCII separator character between `prefix` and the identifier (e.g. `"+"`, `"-"`, `"="`, `"_"`).
+    /// Ignored when `prefix` is empty.
+    pub separator: str = "+"
+    /// Secret bytes (>= 32 bytes) used to sign and verify BloodMTA-created VERP tokens.
+    /// Empty disables BloodMTA signing/verification (client-chosen VERP still decodes).
+    pub secret: Vec<u8> = []
+    /// Optional previous secret bytes for zero-downtime key rotation (verify only).
+    pub previous_secret: Vec<u8> = []
+    /// When true, rewrite outbound envelope senders to BloodMTA-signed VERP addresses.
+    pub rewrite: bool = false
+    /// When true, keep an outbound `MAIL FROM` unchanged if the submitting client already
+    /// set a VERP address at `domain` matching `prefix`/`separator`.
+    pub preserve_client_verp: bool = true
+    /// Optional lowercased sender domains eligible for VERP rewriting. Empty = all non-empty senders.
+    pub sender_domains: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum VerpStatus {
+    /// Address did not match the configured VERP domain/prefix.
+    None,
+    /// BloodMTA-generated `bm1.` token passed HMAC-SHA256 verification.
+    Verified,
+    /// Client-chosen VERP identifier (unverified by BloodMTA).
+    Client,
+    /// Token used the BloodMTA `bm1.` prefix but failed syntax or HMAC verification (possible forgery).
+    Invalid,
+}
+
+pub fn VerpStatus.label(s: VerpStatus) -> str {
+    match s {
+        .None => "none"
+        .Verified => "verified"
+        .Client => "client"
+        .Invalid => "invalid"
+    }
+}
+
+@derive(Eq, Show)
+pub struct VerpDecoded {
+    pub status: VerpStatus = .None
+    /// Extracted identifier after `<prefix><separator>` (sanitized, printable ASCII, <= 64 bytes).
+    pub verp_id: str = ""
+    /// Original spool message ID (populated ONLY when `status == .Verified`).
+    pub original_id: Option<u64> = .None
+    /// Original worker index (0 for single-worker; populated ONLY when `status == .Verified`).
+    pub original_worker: u64 = 0
+    /// Creation Unix timestamp in seconds (populated ONLY when `status == .Verified`).
+    pub timestamp: u32 = 0
+}
+
+pub fn valid_verp_separator(sep: str) -> bool {
+    sep == "+" || sep == "-" || sep == "=" || sep == "_"
+}
+
+pub fn valid_verp_prefix(prefix: str) -> bool {
+    if prefix.len() > 32 { return false }
+    for b in std.bytes.of_str(prefix) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a `VerpConfig` at startup.
+pub fn validate_verp(cfg: VerpConfig) -> Result<(), str> {
+    if !dns.is_host_name(cfg.domain) { return .Err("`verp.domain` must be a valid DNS domain") }
+    if !valid_verp_prefix(cfg.prefix) { return .Err("`verp.prefix` contains invalid local-part characters") }
+    if !cfg.prefix.is_empty() && !valid_verp_separator(cfg.separator) {
+        return .Err("`verp.separator` must be one of \"+\", \"-\", \"=\" or \"_\"")
+    }
+    if !cfg.secret.is_empty() && cfg.secret.len() < VERP_MIN_SECRET_BYTES {
+        return .Err("`verp.secret_file` must contain at least 32 bytes")
+    }
+    if !cfg.previous_secret.is_empty() && cfg.previous_secret.len() < VERP_MIN_SECRET_BYTES {
+        return .Err("`verp.previous_secret_file` must contain at least 32 bytes")
+    }
+    if cfg.rewrite {
+        if cfg.secret.len() < VERP_MIN_SECRET_BYTES {
+            return .Err("`verp.rewrite = true` requires `verp.secret_file` with at least 32 bytes")
+        }
+        let overhead = if cfg.prefix.is_empty() { 0u64 } else { cfg.prefix.len() + cfg.separator.len() }
+        if overhead + VERP_TOKEN_LEN > VERP_MAX_LOCAL {
+            return .Err("`verp.prefix` is too long for RFC 5321 64-byte local-parts")
+        }
+    }
+    .Ok(())
+}
+
+priv fn verp_mac(secret: [u8], payload: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(secret)
+    h.update(VERP_MAC_DOMAIN)
+    h.update(payload)
+    h.finish()
+}
+
+/// Encodes a BloodMTA-authenticated VERP envelope sender address for `(id, worker, now)`.
+pub fn encode_verp(cfg: VerpConfig, id: u64, worker: u64, now: u32) -> str {
+    let raw = [0u8; 30]
+    raw[0] = 1u8
+    raw[1] = std.num.min(worker, 255).to_u8()
+    // Big-endian u64 id at bytes 2..10
+    raw[2] = ((id >> 56) & 0xFF).to_u8()
+    raw[3] = ((id >> 48) & 0xFF).to_u8()
+    raw[4] = ((id >> 40) & 0xFF).to_u8()
+    raw[5] = ((id >> 32) & 0xFF).to_u8()
+    raw[6] = ((id >> 24) & 0xFF).to_u8()
+    raw[7] = ((id >> 16) & 0xFF).to_u8()
+    raw[8] = ((id >> 8) & 0xFF).to_u8()
+    raw[9] = (id & 0xFF).to_u8()
+    // Big-endian u32 timestamp at bytes 10..14
+    raw[10] = ((now >> 24) & 0xFF).to_u8()
+    raw[11] = ((now >> 16) & 0xFF).to_u8()
+    raw[12] = ((now >> 8) & 0xFF).to_u8()
+    raw[13] = (now & 0xFF).to_u8()
+    let mac = verp_mac(cfg.secret.view_of(), raw[0..14])
+    for i in 0..16u64 { raw[14 + i] = mac[i] }
+    let b32 = dns.to_lower(std.enc.base32_str(raw, .StandardNoPad))
+    if cfg.prefix.is_empty() {
+        "$VERP_PREFIX_TAG$b32@${cfg.domain}"
+    } else {
+        "${cfg.prefix}${cfg.separator}$VERP_PREFIX_TAG$b32@${cfg.domain}"
+    }
+}
+
+/// Checks whether `address` already carries a VERP identifier at `cfg.domain`.
+pub fn is_client_verp(cfg: VerpConfig, address: str) -> bool {
+    extract_verp_suffix(cfg, address) is .Some(_)
+}
+
+/// Computes the outbound `MAIL FROM` for a message. Never rewrites null bounce senders (`""`).
+pub fn rewrite_sender(cfg: VerpConfig, original_sender: str, id: u64, worker: u64, now: u32) -> str {
+    if original_sender.is_empty() { return "" }
+    if !cfg.rewrite || cfg.secret.len() < VERP_MIN_SECRET_BYTES { return original_sender.clone() }
+    if cfg.preserve_client_verp && is_client_verp(cfg, original_sender) { return original_sender.clone() }
+    if !cfg.sender_domains.is_empty() {
+        let dom = dns.to_lower(smtp.domain_of(original_sender))
+        if !cfg.sender_domains.contains(dom) { return original_sender.clone() }
+    }
+    encode_verp(cfg, id, worker, now)
+}
+
+/// Extracts the non-empty VERP suffix from `address` if its domain and prefix/separator match `cfg`.
+/// Compares raw ASCII bytes before slicing so arbitrary UTF-8 local-parts can never trap on char boundaries.
+priv fn extract_verp_suffix(cfg: VerpConfig, address: str) -> Option<str> {
+    let dom = dns.to_lower(smtp.domain_of(address))
+    if dom.is_empty() || dom != dns.to_lower(cfg.domain) { return .None }
+    let addr_bytes = std.bytes.of_str(address)
+    if addr_bytes.len() <= dom.len() + 1 { return .None }
+    let local_len = addr_bytes.len() - dom.len() - 1
+    if local_len == 0 || local_len > VERP_MAX_LOCAL || addr_bytes[local_len] != '@' { return .None }
+    // '@' is single-byte ASCII, so `local_len` is always a valid UTF-8 boundary.
+    let local = address[0..local_len]
+    if cfg.prefix.is_empty() {
+        let clean = sanitize_verp_id(local)
+        return if clean.is_empty() { .None } else { .Some(clean) }
+    }
+    let p_bytes = std.bytes.of_str(cfg.prefix)
+    let s_bytes = std.bytes.of_str(cfg.separator)
+    let need = p_bytes.len() + s_bytes.len()
+    if local_len <= need { return .None }
+    for i in 0..p_bytes.len() {
+        let a = addr_bytes[i]
+        let b = p_bytes[i]
+        if a >= 128 || b >= 128 { return .None }
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb { return .None }
+    }
+    for i in 0..s_bytes.len() {
+        let a = addr_bytes[p_bytes.len() + i]
+        let b = s_bytes[i]
+        if a >= 128 || b >= 128 || a != b { return .None }
+    }
+    // Every byte in `0..need` is verified ASCII (< 128), so `need` is a valid UTF-8 boundary.
+    let clean = sanitize_verp_id(local[need..local.len()])
+    if clean.is_empty() { return .None }
+    .Some(clean)
+}
+
+priv fn sanitize_verp_id(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), VERP_MAX_LOCAL))
+    let bytes = std.bytes.of_str(raw)
+    let lim = std.num.min(bytes.len(), VERP_MAX_LOCAL)
+    for i in 0..lim {
+        let b = bytes[i]
+        if b > 32 && b < 127 { out.push_byte(b) }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn verify_raw_token(secret: [u8], raw: [u8]) -> bool {
+    if secret.len < VERP_MIN_SECRET_BYTES || raw.len != VERP_RAW_BYTES { return false }
+    let mac = verp_mac(secret, raw[0..14])
+    std.crypto.ct_eq_fixed(mac[0..16], raw[14..30])
+}
+
+/// Decodes a VERP recipient address from an incoming bounce or report.
+/// Forged or tampered `bm1.` tokens return `.Invalid` and never set `original_id`.
+pub fn decode_verp(cfg: VerpConfig, recipient: str) -> VerpDecoded {
+    let .Some(suffix) = extract_verp_suffix(cfg, recipient) else { return VerpDecoded {} }
+    if suffix.is_empty() { return VerpDecoded {} }
+    let lower = dns.to_lower(suffix)
+    if lower.starts_with(VERP_PREFIX_TAG) {
+        let body = lower[VERP_PREFIX_TAG.len()..lower.len()]
+        if body.len() != VERP_B32_CHARS {
+            return VerpDecoded { status: .Invalid, verp_id: suffix }
+        }
+        // RFC 4648 base32 decoder expects uppercase A-Z, 2-7.
+        let upper = std.bytes.Bytes.with_capacity(VERP_B32_CHARS)
+        for b in std.bytes.of_str(body) {
+            if b >= 'a' && b <= 'z' { upper.push_byte(b - 32) }
+            else { upper.push_byte(b) }
+        }
+        let .Ok(raw) = try std.enc.base32_decode_vec(upper.view_of(), .StandardNoPad) else {
+            return VerpDecoded { status: .Invalid, verp_id: suffix }
+        }
+        if raw.len() != VERP_RAW_BYTES || raw[0] != 1u8 {
+            return VerpDecoded { status: .Invalid, verp_id: suffix }
+        }
+        let raw_view = raw.view_of()
+        let ok = verify_raw_token(cfg.secret.view_of(), raw_view) ||
+            verify_raw_token(cfg.previous_secret.view_of(), raw_view)
+        if !ok {
+            return VerpDecoded { status: .Invalid, verp_id: suffix }
+        }
+        let worker = raw[1].to_u64()
+        let id: u64 = (raw[2].to_u64() << 56) | (raw[3].to_u64() << 48) | (raw[4].to_u64() << 40) |
+            (raw[5].to_u64() << 32) | (raw[6].to_u64() << 24) | (raw[7].to_u64() << 16) |
+            (raw[8].to_u64() << 8) | raw[9].to_u64()
+        let ts: u32 = (raw[10].to_u32() << 24) | (raw[11].to_u32() << 16) | (raw[12].to_u32() << 8) | raw[13].to_u32()
+        return VerpDecoded {
+            status: .Verified,
+            verp_id: suffix,
+            original_id: .Some(id),
+            original_worker: worker,
+            timestamp: ts,
+        }
+    }
+    VerpDecoded { status: .Client, verp_id: suffix }
+}
