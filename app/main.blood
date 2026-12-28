@@ -41,30 +41,17 @@ priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("BloodMT
 /// How long connections may take to finish after a stop signal.
 priv const PATIENCE_MS: u64 = 10_000
 
-/// Runs until a signal arrives at `watcher`.
-priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
-    if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
-        settings.server.reuse_relay = true
-    }
-    let reserved: u64 = if settings.smart_host is .Some(_) { 0 } else { lookup_width() }
-    let Settings { server: config, engine, spool: dir, .. } = move settings
-    let listen = std.text.join(config.listen, ", ")
-    if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
-    let placed = server.delivery_plan(config, reserved)
-    if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
-        let signers = placed.len() - 1
-        say("CPU ${placed[0]} for the queue, $signers more for delivery signers. Set api.delivery_cpus = [] for ordinary scheduling")
-    }
-    let (s, report) = server.Server.start(move config, dir, move engine) catch {
-        why => { say("cannot start: $why"); return 1 }
-    }
-    if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
-    if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
-    for d in report.damage { say("spool damage: $d") }
+priv fn run_server_loop(
+    mut s: server.Server,
+    reserved: u64,
+    listen: str,
+    messages: u64,
+    watcher: std.sys.SignalWatcher,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
     let stop_at: u64 = 0
     let code: u8 = 0
     // Check signals at least every 200 ms when the sockets are idle.
-    s.run_ready(200, reserved, { => say("listening on $listen, ${report.messages} messages in the spool") }, { mut server =>
+    s.run_ready(200, reserved, { => say("listening on $listen, $messages messages in the spool") }, { mut server =>
         if stop_at == 0 {
             if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
                 say("stopping")
@@ -82,13 +69,67 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 nee
             code = 1
         }
     }
+    code
+}
+
+/// Runs until a signal arrives at `watcher`.
+priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
+    if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
+        settings.server.reuse_relay = true
+    }
+    let reserved: u64 = if settings.smart_host is .Some(_) { 0 } else { lookup_width() }
+    let Settings { server: config, engine, spool: dir, resolver, psl, .. } = move settings
+    let auth_on = config.has_inbound_auth()
+    let auth_w: u64 = if auth_on { auth_width(reserved) } else { 0 }
+    if auth_on && auth_w == 0 { say("cannot start an inbound authentication worker within the system thread limit"); return 1 }
+    let listen = std.text.join(config.listen, ", ")
+    if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
+    let placed = server.delivery_plan(config, reserved + auth_w)
+    if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
+        let signers = placed.len() - 1
+        say("CPU ${placed[0]} for the queue, $signers more for delivery signers. Set api.delivery_cpus = [] for ordinary scheduling")
+    }
+    let (s, report) = server.Server.start(move config, dir, move engine) catch {
+        why => { say("cannot start: $why"); return 1 }
+    }
+    if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
+    if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
+    for d in report.damage { say("spool damage: $d") }
+    let code: u8 = if auth_on {
+        let wake = match try s.waker() {
+            .Ok(w) => move w
+            .Err(std.sys.IoError { kind, .. }) => { say("cannot create auth waker: ${kind.message()}"); s.stop_now(); return 1 }
+        }
+        let auth_jobs = std.sync.Channel.new<server.AuthRequest>(AUTH_SLOTS)
+        let auth_answers = std.sync.Shared.new_mutex<Vec<server.AuthDone>>([])
+        s.use_inbound_auth(auth_jobs.sink(), auth_answers, AUTH_SLOTS)
+        let res: u8 = provide { SocketTransport(stop) } {
+            scope {
+                let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0..auth_w {
+                    workers.push_linear(fork { auth_forever(auth_jobs, auth_answers, resolver, psl, portion(AUTH_CACHE_SIZE, i, auth_w), wake) })
+                }
+                let rc = run_server_loop(mut s, reserved + auth_w, listen, report.messages, watcher)
+                stop.store(true, .Relaxed)
+                std.sync.Channel.close(auth_jobs)
+                std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+                rc
+            }
+        }
+        std.sync.Channel.release(move auth_jobs)
+        std.sync.Shared.release_mutex(move auth_answers)
+        wake.release()
+        res
+    } else {
+        run_server_loop(mut s, reserved, listen, report.messages, watcher)
+    }
     let left = s.finish() catch { why => { say("stopped, but the last results could not be saved, some mail may be sent twice: $why"); return 1 } }
     say("stopped, $left messages stay in the spool")
     code
 }
 
 /// Serves with MX lookups on background tasks.
-priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Journal, std.tasks.Tasks } {
+priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Journal, std.tasks.Tasks } {
     let width = lookup_width()
     if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
     // One slot covers the entire request, including time on either channel.
@@ -105,7 +146,7 @@ priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatch
             for i in 0..width {
                 workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width)) })
             }
-            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher) }
+            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher, stop) }
             // A lookup in progress could take many seconds more, and nobody waits for it now.
             stop.store(true, .Relaxed)
             std.sync.Channel.close(jobs)
@@ -153,7 +194,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let relay_name = settings.smart_host_name.clone()
     let stop = std.sync.Atomic.new(false)
     try {
-        provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
+        provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.DkimVerifier, ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
             let reserved: u64 = if host is .Some(_) { 0 } else { lookup_width() }
             if server.placement_problem(settings.server.api, reserved) is .Some(problem) {
                 if json { return diagnostic(false, "config_invalid", problem) }
@@ -178,7 +219,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             } else {
                 provide { ossl.Tls(move identity) } {
                     match host {
-                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher) }
+                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop) }
                         .None => serve_with_lookups(move settings, watcher, stop)
                     }
                 }

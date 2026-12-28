@@ -1,0 +1,105 @@
+namespace mailauth
+
+test "DMARC From header parsing handles comments, quotes, groups, IDN, and rejects ambiguity" {
+    assert extract_from_domain(b"From: Ann <ann@Example.ORG>\r\n\r\nHi\r\n")? == "example.org"
+    assert extract_from_domain(b"From: \"Doe, Ann <fake@evil.test>\" (comment (nested)) <ann@mail.example.co.uk>\r\n\r\n")? == "mail.example.co.uk"
+    assert extract_from_domain(b"From: ann@example.org\r\n\r\n")? == "example.org"
+    // Multiple mailboxes with identical domain are accepted; differing domains are rejected.
+    assert extract_from_domain(b"From: a@example.org, b@example.org\r\n\r\n")? == "example.org"
+    assert (try extract_from_domain(b"From: a@example.org, b@other.org\r\n\r\n")) is .Err(_)
+    // Multiple From header fields or missing From are rejected.
+    assert (try extract_from_domain(b"From: a@example.org\r\nFrom: b@example.org\r\n\r\n")) is .Err(_)
+    assert (try extract_from_domain(b"Subject: no from\r\n\r\n")) is .Err(_)
+    // Unclosed comment/quote or malformed address are rejected.
+    assert (try extract_from_domain(b"From: (unclosed <a@example.org>\r\n\r\n")) is .Err(_)
+    assert (try extract_from_domain(b"From: not-an-address\r\n\r\n")) is .Err(_)
+}
+
+test "DMARC policy lookup, organizational domain, strict/relaxed alignment, sp=, pct=, none vs error" {
+    provide { std.sys.Random.Fixed, ScriptedDns } {
+        MockDns.set_txt("_dmarc.example.org", ["v=DMARC1; p=reject; sp=quarantine; adkim=r; aspf=r; pct=100"])
+        MockDns.set_txt("_dmarc.strict.example.org", ["v=DMARC1; p=reject; adkim=s; aspf=s"])
+        MockDns.set_txt("_dmarc.sampled.example.org", ["v=DMARC1; p=reject; pct=0"])
+        MockDns.set_txt("_dmarc.broken.example.org", ["v=DMARC1; p=bogus"])
+        MockDns.set_txt("_dmarc.dup.example.org", ["v=DMARC1; p=none", "v=DMARC1; p=reject"])
+        MockDns.set_txt("_dmarc.non-dmarc.example.org", ["unrelated txt record"])
+        MockDns.set_txt("_dmarc.bis.example.org", ["v=DMARC1; p=reject; np=reject; psd=n; unknown=foo"])
+        MockDns.set_error(.Txt, "_dmarc.temp.example.org", "servfail")
+
+        let cache = dns.Cache.new(100)?
+        let r = test_resolver()
+        let psl = Psl.builtin()
+        let msg_root = b"From: ann@example.org\r\n\r\nHi\r\n"
+        let msg_sub = b"From: ann@sub.example.org\r\n\r\nHi\r\n"
+        let msg_strict = b"From: ann@strict.example.org\r\n\r\nHi\r\n"
+        let spf_none = SpfResult { result: .None, domain: "other.net", identity: "mailfrom" }
+        let spf_sub_pass = SpfResult { result: .Pass, domain: "bounce.example.org", identity: "mailfrom" }
+        let spf_exact_pass = SpfResult { result: .Pass, domain: "strict.example.org", identity: "mailfrom" }
+        let dkim_org_pass: Vec<DkimSignatureResult> = [DkimSignatureResult { result: .Pass, domain: "example.org", selector: "s1", algorithm: "rsa-sha256" }]
+        let dkim_other_pass: Vec<DkimSignatureResult> = [DkimSignatureResult { result: .Pass, domain: "thirdparty.net", selector: "s1", algorithm: "rsa-sha256" }]
+
+        // Relaxed alignment passes via subdomain SPF or org-domain DKIM.
+        let p1 = evaluate_dmarc(mut cache, r, psl, msg_sub, spf_sub_pass, [], 1000, 0)
+        assert p1.result == .Pass && p1.spf_aligned && !p1.dkim_aligned && p1.policy == .Some(.Quarantine)
+        let p2 = evaluate_dmarc(mut cache, r, psl, msg_sub, spf_none, dkim_org_pass, 1000, 0)
+        assert p2.result == .Pass && p2.dkim_aligned && p2.org_domain == "example.org"
+
+        // Unaligned DKIM/SPF fails DMARC: root uses p=reject, subdomain uses sp=quarantine.
+        let f_root = evaluate_dmarc(mut cache, r, psl, msg_root, spf_none, dkim_other_pass, 1000, 0)
+        assert f_root.result == .Fail && f_root.disposition == .Reject && f_root.policy == .Some(.Reject)
+        let f_sub = evaluate_dmarc(mut cache, r, psl, msg_sub, spf_none, dkim_other_pass, 1000, 0)
+        assert f_sub.result == .Fail && f_sub.disposition == .Quarantine && f_sub.policy == .Some(.Quarantine)
+
+        // Strict alignment rejects subdomain SPF/DKIM and accepts exact match.
+        let f_strict = evaluate_dmarc(mut cache, r, psl, msg_strict, spf_sub_pass, dkim_org_pass, 1000, 0)
+        assert f_strict.result == .Fail && f_strict.disposition == .Reject
+        let p_strict = evaluate_dmarc(mut cache, r, psl, msg_strict, spf_exact_pass, [], 1000, 0)
+        assert p_strict.result == .Pass && p_strict.spf_aligned
+
+        // pct=0 degrades reject to quarantine (RFC 7489 section 6.6.4).
+        let sampled = evaluate_dmarc(mut cache, r, psl, b"From: a@sampled.example.org\r\n\r\n", spf_none, [], 1000, 50)
+        assert sampled.result == .Fail && sampled.policy == .Some(.Reject) && sampled.disposition == .Quarantine
+
+        // No DMARC record published is `.None` (NOT an error!).
+        let no_rec = evaluate_dmarc(mut cache, r, psl, b"From: a@nodmarc.test\r\n\r\n", spf_none, [], 1000, 0)
+        assert no_rec.result == .None && no_rec.policy is .None
+        let non_dmarc = evaluate_dmarc(mut cache, r, psl, b"From: a@non-dmarc.example.org\r\n\r\n", spf_none, [], 1000, 0)
+        // Falls back to org domain `example.org` when subdomain TXT is not a DMARC record!
+        assert non_dmarc.result == .Fail && non_dmarc.policy == .Some(.Quarantine)
+
+        // Malformed / duplicate DMARC records -> PermError (never reject).
+        assert evaluate_dmarc(mut cache, r, psl, b"From: a@broken.example.org\r\n\r\n", spf_none, [], 1000, 0).result == .PermError
+        assert evaluate_dmarc(mut cache, r, psl, b"From: a@dup.example.org\r\n\r\n", spf_none, [], 1000, 0).result == .PermError
+
+        // DMARCbis np= / RFC 9091 psd= / unknown tags accepted cleanly.
+        let bis = evaluate_dmarc(mut cache, r, psl, b"From: a@bis.example.org\r\n\r\n", spf_none, [], 1000, 0)
+        assert bis.result == .Fail && bis.disposition == .Reject
+
+        // Temporary DNS failure on DMARC lookup OR on an aligned SPF/DKIM check -> TempError (never permanent Fail!).
+        assert evaluate_dmarc(mut cache, r, psl, b"From: a@temp.example.org\r\n\r\n", spf_none, [], 1000, 0).result == .TempError
+        let spf_temp = SpfResult { result: .TempError, domain: "example.org", identity: "mailfrom" }
+        assert evaluate_dmarc(mut cache, r, psl, msg_root, spf_temp, [], 1000, 0).result == .TempError
+        let dkim_temp: Vec<DkimSignatureResult> = [DkimSignatureResult { result: .TempError, domain: "example.org", selector: "s1", algorithm: "rsa-sha256" }]
+        assert evaluate_dmarc(mut cache, r, psl, msg_root, spf_none, dkim_temp, 1000, 0).result == .TempError
+    }
+}
+
+test "DMARC record and From parsers never trap on hostile random bytes" (seed: u64) {
+    let r = std.hash.mix64(seed + 911)
+    let alphabet = "v=DMARC1; p=reject; sp=none; pct=50; From: \"a@b\" (c) <x@y.z>, \r\n\t:;()<>\"\\@"
+    let ran: u64 = 0
+    for _ in 0..400u64 {
+        let len = (r % 100) + 1
+        let b = std.bytes.Bytes.with_capacity(len + 10)
+        b.push_str("From: ")
+        for _ in 0..len {
+            r = std.hash.mix64(r)
+            b.push_byte(alphabet.byte(r % alphabet.len()))
+        }
+        let _ = try parse_dmarc_record(b.view_of(), false)
+        b.push_str("\r\n\r\n")
+        let _ = try extract_from_domain(b.view_of())
+        ran += 1
+    }
+    assert ran == 400
+}

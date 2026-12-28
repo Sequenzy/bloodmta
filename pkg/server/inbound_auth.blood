@@ -1,0 +1,227 @@
+/// Per-listener inbound SPF, DKIM and DMARC authentication.
+///
+/// Off by default: when no listener enables inbound auth, no checks run, no workers
+/// start, and no headers are scanned or copied.
+namespace server
+
+@derive(Copy, Eq, Show)
+pub enum InboundAuthMode {
+    Off,
+    Check,
+    Reject,
+}
+
+/// Per-listener inbound authentication policy.
+@derive(Eq, Show)
+pub struct ListenerAuth {
+    /// Index into `Config.listen`.
+    pub listener: u64
+    pub mode: InboundAuthMode = .Off
+    pub config: mailauth.CheckConfig = mailauth.CheckConfig { authserv_id: "" }
+}
+
+/// One message handed to a background auth worker.
+pub struct AuthRequest {
+    pub at: u64
+    pub serial: u32
+    pub listener: u64
+    pub config: mailauth.CheckConfig
+    pub ctx: mailauth.MessageContext
+    pub body: std.bytes.Bytes
+}
+
+/// Completed inbound authentication result returned from a worker.
+pub struct AuthDone {
+    pub at: u64
+    pub serial: u32
+    pub listener: u64
+    pub body: std.bytes.Bytes
+    pub result: mailauth.MessageAuth
+}
+
+priv linear struct AuthPool {
+    priv jobs: std.sync.Sink<AuthRequest>
+    priv answers: std.sync.Shared<std.sync.Mutex<Vec<AuthDone>>>
+    priv slots: u64
+}
+
+priv fn release_auth_pool(move pool: Option<AuthPool>) {
+    match move pool {
+        .Some(p) => {
+            let AuthPool { jobs, answers, .. } = move p
+            std.sync.Sink.release(move jobs)
+            std.sync.Shared.release_mutex(move answers)
+        }
+        .None => {}
+    }
+}
+
+pub fn Config.has_inbound_auth(c: Config) -> bool {
+    c.inbound_auth.any({ a => a.mode != .Off })
+}
+
+/// Attaches background inbound auth worker handles before serving.
+pub fn Server.use_inbound_auth(
+    mut s: Server,
+    move jobs: std.sync.Sink<AuthRequest>,
+    answers: std.sync.Shared<std.sync.Mutex<Vec<AuthDone>>>,
+    slots: u64,
+) {
+    let old = std.mem.replace(mut s.auth_pool, .Some(AuthPool { jobs: move jobs, answers: answers.share(), slots: std.num.max(slots, 1) }))
+    release_auth_pool(move old)
+}
+
+priv fn listener_auth_mode(config: Config, listener: u64) -> InboundAuthMode {
+    for entry in config.inbound_auth {
+        if entry.listener == listener { return entry.mode }
+    }
+    .Off
+}
+
+priv fn listener_auth_config(config: Config, listener: u64) -> mailauth.CheckConfig {
+    for entry in config.inbound_auth {
+        if entry.listener == listener { return entry.config.clone() }
+    }
+    mailauth.CheckConfig { authserv_id: config.hostname.clone() }
+}
+
+priv fn start_inbound_auth(mut s: Server, i: u64, now: u64) {
+    let .Some(pool) = s.auth_pool else {
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+            code: 451, enhanced: "4.3.0", text: "Authentication service unavailable, try again later",
+        })
+        return
+    }
+    if s.authenticating >= pool.slots {
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+            code: 451, enhanced: "4.3.0", text: "Authentication busy, try again later",
+        })
+        return
+    }
+    let held = s.inbound[i].session.buffer_bytes()
+    s.inbound_bytes = s.inbound_bytes - s.inbound[i].held_bytes + held
+    s.inbound[i].held_bytes = held
+    let body = s.inbound[i].session.exchange_body(std.bytes.Bytes.new())
+    let bytes = body.cap()
+    s.inbound[i].held_bytes -= bytes
+    s.auth_counter = s.auth_counter.wrapping_add(1)
+    let random = std.hash.mix64(s.rounds ^ s.auth_counter ^ s.inbound[i].link.serial.to_u64())
+    let req = AuthRequest {
+        at: i,
+        serial: s.inbound[i].link.serial,
+        listener: s.inbound[i].listener,
+        config: listener_auth_config(s.config, s.inbound[i].listener),
+        ctx: mailauth.MessageContext {
+            client_ip: s.inbound[i].ip.clone(),
+            helo: s.inbound[i].session.helo_name(),
+            mail_from: s.inbound[i].session.sender().address,
+            now: seconds(now),
+            random,
+        },
+        body: move body,
+    }
+    match pool.jobs.try_send(move req) {
+        .Ok(_) => {
+            s.inbound[i].waiting = true
+            s.authenticating += 1
+        }
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let AuthRequest { body: returned, .. } = move item
+            s.inbound[i].held_bytes += returned.cap()
+            let _ = s.inbound[i].session.exchange_body(move returned)
+            s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                code: 451, enhanced: "4.3.0", text: "Authentication busy, try again later",
+            })
+        }
+    }
+}
+
+priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, Journal } {
+    let ready = Vec.new<AuthDone>()
+    if s.auth_pool is .Some(pool) {
+        std.sync.Shared.with_mutex(pool.answers, { mut q =>
+            if !q.is_empty() { ready = std.mem.replace(mut q, Vec.new<AuthDone>()) }
+        })
+    } else { return }
+    for done in move ready {
+        let AuthDone { at, serial, body, result, .. } = move done
+        s.authenticating = s.authenticating.saturating_sub(1)
+        let w = Waiting { at, serial }
+        if !is_there(s, w) {
+            s.inbound_bytes -= body.cap()
+            continue
+        }
+        let mode = s.inbound[at].auth_mode
+        if mode == .Reject && result.dmarc.result == .Fail && result.dmarc.disposition == .Reject {
+            write_auth_event(result, "reject", now, s.config.worker, mut s.event_log_failed)
+            s.inbound[at].held_bytes += body.cap()
+            let _ = s.inbound[at].session.exchange_body(move body)
+            s.inbound[at].waiting = false
+            s.inbound[at].session.refuse(mut s.inbound[at].link.out, smtp.Refusal {
+                code: 550, enhanced: "5.7.1", text: "Message rejected by DMARC policy",
+            })
+            pump_inbound(mut s, at, now)
+            continue
+        }
+        if mode == .Reject && result.dmarc.result == .TempError {
+            write_auth_event(result, "defer", now, s.config.worker, mut s.event_log_failed)
+            s.inbound[at].held_bytes += body.cap()
+            let _ = s.inbound[at].session.exchange_body(move body)
+            s.inbound[at].waiting = false
+            s.inbound[at].session.refuse(mut s.inbound[at].link.out, smtp.Refusal {
+                code: 451, enhanced: "4.7.1", text: "Temporary authentication error, try again later",
+            })
+            pump_inbound(mut s, at, now)
+            continue
+        }
+        write_auth_event(result, "accept", now, s.config.worker, mut s.event_log_failed)
+        // Remove forged Authentication-Results headers carrying our own authserv-id (RFC 8601 section 5).
+        let final_body = match mailauth.strip_forged_auth_results(body.view_of(), result.authserv_id) {
+            .Some(cleaned) => {
+                s.inbound_bytes = s.inbound_bytes - body.cap() + cleaned.cap()
+                move cleaned
+            }
+            .None => move body
+        }
+        s.inbound[at].held_bytes += final_body.cap()
+        let _ = s.inbound[at].session.exchange_body(move final_body)
+        s.inbound[at].auth_header.clear()
+        mailauth.push_auth_results(mut s.inbound[at].auth_header, result)
+        s.inbound[at].auth_result = .Some(move result)
+        s.arrived.push(w)
+    }
+}
+
+priv fn write_auth_event(auth: mailauth.MessageAuth, action: str, now: u64, worker: u64, mut failed: bool) needs { Journal } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ms\":")
+    out.push_u64(now)
+    field(mut out, "event", "inbound_auth")
+    field(mut out, "client_ip", auth.client_ip)
+    field(mut out, "helo", auth.helo)
+    field(mut out, "from", auth.mail_from)
+    field(mut out, "spf", auth.spf.result.label())
+    if !auth.spf.domain.is_empty() { field(mut out, "spf_domain", auth.spf.domain) }
+    if auth.spf_helo is .Some(h) { field(mut out, "spf_helo", h.result.label()) }
+    field(mut out, "dkim", auth.dkim_overall.label())
+    out.push_str(",\"dkim_domains\":[")
+    let first = true
+    for sig in auth.dkim {
+        if sig.result != .Pass || sig.domain.is_empty() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, sig.domain)
+    }
+    out.push_byte(']')
+    field(mut out, "dmarc", auth.dmarc.result.label())
+    if !auth.dmarc.from_domain.is_empty() { field(mut out, "dmarc_from", auth.dmarc.from_domain) }
+    if auth.dmarc.policy is .Some(pol) { field(mut out, "dmarc_policy", pol.label()) }
+    field(mut out, "dmarc_disposition", auth.dmarc.disposition.label())
+    field(mut out, "action", action)
+    if worker > 0 {
+        out.push_str(",\"worker\":")
+        out.push_u64(worker - 1)
+    }
+    out.push_str("}\n")
+    if (try Journal.write(out.view_of())) is .Err(_) { failed = true }
+}
