@@ -261,7 +261,7 @@ def durable_delivery():
                 assert exchange(client, api.POST, bodies["normal"], "normal") == (200, saved["normal"])
                 assert exchange(client, api.POST + "/native") == (200, saved["native"])
                 assert exchange(client, INJECT, bodies["normal"], "overflow") == (
-                    503, {"code": "receipt_limit", "field": "idempotency_key", "retryable": False})
+                    503, {"code": "receipt_limit", "field": "idempotency_key", "retryable": True})
                 assert exchange(client, api.POST + "/overflow")[0] == 404
                 assert api.lookup(client, list(saved)) == list(saved.values())
                 sink.wait_for(4)

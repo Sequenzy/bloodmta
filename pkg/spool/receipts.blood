@@ -1,6 +1,10 @@
-/// In v5 the first record of a submission binds its account/key digest and
+/// In v5+ the first record of a submission binds its account/key digest and
 /// request digest to the following contiguous recipient IDs. The marker and
 /// recipients are written together and share a single durability barrier.
+///
+/// Receipts are stored in chronological per-segment batches with a flat
+/// open-addressed hash table so lookups are O(1), memory per receipt stays
+/// compact, and expired batches can be scrubbed in bounded steps per turn.
 namespace spool
 
 pub struct Binding { pub name: str, pub hash: str }
@@ -14,41 +18,72 @@ pub struct Proof {
 
 priv const PROOF_BYTES: u64 = 128
 priv const ARCHIVE_ROW: u64 = PROOF_BYTES + 10
-priv const MAX_PROOFS: u64 = 1_000_000
+priv const ARCHIVE2_MAGIC: [u8; 8] = b"BLODARC2"
+priv const ARCHIVE2_HEADER: u64 = 64
+priv const ARCHIVE2_ROW: u64 = 78
+
+pub const LEGACY_MAX_PROOFS: u64 = 1_000_000
+pub const MAX_PROOFS: u64 = 10_000_000
 
 /// Keep the two full digests as fixed-size bytes. The on-disk and API
 /// representations remain exactly 64 lowercase hex characters each.
-priv struct Row {
+@derive(Copy)
+priv struct StoredProof {
+    priv name: [u8; 32]
     priv hash: [u8; 32]
     priv first: u64
-    /// One slot inline, or an offset in Book.fanout for multiple recipients.
+    priv created: u32 = 0
+    /// One slot inline, or an offset in ReceiptBatch.fanout for multiple recipients.
     /// MAX is never a valid slot. No hints survive a restart.
     priv hint: u32 = std.u32.MAX
     priv count: u16
 }
 
-@derive(Eq)
-priv struct ProofKey { priv bytes: [u8; 32] }
-
-impl std.Hash for ProofKey {
-    fn hash(v: ProofKey) -> u64 { std.hash.xxh64(v.bytes, 0) }
+priv struct ReceiptBatch {
+    priv seq: u32
+    priv seg_id: u64
+    priv prev_id: u64
+    priv seg_salt: u64
+    priv oldest_created: u32 = 0
+    priv newest_created: u32 = 0
+    priv min_id: u64 = 0
+    priv max_id: u64 = 0
+    priv cum_max_id: u64 = 0
+    priv live_recipients: u64 = 0
+    priv archived: bool = false
+    priv expired: bool = false
+    priv scrub_at: u64 = 0
+    priv rows: Vec<StoredProof> = []
+    /// Fanout slot hints local to this batch; freed automatically on expiry.
+    priv fanout: Vec<u32> = []
 }
 
 priv struct NewProof {
-    priv name: ProofKey
-    priv row: Row
+    priv row: StoredProof
     priv fanout: Vec<u32> = []
 }
 
 priv struct Book {
     priv uncertain: bool = false
+    priv hash_seed: u64 = 0
+    priv retained: u64 = 0
     /// A later group's proof indices start at zero and stay private until its own sync.
     priv inflight: Vec<NewProof> = []
     priv pending: Vec<NewProof> = []
-    /// Append only. Map insertion order is also the segment's archive order.
-    priv rows: Map<ProofKey, Row> = Map.new()
-    /// At most 100 slots per proof and MAX_PROOFS proofs, so offsets fit u32.
-    priv fanout: Vec<u32> = []
+    /// Chronological per-segment batches. Indices 0..active_first are expired
+    /// and awaiting bounded scrubbing; active_first..len are live/retained.
+    priv batches: Vec<ReceiptBatch> = []
+    priv seq_base: u32 = 1
+    priv next_seq: u32 = 1
+    priv active_first: u64 = 0
+    /// Flat open-addressed hash table: 0 = empty, else (batch_seq << 32) | row_idx.
+    priv table: Vec<u64> = []
+    /// Total occupied slots in `table` (retained + unscrubbed expired).
+    priv occupied: u64 = 0
+}
+
+priv fn max_proofs_for(s: Store) -> u64 {
+    if s.receipt_expirable { MAX_PROOFS } else { LEGACY_MAX_PROOFS }
 }
 
 priv fn digest_bytes(text: str) -> Option<[u8; 32]> {
@@ -58,40 +93,314 @@ priv fn digest_bytes(text: str) -> Option<[u8; 32]> {
     .None
 }
 
-pub fn Store.proof_count(s: Store) -> u64 { s.book.rows.len() }
+priv fn key_hash(seed: u64, name: [u8; 32]) -> u64 {
+    std.hash.mix64(std.bytes.load_u64_le(name, 0) ^ seed)
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let cap = 16u64
+    while cap < n { cap = cap << 1 }
+    cap
+}
+
+priv fn drop_expired_batches(mut book: Book) {
+    if book.active_first == 0 { return }
+    let shift = book.active_first
+    let keep = book.batches.len() - shift
+    for i in 0..keep {
+        if (try std.Vec.replace(mut book.batches, shift + i, ReceiptBatch { seq: 0, seg_id: 0, prev_id: 0, seg_salt: 0 })) is .Ok(moved) {
+            let _ = std.Vec.replace(mut book.batches, i, move moved) catch { std.NotFound { .. } => break }
+        }
+    }
+    book.batches.truncate(keep)
+    book.seq_base = if book.batches.is_empty() { book.next_seq } else { book.batches[0].seq }
+    book.active_first = 0
+}
+
+priv fn rebuild_table(mut book: Book, target_cap: u64) {
+    // Rebuilding drops all stale expired pointers at once.
+    drop_expired_batches(mut book)
+    let cap = next_pow2(std.num.max(16, target_cap))
+    let table = Vec.filled<u64>(cap, 0)
+    let mask = cap - 1
+    let seed = book.hash_seed
+    let occupied = 0u64
+    for b_idx in 0..book.batches.len() {
+        let seq = book.batches[b_idx].seq.to_u64() << 32
+        let count = book.batches[b_idx].rows.len()
+        for r_idx in 0..count {
+            let pos = key_hash(seed, book.batches[b_idx].rows[r_idx].name) & mask
+            while table[pos] != 0 { pos = (pos + 1) & mask }
+            table[pos] = seq | r_idx
+            occupied += 1
+        }
+    }
+    book.table = move table
+    book.occupied = occupied
+}
+
+priv fn reserve_table(mut book: Book, additional: u64) {
+    let needed = book.occupied + additional
+    if !book.table.is_empty() && needed * 10 <= book.table.len() * 7 { return }
+    // When expired entries are inflating occupancy, target retained + additional.
+    let live_need = book.retained + additional
+    let want = (live_need * 10) / 7 + 16
+    rebuild_table(mut book, want)
+}
+
+priv fn table_lookup(book: Book, name: [u8; 32]) -> Option<(u64, u64)> {
+    if book.table.is_empty() || book.retained == 0 { return .None }
+    let mask = book.table.len() - 1
+    let pos = key_hash(book.hash_seed, name) & mask
+    loop {
+        let entry = book.table[pos]
+        if entry == 0 { return .None }
+        let b_seq = (entry >> 32).to_u32()
+        let r_idx = entry & 0xFFFF_FFFF
+        let b_idx = b_seq.wrapping_sub(book.seq_base).to_u64()
+        if !book.batches[b_idx].expired && book.batches[b_idx].rows[r_idx].name == name {
+            return .Some((b_idx, r_idx))
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+priv fn book_contains(book: Book, name: [u8; 32]) -> bool {
+    table_lookup(book, name) is .Some(_)
+}
+
+priv fn table_insert_reserved(mut book: Book, name: [u8; 32], b_seq: u32, r_idx: u64) {
+    let mask = book.table.len() - 1
+    let pos = key_hash(book.hash_seed, name) & mask
+    let encoded = (b_seq.to_u64() << 32) | r_idx
+    loop {
+        let entry = book.table[pos]
+        if entry == 0 {
+            book.table[pos] = encoded
+            book.occupied += 1
+            return
+        }
+        let eb_seq = (entry >> 32).to_u32()
+        let er_idx = entry & 0xFFFF_FFFF
+        let eb_idx = eb_seq.wrapping_sub(book.seq_base).to_u64()
+        if book.batches[eb_idx].expired && book.batches[eb_idx].rows[er_idx].name == name {
+            book.table[pos] = encoded
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+/// Backward-shift deletion preserves linear-probing chains with zero tombstones.
+priv fn table_delete_exact(mut book: Book, name: [u8; 32], target: u64) {
+    if book.table.is_empty() { return }
+    let mask = book.table.len() - 1
+    let pos = key_hash(book.hash_seed, name) & mask
+    loop {
+        let entry = book.table[pos]
+        if entry == 0 { return }
+        if entry == target { break }
+        pos = (pos + 1) & mask
+    }
+    book.occupied = book.occupied.saturating_sub(1)
+    let hole = pos
+    let cur = (hole + 1) & mask
+    loop {
+        let next_entry = book.table[cur]
+        if next_entry == 0 {
+            book.table[hole] = 0
+            return
+        }
+        let nb_seq = (next_entry >> 32).to_u32()
+        let nr_idx = next_entry & 0xFFFF_FFFF
+        let nb_idx = nb_seq.wrapping_sub(book.seq_base).to_u64()
+        let home = key_hash(book.hash_seed, book.batches[nb_idx].rows[nr_idx].name) & mask
+        let d_hole = hole.wrapping_sub(home) & mask
+        let d_cur = cur.wrapping_sub(home) & mask
+        if d_hole < d_cur {
+            book.table[hole] = next_entry
+            hole = cur
+        }
+        cur = (cur + 1) & mask
+    }
+}
+
+priv fn mark_batch_expired(mut book: Book, idx: u64) {
+    let count = book.batches[idx].rows.len()
+    book.batches[idx].expired = true
+    book.batches[idx].fanout = []
+    book.retained = book.retained.saturating_sub(count)
+    if idx == book.active_first { book.active_first += 1 }
+}
+
+/// Scrub at most `budget` expired entries out of `book.table`, releasing finished
+/// batches' row buffers so memory stays bounded without stalling the event loop.
+priv fn scrub_expired(mut book: Book, budget: u64) -> u64 {
+    let done = 0u64
+    while done < budget && book.active_first > 0 {
+        let len = book.batches[0].rows.len()
+        let seq = book.batches[0].seq.to_u64() << 32
+        while done < budget && book.batches[0].scrub_at < len {
+            let idx = book.batches[0].scrub_at
+            let name = book.batches[0].rows[idx].name
+            book.batches[0].scrub_at += 1
+            table_delete_exact(mut book, name, seq | idx)
+            done += 1
+        }
+        if book.batches[0].scrub_at >= len {
+            book.batches[0].rows = []
+            book.batches[0].fanout = []
+            let keep = book.batches.len() - 1
+            for i in 0..keep {
+                if (try std.Vec.replace(mut book.batches, i + 1, ReceiptBatch { seq: 0, seg_id: 0, prev_id: 0, seg_salt: 0 })) is .Ok(moved) {
+                    let _ = std.Vec.replace(mut book.batches, i, move moved) catch { std.NotFound { .. } => break }
+                }
+            }
+            book.batches.truncate(keep)
+            book.seq_base = if book.batches.is_empty() { book.next_seq } else { book.batches[0].seq }
+            book.active_first -= 1
+        }
+    }
+    if book.retained == 0 && book.active_first == 0 && book.table.len() > 1024 {
+        book.table = []
+        book.occupied = 0
+    }
+    done
+}
+
+priv fn book_add_batch(mut book: Book, seg_id: u64, prev_id: u64, seg_salt: u64, archived: bool) {
+    book_add_batch_cap(mut book, seg_id, prev_id, seg_salt, archived, 0)
+}
+
+priv fn book_add_batch_cap(mut book: Book, seg_id: u64, prev_id: u64, seg_salt: u64, archived: bool, cap: u64) {
+    let cum_max = if book.batches.is_empty() { 0u64 } else { book.batches[book.batches.len() - 1].cum_max_id }
+    let seq = book.next_seq
+    book.next_seq = book.next_seq.wrapping_add(1)
+    if book.next_seq == 0 { book.next_seq = 1 }
+    book.batches.push(ReceiptBatch {
+        seq, seg_id, prev_id, seg_salt, cum_max_id: cum_max, archived,
+        rows: if cap > 0 { Vec.with_capacity<StoredProof>(cap) } else { [] },
+    })
+}
+
+priv fn book_push_row(mut book: Book, move row: StoredProof, fanout: Vec<u32>, count_live: bool) {
+    // Reserve hash-table room before pushing into rows so any rebuild does not
+    // index this row twice and b_idx stays valid after dropping expired batches.
+    reserve_table(mut book, 1)
+    let b_idx = book.batches.len() - 1
+    let r_idx = book.batches[b_idx].rows.len()
+    let b_seq = book.batches[b_idx].seq
+    if !fanout.is_empty() {
+        row.hint = book.batches[b_idx].fanout.len().to_u32()
+        for slot in fanout { book.batches[b_idx].fanout.push(slot) }
+    }
+    if row.created > 0 {
+        if book.batches[b_idx].oldest_created == 0 || row.created < book.batches[b_idx].oldest_created {
+            book.batches[b_idx].oldest_created = row.created
+        }
+        if row.created > book.batches[b_idx].newest_created {
+            book.batches[b_idx].newest_created = row.created
+        }
+    }
+    if row.count > 0 {
+        let last_id = row.first + row.count.to_u64() - 1
+        if book.batches[b_idx].min_id == 0 || row.first < book.batches[b_idx].min_id {
+            book.batches[b_idx].min_id = row.first
+        }
+        if last_id > book.batches[b_idx].max_id { book.batches[b_idx].max_id = last_id }
+        if last_id > book.batches[b_idx].cum_max_id { book.batches[b_idx].cum_max_id = last_id }
+        if count_live { book.batches[b_idx].live_recipients += row.count.to_u64() }
+    }
+    let name = row.name
+    book.batches[b_idx].rows.push(row)
+    book.retained += 1
+    table_insert_reserved(mut book, name, b_seq, r_idx)
+}
+
+/// Binary search non-expired batches and rows for the receipt covering `id`.
+priv fn book_find_id(book: Book, id: u64) -> Option<(u64, u64)> {
+    if id == 0 || book.retained == 0 || book.active_first >= book.batches.len() { return .None }
+    let last = book.batches.len() - 1
+    // Fast path: check active batch first (hits for immediate deliveries).
+    if book.batches[last].min_id > 0 && id >= book.batches[last].min_id && id <= book.batches[last].max_id {
+        if find_in_rows(book.batches[last].rows.view_of(), id) is .Some(r_idx) { return .Some((last, r_idx)) }
+        return .None
+    }
+    let lo = book.active_first
+    let hi = book.batches.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if book.batches[mid].cum_max_id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= book.batches.len() { return .None }
+    let r_idx = find_in_rows(book.batches[lo].rows.view_of(), id)?
+    .Some((lo, r_idx))
+}
+
+priv fn find_in_rows(rows: [StoredProof], id: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = rows.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let row = rows[mid]
+        if id < row.first { hi = mid }
+        else if id - row.first < row.count.to_u64() { return .Some(mid) }
+        else { lo = mid + 1 }
+    }
+    .None
+}
+
+priv fn book_retire_id(mut book: Book, id: u64) {
+    if book.retained == 0 { return }
+    if book_find_id(book, id) is .Some((b_idx, _)) {
+        book.batches[b_idx].live_recipients = book.batches[b_idx].live_recipients.saturating_sub(1)
+    }
+}
+
+pub fn Store.proof_count(s: Store) -> u64 { s.book.retained }
+
+priv fn book_fanout_len(book: Book) -> u64 {
+    let total = 0u64
+    for i in book.active_first..book.batches.len() { total += book.batches[i].fanout.len() }
+    total
+}
 
 pub fn Store.proof(s: Store, name: str) -> Option<Proof> {
     let .Some(key) = digest_bytes(name) else { return .None }
-    let .Some(row) = s.book.rows.get_view(ProofKey { bytes: key }) else { return .None }
+    let .Some((b_idx, r_idx)) = table_lookup(s.book, key) else { return .None }
+    let row = s.book.batches[b_idx].rows[r_idx]
     let at = row.hint.to_u64()
     let slots: Vec<u32> = if row.hint == std.u32.MAX { [] } else if row.count == 1 { [row.hint] }
-        else { s.book.fanout.slice(at, at + row.count.to_u64()) }
+        else { s.book.batches[b_idx].fanout.slice(at, at + row.count.to_u64()) }
     let binding = Binding { name: name.clone(), hash: std.enc.hex_32(row.hash) }
     .Some(Proof { binding, first: row.first, count: row.count, slots })
 }
 
 priv fn index_proof(mut book: Book, move item: NewProof) {
-    if !item.fanout.is_empty() {
-        item.row.hint = book.fanout.len().to_u32()
-        for slot in item.fanout { book.fanout.push(slot) }
-    }
-    book.rows.insert(move item.name, move item.row)
+    book_push_row(mut book, item.row, item.fanout, true)
 }
 
-/// Recovery may renumber slots. Rebuild hints for live recipients only.
+/// Recovery may renumber slots. Rebuild hints and exact live recipient counts
+/// by walking only live slots (O(live log N) instead of scanning all receipts).
 priv fn restore_hints(mut book: Book, slots: Map<u64, u32>) {
-    if slots.is_empty() { return }
-    let rows = book.rows.values_view_mut()
-    for row in mut rows {
-        if row.count == 1 { row.hint = slots.lookup(row.first) ?? std.u32.MAX; continue }
-        for i in 0..row.count.to_u64() {
-            if slots.lookup(row.first + i) is .Some(slot) {
-                if row.hint == std.u32.MAX {
-                    row.hint = book.fanout.len().to_u32()
-                    for _ in 0..row.count.to_u64() { book.fanout.push(std.u32.MAX) }
-                }
-                book.fanout[row.hint.to_u64() + i] = slot
-            }
+    if slots.is_empty() || book.retained == 0 { return }
+    for id in slots.keys_view() {
+        let .Some(slot) = slots.lookup(id) else { continue }
+        let .Some((b_idx, r_idx)) = book_find_id(book, id) else { continue }
+        book.batches[b_idx].live_recipients += 1
+        let row = book.batches[b_idx].rows[r_idx]
+        if row.count == 1 {
+            book.batches[b_idx].rows[r_idx].hint = slot
+            continue
+        }
+        let offset = id - row.first
+        if row.hint == std.u32.MAX {
+            let base = book.batches[b_idx].fanout.len().to_u32()
+            book.batches[b_idx].rows[r_idx].hint = base
+            for _ in 0..row.count.to_u64() { book.batches[b_idx].fanout.push(std.u32.MAX) }
+            book.batches[b_idx].fanout[base.to_u64() + offset] = slot
+        } else {
+            book.batches[b_idx].fanout[row.hint.to_u64() + offset] = slot
         }
     }
 }
@@ -100,13 +409,13 @@ priv fn restore_hints(mut book: Book, slots: Map<u64, u32>) {
 /// failed append_bulk stages nothing, so undoing the marker restores the batch.
 pub fn Store.append_submission(mut s: Store, binding: Binding, envelopes: [std.bytes.Bytes], prefix: [u8], body: [u8], split: u64, tenant: str, due: u32) -> Vec<Ref> fails { Error } {
     if !s.options.journal || envelopes.len == 0 || envelopes.len > 100 { fail .BadOption }
-    let .Some(bytes) = digest_bytes(binding.name) else { fail .BadOption }
-    let name = ProofKey { bytes }
+    let .Some(name) = digest_bytes(binding.name) else { fail .BadOption }
     let .Some(hash) = digest_bytes(binding.hash) else { fail .BadOption }
     if s.book.uncertain || s.pipeline_error is .Some(_) { fail .Corrupt }
-    if (s.syncing != 0 && !s.pipeline) || s.book.rows.len() + s.book.inflight.len() + s.book.pending.len() >= MAX_PROOFS ||
-        s.book.rows.contains(name) || s.book.inflight.any({ p => p.name == name }) ||
-        s.book.pending.any({ p => p.name == name }) { fail .BatchFull }
+    let limit = max_proofs_for(s)
+    if (s.syncing != 0 && !s.pipeline) || s.book.retained + s.book.inflight.len() + s.book.pending.len() >= limit ||
+        book_contains(s.book, name) || s.book.inflight.any({ p => p.row.name == name }) ||
+        s.book.pending.any({ p => p.row.name == name }) { fail .BatchFull }
     let at = s.buf.len()
     let start = s.staged.len()
     if at + RECORD_HEADER + PROOF_BYTES > batch_limit(s) { fail .BatchFull }
@@ -119,21 +428,24 @@ pub fn Store.append_submission(mut s: Store, binding: Binding, envelopes: [std.b
         why => { s.staged.truncate(start); s.buf.truncate(at); fail why }
     }
     for i in start + 1..s.staged.len() { s.staged[i].bound = true }
-    let row = Row { hash, first, count: envelopes.len.to_u16() }
+    let row = StoredProof { name, hash, first, created: due, count: envelopes.len.to_u16() }
     let fanout = Vec.new<u32>()
     if refs.len() == 1 { row.hint = refs[0].slot }
     else { for r in refs { fanout.push(r.slot) } }
-    s.book.pending.push(NewProof { name, row, fanout })
+    s.book.pending.push(NewProof { row, fanout })
     refs
 }
 
-priv fn restore_proof(mut book: Book, data: [u8], first: u64, count: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(bytes) = digest_bytes(std.text.from_utf8_slice(data[0..64]) ?? "") else { fail std.sys.io(.Invalid, "receipt") }
-    let name = ProofKey { bytes }
-    let .Some(hash) = digest_bytes(std.text.from_utf8_slice(data[64..128]) ?? "") else { fail std.sys.io(.Invalid, "receipt") }
+priv fn restore_proof_bytes(mut book: Book, name: [u8; 32], hash: [u8; 32], first: u64, created: u32, count: u16, limit: u64) fails { std.sys.IoError } {
     if first == 0 || count > 100 || first > std.u64.MAX - count.to_u64()
-        || book.rows.len() >= MAX_PROOFS || book.rows.contains(name) { fail std.sys.io(.Invalid, "receipt") }
-    book.rows.insert(name, Row { hash, first, count })
+        || book.retained >= limit || book_contains(book, name) { fail std.sys.io(.Invalid, "receipt") }
+    book_push_row(mut book, StoredProof { name, hash, first, created, count }, [], false)
+}
+
+priv fn restore_proof(mut book: Book, data: [u8], first: u64, created: u32, count: u16, limit: u64) fails { std.sys.IoError } {
+    let .Some(name) = digest_bytes(std.text.from_utf8_slice(data[0..64]) ?? "") else { fail std.sys.io(.Invalid, "receipt") }
+    let .Some(hash) = digest_bytes(std.text.from_utf8_slice(data[64..128]) ?? "") else { fail std.sys.io(.Invalid, "receipt") }
+    restore_proof_bytes(mut book, name, hash, first, created, count, limit)?
 }
 
 /// Never deliver an unbound fragment after a torn write. A complete marker
@@ -141,6 +453,7 @@ priv fn restore_proof(mut book: Book, data: [u8], first: u64, count: u16) needs 
 priv fn restore_submission(mut s: Store, fd: std.os.Fd, found: Vec<Found>, at: u64, r: Record) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let count = r.attempts.to_u64()
     if count == 0 || count > 100 || r.id == 0 || r.id > std.u64.MAX - count { fail std.sys.io(.Invalid, s.dir) }
+    if s.receipt_expirable && r.id <= s.receipt_floor.expired_max_id { fail std.sys.io(.Invalid, s.dir) }
     let full = true
     for i in 0..count {
         let j = at + 1 + i
@@ -154,7 +467,8 @@ priv fn restore_submission(mut s: Store, fd: std.os.Fd, found: Vec<Found>, at: u
     let bytes = std.bytes.Bytes.new()
     if std.sys.Fs.read_at(fd, found[at].from + RECORD_HEADER, PROOF_BYTES, mut bytes)? != PROOF_BYTES ||
         std.hash.crc32c(bytes.view_of()) != r.crc { fail std.sys.io(.Invalid, s.dir) }
-    restore_proof(mut s.book, bytes.view_of(), r.id, if full { r.attempts } else { 0 })?
+    let created = if s.receipt_expirable { r.due } else { 0u32 }
+    restore_proof(mut s.book, bytes.view_of(), r.id, created, if full { r.attempts } else { 0 }, max_proofs_for(s))?
     s.segments[s.segments.len() - 1].proof_count += 1
     full
 }
@@ -170,24 +484,47 @@ priv fn mark_incomplete(mut s: Store, batch: u32, found: Vec<Found>) {
     s.segments[i].sound = good
 }
 
-/// Archive the prefix before unlinking it. Each segment names its immediate
-/// predecessor, including across failed segment creations. The oldest
-/// remaining header anchors the archive chain. Orphan copies are ignored.
-priv fn archive_segment(s: Store, seg: Segment) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let data = std.bytes.Bytes.with_capacity(24 + seg.proof_count * ARCHIVE_ROW)
-    data.push_u64_le(seg.id)
-    data.push_u64_le(seg.previous)
-    let names = s.book.rows.keys_view()
-    let rows = s.book.rows.values_view()
-    for i in seg.first_proof..seg.first_proof + seg.proof_count {
-        let row = rows[i]
-        data.push_str(std.enc.hex_32(names[i].bytes))
-        data.push_str(std.enc.hex_32(row.hash))
-        data.push_u64_le(row.first)
-        data.push_u16_le(row.count)
+/// Archive the prefix before unlinking it. Expirable layouts (v12–v16) write
+/// compact binary BLODARC2 archives with timestamps and segment salt; legacy
+/// layouts (v5–v11) keep the original v1 hex format unchanged.
+priv fn archive_segment(s: Store, seg: Segment, batch_idx: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = s.book.batches[batch_idx].rows.view_of()
+    let data = if s.receipt_expirable {
+        let out = std.bytes.Bytes.with_capacity(ARCHIVE2_HEADER + 8 + rows.len * ARCHIVE2_ROW)
+        out.push_bytes(ARCHIVE2_MAGIC)
+        out.push_u32_le(2)
+        out.push_u32_le(0)
+        out.push_u64_le(seg.id)
+        out.push_u64_le(seg.previous)
+        out.push_u64_le(seg.salt)
+        out.push_u32_le(s.book.batches[batch_idx].oldest_created)
+        out.push_u32_le(s.book.batches[batch_idx].newest_created)
+        out.push_u64_le(s.book.batches[batch_idx].min_id)
+        out.push_u64_le(s.book.batches[batch_idx].max_id)
+        for row in rows {
+            out.push_bytes(row.name)
+            out.push_bytes(row.hash)
+            out.push_u64_le(row.first)
+            out.push_u32_le(row.created)
+            out.push_u16_le(row.count)
+        }
+        let sum = std.hash.xxh64(out.view_of(), 0)
+        out.push_u64_le(sum)
+        move out
+    } else {
+        let out = std.bytes.Bytes.with_capacity(24 + rows.len * ARCHIVE_ROW)
+        out.push_u64_le(seg.id)
+        out.push_u64_le(seg.previous)
+        for row in rows {
+            out.push_str(std.enc.hex_32(row.name))
+            out.push_str(std.enc.hex_32(row.hash))
+            out.push_u64_le(row.first)
+            out.push_u16_le(row.count)
+        }
+        let sum = std.hash.xxh64(out.view_of(), 0)
+        out.push_u64_le(sum)
+        move out
     }
-    let sum = std.hash.xxh64(data.view_of(), 0)
-    data.push_u64_le(sum)
     let file = std.sys.AtomicFile.create(file_path(s.dir, "receipts-", seg.id), 384)?
     file.write_all(data.view_of()) catch { why => { file.abort(); fail why } }
     file.commit_durable(.Stable)?
@@ -222,49 +559,166 @@ priv fn has_archives(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.Fs.list(dir)?.any({ item => item.name.starts_with("receipts-") && item.name != "receipts-uncertain" })
 }
 
-priv fn restore_archives(mut s: Store, previous: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    // Walk the archive chain backward to validate ancestry, then load rows in
-    // ascending segment order so Book.rows stays in first-ID order for lookup.
-    let chain = Vec.new<u64>()
-    let id = previous
-    while id != 0 {
-        let path = file_path(s.dir, "receipts-", id)
-        let st = std.sys.Fs.lstat(path)?
-        if st.kind != .File || st.nlink > 1 || st.len < 24 || (st.len - 24) % ARCHIVE_ROW != 0 {
+@derive(Copy)
+priv struct ArchiveLink {
+    priv id: u64
+    priv prev: u64
+    priv salt: u64
+    priv row_count: u64
+}
+
+priv fn copy_32(bytes: [u8], at: u64) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = bytes[at + i] }
+    out
+}
+
+priv fn probe_archive(dir: str, id: u64, v2: bool) -> ArchiveLink needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = file_path(dir, "receipts-", id)
+    let st = std.sys.Fs.lstat(path)?
+    if v2 {
+        if st.kind != .File || st.nlink > 1 || st.len < ARCHIVE2_HEADER + 8 || (st.len - ARCHIVE2_HEADER - 8) % ARCHIVE2_ROW != 0 {
             fail std.sys.io(.Invalid, path)
         }
         let head = std.bytes.Bytes.new()
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.close_quiet(move fd)
-        if std.sys.Fs.read_at(fd, 0, 16, mut head)? != 16 { fail std.sys.io(.Invalid, path) }
-        let prev = std.bytes.load_u64_le(head.view_of(), 8)
-        if std.bytes.load_u64_le(head.view_of(), 0) != id || prev >= id { fail std.sys.io(.Invalid, path) }
-        chain.push(id)
-        id = prev
-    }
-    chain.reverse()
-    let last_first = 0u64
-    for seg_id in chain {
-        let path = file_path(s.dir, "receipts-", seg_id)
-        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 24 + ARCHIVE_ROW * (MAX_PROOFS - s.book.rows.len()))?
-        let bytes = data.view_of()
-        if bytes.len < 24 || (bytes.len - 24) % ARCHIVE_ROW != 0 || std.bytes.load_u64_le(bytes, 0) != seg_id ||
-            std.bytes.load_u64_le(bytes, 8) >= seg_id || std.bytes.load_u64_le(bytes, bytes.len - 8) != std.hash.xxh64(bytes[0..bytes.len - 8], 0) {
+        if std.sys.Fs.read_at(fd, 0, ARCHIVE2_HEADER, mut head)? != ARCHIVE2_HEADER { fail std.sys.io(.Invalid, path) }
+        let h = head.view_of()
+        if !std.bytes.eq(h[0..8], ARCHIVE2_MAGIC) || std.bytes.load_u32_le(h, 8) != 2 || std.bytes.load_u32_le(h, 12) != 0 {
             fail std.sys.io(.Invalid, path)
         }
-        let pos = 16u64
-        while pos < bytes.len - 8 {
-            let first = std.bytes.load_u64_le(bytes, pos + PROOF_BYTES)
-            let count = std.bytes.load_u16_le(bytes, pos + PROOF_BYTES + 8)
-            if s.options.event_journal_bytes != 0 {
-                if count == 0 || first <= last_first || first > s.floor.reclaimed_max_id ||
-                    count.to_u64() - 1 > s.floor.reclaimed_max_id - first {
-                    fail std.sys.io(.Invalid, path)
-                }
-            }
-            restore_proof(mut s.book, bytes[pos..pos + PROOF_BYTES], first, count)?
-            if count > 0 { last_first = first + count.to_u64() - 1 }
-            pos += ARCHIVE_ROW
+        let seg_id = std.bytes.load_u64_le(h, 16)
+        let prev = std.bytes.load_u64_le(h, 24)
+        let salt = std.bytes.load_u64_le(h, 32)
+        if seg_id != id || prev >= id { fail std.sys.io(.Invalid, path) }
+        return ArchiveLink { id, prev, salt, row_count: (st.len - ARCHIVE2_HEADER - 8) / ARCHIVE2_ROW }
+    }
+    if st.kind != .File || st.nlink > 1 || st.len < 24 || (st.len - 24) % ARCHIVE_ROW != 0 {
+        fail std.sys.io(.Invalid, path)
+    }
+    let head = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.read_at(fd, 0, 16, mut head)? != 16 { fail std.sys.io(.Invalid, path) }
+    let prev = std.bytes.load_u64_le(head.view_of(), 8)
+    if std.bytes.load_u64_le(head.view_of(), 0) != id || prev >= id { fail std.sys.io(.Invalid, path) }
+    ArchiveLink { id, prev, salt: 0, row_count: (st.len - 24) / ARCHIVE_ROW }
+}
+
+priv fn restore_archives(mut s: Store, previous: u64, first_seg_id: u64, first_seg_salt: u64) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stop_at = s.receipt_floor.expired_through
+    let v2 = s.receipt_expirable
+    let limit = max_proofs_for(s)
+    // Walk the archive chain backward from chain[0].prev_id down to expired_through.
+    let chain = Vec.new<ArchiveLink>()
+    let total_rows = 0u64
+    let id = previous
+    while id != 0 && id != stop_at {
+        if id < stop_at { fail std.sys.io(.Invalid, s.dir) }
+        let link = probe_archive(s.dir, id, v2)?
+        if total_rows + link.row_count > limit { fail std.sys.io(.Invalid, s.dir) }
+        total_rows += link.row_count
+        id = link.prev
+        chain.push(link)
+    }
+    if id != stop_at { fail std.sys.io(.Invalid, s.dir) }
+    chain.reverse()
+    if stop_at > 0 {
+        // Verify receipt-floor-v1's first_retained and salt bind the exact successor.
+        let (exp_first, exp_salt) = if chain.is_empty() { (first_seg_id, first_seg_salt) } else { (chain[0].id, chain[0].salt) }
+        if s.receipt_floor.first_retained != exp_first || s.receipt_floor.first_retained_salt != exp_salt {
+            fail std.sys.io(.Invalid, s.dir)
         }
     }
+    // For non-retained expirable layouts (v12–v14), check read-only for an
+    // interrupted unlink of expired_through and reject any stale archive older
+    // than expired_through; recover() performs the unlink after full replay succeeds.
+    let drop_expired: Option<u64> = .None
+    if v2 && !s.event_reclaimable {
+        for entry in std.sys.Fs.list(s.dir)? {
+            if !entry.name.starts_with("receipts-") || entry.name == "receipts-uncertain" { continue }
+            let .Some(aid) = parse_archive_name(entry.name) else { fail std.sys.io(.Invalid, s.dir) }
+            if stop_at > 0 && aid == stop_at {
+                let path = file_path(s.dir, "receipts-", aid)
+                let st = std.sys.Fs.lstat(path)?
+                if st.kind != .File || st.nlink > 1 { fail std.sys.io(.Invalid, path) }
+                drop_expired = .Some(aid)
+            } else if aid < stop_at {
+                fail std.sys.io(.Invalid, s.dir)
+            }
+        }
+    }
+    if total_rows > 0 { reserve_table(mut s.book, total_rows) }
+    let last_first = s.receipt_floor.expired_max_id
+    for link in chain {
+        let path = file_path(s.dir, "receipts-", link.id)
+        if v2 {
+            let max_bytes = ARCHIVE2_HEADER + 8 + ARCHIVE2_ROW * (limit - s.book.retained)
+            let data = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+            let bytes = data.view_of()
+            if bytes.len < ARCHIVE2_HEADER + 8 || (bytes.len - ARCHIVE2_HEADER - 8) % ARCHIVE2_ROW != 0 ||
+                !std.bytes.eq(bytes[0..8], ARCHIVE2_MAGIC) || std.bytes.load_u32_le(bytes, 8) != 2 ||
+                std.bytes.load_u32_le(bytes, 12) != 0 || std.bytes.load_u64_le(bytes, 16) != link.id ||
+                std.bytes.load_u64_le(bytes, 24) != link.prev || std.bytes.load_u64_le(bytes, 32) != link.salt ||
+                std.bytes.load_u64_le(bytes, bytes.len - 8) != std.hash.xxh64(bytes[0..bytes.len - 8], 0) {
+                fail std.sys.io(.Invalid, path)
+            }
+            let h_oldest = std.bytes.load_u32_le(bytes, 40)
+            let h_newest = std.bytes.load_u32_le(bytes, 44)
+            let h_min_id = std.bytes.load_u64_le(bytes, 48)
+            let h_max_id = std.bytes.load_u64_le(bytes, 56)
+            book_add_batch_cap(mut s.book, link.id, link.prev, link.salt, true, link.row_count)
+            let b_idx = s.book.batches.len() - 1
+            let pos = ARCHIVE2_HEADER
+            let end = bytes.len - 8
+            while pos < end {
+                let name = copy_32(bytes, pos)
+                let hash = copy_32(bytes, pos + 32)
+                let first = std.bytes.load_u64_le(bytes, pos + 64)
+                let created = std.bytes.load_u32_le(bytes, pos + 72)
+                let count = std.bytes.load_u16_le(bytes, pos + 76)
+                if s.options.event_journal_bytes != 0 {
+                    if count == 0 || first <= last_first || first > s.floor.reclaimed_max_id ||
+                        count.to_u64() - 1 > s.floor.reclaimed_max_id - first {
+                        fail std.sys.io(.Invalid, path)
+                    }
+                } else if first <= last_first {
+                    fail std.sys.io(.Invalid, path)
+                }
+                restore_proof_bytes(mut s.book, name, hash, first, created, count, limit)?
+                if count > 0 { last_first = std.num.max(last_first, first + count.to_u64() - 1) }
+                pos += ARCHIVE2_ROW
+            }
+            if s.book.batches[b_idx].oldest_created != h_oldest ||
+                s.book.batches[b_idx].newest_created != h_newest ||
+                s.book.batches[b_idx].min_id != h_min_id ||
+                s.book.batches[b_idx].max_id != h_max_id {
+                fail std.sys.io(.Invalid, path)
+            }
+        } else {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(path, 24 + ARCHIVE_ROW * (limit - s.book.retained))?
+            let bytes = data.view_of()
+            if bytes.len < 24 || (bytes.len - 24) % ARCHIVE_ROW != 0 || std.bytes.load_u64_le(bytes, 0) != link.id ||
+                std.bytes.load_u64_le(bytes, 8) >= link.id || std.bytes.load_u64_le(bytes, bytes.len - 8) != std.hash.xxh64(bytes[0..bytes.len - 8], 0) {
+                fail std.sys.io(.Invalid, path)
+            }
+            book_add_batch_cap(mut s.book, link.id, link.prev, 0, true, link.row_count)
+            let pos = 16u64
+            while pos < bytes.len - 8 {
+                let first = std.bytes.load_u64_le(bytes, pos + PROOF_BYTES)
+                let count = std.bytes.load_u16_le(bytes, pos + PROOF_BYTES + 8)
+                if s.options.event_journal_bytes != 0 {
+                    if count == 0 || first <= last_first || first > s.floor.reclaimed_max_id ||
+                        count.to_u64() - 1 > s.floor.reclaimed_max_id - first {
+                        fail std.sys.io(.Invalid, path)
+                    }
+                }
+                restore_proof(mut s.book, bytes[pos..pos + PROOF_BYTES], first, 0, count, limit)?
+                if count > 0 { last_first = first + count.to_u64() - 1 }
+                pos += ARCHIVE_ROW
+            }
+        }
+    }
+    drop_expired
 }

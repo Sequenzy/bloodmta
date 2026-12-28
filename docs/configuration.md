@@ -281,6 +281,12 @@ understand v3 cannot open new v4 queues.
 ## Spool compatibility
 
 Keep a new spool for each [journal format](../API.md#inline-receipt-journal).
+New journal spools (`LOCK/v12`–`v16`) enable crash-safe receipt expiry
+(`BLODARC2` archives and `receipt-floor-v1`, default 7-day retention).
+Pre-existing `LOCK/v5`–`v11` spools keep permanent receipts when
+`api.receipt_retention_seconds` is omitted and refuse explicit retention
+or `max_receipts > 1,000,000` without converting the spool. Older binaries
+refuse `LOCK/v12`–`v16` at lock validation.
 The [retained event formats](event-atomicity.md) require a full spool backup.
 Keep [administrative snapshots and companions](queue-admin.md#restore-controls-with-the-spool)
 with the spool. Older executables may ignore holds and cancellations.
