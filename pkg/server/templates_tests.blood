@@ -668,7 +668,9 @@ test "deferred and eager dkim_sign hooks observe identical pre-tracking pre-Mess
         s.engine.closed(site)
         assert saw_deferred_signed
         std.sync.Shared.with_mutex(probe, { st =>
-            assert st.calls == 2 && !st.saw_message_id && !st.saw_tracking
+            // 1 eager + 1 deferred admission preflight + 1 deferred delivery materialization = 3 calls,
+            // all observing identical pre-tracking, pre-Message-ID headers.
+            assert st.calls == 3 && !st.saw_message_id && !st.saw_tracking
         })
     }
 }
@@ -707,5 +709,129 @@ test "Server.run allocates background delivery sealers for deferred templates wh
     } {
         let (saw_async_seals, saw_async_policy, turns) = run_async_deferred_check()?
         assert saw_async_seals && saw_async_policy && turns >= 2
+        // Constrained carrier budgets (0 or 1 free carrier) cannot satisfy both
+        // background sealer and policy pools -> plan returns 0 for at least one.
+        let (s0, p0) = plan_async_workers(true, true, false, true, 1, 2, 0, 0, 0)
+        assert s0 == 0 || p0 == 0
+        let (s1, p1) = plan_async_workers(true, true, false, true, 1, 3, 0, 0, 0)
+        assert s1 == 1 && p1 == 0
+        let (s2, p2) = plan_async_workers(true, true, false, true, 1, 4, 0, 0, 0)
+        assert s2 == 1 && p2 == 1
+    }
+}
+
+test "LOCK/deferred-v1 sync failure retries full sync before crash recovery" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
+        let cfg = template_config(true, false)
+        let def = r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"u@example.test","name":"Ada"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"Hello {{ name }}"}}"#
+        let saw_marker_sync_fail = false
+        for at in 1..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let marker_failed = false
+            {
+                let (s, _) = Server.start(cfg.clone(), "/q-sync", mta.Settings { hostname: "mx.example.org" })?
+                defer s.stop_now()
+                // Inject a fault at every step so we specifically hit sync/sync_dir right AFTER LOCK/deferred-v1 is created.
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, meta_eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+                let ans = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "sync-1", body: def.clone() }, 1_800_000_000_000)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if ans.status == 503 && s.held() == 0 && std.sys.Fs.exists("/q-sync/LOCK/deferred-v1")? {
+                    marker_failed = true
+                    saw_marker_sync_fail = true
+                    // Retry must repeat both file and directory syncs before acknowledging.
+                    let ok_ans = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "sync-2", body: def.clone() }, 1_800_000_000_000)
+                    assert ok_ans.status == 200 && s.held() == 1
+                }
+            }
+            if marker_failed {
+                std.sim.Disk.crash(99)
+                assert std.sys.Fs.exists("/q-sync/LOCK/deferred-v1")?
+                let (again, _) = Server.start(cfg.clone(), "/q-sync", mta.Settings { hostname: "mx.example.org" })?
+                defer again.stop_now()
+                assert again.held() == 1
+                break
+            }
+        }
+        assert saw_marker_sync_fail
+    }
+}
+
+test "deferred DKIM policy preflight honors skip_dkim and alt_dkim, multi-signer 1000-field cap, and temporary 451 policy deferral" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, false)
+    } {
+        let cfg = template_config(true, false)
+        cfg.signing = [
+            dkim.Setup {
+                key: "k1", domain: "bounce.example.org", selector: "s1",
+                headers: dkim.default_headers(), oversign: ["from"],
+                identity: .Some(dkim.Identity { from_domain: "news.example.org", signing_domain: "news.example.org", platform: false }),
+            },
+            dkim.Setup {
+                key: "k2", domain: "bounce.example.org", selector: "s2",
+                headers: dkim.default_headers(), oversign: ["from"],
+                identity: .Some(dkim.Identity { from_domain: "alt.example.org", signing_domain: "alt.example.org", platform: false }),
+            },
+        ]
+        if cfg.api is .Some(a) {
+            let login = Login { sender_domains: ["bounce.example.org"], ..a.login }
+            cfg.api = .Some(ApiConfig { login, ..a })
+        }
+        let (s, _) = Server.start(cfg, "/q-pol-pref", mta.Settings { hostname: "mx.example.org", limits: queue.Limits { max_connections: 1 } })?
+        defer s.stop_now()
+
+        // 1. With skip_dkim = true, non-matching From passes deferred admission (matches eager).
+        std.sync.Shared.with_mutex(state, { mut st => st.skip_dkim = true })
+        let other_from = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"a@other.example.org"},"subject":"Skip","text_body":"ok"}}"#
+        let r_skip = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "p-skip", body: other_from.clone() }, 1_800_000_000_000)
+        assert r_skip.status == 200 && s.held() == 1
+
+        // 2. With alt_dkim = true, policy selects setup[1] (alt.example.org): news.example.org is rejected, alt.example.org succeeds.
+        std.sync.Shared.with_mutex(state, { mut st => st.skip_dkim = false; st.alt_dkim = true })
+        let news_from = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"a@news.example.org"},"subject":"Wrong","text_body":"ok"}}"#
+        let r_bad_alt = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "p-bad-alt", body: news_from }, 1_800_000_000_000)
+        assert r_bad_alt.status == 422 && s.held() == 1
+
+        // 3. Multi-signer 1,000-field boundary: 997 headers + Date + Message-ID + Received + 1 DKIM = 1001 -> rejected!
+        let h996 = "X-H: 1\\r\\n".repeat(996)
+        let raw_1001 = "From: a@alt.example.org\\r\\n$h996\\r\\nbody"
+        let req_over = "{\"template_dialect\":\"Static\",\"deferred_generation\":true,\"envelope_sender\":\"b@bounce.example.org\",\"recipients\":[{\"email\":\"u@example.test\"}],\"content\":\"$raw_1001\"}"
+        let r_over = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "p-1001", body: req_over }, 1_800_000_000_000)
+        assert r_over.status == 422 && s.held() == 1
+
+        // 4. Temporary 451 policy rejection on deferred materialization defers with 451 + policy text (NOT DKIM signing failed).
+        let temp_req = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@bounce.example.org","recipients":[{"email":"t@example.test"}],"content":{"from":{"email":"a@alt.example.org"},"subject":"Temp","text_body":"ok","headers":{"X-Reject":"temp"}}}"#
+        let r_temp = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "p-temp", body: temp_req }, 1_800_000_000_000)
+        assert r_temp.status == 200 && s.held() == 2
+
+        s.engine.advance(1_800_000_001)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        }
+        let .Some((site, _)) = s.engine.connect(1_800_000_001_000) else { assert false; return }
+        s.engine.connected(site)
+        let saw_temp_policy = false
+        for _ in 0..2 {
+            let .Sign { job } = s.engine.take(site, 1_800_000_001_000) else { assert false; return }
+            match job.sign(s.config.signing, s.config.signing_policy) {
+                .Ok(msg) => s.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+                .Err(failed) => {
+                    s.engine.sign_failed(move failed, 1_800_000_001)
+                    for ev in s.engine.take_events() {
+                        if ev is .Deferred { why, .. } {
+                            assert why.contains("Temporarily rejected") && !why.contains("DKIM signing failed")
+                            saw_temp_policy = true
+                        }
+                    }
+                }
+            }
+        }
+        s.engine.closed(site)
+        assert saw_temp_policy
     }
 }

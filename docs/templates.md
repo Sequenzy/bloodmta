@@ -229,9 +229,13 @@ records under one atomic durable receipt:
   BloodMTA durably writes `LOCK/deferred-v1` inside the spool lock directory so
   older binaries that do not understand deferred envelopes fail closed on open
   instead of quarantining acknowledged mail. To roll back to a pre-template
-  binary, drain the spool to zero held messages first (`blodmta_queue_messages == 0`)
-  and start from a clean spool (or remove `LOCK/deferred-v1` only once the spool
-  is completely empty).
+  binary, drain all live messages first (`blodmta_queued_messages == 0`). On
+  non-retained spools, start from a clean spool (or remove `LOCK/deferred-v1`
+  only once no deferred segments remain). On retained event journals (`v8`–`v16`),
+  zero live messages can still leave historical deferred envelopes in retained
+  segments that older binaries cannot decode during event projection, so export
+  needed history and wait for retained segments to reclaim past the last
+  deferred segment (or start a fresh spool) before rolling back.
 - **Delivery materialization & DKIM**: when the scheduler pops a deferred
   message for delivery, it materializes the MIME body from `BLODTPL1` (on the
   background delivery worker pool whenever `sign_on_delivery = true` or
