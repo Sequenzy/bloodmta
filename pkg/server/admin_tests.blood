@@ -1,5 +1,12 @@
 namespace server
 
+priv fn admin_test_config() -> Config {
+    let c = journal_config(4, 0)
+    c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000),
+        admin_token_sha256: .Some([42u8; 32]), max_receipts: 4, journal_receipts: true })
+    c
+}
+
 test "admin durations use bounded whole seconds and an explicit deadline" {
     assert admin_duration("30 seconds")? == 30_000
     assert admin_duration("24h")? == 86_400_000
@@ -21,6 +28,67 @@ test "admin durations use bounded whole seconds and an explicit deadline" {
     assert !admin_id("0123456789ab-cdef-0123-456789abcdef-")
 }
 
+test "admin rules keep their remaining duration and expire once across a wall clock rollback" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(admin_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        assert route_api(mut s, submit_request("one"), now).status == 201
+        let .Some((q, _)) = s.engine.unresolved() else { assert false; return }
+        s.engine.routed(q, dns.Route { site: "mx.test", hosts: [dns.Host { name: "test", addresses: [.V4 { bits: 1 }] }] }, seconds(now))
+        let list = HttpRequest { method: "GET", path: "/api/admin/suspend-ready-q/v1", authorized: true }
+        let inspect = HttpRequest { method: "GET", authorized: true,
+            path: "/api/admin/inspect-ready-q/v1?queue_name=unspecified-%3Emx.test%40smtp_client&limit=0" }
+        let hold = HttpRequest { method: "POST",
+            body: r#"{"name":"unspecified->mx.test@smtp_client","duration":"86400s","reason":"review"}"#, ..list.clone() }
+        let start = now + 5_000
+        let end = start + 86_400_000
+        assert route_api(mut s, hold, start).status == 200
+        let full = route_api(mut s, list, start)
+        assert full.status == 200 && full.body.contains("\"duration\":\"86400s\"")
+        assert route_api(mut s, list, start - 1).body == full.body
+        let ready = route_api(mut s, inspect, start - 1)
+        assert ready.status == 200 && ready.body.contains("\"duration\":\"86400s\"")
+        assert ready.body.contains("\"now\":\"${admin_stamp(start)}\"")
+        let last = route_api(mut s, list, end - 1)
+        assert last.body.contains("\"duration\":\"1s\"")
+        assert route_api(mut s, list, now).body == last.body
+        assert route_api(mut s, inspect, now).body.contains("\"duration\":\"1s\"")
+        assert route_api(mut s, list, end).body == "[]"
+        assert route_api(mut s, inspect, now).body.contains("\"suspended\":null")
+        assert !s.engine.admin_counts()[0].held
+    }
+}
+
+test "admin registration uses the rule clock for relative and absolute deadlines during rollback" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(admin_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let start = 1_798_761_600_000u64
+        let back = start - 5_000
+        let list = HttpRequest { method: "GET", path: "/api/admin/suspend/v1", authorized: true }
+        assert route_api(mut s, list, start).body == "[]"
+        let request = HttpRequest { method: "POST", ..list.clone() }
+        request.body = r#"{"tenant":"t","reason":"past","expires":"2027-01-01T00:00:00Z"}"#
+        assert route_api(mut s, request, back).status == 400
+        request.body = r#"{"tenant":"t","reason":"too long","expires":"2027-01-02T00:00:00.001Z"}"#
+        assert route_api(mut s, request, back).status == 400
+        request.body = r#"{"tenant":"t","reason":"relative","duration":"1s"}"#
+        assert route_api(mut s, request, back).status == 200
+        request.body = r#"{"tenant":"t","reason":"absolute","expires":"2027-01-01T00:00:02Z"}"#
+        assert route_api(mut s, request, back).status == 200
+        assert s.engine.admin_rules().len() == 2
+        assert s.engine.admin_rules()[0].expires_ms == start + 1_000
+        assert s.engine.admin_rules()[1].expires_ms == start + 2_000
+        assert route_api(mut s, list, start + 1_000).body.contains("\"reason\":\"absolute\"")
+        assert s.engine.admin_rules().len() == 1
+        assert route_api(mut s, list, start + 2_000).body == "[]"
+        request.body = r#"{"tenant":"t","reason":"default"}"#
+        assert route_api(mut s, request, back).status == 200
+        assert s.engine.admin_rules()[0].expires_ms == start + 2_000 + 300_000
+    }
+}
+
 test "admin selectors reject duplicate, ambiguous, unsupported and empty fields" {
     for s in [r#"{"domain":"example.org","domain":"other.test","reason":"x"}"#,
               r#"{"domain":"example.org","d\u006fmain":"other.test","reason":"x"}"#,
@@ -40,12 +108,9 @@ test "admin selectors reject duplicate, ambiguous, unsupported and empty fields"
 
 test "ready state API filters a live connection limit by source and site" {
     provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
-        let c = journal_config(4, 0)
-        c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000),
-            admin_token_sha256: .Some([42u8; 32]), max_receipts: 4, journal_receipts: true })
         let settings = mta.Settings { hostname: "mx.test",
             limits: queue.Limits { max_connections: 1, connect_rate: queue.Rate { count: 1 } } }
-        let (s, _) = Server.start(move c, "/q", move settings)?
+        let (s, _) = Server.start(admin_test_config(), "/q", move settings)?
         defer s.stop_now()
         let now = now_ms()
         let path = "/api/admin/ready-q-states/v1"
@@ -75,14 +140,11 @@ test "ready state API filters a live connection limit by source and site" {
 
 test "ready state API merges provider limits for one MX list and matches a full filter" {
     provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
-        let c = journal_config(4, 0)
-        c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000),
-            admin_token_sha256: .Some([42u8; 32]), max_receipts: 4, journal_receipts: true })
         let settings = mta.Settings { hostname: "mx.test", providers: [
             mta.Provider { name: "slots", domains: ["example.net"], limits: queue.Limits { max_connections: 1 } },
             mta.Provider { name: "rate", domains: ["other.test"], limits: queue.Limits { connect_rate: queue.Rate { count: 1 } } },
         ] }
-        let (s, _) = Server.start(move c, "/q", move settings)?
+        let (s, _) = Server.start(admin_test_config(), "/q", move settings)?
         defer s.stop_now()
         let now = now_ms()
         for key in ["a", "b", "c", "d"] {

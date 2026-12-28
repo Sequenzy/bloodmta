@@ -23,6 +23,7 @@ PATH = "/v1/events"
 MAX_LINE = 128 * 1024
 MAX_BATCH = 512 * 1024
 MAX_PENDING = 100_000
+MAX_ATTEMPTS = 65535  # The journal's u16 counter saturates while retries continue.
 LOG_BLOCK = 64 * 1024
 CHECKPOINT = b"blocks-v1:"
 FIELDS = {
@@ -129,8 +130,10 @@ def validate_event(db, event, highest):
     row = db.execute("SELECT recipient,dsn,attempts FROM active WHERE id=?", (ident,)).fetchone()
     require(row and event["to"] == row[0], "inconsistent_history")
     if kind == "deferred":
+        previous = row[2]
+        require(type(previous) is int and 0 <= previous <= MAX_ATTEMPTS, "inconsistent_history")
         attempts, until = event["attempts"], event["until"]
-        require(type(attempts) is int and attempts == row[2] + 1 and attempts <= 65535
+        require(type(attempts) is int and attempts == min(previous + 1, MAX_ATTEMPTS)
                 and type(until) is int and 0 <= until < 2**32)
         db.execute("UPDATE active SET attempts=? WHERE id=?", (attempts, ident))
     else:

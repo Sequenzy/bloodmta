@@ -127,9 +127,13 @@ contains `node` (the outbox UUID), `start` (the zero-based ordinal of the
 first event) and `events` (1–128 native event objects). A batch is at most
 512 KiB. Each input record is a UTF-8 JSON object with a trailing LF,
 at most 128 KiB including the LF. Acceptance IDs are increasing decimal
-strings. Each deferred attempt increments by one, recipients stay fixed,
-and each ID has at most one terminal verdict. Delivery status notifications
-use distinct IDs and empty envelope senders.
+strings. Recipients stay fixed and each ID has at most one terminal verdict.
+Delivery status notifications use distinct IDs and empty envelope senders.
+
+For each ID, `attempts` starts at 1 on the first `deferred` event and
+increases by one until it reaches 65535. Each later deferral keeps
+`attempts` at 65535 and carries its own `until` deadline. Use the event's
+position in the stream to distinguish these deferrals.
 
 `Idempotency-Key` is the lowercase hexadecimal SHA-256 digest of the exact
 body. `X-BloodMTA-Timestamp` contains decimal Unix seconds, with a five-minute
