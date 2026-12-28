@@ -303,6 +303,104 @@ priv fn normalize_text_part(src: str, max_out: u64) -> (std.bytes.Bytes, bool, b
     (move out, lines_ok, eight_bit)
 }
 
+/// Exact encoded length of `raw_len` bytes formatted as 76-char CRLF-wrapped Base64.
+priv fn wrapped_base64_len(raw_len: u64) -> u64 {
+    if raw_len == 0 { return 0 }
+    let b64 = ((raw_len + 2) / 3) * 4
+    let lines = (b64 + 75) / 76
+    b64 + lines * 2
+}
+
+/// Validates a complete CRLF MIME header block (without trailing blank line).
+/// Checks field-name syntax, no initial continuation line, single nonempty From,
+/// optional Bcc/Resent-Bcc/folded-From rejection, <= 998-byte lines, and hop count.
+pub fn validate_raw_header_block(hdrs: [u8], forbid_bcc: bool) -> bool {
+    if hdrs.len == 0 { return false }
+    let at = 0u64
+    let fields = 0u64
+    let in_from = false
+    let have_from = false
+    let from_text = false
+    let received = 0u64
+    while at < hdrs.len {
+        let cr = std.bytes.find_byte3(hdrs, at, hdrs.len, '\r', '\n', 0u8)
+        if cr < hdrs.len && hdrs[cr] == 0u8 { return false }
+        let line = hdrs[at..cr]
+        if line.len == 0 || line.len > 998 { return false }
+        for c in line { if (c < 32u8 && c != '\t') || c == 127u8 { return false } }
+        let value_start = 0u64
+        if line[0] == ' ' || line[0] == '\t' {
+            if fields == 0 { return false }
+            if forbid_bcc {
+                let colon = std.bytes.find_byte(line, 0, line.len, ':')
+                if colon < line.len {
+                    let trimmed = std.bytes.trim_ascii(line[0..colon])
+                    if std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "bcc") ||
+                        std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "resent-bcc") ||
+                        std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "from") {
+                        return false
+                    }
+                }
+            }
+        } else {
+            let colon = std.bytes.find_byte(line, 0, line.len, ':')
+            if colon == 0 || colon == line.len { return false }
+            for c in line[0..colon] { if c <= 32u8 || c >= 127u8 { return false } }
+            fields += 1
+            in_from = std.bytes.eq_ignore_ascii_case(line, 0, colon, "from")
+            if in_from {
+                if have_from { return false }
+                have_from = true
+            } else if colon == 8 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "received") {
+                received += 1
+                if received > 100 { return false }
+            } else if forbid_bcc && (std.bytes.eq_ignore_ascii_case(line, 0, colon, "bcc") ||
+                std.bytes.eq_ignore_ascii_case(line, 0, colon, "resent-bcc")) {
+                return false
+            }
+            value_start = colon + 1
+        }
+        if in_from && std.bytes.trim_ascii(line[value_start..line.len]).len > 0 { from_text = true }
+        if cr < hdrs.len && hdrs[cr] == '\r' {
+            if cr + 1 >= hdrs.len || hdrs[cr + 1] != '\n' { return false }
+            at = cr + 2
+        } else if cr < hdrs.len {
+            at = cr + 1
+        } else {
+            at = hdrs.len
+        }
+    }
+    from_text
+}
+
+/// Validates a complete CRLF MIME message (headers + blank line + body).
+/// Used identically across admission and deferred delivery materialization.
+pub fn validate_mime_message(msg: [u8], forbid_bcc: bool) -> bool {
+    if msg.len < 4 { return false }
+    let sep = 0u64
+    let found = false
+    let i = 0u64
+    while i + 3 < msg.len {
+        if msg[i] == '\r' && msg[i + 1] == '\n' && msg[i + 2] == '\r' && msg[i + 3] == '\n' {
+            sep = i + 2
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found || sep == 0 { return false }
+    if !validate_raw_header_block(msg[0..sep], forbid_bcc) { return false }
+    let at = sep + 2
+    while at < msg.len {
+        let cr = std.bytes.find_byte3(msg, at, msg.len, '\r', '\n', 0u8)
+        if cr - at > 998 { return false }
+        if cr >= msg.len { return false }
+        if msg[cr] != '\r' || cr + 1 >= msg.len || msg[cr + 1] != '\n' { return false }
+        at = cr + 2
+    }
+    true
+}
+
 priv fn build_text_mime_part(subtype: str, rendered: str, max_out: u64) -> std.bytes.Bytes fails { TemplateError } {
     let (norm, lines_ok, eight_bit) = normalize_text_part(rendered, max_out)?
     let has_boundary = rendered.contains("=_bloodmta_")
@@ -315,9 +413,10 @@ priv fn build_text_mime_part(subtype: str, rendered: str, max_out: u64) -> std.b
         out.push_bytes(norm.view_of())
     } else {
         out.push_str("Content-Transfer-Encoding: base64\r\n\r\n")
-        if out.len() + (norm.len() * 4) / 3 + 64 > max_out { fail .OutputLimit }
+        if out.len() + wrapped_base64_len(norm.len()) > max_out { fail .OutputLimit }
         push_base64_lines(mut out, norm.view_of())
     }
+    if out.len() > max_out { fail .OutputLimit }
     out
 }
 
@@ -612,20 +711,29 @@ priv fn render_header_field(tpl: Option<Template>, lit: str, vars: [Entry], limi
     val
 }
 
-/// Validates ONLY header templates for one recipient (fast admission check for
-/// `deferred_generation: true` so CRLF header-injection attempts are caught before queueing).
-pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits) fails { TemplateError } {
+/// Validates header templates (and static raw MIME headers) for one recipient so
+/// CRLF injection and malformed headers are rejected at admission even in deferred mode.
+pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits, forbid_bcc: bool) -> Option<std.bytes.Bytes> fails { TemplateError } {
     let vars = build_recipient_vars(global_subst, recipient)
     let v = vars.view_of()
     match m.kind {
-        .Raw { header_tpl, .. } => {
-            if header_tpl is .Some(ht) {
-                let _ = ht.render(v, RenderOptions { escape: .RawHeaderBlock, limits })?
+        .Raw { header_tpl, literal_raw, .. } => {
+            let hdr_str = if header_tpl is .Some(ht) {
+                ht.render(v, RenderOptions { escape: .RawHeaderBlock, limits })?
+            } else {
+                let (h_end, _) = split_raw_mime(literal_raw)?
+                literal_raw[0..h_end].clone()
             }
+            let (norm_hdr, lines_ok, _) = normalize_text_part(hdr_str, limits.max_output_bytes)?
+            if !lines_ok || !validate_raw_header_block(norm_hdr.view_of(), forbid_bcc) {
+                fail .BadValue { detail: "invalid raw MIME headers" }
+            }
+            .Some(move norm_hdr)
         }
         .SimpleText { subject_tpl, literal_subject, .. } => {
             let subj = render_header_field(subject_tpl, literal_subject, v, limits)?
             if subj.len() > MAX_HEADER_VALUE_BYTES { fail .BadValue { detail: "subject exceeds 989 bytes" } }
+            .None
         }
         .Structured { from_name_tpl, from_name_lit, reply_to_email, reply_to_name_tpl, reply_to_name_lit, has_subject, subject_tpl, subject_lit, header_names, header_tpls, header_lits, .. } => {
             let fname = render_header_field(from_name_tpl, from_name_lit, v, limits)?
@@ -642,6 +750,7 @@ pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: Recipien
                 let hval = render_header_field(header_tpls[i], header_lits[i], v, limits)?
                 if hval.len() > MAX_HEADER_VALUE_BYTES { fail .BadValue { detail: "header value exceeds 989 bytes" } }
             }
+            .None
         }
     }
 }
@@ -662,7 +771,9 @@ pub fn CompiledMessage.render_for(m: CompiledMessage, recipient: RecipientSpec, 
                 combined.push_str(rendered_b)
                 combined.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } }
             } else { literal_raw.clone() }
-            let (norm, _, _) = normalize_text_part(full, max_out)?
+            let (norm, lines_ok, _) = normalize_text_part(full, max_out)?
+            if !lines_ok { fail .BadValue { detail: "raw MIME line exceeds 998 bytes" } }
+            if norm.len() > max_out { fail .OutputLimit }
             norm
         }
         .SimpleText { sender, subject_tpl, text_tpl, literal_subject, literal_text } => {
@@ -671,7 +782,7 @@ pub fn CompiledMessage.render_for(m: CompiledMessage, recipient: RecipientSpec, 
                 tt.render(v, RenderOptions { escape: .None, limits })?
             } else { literal_text.clone() }
             let (norm, lines_ok, body_eight) = normalize_text_part(body_txt, max_out)?
-            let out = std.bytes.Bytes.with_capacity(norm.len() + 256)
+            let out = std.bytes.Bytes.with_capacity(std.num.min(norm.len() + 256, max_out))
             push_address_header(mut out, "From", sender, "")?
             push_address_header(mut out, "To", recipient.email, recipient.name)?
             push_unstructured_header(mut out, "Subject", subj)?
@@ -682,9 +793,10 @@ pub fn CompiledMessage.render_for(m: CompiledMessage, recipient: RecipientSpec, 
                 out.push_bytes(norm.view_of())
             } else {
                 out.push_str("base64\r\n\r\n")
-                if out.len() + (norm.len() * 4) / 3 + 64 > max_out { fail .OutputLimit }
+                if out.len() + wrapped_base64_len(norm.len()) > max_out { fail .OutputLimit }
                 push_base64_lines(mut out, norm.view_of())
             }
+            if out.len() > max_out { fail .OutputLimit }
             out
         }
         .Structured {
