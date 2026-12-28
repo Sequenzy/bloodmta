@@ -1,0 +1,231 @@
+namespace server
+
+priv fn metered_batch(key: str, recipients: u64) -> HttpRequest {
+    let body = request("ann@example.org", recipients_json(recipients), r#"{"subject":"hi","text":"shared"}"#)
+    HttpRequest { body, ..submit_request(key) }
+}
+
+priv fn metered_mixed_config() -> Config {
+    let config = delivery_config()
+    config.api = .Some(ApiConfig {
+        port: 8000, login: quota_login("agent", 1000, 60_000), max_receipts: 16,
+        journal_receipts: true, kumo_static: true, sign_on_delivery: true, async_submissions: true,
+    })
+    config
+}
+
+test "metered journal grouping reserves maximum fanout per worker and respects fractional credit" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(journal_config(5, 300), "/q", mta.Settings { hostname: "mx.test" })?
+        defer { s.api_clients.clear(); s.stop_now() }
+        for i in 0..4 { ready_post(mut s, metered_batch("key$i", 100)) }
+        assert submission_count(s, 1000) == 3
+        assert route_api(mut s, metered_batch("old", 100), 1000).status == 201
+        assert submission_count(s, 1000) == 2
+        assert route_api(mut s, submit_request("another"), 1000).status == 201
+        // At 300/minute it takes exactly 200 ms to refill one recipient.
+        assert submission_count(s, 1000) == 0
+        std.sim.ClockCtrl.advance(199_000_000)
+        assert submission_count(s, 1000) == 0
+        std.sim.ClockCtrl.advance(1_000_000)
+        assert submission_count(s, 1000) == 2 && s.quotas[0].credit == 199 * 60_000
+        let replies = submit_group(mut s, 2, 1000)
+        assert replies.len() == 2 && replies.all({ answer => answer.status == 201 })
+        assert s.held() == 301 && s.receipt_count == 4 && s.quotas[0].credit == 0
+        assert route_api(mut s, submit_request("next"), 1000).status == 429
+        std.sim.ClockCtrl.advance(60_000_000_000)
+        // The last receipt slot still prevents a parallel pair after refill.
+        assert submission_count(s, 1000) < 2
+    }
+}
+
+test "metered journal grouping charges only staged recipients across native and Static keys" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, spool.Hardware,
+              std.tasks.PoolTasks, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(metered_mixed_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer { s.api_clients.clear(); s.stop_now() }
+        let old = route_api(mut s, kumo_post("old"), 1000)
+        assert old.status == 200 && old.body == kumo_accepted(0).body
+        let job = kumo_post("fresh")
+        job.body = job.body.replace("true", "false")
+        let batch = metered_batch("batch", 3)
+        ready_post(mut s, kumo_post("old"))
+        ready_post(mut s, HttpRequest { body: "{}", ..submit_request("invalid") })
+        ready_post(mut s, batch.clone())
+        ready_post(mut s, job.clone())
+        ready_post(mut s, submit_request("fresh"))
+        ready_post(mut s, batch.clone())
+        let n = submission_count(s, 1000)
+        assert n == 4 && s.quotas[0].credit == 999 * 60_000
+        let answers = submit_group(mut s, n, 1000)
+        assert answers.len() == 4 && s.pending_api.is_empty()
+        assert answers[0].status == 200 && answers[0].body == old.body
+        assert answers[1].status == 422 && journal_lookup(s, submit_request("invalid"), "") is .None
+        assert answers[2].status == 201 && answers[2].body == queued(201, [2, 3, 4], fingerprint(batch.body)).body
+        assert answers[3].status == 200 && answers[3].body == kumo_accepted(1).body
+        assert journal_lookup(s, job, "") is .Some(r) && r.ids == [5]
+        assert s.quotas[0].credit == 995 * 60_000
+        // Process both deferred duplicates as the next group, including
+        // a conflict across routes in the shared key namespace.
+        for _ in 0..n { let _ = s.api_ready.remove(0)? }
+        assert submission_count(s, 1000) == 2
+        let repeats = submit_group(mut s, 2, 1000)
+        assert repeats[0].status == 409 && repeats[0].body.contains("idempotency_conflict")
+        assert repeats[1].status == 200 && repeats[1].body == answers[2].body
+        assert s.quotas[0].credit == 995 * 60_000 && s.held() == 5 && s.receipt_count == 3
+    }
+}
+
+priv fn metered_client(mut s: Server, move post: HttpRequest) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (fd, peer) = std.sim.SimNet.pair()?
+    errdefer std.sys.Net.close_quiet(move peer)
+    let at = s.api_clients.len()
+    ready_post(mut s, move post)
+    let raw = std.os.into_raw(move fd)
+    s.api_clients[at].link.fd = raw
+    std.sys.Poll.register(mut s.poller, raw, token(API, at, s.api_clients[at].link.serial), std.sys.Interest.of(.Readable))?
+    peer
+}
+
+test "metered journal grouping stops before a provisional request even with ample credit" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(metered_mixed_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let first = metered_client(mut s, submit_request("first"))?
+        defer std.sys.Net.close_quiet(move first)
+        let second = metered_client(mut s, kumo_post("static"))?
+        defer std.sys.Net.close_quiet(move second)
+        let third = metered_client(mut s, pending_post("pending"))?
+        defer std.sys.Net.close_quiet(move third)
+        let last = metered_client(mut s, submit_request("pending"))?
+        defer std.sys.Net.close_quiet(move last)
+        assert submission_count(s, 1000) == 2
+        run_api(mut s, 1000)
+        assert read_replies(first)?.starts_with("HTTP/1.1 201 ")
+        assert read_replies(second)?.starts_with("HTTP/1.1 200 ")
+        assert s.api_ready.len() == 2 && s.pending_api.is_empty() && submission_count(s, 1000) == 0
+        assert s.quotas[0].credit == 998 * 60_000 && journal_lookup(s, pending_post("pending"), "") is .None
+        run_api(mut s, 1000)
+        let reply = read_replies(third)?
+        assert reply.starts_with("HTTP/1.1 202 ") && reply.contains("Preference-Applied: respond-async")
+        assert s.pending_api == ["pending"] && s.receipt_count == 2 && s.quotas[0].credit == 997 * 60_000
+        assert journal_lookup(s, pending_post("pending"), "") is .None
+        run_api(mut s, 1000)
+        assert read_replies(last)?.starts_with("HTTP/1.1 200 ")
+        assert s.pending_api.is_empty() && s.receipt_count == 3 && s.quotas[0].credit == 997 * 60_000
+    }
+}
+
+test "metered journal grouping leaves small bursts and file receipts on serial admission" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let files = group_config(4)
+        files.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 1000, 60_000), max_receipts: 4 })
+        let n = 0u64
+        for config in [files, journal_config(4, 1), journal_config(4, 199)] {
+            n += 1
+            let (s, _) = Server.start(config.clone(), "/q$n", mta.Settings { hostname: "mx.test" })?
+            defer { s.api_clients.clear(); s.stop_now() }
+            ready_post(mut s, submit_request("first"))
+            ready_post(mut s, submit_request("second"))
+            assert submission_count(s, 1000) == 0
+            let before = s.quotas[0].credit
+            assert route_api(mut s, submit_request("first"), 1000).status == 201
+            assert s.quotas[0].credit == before - 60_000
+        }
+    }
+}
+
+test "metered journal staging rebases stale debits and skips failed stages without gaps" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(journal_config(16, 3), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        // Deliberately bypass admission headroom. All four intents fit
+        // individually against the same three-recipient snapshot.
+        let .Ok(bad) = try prepare_request(mut s, submit_request("bad"), 1000) else { assert false; return }
+        bad.incoming.sign_on_delivery = true
+        let first = try prepare_request(mut s, metered_batch("first", 2), 1000)
+        let stale = try prepare_request(mut s, metered_batch("stale", 2), 1000)
+        let last = try prepare_request(mut s, submit_request("last"), 1000)
+        assert first is .Ok(_) && stale is .Ok(_) && last is .Ok(_)
+        let answers = submit_journal(mut s, [.Ok(move bad), move first, move stale, move last], 1000)
+        assert answers[0].status == 422 && answers[0].body.contains("cannot_store_message")
+        assert answers[1].status == 201 && answers[3].status == 201
+        assert answers[2].status == 429 && answers[2].retry_after == 20
+        assert journal_lookup(s, submit_request("bad"), "") is .None
+        assert journal_lookup(s, submit_request("stale"), "") is .None
+        assert journal_lookup(s, submit_request("first"), "") is .Some(r) && r.ids == [1, 2]
+        assert journal_lookup(s, submit_request("last"), "") is .Some(r) && r.ids == [3]
+        assert s.held() == 3 && s.receipt_count == 2 && s.quotas[0].credit == 0
+    }
+}
+
+test "metered journal sync failure preserves old receipts and keeps every staged debit until restart" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]) } {
+        let config = metered_mixed_config()
+        let batch = metered_batch("batch", 2)
+        let job = kumo_post("fresh")
+        let failed = false
+        let succeeded = false
+        for at in 0..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(config.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+            let prior = route_api(mut s, submit_request("old"), 1000)
+            assert prior.status == 201
+            let a = try prepare_request(mut s, batch, 1000)
+            let known = try prepare_request(mut s, submit_request("old"), 1000)
+            let b = try prepare_request(mut s, job, 1000)
+            let (answers, pending) = stage_journal_tail(mut s, [move a, move known, move b], 1000)
+            assert pending == [0, 2] && s.receipt_count == 1 && s.quotas[0].credit == 996 * 60_000
+            // Write the whole group first so the fault hits its sync.
+            assert (try s.engine.write_pending(1)) is .Ok(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            let safe = commit_journal(mut s, 1000)
+            resolve_journal(mut answers, pending, safe)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert answers[1].status == 200 && answers[1].body == prior.body
+            if safe {
+                succeeded = true
+                assert answers[0].status == 201 && answers[2].status == 200 && s.receipt_count == 3
+            } else {
+                failed = true
+                assert s.receipt_error && s.disk_error && s.receipt_count == 1
+                for i in [0u64, 2u64] { assert answers[i].status == 409 && answers[i].body == unknown().body }
+                assert route_api(mut s, batch, 1000).body == unknown().body
+                assert route_api(mut s, job, 1000).body == unknown().body
+            }
+            assert s.pending_api.is_empty() && s.quotas[0].credit == 996 * 60_000
+            s.stop_now()
+            std.sim.Disk.crash(57)
+            let (again, _) = Server.start(config.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer again.stop_now()
+            assert route_api(mut again, submit_request("old"), 2000).body == prior.body
+            assert again.quotas[0].credit == 1000 * 60_000
+            if safe { assert again.held() == 4 && again.receipt_count == 3 }
+            else { assert again.held() == 1 && again.receipt_count == 1 }
+            let retried = route_api(mut again, batch, 2000)
+            assert retried.status == if safe { 200 } else { 201 }
+            if safe { assert retried.body == answers[0].body }
+            assert route_api(mut again, job, 2000).body == kumo_accepted(0).body
+            assert again.held() == 4 && again.receipt_count == 3
+            assert again.quotas[0].credit == if safe { 1000 * 60_000 } else { 997 * 60_000 }
+            if failed && succeeded { break }
+        }
+        assert failed && succeeded
+    }
+}
+
+test "metered delivery resumes serial admission while a full wave is outstanding" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(metered_mixed_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer { s.api_clients.clear(); s.stop_now() }
+        ready_post(mut s, submit_request("next"))
+        ready_post(mut s, submit_request("another"))
+        assert route_api(mut s, metered_batch("wave", API_CONNECTIONS - 1), 1000).status == 201
+        assert submission_count(s, 1000) == 2
+        assert route_api(mut s, submit_request("fill"), 1000).status == 201
+        assert s.held() == API_CONNECTIONS && submission_count(s, 1000) == 0
+        assert route_api(mut s, submit_request("next"), 1000).status == 201
+        assert s.held() == API_CONNECTIONS + 1
+    }
+}

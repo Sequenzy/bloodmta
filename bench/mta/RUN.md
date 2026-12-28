@@ -1,7 +1,11 @@
 # Running the performance gate
 
 See [the 10× results](SCALING.md) and [earlier paired runs](RESULTS.md)
-for individual measurements.
+for individual measurements. To isolate RSA signing, use the
+[provider and worker scaling benchmark](signing_provider.md). Measure the time
+for two signatures on spare CPUs with the [latency probe](signing_latency.md). To measure
+two-key signing through durable HTTP and SMTP, use the
+[paired delivery benchmark](signing_delivery.md).
 
 On Linux, build a release binary and point `KUMOD` at a KumoMTA executable. The runner needs
 Python 3.9 or later, OpenSSL and writable space in `~/.cache` for one run at a time. Stop other
@@ -409,3 +413,48 @@ once per server and workload. The 100,000-message trial ran KumoMTA first.
   run_held_mail --size 1000 --messages 300000 bloodmta=.blood/bloodmta "kumod=$KUMOD"
 )
 ```
+
+## Comparing durable HTTP submissions across builds
+
+Use `http_groups.py` on Linux with two trusted BloodMTA executables, Python
+3.11+, uvloop, multidict, dkimpy and OpenSSL. Run from the repository root.
+Set `BEFORE` and `AFTER` to absolute executable paths. This example uses a
+new private directory on the local filesystem for disposable spools. It
+requires Bubblewrap with unprivileged user namespaces.
+
+```sh
+unset BLOOD_THREADS
+RUN=$(mktemp -d "$PWD/.blood/http-groups.XXXXXXXX")
+bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net \
+  --bind "$RUN" "$RUN" -- python3 -B bench/mta/http_groups.py \
+  --baseline "$BEFORE" --candidate "$AFTER" --root "$RUN/spools" \
+  --clients 8 --rounds 4 --output "$RUN/paired.json"
+```
+
+Each process serves one fresh v9 journal with prefill, a 64 MiB retained
+event budget and signing on delivery. Each persistent connection has one
+request outstanding. All clients share the same loopback listener. The
+default route is `/api/inject/v1` with Static MIME, keyed receipts and
+`deferred_generation=true`. The counters are zero on success, and the server
+still waits for durable acceptance. Use `--route native` to exercise
+`/v1/submissions` or `--clients 1` to measure a serial sender. Use a new
+output file each time. Compare both builds at identical concurrency.
+
+By default, the runner submits 1,024 unique messages per trial, with one
+recipient and one or two RSA-2048 DKIM signatures. Use `--case text:1`,
+`--case html:2` or `--case attachment:1` to narrow the matrix. Each pair
+uses the same messages and keys. Trial order reverses in successive rounds.
+`accept` counts HTTP replies per second. `confirmed` divides message count
+by time through both the final HTTP reply and final SMTP sink acceptance.
+`p50_us` and `p99_us` measure HTTP latency. `cpu_us` and `write_bytes` are
+MTA process CPU microseconds and Linux process I/O accounting per message.
+`rss` is peak MiB. The timer excludes Static receipt lookups, shutdown,
+event export and signature verification. A trial only passes after exact
+receipt digests, IDs, accepted and delivered events, SMTP envelopes,
+original headers and bodies, and every signature verify. The report retains
+counts and the event export digest. Repeat the run to recheck the messages.
+
+Use only reports with `complete=true`. Divide candidate `confirmed` by
+baseline `confirmed` for the same case and round. Inspect every ratio and
+its median per case. This local diagnostic excludes network latency, DNS,
+TLS, quotas, live traffic and slow receivers.
