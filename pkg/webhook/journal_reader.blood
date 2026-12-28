@@ -1,0 +1,330 @@
+/// Read-only projection of retained v8/v9 spool segments into `bloodmta.webhook.v1` events.
+/// Never modifies the journal's segment layout or holds any lock on `spool.Store`.
+namespace webhook
+
+pub const MAX_LIVE_META: u64 = 65_536
+
+@derive(std.Json)
+priv struct JournalDecision {
+    priv ms: u64
+    priv event: str
+    priv id: str
+    priv to: str
+    priv reply: str = ""
+    priv why: str = ""
+    priv attempts: u16 = 0
+    priv until: u32 = 0
+    priv source: str = ""
+    priv site: str = ""
+}
+
+/// Bounded per-message metadata remembered while projecting the journal forward.
+pub struct LiveMeta {
+    pub sender: str
+    pub recipient: str
+    pub tenant: str
+    pub campaign: str
+    pub domain: str
+    pub created_ms: u64
+    pub attempts: u16 = 0
+}
+
+pub struct SourceAddress {
+    pub name: str
+    pub address: str
+}
+
+/// One projected event together with its exact journal coordinates for checkpointing.
+pub struct ProjectedEvent {
+    pub segment_id: u64
+    pub record_offset: u64
+    pub next_offset: u64
+    pub records_in_step: u64
+    pub event: Event
+}
+
+/// Stateful forward projector for one webhook endpoint consuming a v8/v9 journal.
+pub struct JournalProjector {
+    priv live: Map<u64, LiveMeta> = Map.new<u64, LiveMeta>()
+    priv sources: Vec<SourceAddress>
+    priv smart_host_name: str
+    priv smart_host_addr: str
+}
+
+pub fn JournalProjector.new(sources: Vec<SourceAddress>, smart_host_name: str, smart_host_addr: str) -> JournalProjector {
+    JournalProjector { sources: sources.clone(), smart_host_name: smart_host_name.clone(), smart_host_addr: smart_host_addr.clone() }
+}
+
+priv fn lookup_source_address(sources: [SourceAddress], name: str) -> str {
+    if name.is_empty() { return "" }
+    for s in sources {
+        if s.name == name { return s.address.clone() }
+    }
+    ""
+}
+
+priv fn visible_tenant(raw: str) -> str {
+    if (try raw.find("/")) is .Ok(i) { return raw[i + 1..raw.len()].clone() }
+    raw.clone()
+}
+
+priv fn domain_of(address: str) -> str {
+    let last = address.len()
+    let i = address.len()
+    while i > 0 {
+        i -= 1
+        if address.byte(i) == '@' { last = i; break }
+    }
+    if last >= address.len() { return "" }
+    dns.to_lower(address[last + 1..address.len()])
+}
+
+priv fn server_from_reason(why: str) -> str {
+    if (try why.find(": ")) is .Ok(pos) && pos > 0 && pos < 255 {
+        let prefix = why[0..pos]
+        if dns.is_host_name(prefix) { return prefix.clone() }
+    }
+    ""
+}
+
+priv fn meta_from_envelope(env: mail.Envelope) -> LiveMeta {
+    let tenant = visible_tenant(env.tenant)
+    let domain = domain_of(env.recipient)
+    LiveMeta {
+        sender: env.sender.clone(),
+        recipient: env.recipient.clone(),
+        tenant,
+        campaign: env.campaign.clone(),
+        domain,
+        created_ms: env.received.to_u64() * 1000,
+    }
+}
+
+priv fn remember_meta(mut proj: JournalProjector, id: u64, move meta: LiveMeta) {
+    if proj.live.len() >= MAX_LIVE_META && !proj.live.contains(id) {
+        // Bound memory even if a spool has >65,536 unresolved acceptances.
+        // Missing entries fall back cleanly to `find_envelope_in_marks`.
+        if proj.live.keys_view().len > 0 {
+            let oldest = proj.live.keys_view()[0]
+            let _ = proj.live.remove(oldest)
+        }
+    }
+    proj.live.insert(id, move meta)
+}
+
+priv fn resolve_meta(mut proj: JournalProjector, dir: str, marks: [spool.SegmentMark], id: u64, remove_after: bool) -> Option<LiveMeta> needs { std.sys.Fs } {
+    if remove_after {
+        if proj.live.remove(id) is .Some(m) { return .Some(move m) }
+    } else if proj.live.get_view(id) is .Some(m) {
+        return .Some(m.to_owned())
+    }
+    // After a crash-restart, the envelope may live in an earlier segment.
+    let bytes = spool.find_envelope_in_marks(dir, marks, id)?
+    let .Ok(env) = try mail.Envelope.decode(bytes.view_of()) else { return .None }
+    .Some(meta_from_envelope(env))
+}
+
+/// Result of projecting one bounded batch from committed retained-journal segments.
+pub struct JournalBatch {
+    pub events: Vec<Event>
+    pub segment: u64
+    pub offset: u64
+    pub records: u64
+    pub next_seq: u64
+    pub scanned_source: u64
+    pub hit_bytes_limit: bool
+}
+
+/// Projects committed v8/v9 journal events starting after `(start_seg, start_offset)`
+/// up to `max_events` matched events, `max_bytes`, or 4096 scanned source events.
+pub fn JournalProjector.read_batch(mut proj: JournalProjector, dir: str, stream: str,
+    marks: [spool.SegmentMark], start_seg: u64, start_offset: u64, start_seq: u64,
+    max_events: u64, max_bytes: u64, already_has_events: bool, filter: [str]) -> JournalBatch needs { std.sys.Fs } fails { spool.Error } {
+    let out = Vec.new<Event>()
+    let cur_seg = start_seg
+    let cur_off = start_offset
+    let total_records = 0u64
+    let scanned_source = 0u64
+    let seq = start_seq
+    let approx_bytes = 0u64
+    let scratch = std.bytes.Bytes.with_capacity(512)
+    let stop = false
+    let stopped_before = false
+
+    for mark in marks {
+        if stop { break }
+        if mark.id < start_seg { continue }
+        let off = if mark.id == start_seg { start_offset } else { 0u64 }
+        if off >= mark.committed_len {
+            if cur_seg < mark.id { cur_seg = mark.id; cur_off = off }
+            continue
+        }
+        let (next_off, recs) = spool.read_segment_range(dir, mark, off) { rec_at, rec_next, item, payload =>
+            let projected = project_item(mut proj, dir, stream, marks, mark.id, rec_at, item, payload)
+            match move projected {
+                .Some((ev, remove_id)) => {
+                    let wanted = filter.is_empty() || filter.any({ f => f == ev.kind })
+                    if wanted {
+                        ev.seq = seq + 1
+                        scratch.clear()
+                        append_event_json(mut scratch, ev)
+                        let add_len = scratch.len() + 1
+                        if (already_has_events || !out.is_empty()) && approx_bytes + add_len > max_bytes {
+                            // Advance exactly up to `rec_at` (consuming any prior header/padding/receipt
+                            // records once) without consuming this event, incrementing `seq`, or evicting `proj.live`.
+                            cur_seg = mark.id
+                            cur_off = rec_at
+                            stopped_before = true
+                            stop = true
+                            return false
+                        }
+                        approx_bytes += add_len
+                        out.push(move ev)
+                    }
+                    seq += 1
+                    scanned_source += 1
+                    if remove_id is .Some(rid) { let _ = proj.live.remove(rid) }
+                }
+                .None => {}
+            }
+            cur_seg = mark.id
+            cur_off = rec_next
+            if out.len() >= max_events || scanned_source >= 4096 {
+                stop = true
+                return false
+            }
+            true
+        }?
+        if !stop {
+            cur_seg = mark.id
+            cur_off = next_off
+            total_records += recs
+        } else if stopped_before {
+            if recs > 0 { total_records += recs - 1 }
+        } else {
+            total_records += recs
+        }
+    }
+    JournalBatch {
+        events: move out,
+        segment: cur_seg,
+        offset: cur_off,
+        records: total_records,
+        next_seq: seq,
+        scanned_source,
+        hit_bytes_limit: stopped_before,
+    }
+}
+
+priv fn project_item(mut proj: JournalProjector, dir: str, stream: str,
+    marks: [spool.SegmentMark], segment_id: u64, rec_at: u64,
+    item: spool.HistoryItem, payload: [u8]) -> Option<(Event, Option<u64>)> needs { std.sys.Fs } {
+    match item {
+        .Envelope { id } => {
+            let .Ok(env) = try mail.Envelope.decode(payload) else { return .None }
+            let meta = meta_from_envelope(env)
+            let queue_name = visible_queue_name(meta.campaign, meta.tenant, meta.domain)
+            let ev = Event {
+                event_id: stable_event_id(stream, segment_id, rec_at, "accepted"),
+                kind: "accepted",
+                timestamp_ms: meta.created_ms,
+                created_ms: meta.created_ms,
+                message_id: "$id",
+                sender: meta.sender.clone(),
+                recipient: meta.recipient.clone(),
+                queue_name,
+                tenant: meta.tenant.clone(),
+                campaign: meta.campaign.clone(),
+                domain: meta.domain.clone(),
+            }
+            remember_meta(mut proj, id, move meta)
+            .Some((move ev, .None))
+        }
+        .Retry { id, due, attempts } => {
+            let .Ok(text) = try std.text.from_utf8_slice(payload) else { return .None }
+            let .Ok(d) = try std.json.decode<JournalDecision>(text) else { return .None }
+            let meta_opt = resolve_meta(mut proj, dir, marks, id, false)
+            if proj.live.get_view(id) is .Some(existing) {
+                let updated = existing.to_owned()
+                updated.attempts = attempts
+                proj.live.insert(id, move updated)
+            }
+            let (code, enh, rtext) = parse_smtp_summary(d.why)
+            let site = site_from_ready_label(d.site)
+            let server = server_from_reason(d.why)
+            let addr = ""
+            if server.is_empty() && site == "smart-host" && !proj.smart_host_name.is_empty() {
+                server = proj.smart_host_name.clone()
+                addr = proj.smart_host_addr.clone()
+            }
+            let ev = build_outcome_event(stream, segment_id, rec_at, "deferred", id, d.ms, d.to,
+                meta_opt, d.source, lookup_source_address(proj.sources.view_of(), d.source),
+                site, server, addr, code, enh, rtext, d.why, attempts, due.to_u64() * 1000)
+            .Some((move ev, .None))
+        }
+        .Finish { id } => {
+            let .Ok(text) = try std.text.from_utf8_slice(payload) else { return .None }
+            let .Ok(d) = try std.json.decode<JournalDecision>(text) else { return .None }
+            // Do not evict `id` from `proj.live` here; caller removes it only after accepting the event.
+            let meta_opt = resolve_meta(mut proj, dir, marks, id, false)
+            let prev_attempts = if meta_opt is .Some(m) { m.attempts } else { 0u16 }
+            let is_attempt = d.event == "delivered" || d.event == "bounced" || d.event == "dropped"
+            let attempt = if is_attempt { prev_attempts.saturating_add(1) } else { prev_attempts }
+            let raw_reason = if d.event == "delivered" { d.reply.clone() } else { d.why.clone() }
+            let (code, enh, rtext) = if is_attempt { parse_smtp_summary(raw_reason) } else { (0u16, "", "") }
+            let site = site_from_ready_label(d.site)
+            let server = if d.event != "delivered" { server_from_reason(d.why) } else { "" }
+            let addr = ""
+            if server.is_empty() && site == "smart-host" && !proj.smart_host_name.is_empty() {
+                server = proj.smart_host_name.clone()
+                addr = proj.smart_host_addr.clone()
+            }
+            let ev = build_outcome_event(stream, segment_id, rec_at, d.event, id, d.ms, d.to,
+                meta_opt, d.source, lookup_source_address(proj.sources.view_of(), d.source),
+                site, server, addr, code, enh, rtext, raw_reason, attempt, 0)
+            .Some((move ev, .Some(id)))
+        }
+    }
+}
+
+priv fn build_outcome_event(stream: str, segment_id: u64, rec_at: u64, kind: str, id: u64,
+    timestamp_ms: u64, recipient: str, meta_opt: Option<LiveMeta>,
+    source_name: str, source_address: str, site: str, server: str, dest_addr: str,
+    reply_code: u16, enhanced_code: str, reply_text: str, reason: str,
+    attempt: u16, next_attempt_ms: u64) -> Event {
+    let sender = ""
+    let tenant = ""
+    let campaign = ""
+    let domain = domain_of(recipient)
+    let created_ms = 0u64
+    if meta_opt is .Some(m) {
+        sender = m.sender.clone()
+        tenant = m.tenant.clone()
+        campaign = m.campaign.clone()
+        domain = m.domain.clone()
+        created_ms = m.created_ms
+    }
+    let queue_name = visible_queue_name(campaign, tenant, domain)
+    Event {
+        event_id: stable_event_id(stream, segment_id, rec_at, kind),
+        kind: kind.clone(), timestamp_ms, created_ms, message_id: "$id",
+        sender, recipient: recipient.clone(), queue_name, tenant, campaign, domain,
+        source_name: source_name.clone(), source_address: source_address.clone(),
+        destination_site: site.clone(), destination_server: server.clone(), destination_address: dest_addr.clone(),
+        reply_code, enhanced_code: enhanced_code.clone(), reply_text: reply_text.clone(), reason: reason.clone(), attempt, next_attempt_ms,
+    }
+}
+
+/// Calculates remaining unacknowledged bytes in a retained journal from `(acked_seg, acked_offset)`.
+pub fn journal_backlog_bytes(marks: [spool.SegmentMark], acked_seg: u64, acked_offset: u64) -> u64 {
+    let total = 0u64
+    for m in marks {
+        if m.id < acked_seg { continue }
+        if m.id == acked_seg {
+            total += m.committed_len.saturating_sub(acked_offset)
+        } else {
+            total += m.committed_len
+        }
+    }
+    total
+}
