@@ -3,6 +3,9 @@
 namespace server
 
 priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
+    if request.path == "/api/xfer/inject/v1" {
+        return handle_xfer_inject(mut s, request, at_ms)
+    }
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
     if !request.authorized {
         return problem(401, "unauthorized", "authorization", false)
@@ -28,7 +31,7 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             let max_rcpt = recipient_limit(api.login.message_rate.count)
             let lookup = if api.journal_receipts { MAX_LOOKUP_KEYS } else { 0 }
             let kumo = if api.kumo_static && api.journal_receipts { ",\"kumo_static\":true" } else { "" }
-            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo}" }
+            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":${api.max_request_bytes},\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo}" }
         }
         if request.path == "/v1/health" { return health(s, api.max_receipts) }
         if request.path == "/v1/metrics" { return metrics_at(s, at_ms) }
@@ -46,6 +49,9 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             return replay(path, name, "") ?? problem(404, "not_found", "idempotency_key", false)
         }
         return problem(404, "not_found", "path", false)
+    }
+    if s.xfer_draining && request.path != "/v1/validate" {
+        return problem(503, "node_draining", "request", true)
     }
     let intent = prepare_request(mut s, request, at_ms) catch { answer => return answer }
     if api.journal_receipts {
@@ -125,6 +131,9 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
 /// Completes an HTTP submission after an async Hook 2 (`on_message`) worker returns.
 priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    if s.xfer_draining && request.path != "/v1/validate" {
+        return problem(503, "node_draining", "request", true)
+    }
     let asynchronous = api.async_submissions && request.prefer_async &&
         request.method == "POST" && request.path == "/v1/submissions"
     if !s.pending_api.is_empty() && (!asynchronous || s.pending_api.contains(request.key)) {
@@ -334,7 +343,8 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     let pool = ""
     let tenant_override: Option<str> = .None
     if policy.Policy.active().message {
-        let decision = policy.Policy.on_message(build_http_message_context(api, message))
+        let ctx = build_http_message_context(api, message)
+        let decision = inspect_message(mut message.body, move ctx)
         let (updated, m, p, t) = apply_http_policy_decision(move message, move decision, limit)?
         message = move updated
         meta = move m
@@ -425,11 +435,16 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         }
         .None => if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
     }
+    for row in mut message.recipient_meta {
+        for entry in meta { row.push(entry.clone()) }
+        row = mail.normalize_meta(row.view_of()) catch { _ => fail problem(422, "invalid_metadata", "recipients", false) }
+    }
+    let fields = if message.recipient_meta.len() == 1 { message.recipient_meta[0].clone() } else { meta.clone() }
     let single_rcpt = if count == 1 { message.recipients[0].clone() } else { "" }
     let tracking_id = ""
     let top = if later {
         if policy.Policy.active().dkim {
-            let chosen = choose_dkim_setups(config.signing, message.sender, message.recipients, tenant, message.campaign, meta, body)
+            let chosen = choose_dkim_setups(config.signing, message.sender, message.recipients, tenant, message.campaign, fields, message.recipient_meta, body)
             if !chosen.is_empty() {
                 dkim.check_selected_delivery_headers(body, chosen) catch { _ => fail problem(422, "invalid_headers", "content", false) }
             }
@@ -439,8 +454,8 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         std.bytes.Bytes.new()
     } else {
         let (prepared_top, tid) = prepare_with_dkim_policy_tracking(
-            config, "$round.api", message.sender, message.recipients, single_rcpt,
-            tenant, message.campaign, meta, body, now,
+            config, "$round.api", message.sender, message.recipients, message.recipient_meta, single_rcpt,
+            tenant, message.campaign, fields, body, now,
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
             _ => fail problem(422, "invalid_headers", "content", false)
@@ -455,7 +470,8 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         sender: move message.sender, recipients: move message.recipients, utf8: true,
         eight_bit, tracking_id,
         helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant, campaign: move message.campaign,
-        pool: pool.clone(), meta: meta.clone(),
+        suppress_dsn: api.suppress_dsn && api.event_journal_bytes == 0,
+        pool: pool.clone(), meta: fields, recipient_meta: move message.recipient_meta, routing_domain: move message.routing_domain,
     }
     Intent { path, name, hash, incoming, top, body: move message.body, debit, kumo_success }
 }
@@ -496,8 +512,21 @@ priv fn complete_receipt(staged: PendingReceipt) -> (Answer, bool) needs { std.s
 }
 
 priv fn health(s: Server, limit: u64) -> Answer {
-    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && event_status(s) == .Ready && s.receipt_count < limit
-    Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
+    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && event_status(s) == .Ready &&
+        s.receipt_count < limit && !s.xfer_draining && !redis_strict_holding(s)
+    if s.config.cluster is .None {
+        return Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"live\":true,\"ready\":$ready,\"draining\":${s.xfer_draining}")
+    if s.throttle is .Some(th) {
+        let conn = th.is_connected()
+        let deg = th.is_degraded()
+        let mode = th.degraded_mode().as_str()
+        out.push_str(",\"redis\":{\"connected\":$conn,\"degraded\":$deg,\"mode\":\"$mode\"}")
+    }
+    out.push_byte('}')
+    Answer { status: if ready { 200 } else { 503 }, body: out.to_str() ?? "{\"live\":true,\"ready\":false}" }
 }
 
 priv fn metrics(s: Server) -> Answer { metrics_at(s, 0) }
@@ -555,5 +584,6 @@ priv fn metrics_at(s: Server, now: u64) -> Answer {
     }
     append_webhook_metrics(mut out, s, now)
     append_shaping_metrics(mut out, s, now)
+    append_cluster_metrics(mut out, s)
     Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }
 }
