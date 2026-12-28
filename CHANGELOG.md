@@ -49,6 +49,10 @@ First experimental preview. Use only with local test mail.
   signing over timestamp and exact body, count/size/time batching, durable
   per-endpoint consumer positions, `Retry-After` and jittered backoff,
   dead-letter quarantine or halt on permanent errors, and Prometheus metrics.
+- Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
+  with RFC 8601 `Authentication-Results` headers, forged-header stripping,
+  OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
+  loading, `inbound_auth` JSON events and optional DMARC enforcement.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

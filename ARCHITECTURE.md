@@ -19,13 +19,14 @@ real sockets.
 | `pkg/smtp` | SMTP parser, server session, client session | `[]` |
 | `pkg/mail` | stored envelope, trace headers, bounce messages | `[]` |
 | `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[]` |
-| `pkg/dkim` | canonicalization and signing, behind a `Signer` service | `[]` |
+| `pkg/dkim` | canonicalization, signing and verification service, behind `Signer` and `Verifier` | `[]` |
+| `pkg/mailauth` | inbound SPF, DKIM, DMARC, PSL and `Authentication-Results`, no sockets | `[]` |
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[]` |
 | `pkg/server` | SMTP and loopback HTTP, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
-| `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer` and `secure.Tls` | FFI |
+| `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer`, `dkim.Verifier` and `secure.Tls` | FFI |
 | `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs]` |
 | `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |

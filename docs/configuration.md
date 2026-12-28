@@ -99,6 +99,14 @@ The SMTP and HTTP lists are independent. Set both to enforce the same
 policy on both paths. Neither changes message headers, recalls queued
 mail, filters internally generated bounces or updates from feedback.
 
+## Inbound authentication (SPF, DKIM and DMARC)
+
+Inbound SPF, DKIM and DMARC checks are off by default and configured per
+listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
+`"reject"`). See [inbound authentication](inbound-auth.md) for all settings,
+Public Suffix List setup and license notes, `Authentication-Results` handling
+and event log fields.
+
 ## SMTP memory limits
 
 Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity

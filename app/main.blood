@@ -66,11 +66,12 @@ priv fn run_webhook_worker(inbox: std.sync.Channel<WebhookWork>, resolver: dns.R
 }
 
 /// Runs the server loop until a signal arrives at `watcher` and connections drain.
-priv fn run_server_loop(mut s: server.Server, reserved: u64, listen: str, messages: u64,
+@inline priv fn run_server_loop(mut s: server.Server, reserved: u64, listen: str, messages: u64,
     watcher: std.sys.SignalWatcher) -> u8
     needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
     let stop_at: u64 = 0
     let code: u8 = 0
+    // Check signals at least every 200 ms when the sockets are idle.
     s.run_ready(200, reserved, { => say("listening on $listen, $messages messages in the spool") }, { mut server =>
         if stop_at == 0 {
             if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
@@ -92,10 +93,54 @@ priv fn run_server_loop(mut s: server.Server, reserved: u64, listen: str, messag
     code
 }
 
+/// Runs the server loop with optional background inbound-auth workers.
+/// When `auth_on` is false, calls `run_server_loop` directly with no worker or waker overhead.
+@inline priv fn run_loop_with_auth(
+    mut s: server.Server,
+    reserved: u64,
+    listen: str,
+    messages: u64,
+    watcher: std.sys.SignalWatcher,
+    auth_on: bool,
+    auth_w: u64,
+    resolver: dns.ResolverConfig,
+    psl: mailauth.Psl,
+    stop: std.sync.Atomic<bool>,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
+    if !auth_on {
+        return run_server_loop(mut s, reserved, listen, messages, watcher)
+    }
+    let wake = match try s.waker() {
+        .Ok(w) => move w
+        .Err(std.sys.IoError { kind, .. }) => { say("cannot create auth waker: ${kind.message()}"); return 1 }
+    }
+    let auth_jobs = std.sync.Channel.new<server.AuthRequest>(AUTH_SLOTS)
+    let auth_answers = std.sync.Shared.new_mutex<Vec<server.AuthDone>>([])
+    s.use_inbound_auth(auth_jobs.sink(), auth_answers, AUTH_SLOTS)
+    let res: u8 = provide { SocketTransport(stop) } {
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..auth_w {
+                workers.push_linear(fork { auth_forever(auth_jobs, auth_answers, resolver, psl, portion(AUTH_CACHE_SIZE, i, auth_w), wake, stop) })
+            }
+            let rc = run_server_loop(mut s, reserved, listen, messages, watcher)
+            stop.store(true, .Release)
+            std.sync.Channel.close(auth_jobs)
+            std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+            rc
+        }
+    }
+    std.sync.Channel.release(move auth_jobs)
+    std.sync.Shared.release_mutex(move auth_answers)
+    wake.release()
+    res
+}
+
 priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, messages: u64,
     watcher: std.sys.SignalWatcher, move hubs: Vec<server.WebhookHub>, move mon: Option<server.WebhookMonitor>,
-    webhook_cfgs: Vec<webhook.EndpointConfig>, resolver_cfg: dns.ResolverConfig) -> u8
-    needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
+    webhook_cfgs: Vec<webhook.EndpointConfig>, resolver_cfg: dns.ResolverConfig,
+    auth_on: bool, auth_w: u64, psl: mailauth.Psl, stop: std.sync.Atomic<bool>) -> u8
+    needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
     let wh_count = hubs.len()
     let wh_inbox = std.sync.Channel.new<WebhookWork>(wh_count)
     let idx = 0u64
@@ -120,7 +165,7 @@ priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, m
         for _ in 0..wh_count {
             wh_tasks.push_linear(fork { run_webhook_worker(wh_inbox, resolver_cfg, wh_flush, wh_stop) })
         }
-        code = run_server_loop(mut s, reserved, listen, messages, watcher)
+        code = run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop)
         match try s.finish() {
             .Ok(n) => left = n
             .Err(why) => {
@@ -152,14 +197,16 @@ priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, m
 }
 
 /// Runs until a signal arrives at `watcher`.
-priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
+priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
     if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
         settings.server.reuse_relay = true
     }
     let webhook_cfgs = settings.server.webhooks.clone()
-    let resolver_cfg = settings.resolver.clone()
-    let reserved: u64 = (if settings.smart_host is .Some(_) { 0 } else { lookup_width(webhook_cfgs.len()) }) + webhook_cfgs.len()
-    let Settings { server: config, engine, spool: dir, .. } = move settings
+    let auth_on = settings.server.has_inbound_auth()
+    let (lookup_w, auth_w) = worker_widths(settings.smart_host is .None, auth_on, webhook_cfgs.len())
+    let reserved: u64 = lookup_w + auth_w + webhook_cfgs.len()
+    let Settings { server: config, engine, spool: dir, resolver: resolver_cfg, psl, .. } = move settings
+    if auth_on && auth_w == 0 { say("cannot start an inbound authentication worker within the system thread limit"); return 1 }
     let listen = std.text.join(config.listen, ", ")
     if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
     let placed = server.delivery_plan(config, reserved)
@@ -175,19 +222,19 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher) -> u8 nee
     for d in report.damage { say("spool damage: $d") }
     let (hubs, mon) = s.take_webhook_hubs()
     if !hubs.is_empty() {
-        return serve_with_webhooks(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, resolver_cfg)
+        return serve_with_webhooks(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, resolver_cfg, auth_on, auth_w, psl, stop)
     }
     for hub in move hubs { hub.release() }
     match move mon { .Some(m) => m.release(), .None => {} }
-    let code = run_server_loop(mut s, reserved, listen, report.messages, watcher)
+    let code = run_loop_with_auth(mut s, reserved, listen, report.messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop)
     let left = s.finish() catch { why => { say("stopped, but the last results could not be saved, some mail may be sent twice: $why"); return 1 } }
     say("stopped, $left messages stay in the spool")
     code
 }
 
 /// Serves with MX lookups on background tasks.
-priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal } {
-    let width = lookup_width(settings.server.webhooks.len())
+priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal } {
+    let (width, _) = worker_widths(true, settings.server.has_inbound_auth(), settings.server.webhooks.len())
     if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
     // One slot covers the entire request, including time on either channel.
     // Fixed relays bypass this pool and its limit.
@@ -203,7 +250,7 @@ priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatch
             for i in 0..width {
                 workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width)) })
             }
-            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher) }
+            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher, stop) }
             // A lookup in progress could take many seconds more, and nobody waits for it now.
             stop.store(true, .Relaxed)
             std.sync.Channel.close(jobs)
@@ -251,17 +298,31 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let relay_name = settings.smart_host_name.clone()
     let stop = std.sync.Atomic.new(false)
     try {
-        provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
+        provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.DkimVerifier, ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
             let wh_len = settings.server.webhooks.len()
-            let min_carriers: u64 = wh_len + (if host is .Some(_) { 2 } else { 3 })
+            let direct_mx = host is .None
+            let auth_on = settings.server.has_inbound_auth()
+            let min_carriers: u64 = wh_len + 2 + (if direct_mx { 1 } else { 0 }) + (if auth_on { 1 } else { 0 })
             if wh_len > 0 && std.tasks.Tasks.carrier_limit() < min_carriers {
                 let msg = "cannot start $wh_len webhook worker(s) within the system thread limit (need at least $min_carriers carriers)"
                 if json { return diagnostic(false, "config_invalid", msg) }
                 say(msg)
                 return 1
             }
-            let reserved: u64 = (if host is .Some(_) { 0 } else { lookup_width(wh_len) }) + wh_len
-            if server.placement_problem(settings.server.api, reserved) is .Some(problem) {
+            let (lookup_w, auth_w) = worker_widths(direct_mx, auth_on, wh_len)
+            if direct_mx && lookup_w == 0 {
+                let msg = "cannot start an MX worker within the system thread limit"
+                if json { return diagnostic(false, "config_invalid", msg) }
+                say(msg)
+                return 1
+            }
+            if auth_on && auth_w == 0 {
+                let msg = "cannot start an inbound authentication worker within the system thread limit"
+                if json { return diagnostic(false, "config_invalid", msg) }
+                say(msg)
+                return 1
+            }
+            if server.placement_problem(settings.server.api, lookup_w + auth_w + wh_len) is .Some(problem) {
                 if json { return diagnostic(false, "config_invalid", problem) }
                 say(problem)
                 return 1
@@ -295,7 +356,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             } else {
                 provide { ossl.Tls(move identity) } {
                     match host {
-                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher) }
+                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop) }
                         .None => serve_with_lookups(move settings, watcher, stop)
                     }
                 }

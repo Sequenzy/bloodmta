@@ -97,7 +97,8 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Automatic shaping from provider responses
 - [ ] Shared throttles (Redis), moving queues between nodes
 - [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
-- [ ] SPF, DKIM and DMARC checks on inbound mail, ARC
+- [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
+- [ ] ARC (Authenticated Received Chain)
 - [ ] HAProxy PROXY protocol and SOCKS5 egress
 - [ ] Log sinks: Kafka, AMQP, NATS
 - [ ] Secrets from Vault
