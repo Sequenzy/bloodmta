@@ -58,6 +58,49 @@ int64_t blodmta_tls_client(uint64_t *out) {
     return 0;
 }
 
+/* A client context trusting the PEM certificates in `ca` instead of the default store. */
+int64_t blodmta_tls_client_ca(const uint8_t *ca, size_t ca_len, uint64_t *out) {
+    *out = 0;
+    ERR_clear_error();
+    if (ca_len == 0 || ca_len > INT_MAX) return failed("empty CA bundle");
+    SSL_CTX *ctx = new_context(TLS_client_method());
+    BIO *bio = BIO_new_mem_buf(ca, (int)ca_len);
+    X509_STORE *store = ctx ? SSL_CTX_get_cert_store(ctx) : NULL;
+    int ok = ctx && bio && store;
+    int count = 0;
+    while (ok) {
+        X509 *cert = PEM_read_bio_X509(bio, NULL, no_password, NULL);
+        if (!cert) {
+            unsigned long last = ERR_peek_last_error();
+            if (ERR_GET_LIB(last) == ERR_LIB_PEM && ERR_GET_REASON(last) == PEM_R_NO_START_LINE && count > 0) {
+                ERR_clear_error();
+            } else {
+                ok = 0;
+            }
+            break;
+        }
+        if (X509_STORE_add_cert(store, cert) != 1) {
+            unsigned long last = ERR_peek_last_error();
+            if (ERR_GET_LIB(last) == ERR_LIB_X509 && ERR_GET_REASON(last) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                ERR_clear_error();
+            } else {
+                ok = 0;
+            }
+        }
+        X509_free(cert);
+        count++;
+    }
+    int64_t result = ok ? 0 : failed("the CA bundle cannot be used");
+    BIO_free(bio);
+    if (ok) {
+        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+        *out = (uint64_t)(uintptr_t)ctx;
+    } else {
+        SSL_CTX_free(ctx);
+    }
+    return result;
+}
+
 /* A context for accepting. `chain` holds our certificate first, then the ones that lead to an
  * authority. */
 int64_t blodmta_tls_server(const uint8_t *chain, size_t chain_len, const uint8_t *key, size_t key_len, uint64_t *out) {
@@ -112,14 +155,20 @@ int64_t blodmta_tls_new(uint64_t ctx, uint32_t is_client, const uint8_t *host, s
         ASN1_OCTET_STRING *address = a2i_IPADDRESS(name);
         ERR_clear_error();
         if (host_len && !address) ok = SSL_set_tlsext_host_name(ssl, name) == 1;
-        ASN1_OCTET_STRING_free(address);
         if (verify) {
             SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
             /* Without a name there is nothing to verify against, so it must fail. */
-            ok = ok && host_len && SSL_set1_host(ssl, name) == 1;
+            if (!host_len) {
+                ok = 0;
+            } else if (address) {
+                ok = ok && X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name) == 1;
+            } else {
+                ok = ok && SSL_set1_host(ssl, name) == 1;
+            }
         } else {
             SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
         }
+        ASN1_OCTET_STRING_free(address);
     } else {
         SSL_set_accept_state(ssl);
     }
