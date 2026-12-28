@@ -51,11 +51,12 @@ pub struct ReloadSummary {
     pub policy_notified: bool
 }
 
-/// Validated shaping + policy + durable signing-policy phase-1 state ready for infallible commit.
+/// Validated shaping + policy + pool migration + durable signing-policy phase-1 state ready for infallible commit.
 pub struct StagedReload {
     priv shaping: Option<shaping.RuleSet> = .None
     priv policy_notified: bool = false
     priv prior_policies: Option<Vec<str>> = .None
+    priv migration: Option<mta.PoolMigration> = .None
 }
 
 priv struct WorkerSnapshot {
@@ -304,6 +305,10 @@ pub fn Server.take_reload_request(mut s: Server) -> bool {
 /// Atomically installs validated server and engine patches (used both by single-loop reload
 /// and by each worker in multi-worker mode after the coordinator commits `KeyRing`).
 pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    s.apply_worker_reload_with(move sp, move ep, .None)
+}
+
+priv fn Server.apply_worker_reload_with(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch, move migration: Option<mta.PoolMigration>) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
     let changed_sources = find_changed_sources(s.config.sources, sp.sources)
 
     s.config.signing = move sp.signing
@@ -329,7 +334,7 @@ pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, mov
     s.config.tracking = move sp.tracking
 
     s.parallel_signing_ready = !policy.Policy.active().dkim && signing_keys(s.config) >= 2
-    reconcile_quotas(mut s.quotas, s.config, now_ms())
+    reconcile_quotas(mut s.quotas, s.config, std.sys.Clock.now() / 1_000_000)
 
     // Update live inbound connections' relay permission and per-listener inbound auth mode,
     // preserving each connection's original listener index even across Off -> Check/Reject transitions.
@@ -347,7 +352,7 @@ pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, mov
         }
     }
 
-    s.engine.apply_reload(move ep)
+    s.engine.apply_reload_with(move ep, move migration)
 
     // Update live outbound connections' per-connection limits and persistently mark any
     // connection whose source changed, whose site was superseded, or whose TLS mode
@@ -433,10 +438,25 @@ priv fn finish_parked_reload(mut s: Server, answer: Answer) needs { std.sys.Net,
 
 priv const MAX_DURABLE_PRIOR_POLICIES: u64 = 1024
 
+priv fn dkim_setup_compatible(old_setup: dkim.Setup, next_setups: [dkim.Setup]) -> bool {
+    for fresh in next_setups {
+        if !std.text.eq_ignore_ascii_case(fresh.domain, old_setup.domain) { continue }
+        match (old_setup.identity, fresh.identity) {
+            (.None, .None) => return true
+            (.Some(oid), .Some(nid)) => {
+                if oid.platform == nid.platform && oid.from_domain == nid.from_domain { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Phase 1 (server side): validates durable queue compatibility (rebind pool references,
-/// `sign_on_delivery` signing coverage and durable signing-policy history), shaping files,
-/// and notifies `policy.Policy.on_reload` BEFORE the host commits staged DKIM keys or
-/// applies server/engine patches.
+/// `sign_on_delivery` identity constraints and durable signing-policy history, read-only
+/// pool migration envelopes), shaping files, and finally notifies `policy.Policy.on_reload`
+/// AFTER every fallible host step has succeeded so an accepting policy hook is never
+/// followed by a host rollback.
 pub fn Server.prepare_reload_commit(
     mut s: Server,
     trigger: policy.ReloadTrigger,
@@ -459,12 +479,11 @@ pub fn Server.prepare_reload_commit(
         let outstanding = s.engine.held() > 0 || s.sealing > 0 || !s.seals.is_empty()
         if outstanding {
             for old_setup in s.config.signing {
-                let covered = sp.signing.any({ fresh => std.text.eq_ignore_ascii_case(fresh.domain, old_setup.domain) })
-                if !covered {
+                if !dkim_setup_compatible(old_setup, sp.signing.view_of()) {
                     return .Err(ReloadError {
                         code: "dkim_in_use",
                         field: "dkim",
-                        detail: "cannot remove DKIM signing domain \"${old_setup.domain}\" while sign_on_delivery messages are queued or in flight",
+                        detail: "cannot remove or incompatibly alter DKIM identity for \"${old_setup.domain}\" while sign_on_delivery messages are queued or in flight",
                     })
                 }
             }
@@ -486,6 +505,15 @@ pub fn Server.prepare_reload_commit(
         }
     }
 
+    let migration = match s.engine.prepare_pool_migration(ep.pools.view_of()) {
+        .Ok(m) => move m
+        .Err(why) => return .Err(ReloadError {
+            code: "spool_io",
+            field: "pool",
+            detail: "cannot verify queued message envelopes for pool migration: $why",
+        })
+    }
+
     let at_ms = now_ms()
     let staged_shaping: Option<shaping.RuleSet> = if s.shaping is .Some(sh) {
         let rules = sh.prepare_reload(shaping_files, at_ms) catch {
@@ -493,6 +521,18 @@ pub fn Server.prepare_reload_commit(
         }
         .Some(move rules)
     } else { .None }
+
+    // Persist durable signing-policy compatibility list BEFORE notifying compiled policy so
+    // an accepting policy hook is never followed by a host-side failure or rollback.
+    if next_prior is .Some(pp) {
+        s.engine.persist_prior_policies(pp.clone()) catch {
+            std.sys.IoError { kind, .. } => return .Err(ReloadError {
+                code: "spool_io",
+                field: "dkim",
+                detail: "cannot persist durable signing policy history: ${kind.message()}",
+            })
+        }
+    }
 
     let has_policy = policy.Policy.active().reload
     if has_policy {
@@ -506,24 +546,20 @@ pub fn Server.prepare_reload_commit(
             pools: pool_names_of(ep.pools),
         }
         if policy.Policy.on_reload(ctx) is .Reject { why } {
+            if next_prior is .Some(_) {
+                let _ = try s.engine.persist_prior_policies(s.prior_policies.clone())
+            }
             let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
             return .Err(ReloadError { code: "policy_rejected", field: "policy", detail })
         }
     }
 
-    // Persist durable signing-policy compatibility list AFTER all validations & policy checks pass,
-    // and BEFORE committing any in-memory state so a crash can always reopen mixed-generation queues.
-    if next_prior is .Some(pp) {
-        s.engine.persist_prior_policies(pp.clone()) catch {
-            std.sys.IoError { kind, .. } => return .Err(ReloadError {
-                code: "spool_io",
-                field: "dkim",
-                detail: "cannot persist durable signing policy history: ${kind.message()}",
-            })
-        }
-    }
-
-    .Ok(StagedReload { shaping: move staged_shaping, policy_notified: has_policy, prior_policies: move next_prior })
+    .Ok(StagedReload {
+        shaping: move staged_shaping,
+        policy_notified: has_policy,
+        prior_policies: move next_prior,
+        migration: move migration,
+    })
 }
 
 /// Phase 2a (host commit): atomically commits shaping + server/engine patches, bumps metrics,
@@ -536,7 +572,7 @@ pub fn Server.commit_host_reload(
     move staged: StagedReload,
 ) -> ReloadSummary needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
     let at_ms = now_ms()
-    let StagedReload { shaping: staged_shaping, policy_notified, prior_policies } = move staged
+    let StagedReload { shaping: staged_shaping, policy_notified, prior_policies, migration } = move staged
     let shaping_reloaded = false
     let shaping_rules = 0u64
     if move staged_shaping is .Some(rules) && s.shaping is .Some(sh) {
@@ -549,7 +585,7 @@ pub fn Server.commit_host_reload(
         s.engine.set_prior_policies(pp.clone())
         s.prior_policies = move pp
     }
-    s.apply_worker_reload(move sp, move ep)
+    s.apply_worker_reload_with(move sp, move ep, move migration)
     s.reload_epoch = s.reload_epoch.saturating_add(1)
     s.reloads_total = s.reloads_total.saturating_add(1)
     s.last_reload_ms = at_ms

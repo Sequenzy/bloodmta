@@ -56,15 +56,17 @@ priv struct RingState {
     priv epoch: u64 = 0
 }
 
-/// Pre-validated DKIM RSA keys ready for an atomic, infallible swap into a [[KeyRing]].
-/// Always consume via [[KeyRing.commit]] or [[StagedKeys.abort]] so native keys are freed.
+/// Pre-validated DKIM RSA keys and pre-built native table ready for an atomic,
+/// infallible swap into a [[KeyRing]]. Always consume via [[KeyRing.commit]] or [[StagedKeys.abort]].
 pub linear struct StagedKeys {
     priv keys: Map<str, Held>
+    priv table: u64
 }
 
-/// Releases all staged native key handles without modifying any active [[KeyRing]].
+/// Releases all staged native key handles and pre-built table without modifying any active [[KeyRing]].
 pub fn StagedKeys.abort(move staged: StagedKeys) needs { Native } {
-    let StagedKeys { keys } = move staged
+    let StagedKeys { keys, table } = move staged
+    Native.table_free(table)
     free_map(keys)
 }
 
@@ -82,7 +84,7 @@ pub struct KeyRing {
     priv refs: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
-priv fn publish_ring_table(raw: u64, generation: u64, map: Map<str, Held>) needs { Native } fails { Error } {
+priv fn build_ring_table(map: Map<str, Held>) -> u64 needs { Native } fails { Error } {
     let names = std.bytes.Bytes.new()
     let raws = Vec.with_capacity<u64>(map.len())
     let bits = Vec.with_capacity<u32>(map.len())
@@ -94,9 +96,9 @@ priv fn publish_ring_table(raw: u64, generation: u64, map: Map<str, Held>) needs
             bits.push(h.bits)
         }
     }
-    if Native.ring_commit(raw, generation, names.view_of(), raws.view_of(), bits.view_of()) != 0 {
-        fail .Failed
-    }
+    let table = Native.table_build(names.view_of(), raws.view_of(), bits.view_of())
+    if table == 0 { fail .Failed }
+    table
 }
 
 /// Loads all initial keys or fails cleanly without leaking any native handle.
@@ -116,7 +118,8 @@ pub fn KeyRing.new(keys: [NamedKey]) -> KeyRing needs { Native } fails { Error }
         let RsaKey { raw, bits } = move key
         map.insert(k.name.clone(), Held { name: k.name.clone(), raw, bits, digest })
     }
-    publish_ring_table(ring_raw, 1u64, map) catch { e => { free_map(map); Native.ring_free(ring_raw); fail e } }
+    let table = build_ring_table(map) catch { e => { free_map(map); Native.ring_free(ring_raw); fail e } }
+    Native.ring_install(ring_raw, 1u64, table)
     KeyRing {
         raw: ring_raw,
         state: std.sync.Shared.new_mutex(RingState { keys: move map, epoch: 0 }),
@@ -200,17 +203,17 @@ pub fn KeyRing.prepare(r: KeyRing, keys: [NamedKey]) -> StagedKeys needs { Nativ
         let RsaKey { raw, bits } = move key
         staged.insert(name.clone(), Held { name, raw, bits, digest })
     }
-    StagedKeys { keys: move staged }
+    let table = build_ring_table(staged) catch { e => { free_map(staged); fail e } }
+    StagedKeys { keys: move staged, table }
 }
 
-/// Phase 2: atomically publishes `staged` as the next immutable generation, bumps the
-/// epoch, and releases old handles outside the lock. In-flight signing jobs pinned to
-/// an earlier generation finish safely against the retained prior table.
+/// Phase 2: infallibly installs the pre-built native key table at the next generation,
+/// bumps the epoch, and releases old handles outside the lock.
 pub fn KeyRing.commit(r: KeyRing, move staged: StagedKeys) -> u64 needs { Native } {
-    let StagedKeys { keys: fresh } = move staged
+    let StagedKeys { keys: fresh, table } = move staged
     let (old, epoch) = std.sync.Shared.with_mutex(r.state, { mut st =>
         let next_epoch = st.epoch + 1
-        let _ = try publish_ring_table(r.raw, next_epoch + 1, fresh)
+        Native.ring_install(r.raw, next_epoch + 1, table)
         let prev = std.mem.replace(mut st.keys, move fresh)
         st.epoch = next_epoch
         (prev, st.epoch)
@@ -222,7 +225,10 @@ pub fn KeyRing.commit(r: KeyRing, move staged: StagedKeys) -> u64 needs { Native
 /// Signs with RSA keys from a hot-swappable [[KeyRing]] across any number of tasks
 /// with zero lock contention on steady-state signing.
 pub layer LiveRsaSigner(ring: KeyRing): dkim.Signer needs { Native } {
-    fn algorithm(_key: str) -> dkim.Algorithm { .RsaSha256 }
+    fn algorithm(key: str) -> dkim.Algorithm {
+        Native.ring_warm(ring.raw, std.bytes.of_str(key))
+        .RsaSha256
+    }
     fn sign(key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } {
         let out = Vec.filled<u8>(1024, 0)
         let got = Native.ring_sign(ring.raw, std.bytes.of_str(key), digest, mut out)
