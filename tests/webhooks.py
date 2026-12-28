@@ -309,8 +309,7 @@ def test_https_verification_and_loopback_rule():
         wrong_rx.close()
         ip_rx.close()
         smtp_sink.shutdown()
-        dns_srv.udp.close()
-        dns_srv.tcp.close()
+        dns_srv.close()
     print("ok   HTTPS certificate + DNS/IP verification, wrong-host rejection, loopback HTTP check")
 
 
@@ -689,24 +688,27 @@ def test_sigkill_journal_and_outage_durability(reserved=False):
             proc.kill()
             assert proc.wait(timeout=5) == -signal.SIGKILL
 
-        # Phase 2: Point at live receiver that triggers SIGKILL right during first batch delivery!
-        killed_once = threading.Event()
+        # Phase 2: The first batch can arrive before run_mta yields the
+        # process handle. Hold its HTTP response until the relay is dead.
+        first_batch = threading.Event()
+        release_response = threading.Event()
         cfg_live = write_cfg(rx.port)
-        proc_holder = {}
 
-        def kill_mid_delivery(rec):
-            if not killed_once.is_set():
-                killed_once.set()
-                proc_holder["proc"].kill()
+        def hold_response(rec):
+            first_batch.set()
+            release_response.wait()
 
-        rx.on_request = kill_mid_delivery
-        with run_mta(cfg_live) as proc:
-            proc_holder["proc"] = proc
-            assert killed_once.wait(timeout=10.0)
-            assert proc.wait(timeout=5) == -signal.SIGKILL
+        rx.on_request = hold_response
+        try:
+            with run_mta(cfg_live) as proc:
+                assert first_batch.wait(timeout=10.0)
+                proc.kill()
+                assert proc.wait(timeout=5) == -signal.SIGKILL
+        finally:
+            rx.on_request = None
+            release_response.set()
 
         # Phase 3: Restart cleanly with receiver healthy; submit 2 more messages and verify ALL 16 unique events arrive!
-        rx.on_request = None
         with run_mta(cfg_live):
             for i in range(6, 8):
                 submit_http(f"after-{i}", f"u{i}@recipient.example")

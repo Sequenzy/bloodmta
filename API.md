@@ -266,6 +266,20 @@ Independent unmetered requests can finish out of order. Duplicate keys and reads
 wait for earlier writes. A configured smart host can reuse outbound sessions
 across gaps up to 50 ms.
 
+When these workers sign before acceptance (v5), the server sizes each
+commit according to the number of live HTTP connections. With eight
+connections it can start a sync at three ready requests. With sixteen it
+can start at six. It includes all eligible results already available and
+never waits for more requests than it has dispatched. The loop can read
+the next requests during a short sync when another connection is live.
+New submissions still wait for durable storage before success.
+
+On Linux systems where at least three fast physical cores make up a
+majority of the available cores, HTTP workers that sign before acceptance
+can share the faster set. The socket loop and disk writer keep their full
+inherited CPU masks. Missing topology or a failed bind leaves ordinary
+scheduling in place. See the [delivery measurements](bench/mta/results/delivery-cpu/README.md).
+
 With `message_rate`, the server may prepare a group when the available allowance
 covers 100 recipients per request, starting at two requests. It admits requests
 in order and charges only the recipients actually staged. Replays, conflicts
