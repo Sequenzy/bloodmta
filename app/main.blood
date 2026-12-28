@@ -74,7 +74,18 @@ priv fn run_webhook_worker(inbox: std.sync.Channel<WebhookWork>, resolver: dns.R
     // Check signals at least every 200 ms when the sockets are idle.
     s.run_ready(200, reserved, { => say("listening on $listen, $messages messages in the spool") }, { mut server =>
         if stop_at == 0 {
-            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
+            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(sig) {
+                if sig == .Hup {
+                    if !server.has_shaping() {
+                        say("ignoring SIGHUP (shaping_files not configured)")
+                    } else {
+                        match server.reload_shaping() {
+                            .Ok(res) => say("reloaded traffic shaping (${res.loaded_rules} automation rules from ${res.files.len()} file(s))")
+                            .Err(why) => say("shaping reload failed (keeping previous rules): $why")
+                        }
+                    }
+                    return false
+                }
                 say("stopping")
                 server.stop()
                 stop_at = std.sys.Clock.now() / 1_000_000 + PATIENCE_MS
@@ -197,7 +208,7 @@ priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, m
 }
 
 /// Runs until a signal arrives at `watcher`.
-priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
+priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>, move shaping_handle: Option<shaping.Handle>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
     if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
         settings.server.reuse_relay = true
     }
@@ -206,7 +217,10 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
     let (lookup_w, auth_w) = worker_widths(settings.smart_host is .None, auth_on, webhook_cfgs.len())
     let reserved: u64 = lookup_w + auth_w + webhook_cfgs.len()
     let Settings { server: config, engine, spool: dir, resolver: resolver_cfg, psl, .. } = move settings
-    if auth_on && auth_w == 0 { say("cannot start an inbound authentication worker within the system thread limit"); return 1 }
+    if auth_on && auth_w == 0 {
+        if move shaping_handle is .Some(sh) { sh.release() }
+        say("cannot start an inbound authentication worker within the system thread limit"); return 1
+    }
     let listen = std.text.join(config.listen, ", ")
     if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
     let placed = server.delivery_plan(config, reserved)
@@ -218,8 +232,12 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
         say("WARNING: short receipt retention (${api.receipt_retention_seconds}s) enabled for loopback testing only")
     }
     let (s, report) = server.Server.start(move config, dir, move engine) catch {
-        why => { say("cannot start: $why"); return 1 }
+        why => {
+            if move shaping_handle is .Some(sh) { sh.release() }
+            say("cannot start: $why"); return 1
+        }
     }
+    if move shaping_handle is .Some(sh) { s.use_shaping(move sh) }
     if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
     if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
     for d in report.damage { say("spool damage: $d") }
@@ -236,9 +254,12 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
 }
 
 /// Serves with MX lookups on background tasks.
-priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal, policy.Policy } {
+priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>, move shaping_handle: Option<shaping.Handle>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal, policy.Policy } {
     let (width, _) = worker_widths(true, settings.server.has_inbound_auth(), settings.server.webhooks.len())
-    if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
+    if width == 0 {
+        if move shaping_handle is .Some(sh) { sh.release() }
+        say("cannot start an MX worker within the system thread limit"); return 1
+    }
     // One slot covers the entire request, including time on either channel.
     // Fixed relays bypass this pool and its limit.
     settings.server.lookup_slots = LOOKUP_SLOTS
@@ -253,7 +274,7 @@ priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatch
             for i in 0..width {
                 workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width)) })
             }
-            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher, stop) }
+            let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher, stop, move shaping_handle) }
             // A lookup in progress could take many seconds more, and nobody waits for it now.
             stop.store(true, .Relaxed)
             std.sync.Channel.close(jobs)
@@ -351,16 +372,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             }
             // Before any other thread starts: each thread takes over which signals are blocked, and
             // one that does not block them would let a stop signal kill the process.
-            let watcher = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { .. } => { say("cannot watch for signals"); return 1 } }
+            let watcher = std.sys.Signals.open([.Term, .Int, .Hup]) catch { std.sys.IoError { .. } => { say("cannot watch for signals"); return 1 } }
             defer { watcher.close() catch { std.sys.IoError { .. } => say("the signal watcher did not close") } }
             if settings.workers > 1 && host is .Some(address) {
                 settings.identity = move identity
                 serve_workers(settings, address, watcher, stop)
+            } else if !settings.shaping_files.is_empty() {
+                let sh = shaping.Handle.from_files(settings.shaping_files) catch {
+                    shaping.Error { why } => { say("cannot load shaping files: $why"); return 1 }
+                }
+                defer sh.release()
+                provide { ossl.Tls(move identity), shaping.Layer(sh) } {
+                    match host {
+                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop, .Some(sh.share())) }
+                        .None => serve_with_lookups(move settings, watcher, stop, .Some(sh.share()))
+                    }
+                }
             } else {
                 provide { ossl.Tls(move identity) } {
                     match host {
-                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop) }
-                        .None => serve_with_lookups(move settings, watcher, stop)
+                        .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop, .None) }
+                        .None => serve_with_lookups(move settings, watcher, stop, .None)
                     }
                 }
             }

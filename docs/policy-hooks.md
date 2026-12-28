@@ -77,13 +77,14 @@ durable spooling.
 
 ### 3. Queue settings (`queue_config`)
 
-Runs when scheduling a message (pool lookup) and when computing its next retry
-or expiry time (`next_try`).
+Runs when scheduling a message (pool lookup), when computing its next retry
+or expiry time (`next_try`), and when refreshing policy holds.
 
 - **Input:** `QueueContext { domain, tenant, campaign, sender, pool }` and
-  `base: QueueConfig { retry: queue.RetryPolicy, pool: str }`.
+  `base: QueueConfig { retry: queue.RetryPolicy, pool: str, suspended: bool }`.
 - **Output:** `QueueConfig` overriding `retry.first`, `retry.longest`,
-  `retry.max_age`, and/or `pool`.
+  `retry.max_age`, `pool`, and/or `suspended` (holds the scheduled queue until
+  cleared).
 
 ### 4. Source selection (`select_source`)
 
@@ -97,17 +98,20 @@ Runs when choosing a configured sending source within the selected egress pool.
 
 Controls delivery behavior per `(source, destination site)` pair:
 
-- **Input:** `SiteContext { source, site, provider, ready_name }` and
-  `base: SiteConfig { limits: queue.Limits, per_connection: u32, tls: policy.TlsMode }`.
+- **Input:** `SiteContext { source, site, provider, ready_name, domain, mx_hosts }` and
+  `base: SiteConfig { limits: queue.Limits, per_connection: u32, tls: policy.TlsMode, idle_timeout_ms: u32, mx_rollup: bool, suspended: bool }`.
 - **Output:** `SiteConfig` setting `limits.max_connections`, `limits.connect_rate`,
-  `limits.message_rate`, `per_connection`, and `tls` (`Off`, `Opportunistic`,
-  `Required`, `Verified`).
-- **Runtime changes without restart:** Whenever `active().site` is `true`,
-  BloodMTA re-evaluates `site_config` immediately after `observe_log` emits
-  events and every second thereafter (or explicitly via
-  `Server.refresh_site_policies`). Updated connection limits and rates take
-  effect in the scheduler immediately, active outbound connections pick up the
-  new `per_connection` cap, and new connections use the new `tls` mode.
+  `limits.message_rate`, `per_connection`, `tls` (`Off`, `Opportunistic`,
+  `Required`, `Verified`), `idle_timeout_ms`, `mx_rollup` (`false` isolates a
+  domain into its own site instead of sharing an MX rollup), and `suspended`
+  (holds all queues bound to that site).
+- **Runtime changes without restart:** Whenever `active().site` or
+  `active().queue` is `true`, BloodMTA re-evaluates `site_config` and
+  `queue_config` holds immediately after `observe_log` emits events and every
+  second thereafter (or explicitly via `Server.refresh_site_policies`). Updated
+  connection limits, rates, and holds take effect in the scheduler immediately,
+  active outbound connections pick up the new `per_connection` and
+  `idle_timeout_ms` caps, and new connections use the new `tls` mode.
 
 ### 6. DKIM signing choice (`dkim_sign`)
 
@@ -123,10 +127,11 @@ sign-on-delivery).
 Invoked for every emitted event: `Accepted`, `Delivered`, `Deferred`, `Bounced`,
 `Expired`, `Dropped`, `AdminBounce`, `AdminRebind`, `Damaged`, and `DiskTrouble`.
 
-- **Input:** `LogRecord { ms, kind, id, sender, recipient, text, reply_code, attempts, until, source, site, worker, meta }`.
+- **Input:** `LogRecord { ms, kind, id, sender, recipient, text, reply_code, attempts, until, source, site, worker, meta, tenant, campaign, domain, provider, mx_hosts }`.
 - `reply_code` parses any leading 3-digit SMTP reply code (such as `421`, `451`,
-  `550`, `250`) so shaping layers built on hooks 5 and 7 can react directly to
-  provider responses.
+  `550`, `250`) so shaping layers built on hooks 3, 5, and 7 (including the
+  built-in TOML [traffic shaping](traffic-shaping.md) layer `shaping.Layer`) can
+  react directly to provider responses.
 
 ## Slow work without stalling other connections
 

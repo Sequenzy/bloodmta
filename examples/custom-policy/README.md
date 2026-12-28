@@ -24,6 +24,9 @@ policy hooks by depending on BloodMTA's packages via a Git URL and pinned ref.
   `message_rate`, and `per_connection` at runtime without a restart.
 - **Hook 6 (`dkim_sign`)**: Chooses the default key, selects an alternate key
   when `X-Dkim-Alt: yes`, or skips signing when `X-No-Dkim: yes`.
+- **Optional TOML traffic shaping composition**: Set `CUSTOM_SHAPING` to a
+  shaping TOML path to stack `shaping.Layer` on top of `ExamplePolicy` and
+  expose `/api/admin/shaping/v1` and `/api/admin/shaping/reload/v1`.
 
 ## Building from a separate repository
 

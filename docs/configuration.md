@@ -34,6 +34,21 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   name = "example"
     #   mx = ["mx.example.net"]     # the domain of its mail servers, or `domains` of recipients
 
+## Automatic traffic shaping
+
+Set `shaping_files` at the top level (single-worker mode) to load one or more
+KumoMTA-compatible TOML shaping files in merge order:
+
+```toml
+shaping_files = ["/etc/bloodmta/shaping-base.toml", "/etc/bloodmta/shaping-local.toml"]
+```
+
+`bloodmta check` validates every file, regex pattern, rate, duration, and action
+before startup. Omit `shaping_files` (or set `[]`) to stay on the zero-overhead
+`policy.Default` fast path. Reload files at runtime with `SIGHUP` or
+`POST /api/admin/shaping/reload/v1` and inspect active slowdowns or suspensions
+with `GET /api/admin/shaping/v1`. See [Automatic Traffic Shaping](traffic-shaping.md).
+
 ## Direct MX isolation
 
 By default, the [delivery resolver](../pkg/dns/mx.blood) filters private

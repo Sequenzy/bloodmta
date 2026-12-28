@@ -1,0 +1,135 @@
+/// Admin inspection, live reload, journal events, and Prometheus metrics for traffic shaping.
+namespace server
+
+/// Attaches a runtime TOML traffic shaping handle for admin inspection, live reload,
+/// Prometheus metrics, and structured activation/expiry journal events.
+pub fn Server.use_shaping(mut s: Server, move handle: shaping.Handle) {
+    s.shaping_version = handle.version()
+    if std.mem.replace(mut s.shaping, .Some(move handle)) is .Some(old) { old.release() }
+}
+
+/// Whether runtime TOML traffic shaping is attached to this server.
+pub fn Server.has_shaping(s: Server) -> bool { s.shaping is .Some(_) }
+
+/// Drains buffered shaping activation/expiry/reload events into the JSON-lines event log.
+priv fn flush_shaping_events(mut s: Server) needs { Journal } {
+    let .Some(handle) = s.shaping else { return }
+    let events = handle.take_events()
+    if events.is_empty() { return }
+    let out = std.bytes.Bytes.with_capacity(events.len() * 192)
+    for ev in events {
+        shaping.append_shaping_event(mut out, ev)
+        if out.len() >= 32_768 {
+            if (try Journal.write(out.view_of())) is .Err(_) { s.event_log_failed = true }
+            out.clear()
+        }
+    }
+    if !out.is_empty() && (try Journal.write(out.view_of())) is .Err(_) { s.event_log_failed = true }
+}
+
+/// Reloads configured shaping files from disk (used by both SIGHUP and admin HTTP reload).
+/// Returns `.Ok(result)` on success, `.Err(why)` on failure while keeping previous rules active.
+pub fn Server.reload_shaping(mut s: Server) -> Result<shaping.ReloadResult, str> needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    let .Some(handle) = s.shaping else { return .Err("shaping is not configured") }
+    let at_ms = now_ms()
+    match try handle.reload(at_ms) {
+        .Ok(res) => {
+            s.shaping_version = handle.version()
+            s.refresh_site_policies()
+            .Ok(res)
+        }
+        .Err(shaping.Error { why }) => .Err(why)
+    }
+}
+
+priv fn shaping_inspect(s: Server, at_ms: u64) -> Answer {
+    let out = std.bytes.Bytes.new()
+    let .Some(handle) = s.shaping else {
+        out.push_str("{\"enabled\":false,\"files\":[],\"loaded_rules\":0,\"reloads_total\":0,\"reload_errors_total\":0,\"rule_hits_total\":0,\"trigger_entries\":0,\"evictions_total\":0,\"active_overrides\":[],\"active_suspensions\":[]}")
+        return admin_reply(mut out)
+    }
+    let snap = handle.snapshot(at_ms)
+    let m = snap.metrics
+    out.push_str("{\"enabled\":true,\"files\":")
+    out.push_str(std.json.encode(snap.files))
+    out.push_str(",\"loaded_rules\":${m.loaded_rules},\"reloads_total\":${m.reloads_total},\"reload_errors_total\":${m.reload_errors_total},\"rule_hits_total\":${m.rule_hits_total},\"trigger_entries\":${m.trigger_entries},\"evictions_total\":${m.evictions_total},\"active_overrides\":[")
+    for i in 0..snap.active_overrides.len() {
+        if i > 0 { out.push_byte(',') }
+        let ov = snap.active_overrides[i]
+        let remaining = (ov.expires_ms.saturating_sub(at_ms) + 999) / 1000
+        out.push_str("{\"scope\":")
+        std.json.push_str(mut out, ov.scope_kind)
+        field(mut out, "source", ov.source)
+        field(mut out, "target", ov.target)
+        field(mut out, "rule_scope", ov.rule_scope)
+        field(mut out, "setting", ov.override.setting_name())
+        field(mut out, "value", ov.override.value_text())
+        field(mut out, "duration", "${remaining}s")
+        field(mut out, "activated", admin_stamp(ov.activated_ms))
+        field(mut out, "expires", admin_stamp(ov.expires_ms))
+        field(mut out, "reason", ov.reason)
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "shaping", false) }
+    }
+    out.push_str("],\"active_suspensions\":[")
+    for i in 0..snap.active_suspensions.len() {
+        if i > 0 { out.push_byte(',') }
+        let sp = snap.active_suspensions[i]
+        let remaining = (sp.expires_ms.saturating_sub(at_ms) + 999) / 1000
+        out.push_str("{\"action\":")
+        std.json.push_str(mut out, sp.scope.kind_name())
+        field(mut out, "target", sp.scope.target_label())
+        field(mut out, "rule_scope", sp.rule_scope)
+        field(mut out, "duration", "${remaining}s")
+        field(mut out, "activated", admin_stamp(sp.activated_ms))
+        field(mut out, "expires", admin_stamp(sp.expires_ms))
+        field(mut out, "reason", sp.reason)
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "shaping", false) }
+    }
+    out.push_str("]}")
+    admin_reply(mut out)
+}
+
+priv fn shaping_reload(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, policy.Policy } {
+    if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+    let trimmed = request.body.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        return problem(400, "invalid_admin_request", "request", false)
+    }
+    let .Some(handle) = s.shaping else {
+        return problem(404, "shaping_not_configured", "shaping_files", false)
+    }
+    match try handle.reload(at_ms) {
+        .Ok(res) => {
+            s.shaping_version = handle.version()
+            s.refresh_site_policies()
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"status\":\"reloaded\",\"files\":")
+            out.push_str(std.json.encode(res.files))
+            out.push_str(",\"loaded_rules\":${res.loaded_rules},\"reloads_total\":${res.reloads_total}}")
+            admin_reply(mut out)
+        }
+        .Err(shaping.Error { why }) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"code\":\"shaping_reload_failed\",\"field\":\"shaping_files\",\"retryable\":false,\"detail\":")
+            std.json.push_str(mut out, why)
+            out.push_byte('}')
+            Answer { status: 422, body: out.to_str() ?? "{}" }
+        }
+    }
+}
+
+/// Appends Prometheus shaping metrics only when traffic shaping is configured.
+priv fn append_shaping_metrics(mut out: std.bytes.Bytes, s: Server, at_ms: u64) {
+    let .Some(handle) = s.shaping else { return }
+    let m = handle.metrics(at_ms)
+    out.push_str("# TYPE bloodmta_shaping_loaded_rules gauge\nbloodmta_shaping_loaded_rules ${m.loaded_rules}\n")
+    out.push_str("# TYPE bloodmta_shaping_rule_hits_total counter\nbloodmta_shaping_rule_hits_total ${m.rule_hits_total}\n")
+    out.push_str("# TYPE bloodmta_shaping_active_overrides gauge\nbloodmta_shaping_active_overrides ${m.active_overrides}\n")
+    out.push_str("# TYPE bloodmta_shaping_active_suspensions gauge\nbloodmta_shaping_active_suspensions ${m.active_suspensions}\n")
+    out.push_str("# TYPE bloodmta_shaping_trigger_entries gauge\nbloodmta_shaping_trigger_entries ${m.trigger_entries}\n")
+    out.push_str("# TYPE bloodmta_shaping_reloads_total counter\nbloodmta_shaping_reloads_total ${m.reloads_total}\n")
+    out.push_str("# TYPE bloodmta_shaping_reload_errors_total counter\nbloodmta_shaping_reload_errors_total ${m.reload_errors_total}\n")
+    out.push_str("# TYPE bloodmta_shaping_evictions_total counter\nbloodmta_shaping_evictions_total ${m.evictions_total}\n")
+}
