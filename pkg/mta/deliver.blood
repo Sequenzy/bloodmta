@@ -329,12 +329,17 @@ pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) ne
 
 pub fn Engine.closed(mut e: Engine, site: u32) { e.scheduler.closed(site) }
 
-/// Only a successfully signed message can enter the SMTP client.
+/// Only a successfully signed (and, for deferred templates, materialized) message can enter the SMTP client.
 pub struct Unsigned {
     priv message: Outbound
     priv delivery_buffer: u64
+    priv max_stored: u64 = 0
+    priv hostname: str = ""
     priv tracking: Option<reports.TrackingConfig> = .None
     priv worker_id: u64 = 0
+    /// Non-empty when a deferred template hit a permanent rendering/policy error
+    /// that cannot succeed on retry.
+    priv deferred_error: str = ""
 }
 
 priv fn Unsigned.signing_start(job: Unsigned, policy_hash: str) -> Option<u64> {
@@ -359,7 +364,176 @@ priv fn build_tracking_bytes(job: Unsigned) -> std.bytes.Bytes {
     track
 }
 
+priv fn validate_deferred_mime(msg: [u8]) -> bool {
+    let end = mail.header_end(msg)
+    if end == 0 || end >= msg.len { return false }
+    if mail.count_fields(msg, "from") != 1 { return false }
+    if mail.count_fields(msg, "bcc") > 0 || mail.count_fields(msg, "resent-bcc") > 0 { return false }
+    if mail.count_fields(msg, "received") > mail.MAX_HOPS { return false }
+    let at = 0u64
+    while at < end {
+        let cr = std.bytes.find_byte(msg, at, end, '\r')
+        if cr + 1 >= end || msg[cr + 1] != '\n' { return false }
+        let line = msg[at..cr]
+        if line.len > 998 { return false }
+        for c in line { if c == 0u8 || (c < 32u8 && c != '\t') || c == 127u8 { return false } }
+        at = cr + 2
+    }
+    true
+}
+
+priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
+    if job.message.envelope.signing is .Some(s) && s.policy != policy_hash {
+        return .Err(move job)
+    }
+    let trace_len = job.message.envelope.deferred_trace_bytes.to_u64()
+    let start = job.message.body_from + trace_len
+    if trace_len == 0 || start >= job.message.bytes.len() {
+        job.deferred_error = "corrupt deferred template envelope"
+        return .Err(move job)
+    }
+    let max_out = if job.max_stored > 0 { std.num.min(job.max_stored, 1_048_576) } else { 1_048_576u64 }
+    let rendered = template.render_deferred_payload(
+        job.message.bytes.view_range(start, job.message.bytes.len()),
+        template.Limits { max_output_bytes: max_out },
+    ) catch {
+        why => {
+            job.deferred_error = "deferred template rendering failed: $why"
+            return .Err(move job)
+        }
+    }
+    if !validate_deferred_mime(rendered.view_of()) {
+        job.deferred_error = "deferred template produced invalid MIME headers"
+        return .Err(move job)
+    }
+    let body = move rendered
+    if mail.count_fields(body.view_of(), "date") == 0 {
+        let dated = std.bytes.Bytes.with_capacity(body.len() + 64)
+        dated.push_str("Date: ")
+        mail.push_date(mut dated, job.message.envelope.received)
+        dated.push_str("\r\n")
+        dated.push_bytes(body.view_of())
+        body = move dated
+    }
+    if mail.count_fields(body.view_of(), "message-id") == 0 {
+        let prefixed = std.bytes.Bytes.with_capacity(body.len() + 128)
+        mail.push_message_id(mut prefixed, job.message.envelope.received, "${job.message.id}.deferred", job.hostname)
+        prefixed.push_bytes(body.view_of())
+        body = move prefixed
+    }
+    if policy.Policy.active().message {
+        let parsed = mail.parse_headers(body.view_of())
+        let headers = Vec.with_capacity<policy.Header>(parsed.len())
+        for h in parsed { headers.push(policy.Header { name: h.name, value: h.value }) }
+        let decision = policy.Policy.on_message(policy.MessageContext {
+            channel: .Http,
+            sender: job.message.envelope.sender.clone(),
+            recipients: [job.message.envelope.recipient.clone()],
+            helo: "localhost",
+            client_ip: "127.0.0.1",
+            protocol: "HTTP",
+            authenticated: true,
+            auth_user: visible_tenant(job.message.envelope.tenant),
+            tenant: job.message.envelope.tenant.clone(),
+            campaign: job.message.envelope.campaign.clone(),
+            headers,
+            size: body.len(),
+            eight_bit: std.bytes.find_non_ascii(body.view_of(), 0, body.len()) < body.len(),
+            utf8: true,
+        })
+        match move decision {
+            .Reject { code, text, .. } => {
+                if code >= 500 { job.deferred_error = policy.sanitize_reply_text(text, "Rejected by policy") }
+                return .Err(move job)
+            }
+            .Accept { mutation } => {
+                if !mutation.headers.is_empty() {
+                    let edits = Vec.with_capacity<mail.HeaderEdit>(mutation.headers.len())
+                    for op in mutation.headers {
+                        match op {
+                            .Add { name, value } => edits.push(.Add { name: name.clone(), value: value.clone() })
+                            .Replace { name, value } => edits.push(.Replace { name: name.clone(), value: value.clone() })
+                            .Remove { name } => edits.push(.Remove { name: name.clone() })
+                        }
+                    }
+                    let .Ok(edited) = try mail.apply_header_edits(body.view_of(), edits.view_of()) else {
+                        job.deferred_error = "invalid header edit from policy"
+                        return .Err(move job)
+                    }
+                    body = move edited
+                }
+            }
+        }
+    }
+    if job.tracking is .Some(tcfg) {
+        if reports.strip_header(body.view_of(), tcfg.header_name) is .Some(cleaned) {
+            body = move cleaned
+        }
+    }
+    let track = build_tracking_bytes(job)
+    let sign_input = if track.is_empty() {
+        move body
+    } else {
+        let combined = std.bytes.Bytes.with_capacity(track.len() + body.len())
+        combined.push_bytes(track.view_of())
+        combined.push_bytes(body.view_of())
+        move combined
+    }
+    let domain = dns.to_lower(smtp.domain_of(job.message.envelope.sender))
+    let dkim_top = std.bytes.Bytes.new()
+    if policy.Policy.active().dkim {
+        let matching = Vec.new<dkim.Setup>()
+        for setup in signing {
+            if dns.to_lower(setup.domain) == domain { matching.push(setup.clone()) }
+        }
+        let parsed = mail.parse_headers(sign_input.view_of())
+        let headers = Vec.with_capacity<policy.Header>(parsed.len())
+        for h in parsed { headers.push(policy.Header { name: h.name, value: h.value }) }
+        let chosen = policy.Policy.dkim_sign(policy.DkimContext {
+            sender: job.message.envelope.sender.clone(),
+            sender_domain: domain,
+            recipients: [job.message.envelope.recipient.clone()],
+            tenant: visible_tenant(job.message.envelope.tenant),
+            campaign: job.message.envelope.campaign.clone(),
+            meta: job.message.envelope.meta.clone(),
+            headers,
+        }, signing.view_of(), matching)
+        if !chosen.is_empty() {
+            let content = dkim.body_of(sign_input.view_of()) catch { _ => return .Err(move job) }
+            let hasher = dkim.BodyHasher.new(.Relaxed)
+            hasher.update(content)
+            let hash = hasher.finish()
+            let .Ok(signed) = try sign_selected_setups(chosen, sign_input.view_of(), hash, job.message.envelope.received) else { return .Err(move job) }
+            dkim_top = move signed
+        }
+    } else if signing.any({ setup => dns.to_lower(setup.domain) == domain }) {
+        let .Ok(signed) = try dkim.sign_domain(sign_input.view_of(), domain, signing, job.message.envelope.received) else { return .Err(move job) }
+        dkim_top = move signed
+    }
+    let final_len = trace_len + dkim_top.len() + sign_input.len()
+    if (job.max_stored != 0 && final_len > job.max_stored) || (job.delivery_buffer != 0 && final_len > job.delivery_buffer) {
+        job.deferred_error = "materialized message exceeds size limit"
+        return .Err(move job)
+    }
+    let out = std.bytes.Bytes.with_capacity(final_len)
+    out.push_bytes(job.message.bytes.view_range(job.message.body_from, start))
+    out.push_bytes(dkim_top.view_of())
+    out.push_bytes(sign_input.view_of())
+    let head_end = mail.header_end(out.view_of())
+    job.message.message.eight_bit = std.bytes.find_non_ascii(out.view_of(), 0, out.len()) < out.len()
+    job.message.message.utf8 = std.bytes.find_non_ascii(out.view_of(), 0, head_end) < head_end ||
+        !std.text.is_ascii(job.message.envelope.sender) || !std.text.is_ascii(job.message.envelope.recipient)
+    job.message.bytes = move out
+    job.message.body_from = 0
+    job.message.message.size = job.message.bytes.len()
+    job.message.envelope.deferred_trace_bytes = 0
+    .Ok(move job.message)
+}
+
 pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
+    if job.message.envelope.deferred_trace_bytes > 0 {
+        return materialize_and_sign(move job, signing, policy_hash)
+    }
     let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
     let domain = dns.to_lower(smtp.domain_of(job.message.envelope.sender))
@@ -426,6 +600,7 @@ pub struct SignPair {
 
 /// If the job cannot be split, return it unchanged for ordinary signing.
 pub fn Unsigned.prepare_pair(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<(SignPair, dkim.SignInput, dkim.SignInput), Unsigned> needs { dkim.Signer, policy.Policy } {
+    if job.message.envelope.deferred_trace_bytes > 0 { return .Err(move job) }
     if policy.Policy.active().dkim { return .Err(move job) }
     let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
@@ -495,7 +670,12 @@ priv fn Unsigned.install_signatures(move job: Unsigned, start: u64, top: std.byt
 pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) needs { policy.Policy } {
     let m = job.message
     let .Some(ref) = held_ref(e, m) else { return }
-    retry_later(mut e, ref, m.queue, .None, m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), "", "", 0, "4.3.0", "DKIM signing failed", "DKIM signing failed", now)
+    if !job.deferred_error.is_empty() {
+        close_message(mut e, ref, m.queue, .None, m.envelope, b"", "", "", 550, "5.6.0", job.deferred_error, job.deferred_error, false, now)
+        return
+    }
+    let body_slice = if m.envelope.deferred_trace_bytes > 0 { b"" } else { m.bytes.view_range(m.body_from, m.bytes.len()) }
+    retry_later(mut e, ref, m.queue, .None, m.envelope, body_slice, "", "", 0, "4.3.0", "DKIM signing failed", "DKIM signing failed", now)
 }
 
 pub enum Next {
@@ -535,9 +715,10 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                 } else { envelope.sender.clone() }
                 let message = smtp.Outgoing { sender: wire_sender, recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
                 let item = Outbound { token, queue, site, id: ref.id, message, envelope, bytes, body_from }
-                if item.envelope.signing is .Some(_) {
+                if item.envelope.signing is .Some(_) || item.envelope.deferred_trace_bytes > 0 {
                     return .Sign { job: Unsigned {
                         message: move item, delivery_buffer: e.settings.delivery_buffer,
+                        max_stored: e.settings.max_stored, hostname: e.settings.hostname.clone(),
                         tracking: e.settings.tracking.clone(), worker_id: e.settings.worker_id,
                     } }
                 }
@@ -663,7 +844,8 @@ priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Optio
         return
     }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    retry_later(mut e, ref, queue, attempted, envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", "", 0, status, why, why, now)
+    let body_slice = if got.envelope.deferred_trace_bytes > 0 { b"" } else { got.bytes.view_range(got.body_from, got.bytes.len()) }
+    retry_later(mut e, ref, queue, attempted, envelope, body_slice, "", "", 0, status, why, why, now)
 }
 
 priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
@@ -674,7 +856,8 @@ priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, w
         return
     }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
-    close_message(mut e, ref, queue, .None, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", "", 0, status, why, why, false, now)
+    let body_slice = if got.envelope.deferred_trace_bytes > 0 { b"" } else { got.bytes.view_range(got.body_from, got.bytes.len()) }
+    close_message(mut e, ref, queue, .None, got.envelope, body_slice, "", "", 0, status, why, why, false, now)
 }
 
 priv fn classify_failure(e: Engine, code: u16, status: str, why: str) -> str {

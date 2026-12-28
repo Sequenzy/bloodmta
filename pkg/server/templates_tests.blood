@@ -1,0 +1,196 @@
+namespace server
+
+priv fn template_config(journal: bool, sign_on_deliv: bool) -> Config {
+    let c = Config {
+        hostname: "mx.example.org",
+        listen: [],
+        relay_from: [],
+        signing: [dkim.Setup { key: "k1", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] }],
+        signing_policy: if sign_on_deliv { "a".repeat(64) } else { "" },
+        api: .Some(ApiConfig {
+            port: 8000,
+            login: Login { username: "agent", token_sha256: [0u8; 32], sender_domains: ["example.org"] },
+            max_receipts: 32,
+            journal_receipts: journal,
+            templates: true,
+            sign_on_delivery: sign_on_deliv,
+        }),
+    }
+    c
+}
+
+test "native /v1/submissions and /v1/validate render multi-recipient templates with HTML escaping and DKIM" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(template_config(true, false), "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        let caps = route_api(mut s, HttpRequest { method: "GET", path: "/v1/capabilities", authorized: true }, 1000)
+        assert caps.status == 200 && caps.body.contains("\"templates\":true")
+
+        let body = r#"{"envelope_sender":"news@example.org","global_substitutions":{"brand":"Acme & Co","items":["one","two"]},"recipients":[{"email":"alice@example.test","name":"Alice","substitutions":{"code":"A<1>"}},{"email":"bob@example.test","substitutions":{"code":"B2"}}],"content":{"from":{"email":"news@example.org","name":"{{ brand }}"},"subject":"Hi {{ name | default('Friend') }}","text_body":"Hello {{ name | default('Friend') }}: {{ code }} ({% for x in items %}{{ x }}{% if not loop.last %},{% endif %}{% endfor %})","html_body":"<p>Hello <b>{{ name | default('Friend') }}</b>: {{ code }}</p>","headers":{"X-Code":"{{ code }}"}}}"#
+
+        let val = route_api(mut s, HttpRequest { method: "POST", path: "/v1/validate", authorized: true, body: body.clone() }, 1000)
+        assert val.status == 200 && val.body == "{\"state\":\"valid\",\"recipient_count\":2}" && s.held() == 0
+
+        let ans = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", authorized: true, key: "tpl-1", body: body.clone() }, 1000)
+        assert ans.status == 201 && s.held() == 2 && s.receipt_count == 1
+
+        // Exact replay returns 200 without duplicating messages.
+        let rep = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", authorized: true, key: "tpl-1", body: body.clone() }, 1000)
+        assert rep.status == 200 && s.held() == 2
+
+        // Deliver both and verify per-recipient personalization, HTML escaping, and DKIM-Signature.
+        s.engine.advance(1)
+        let _ = s.engine.unresolved()
+        s.engine.routed(0, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1)
+        let .Some((site, _)) = s.engine.connect(1000) else { assert false; return }
+        s.engine.connected(site)
+        let seen_alice = false
+        let seen_bob = false
+        for _ in 0..2 {
+            let .Send { message } = s.engine.take(site, 1000) else { assert false; return }
+            let wire = std.text.from_utf8_slice(message.bytes.view_range(message.body_from, message.bytes.len())) ?? ""
+            assert wire.contains("DKIM-Signature:")
+            if message.message.recipient == "alice@example.test" {
+                assert wire.contains("Subject: Hi Alice\r\n")
+                assert wire.contains("Hello Alice: A<1> (one,two)")
+                assert wire.contains("Hello <b>Alice</b>: A&lt;1&gt;")
+                assert wire.contains("X-Code: A<1>\r\n")
+                seen_alice = true
+            } else if message.message.recipient == "bob@example.test" {
+                assert wire.contains("Subject: Hi Friend\r\n")
+                assert wire.contains("Hello Friend: B2 (one,two)")
+                assert wire.contains("Hello <b>Friend</b>: B2")
+                seen_bob = true
+            }
+            s.engine.delivered(move message, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        }
+        s.engine.closed(site)
+        assert seen_alice && seen_bob
+    }
+}
+
+test "header injection attempts in substitutions are rejected on both eager and deferred paths" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(template_config(true, false), "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        let evil_eager = r#"{"template_dialect":"Jinja","envelope_sender":"news@example.org","recipients":[{"email":"alice@example.test","substitutions":{"name":"Alice\r\nBcc: spy@example.test"}}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"hello"}}"#
+        let r1 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "evil-1", body: evil_eager }, 1000)
+        assert r1.status == 422 && r1.body.contains("\"code\":\"header_injection\"") && s.held() == 0
+
+        let evil_deferred = r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"alice@example.test","substitutions":{"name":"Alice\r\nBcc: spy@example.test"}}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"hello"}}"#
+        let r2 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "evil-2", body: evil_deferred }, 1000)
+        assert r2.status == 422 && r2.body.contains("\"code\":\"header_injection\"") && s.held() == 0
+
+        let evil_raw = r#"{"template_dialect":"Jinja","envelope_sender":"news@example.org","recipients":[{"email":"alice@example.test","substitutions":{"subj":"OK\r\nBcc: spy@example.test"}}],"content":"From: news@example.org\r\nSubject: {{ subj }}\r\n\r\nBody"}"#
+        let r3 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "evil-3", body: evil_raw }, 1000)
+        assert r3.status == 422 && r3.body.contains("\"code\":\"header_injection\"") && s.held() == 0
+    }
+}
+
+test "deferred generation persists across crash/restart, deduplicates shared payload, and signs on delivery" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let cfg = template_config(true, true)
+        let (s, _) = Server.start(cfg.clone(), "/q", mta.Settings { hostname: "mx.example.org" })?
+        let pad = "a".repeat(20_000)
+        let body = "{\"template_dialect\":\"Jinja\",\"deferred_generation\":true,\"envelope_sender\":\"news@example.org\",\"substitutions\":{\"org\":\"Example\",\"pad\":\"$pad\"},\"recipients\":[{\"email\":\"one@example.test\",\"name\":\"One\",\"substitutions\":{\"tag\":\"T1\"}},{\"email\":\"two@example.test\",\"name\":\"Two\",\"substitutions\":{\"tag\":\"T2\"}}],\"content\":{\"from\":{\"email\":\"news@example.org\"},\"subject\":\"Deferred {{ name }}\",\"text_body\":\"Hi {{ name }} ({{ tag }}) {{ org }} {{ pad }}\",\"html_body\":\"<p>{{ name }}: {{ tag }}</p>\"}}"
+        let req = HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "def-1", body: body.clone() }
+        let ans = route_api(mut s, req, 1_800_000_000_000)
+        assert ans.status == 200 && ans.body == kumo_accepted(0).body && s.held() == 2
+        s.stop_now()
+
+        // Simulate crash and restart from disk.
+        std.sim.Disk.crash(42)
+        let (again, _) = Server.start(cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer again.stop_now()
+        assert again.held() == 2 && again.receipt_count == 1
+        // Replay still returns exact deferred counter without queueing duplicates.
+        let rep = route_api(mut again, req, 1_800_000_001_000)
+        assert rep.status == 200 && rep.body == kumo_accepted(0).body && again.held() == 2
+
+        // Deliver both recovered deferred messages through Unsigned.sign materialization.
+        again.engine.advance(1_800_000_001)
+        let _ = again.engine.unresolved()
+        again.engine.routed(0, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        let .Some((site, _)) = again.engine.connect(1_800_000_001_000) else { assert false; return }
+        again.engine.connected(site)
+        let seen_one = false
+        let seen_two = false
+        for _ in 0..2 {
+            let .Sign { job } = again.engine.take(site, 1_800_000_001_000) else { assert false; return }
+            let .Ok(msg) = job.sign(again.config.signing, again.config.signing_policy) else { assert false; return }
+            let wire = std.text.from_utf8_slice(msg.bytes.view_range(msg.body_from, msg.bytes.len())) ?? ""
+            assert wire.contains("DKIM-Signature:") && wire.contains("Date:") && wire.contains("Message-ID:")
+            if msg.message.recipient == "one@example.test" {
+                assert wire.contains("Subject: Deferred One\r\n") && wire.contains("<p>One: T1</p>")
+                seen_one = true
+            } else if msg.message.recipient == "two@example.test" {
+                assert wire.contains("Subject: Deferred Two\r\n") && wire.contains("<p>Two: T2</p>")
+                seen_two = true
+            }
+            again.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+        }
+        again.engine.closed(site)
+        assert seen_one && seen_two
+    }
+}
+
+test "templated messages run on_message policy hook with rendered headers on eager and deferred paths" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, false)
+    } {
+        let cfg = template_config(true, false)
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org", limits: queue.Limits { max_connections: 1 } })?
+        defer s.stop_now()
+
+        // Eager templated message triggers X-Track rewrite by on_message.
+        let ok_body = r#"{"template_dialect":"Jinja","envelope_sender":"a@example.org","recipients":[{"email":"u@example.net","substitutions":{"val":"old"}}],"content":{"from":{"email":"a@example.org"},"subject":"Hi","text_body":"hello","headers":{"X-Track":"{{ val }}"}}}"#
+        let ans = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "pol-ok", body: ok_body }, 1_800_000_000_000)
+        assert ans.status == 200 && s.held() == 1
+
+        // Eager templated message rejected when rendered header matches X-Reject: yes.
+        let rej_body = r#"{"template_dialect":"Jinja","envelope_sender":"a@example.org","recipients":[{"email":"u@example.net","substitutions":{"flag":"yes"}}],"content":{"from":{"email":"a@example.org"},"subject":"Hi","text_body":"no","headers":{"X-Reject":"{{ flag }}"}}}"#
+        let rej = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "pol-rej", body: rej_body }, 1_800_000_000_000)
+        assert rej.status == 422 && rej.body.contains("\"code\":\"policy_rejected\"") && s.held() == 1
+
+        // Deferred templated message also runs on_message before DKIM signing on delivery.
+        let def_body = r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"a@example.org","recipients":[{"email":"d@example.net","substitutions":{"val":"old"}}],"content":{"from":{"email":"a@example.org"},"subject":"Deferred","text_body":"hello","headers":{"X-Track":"{{ val }}"}}}"#
+        let def_ans = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "pol-def", body: def_body }, 1_800_000_000_000)
+        assert def_ans.status == 200 && def_ans.body == kumo_accepted(0).body && s.held() == 2
+
+        s.engine.advance(1_800_000_000)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.net", hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_000)
+        }
+        let .Some((site, _)) = s.engine.connect(1_800_000_000_000) else { assert false; return }
+        s.engine.connected(site)
+        let checked = 0u64
+        for _ in 0..2 {
+            match s.engine.take(site, 1_800_000_000_000) {
+                .Send { message } => {
+                    let wire = std.text.from_utf8_slice(message.bytes.view_range(message.body_from, message.bytes.len())) ?? ""
+                    assert wire.contains("X-Policy-Channel: http\r\n") && wire.contains("X-Track: rewritten\r\n")
+                    s.engine.delivered(move message, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+                    checked += 1
+                }
+                .Sign { job } => {
+                    let .Ok(msg) = job.sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+                    let wire = std.text.from_utf8_slice(msg.bytes.view_range(msg.body_from, msg.bytes.len())) ?? ""
+                    assert wire.contains("X-Policy-Channel: http\r\n") && wire.contains("X-Track: rewritten\r\n") && wire.contains("DKIM-Signature:")
+                    s.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+                    checked += 1
+                }
+                _ => { assert false }
+            }
+        }
+        s.engine.closed(site)
+        assert checked == 2
+    }
+}
