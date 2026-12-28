@@ -140,6 +140,12 @@ unrecognized files or directories for inspection.
 
 ## Additional local tools
 
+- [Static HTTP adapter](../docs/kumo-static.md) accepts raw MIME and
+  verifies each submission against a durable native receipt.
+- [Signed notifications](../docs/notifications.md) synchronize the
+  stopped relay's retained events and send them to a loopback inbox with
+  authenticated acknowledgments. Use dedicated private storage.
+
 - [Receipt capacity](../docs/receipt-capacity.md) checks available receipt
   slots and estimates exhaustion from authenticated local metrics. It
   cannot reserve slots or guarantee enough free disk.

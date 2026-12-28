@@ -69,7 +69,9 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Bounce classification, VERP, bounce mailbox parsing
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [ ] Authenticated feedback ingestion and complaint handling
-- [ ] Webhooks with retries
+- [x] [Static raw HTTP adapter](docs/kumo-static.md) with a required idempotency key
+- [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
+- [ ] Live webhook delivery, downstream reconciliation and automatic event retention
 - [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce and label changes
 - [ ] Admin CLI, routing changes and live trace
 - [x] Basic Prometheus gauges, liveness and readiness through the local API

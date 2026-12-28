@@ -105,6 +105,11 @@ separate. It can be missing, partial or ahead of a durable verdict.
 Reconcile every original receipt and recipient against the export and
 the controlled SMTP sink.
 
+The [offline notification tools](notifications.md) enforce these export
+and prefix checks before extending a private feed. The local receiver
+signs each batch acknowledgment after storing the events. An acknowledgment
+does not reclaim segments or establish remote delivery.
+
 ## Limits and regression coverage
 
 A lost final SMTP reply or a crash after a peer

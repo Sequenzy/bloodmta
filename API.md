@@ -8,6 +8,12 @@ Optional [queue controls](docs/queue-admin.md) require a separate admin
 credential. See [static DKIM profiles](docs/dkim-identities.md) and
 [retained events](#retained-event-journal) for additional opt-in settings.
 
+For clients migrating from KumoMTA, the optional [Static adapter](docs/kumo-static.md)
+serves `POST /api/inject/v1` separately. It requires its own bearer token
+and a client-supplied idempotency key. Only raw Static content is supported.
+The adapter verifies a durable native receipt even when the caller requests
+deferred generation and receives a zero success count.
+
 ## What we learned from KumoMTA
 
 We evaluated the public contract and the local KumoMTA source at `e632e0ea`.
@@ -325,7 +331,9 @@ and monitor free disk space separately.
 Stop the relay before running `bloodmta export-events CONFIG` with the
 original configuration. It takes the exclusive lock, runs full recovery
 and streams all retained acceptance, deferral and terminal events as JSONL.
-Discard any partial output on error. Keep `serve` stdout separate. Preserve
+Discard any partial output on error. Keep `serve` stdout separate.
+Use the [signed notification tools](docs/notifications.md) to synchronize
+a private JSONL file and deliver its contents to a local inbox. Preserve
 the marker, all segments and `event-tip-v1` together. See
 [recovery and limits](docs/event-atomicity.md) before relying on this mode.
 
