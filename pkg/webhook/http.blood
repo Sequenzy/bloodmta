@@ -1,0 +1,396 @@
+/// HTTP/1.1 client request framing, incremental response parser, and Retry-After parser.
+/// No sockets: callers feed received bytes and inspect parsed responses.
+namespace webhook
+
+pub const MAX_RESPONSE_HEAD: u64 = 16_384
+pub const MAX_RESPONSE_BODY: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub keep_alive: bool
+    pub retry_after_ms: Option<u64> = .None
+    pub reason: str = ""
+}
+
+@derive(Eq, Show)
+pub enum ParseState {
+    NeedMore,
+    Done { response: HttpResponse },
+    Error { why: str },
+}
+
+/// Builds a complete HTTP/1.1 POST request with signed webhook headers.
+pub fn build_request(url: EndpointUrl, endpoint: str, timestamp_s: u64,
+    idempotency_key: str, signature: str, event_count: u64, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len + 512)
+    out.push_str("POST ")
+    out.push_str(url.target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(url.host_header)
+    out.push_str("\r\nUser-Agent: BloodMTA/0.1\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len)
+    out.push_str("\r\nConnection: keep-alive\r\nIdempotency-Key: ")
+    out.push_str(idempotency_key)
+    out.push_str("\r\nX-BloodMTA-Timestamp: ")
+    out.push_u64(timestamp_s)
+    out.push_str("\r\nX-BloodMTA-Signature: ")
+    out.push_str(signature)
+    out.push_str("\r\nX-BloodMTA-Endpoint: ")
+    out.push_str(endpoint)
+    out.push_str("\r\nX-BloodMTA-Event-Count: ")
+    out.push_u64(event_count)
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+@derive(Copy, Eq)
+priv enum BodyMode {
+    Head,
+    Empty,
+    Fixed,
+    Chunked,
+    UntilClose,
+}
+
+pub struct ResponseParser {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv mode: BodyMode = .Head
+    priv status: u16 = 0
+    priv reason: str = ""
+    priv keep_alive: bool = true
+    priv retry_after_ms: Option<u64> = .None
+    priv remaining: u64 = 0
+    priv chunk_remaining: u64 = 0
+    priv chunk_need_crlf: bool = false
+    priv chunk_trailers: bool = false
+    priv body_seen: u64 = 0
+}
+
+pub fn ResponseParser.new() -> ResponseParser { ResponseParser {} }
+
+/// Feeds newly received bytes. `now_s` is Unix seconds for HTTP-date `Retry-After`.
+pub fn ResponseParser.feed(mut p: ResponseParser, data: [u8], now_s: u64) -> ParseState {
+    if !data.is_empty() { p.buf.push_bytes(data) }
+    loop {
+        match p.mode {
+            .Head => {
+                let raw = p.buf.view_of()
+                let end = find_crlf_crlf(raw)
+                if end == raw.len {
+                    if raw.len > MAX_RESPONSE_HEAD {
+                        return .Error { why: "HTTP response headers exceed 16 KiB" }
+                    }
+                    return .NeedMore
+                }
+                if end > MAX_RESPONSE_HEAD {
+                    return .Error { why: "HTTP response headers exceed 16 KiB" }
+                }
+                let parsed = parse_head(raw[0..end], now_s)
+                p.buf.consume(end + 4)
+                match parsed {
+                    .Err(why) => return .Error { why }
+                    .Ok(info) => {
+                        // Skip 1xx interim responses (e.g. 100 Continue) and parse the real response.
+                        if info.status >= 100 && info.status < 200 { continue }
+                        p.status = info.status
+                        p.reason = info.reason
+                        p.keep_alive = info.keep_alive
+                        p.retry_after_ms = info.retry_after_ms
+                        p.remaining = info.content_length
+                        p.mode = info.mode
+                    }
+                }
+            }
+            .Empty => return .Done { response: p.finish() }
+            .Fixed => {
+                let take = std.num.min(p.buf.len(), p.remaining)
+                if take > 0 {
+                    p.buf.consume(take)
+                    p.remaining -= take
+                    p.body_seen += take
+                }
+                if p.remaining == 0 { return .Done { response: p.finish() } }
+                if p.body_seen >= MAX_RESPONSE_BODY {
+                    // Status is already known; close connection instead of draining an unbounded body.
+                    p.keep_alive = false
+                    return .Done { response: p.finish() }
+                }
+                return .NeedMore
+            }
+            .Chunked => {
+                match advance_chunked(mut p) {
+                    .NeedMore => return .NeedMore
+                    .Done { response } => return .Done { response }
+                    .Error { why } => return .Error { why }
+                }
+            }
+            .UntilClose => {
+                if !p.buf.is_empty() {
+                    p.body_seen += p.buf.len()
+                    p.buf.clear()
+                }
+                if p.body_seen >= MAX_RESPONSE_BODY {
+                    p.keep_alive = false
+                    return .Done { response: p.finish() }
+                }
+                return .NeedMore
+            }
+        }
+    }
+}
+
+/// Signals TCP/TLS EOF from the peer. Succeeds for close-delimited responses once headers arrived.
+pub fn ResponseParser.eof(mut p: ResponseParser) -> ParseState {
+    if p.mode == .UntilClose {
+        p.keep_alive = false
+        return .Done { response: p.finish() }
+    }
+    if p.mode == .Empty { return .Done { response: p.finish() } }
+    if p.mode == .Fixed && p.remaining == 0 { return .Done { response: p.finish() } }
+    .Error { why: "truncated HTTP response" }
+}
+
+priv fn ResponseParser.finish(p: ResponseParser) -> HttpResponse {
+    HttpResponse {
+        status: p.status,
+        keep_alive: p.keep_alive,
+        retry_after_ms: p.retry_after_ms,
+        reason: p.reason.clone(),
+    }
+}
+
+priv fn advance_chunked(mut p: ResponseParser) -> ParseState {
+    loop {
+        if p.chunk_trailers {
+            let raw = p.buf.view_of()
+            if raw.len >= 2 && raw[0] == '\r' && raw[1] == '\n' {
+                p.buf.consume(2)
+                return .Done { response: p.finish() }
+            }
+            let end = find_crlf_crlf(raw)
+            if end < raw.len {
+                p.buf.consume(end + 4)
+                return .Done { response: p.finish() }
+            }
+            if raw.len > MAX_RESPONSE_HEAD {
+                p.keep_alive = false
+                return .Done { response: p.finish() }
+            }
+            return .NeedMore
+        }
+        if p.chunk_remaining > 0 {
+            let take = std.num.min(p.buf.len(), p.chunk_remaining)
+            if take == 0 { return .NeedMore }
+            p.buf.consume(take)
+            p.chunk_remaining -= take
+            p.body_seen += take
+            if p.chunk_remaining == 0 { p.chunk_need_crlf = true }
+            if p.body_seen >= MAX_RESPONSE_BODY {
+                p.keep_alive = false
+                return .Done { response: p.finish() }
+            }
+            continue
+        }
+        if p.chunk_need_crlf {
+            if p.buf.len() < 2 { return .NeedMore }
+            if p.buf.byte(0) != '\r' || p.buf.byte(1) != '\n' {
+                p.keep_alive = false
+                return .Done { response: p.finish() }
+            }
+            p.buf.consume(2)
+            p.chunk_need_crlf = false
+        }
+        let raw = p.buf.view_of()
+        let eol = find_crlf(raw)
+        if eol == raw.len {
+            if raw.len > 1024 {
+                p.keep_alive = false
+                return .Done { response: p.finish() }
+            }
+            return .NeedMore
+        }
+        let line = raw[0..eol]
+        let semi = std.bytes.find_byte(line, 0, line.len, ';')
+        let hex_slice = std.bytes.trim_ascii(line[0..semi])
+        let .Some(size) = parse_hex_u64(hex_slice) else {
+            p.keep_alive = false
+            return .Error { why: "malformed chunk size in HTTP response" }
+        }
+        p.buf.consume(eol + 2)
+        if size == 0 {
+            p.chunk_trailers = true
+        } else {
+            p.chunk_remaining = size
+        }
+    }
+}
+
+priv struct HeadInfo {
+    priv status: u16
+    priv reason: str
+    priv keep_alive: bool
+    priv retry_after_ms: Option<u64>
+    priv mode: BodyMode
+    priv content_length: u64
+}
+
+priv fn parse_head(head: [u8], now_s: u64) -> Result<HeadInfo, str> {
+    let first_end = find_crlf(head)
+    let status_line = head[0..first_end]
+    if status_line.len < 12 || !std.bytes.eq(status_line[0..7], b"HTTP/1.") ||
+        (status_line[7] != '0' && status_line[7] != '1') || status_line[8] != ' ' {
+        return .Err("malformed HTTP status line")
+    }
+    let http11 = status_line[7] == '1'
+    for i in 9..12u64 {
+        if status_line[i] < '0' || status_line[i] > '9' { return .Err("malformed HTTP status code") }
+    }
+    if status_line.len > 12 && status_line[12] != ' ' { return .Err("malformed HTTP status line") }
+    let status = ((status_line[9] - '0').to_u16() * 100) +
+        ((status_line[10] - '0').to_u16() * 10) + (status_line[11] - '0').to_u16()
+    let reason_text = if status_line.len > 13 { safe_ascii(status_line[13..status_line.len]) } else { "" }
+    let reason = if reason_text.is_empty() { "HTTP ${status.to_u64()}" } else { "HTTP ${status.to_u64()} $reason_text" }
+
+    let keep_alive = http11
+    let chunked = false
+    let has_length = false
+    let content_length: u64 = 0
+    let retry_after_ms: Option<u64> = .None
+
+    let at = if first_end < head.len { first_end + 2 } else { head.len }
+    while at < head.len {
+        let next = at + find_crlf(head[at..head.len])
+        let line = head[at..next]
+        at = if next < head.len { next + 2 } else { head.len }
+        let colon = std.bytes.find_byte(line, 0, line.len, ':')
+        if colon == 0 || colon == line.len { return .Err("malformed HTTP response header") }
+        let name = line[0..colon]
+        let value = std.bytes.trim_ascii(line[colon + 1..line.len])
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "content-length") {
+            let .Ok(txt) = try std.text.from_utf8_slice(value) else { return .Err("invalid Content-Length") }
+            let n = std.num.parse_u64(txt) catch { _ => return .Err("invalid Content-Length") }
+            if has_length && n != content_length { return .Err("conflicting Content-Length headers") }
+            has_length = true
+            content_length = n
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "transfer-encoding") {
+            let .Ok(txt) = try std.text.from_utf8_slice(value) else { continue }
+            if dns.to_lower(txt).contains("chunked") { chunked = true }
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "connection") {
+            let .Ok(txt) = try std.text.from_utf8_slice(value) else { continue }
+            let low = dns.to_lower(txt)
+            if low.contains("close") { keep_alive = false }
+            else if low.contains("keep-alive") && http11 { keep_alive = true }
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "retry-after") {
+            if (try std.text.from_utf8_slice(value)) is .Ok(txt) {
+                if parse_retry_after(txt, now_s) is .Some(ms) { retry_after_ms = .Some(ms) }
+            }
+        }
+    }
+    let mode: BodyMode = if (status >= 100 && status < 200) || status == 204 || status == 205 || status == 304 {
+        .Empty
+    } else if chunked {
+        .Chunked
+    } else if has_length {
+        if content_length == 0 { .Empty } else { .Fixed }
+    } else {
+        keep_alive = false
+        .UntilClose
+    }
+    .Ok(HeadInfo { status, reason, keep_alive, retry_after_ms, mode, content_length })
+}
+
+/// Parses a `Retry-After` header value as either decimal delay-seconds or
+/// RFC 9110 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`). Returns milliseconds.
+pub fn parse_retry_after(raw: str, now_s: u64) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let bytes: [u8] = s
+    let all_digits = for c in bytes { if c < '0' || c > '9' { break false } } else { true }
+    if all_digits {
+        let secs: Option<u64> = try std.num.parse_u64(s)
+        let .Some(secs) = secs else { return .None }
+        return .Some(secs.saturating_mul(1000))
+    }
+    let target_s = parse_imf_fixdate(s)?
+    if target_s <= now_s { return .Some(0) }
+    .Some((target_s - now_s).saturating_mul(1000))
+}
+
+/// Parses RFC 9110 IMF-fixdate: `"Wed, 21 Oct 2015 07:28:00 GMT"` -> Unix seconds.
+priv fn parse_imf_fixdate(s: str) -> Option<u64> {
+    // Fixed length 29: "Sun, 06 Nov 1994 08:49:37 GMT"
+    if s.len() != 29 || !s.ends_with(" GMT") || s.byte(3) != ',' || s.byte(4) != ' ' ||
+        s.byte(7) != ' ' || s.byte(11) != ' ' || s.byte(16) != ' ' ||
+        s.byte(19) != ':' || s.byte(22) != ':' { return .None }
+    let day = std.time.Day.check(parse_dec2(s[5..7])?.to_u8())?
+    let month_num: u8 = match s[8..11] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return .None
+    }
+    let month = std.time.Month.check(month_num)?
+    let year_opt: Option<u64> = try std.num.parse_u64(s[12..16])
+    let .Some(year_u) = year_opt else { return .None }
+    if year_u < 1970 || year_u > 9999 { return .None }
+    let hour = parse_dec2(s[17..19])?
+    let min = parse_dec2(s[20..22])?
+    let sec = parse_dec2(s[23..25])?
+    if hour > 23 || min > 59 || sec > 60 { return .None }
+    let .Ok(date) = try std.time.date(year_u.to_i32(), month, day) else { return .None }
+    let days = std.time.days_from_civil(date)
+    if days < 0 { return .None }
+    let total = days.to_u64() * 86_400 + hour * 3600 + min * 60 + std.num.min(sec, 59)
+    .Some(total)
+}
+
+priv fn parse_dec2(s: str) -> Option<u64> {
+    if s.len() != 2 { return .None }
+    let a = s.byte(0)
+    let b = s.byte(1)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    .Some(((a - '0').to_u64() * 10) + (b - '0').to_u64())
+}
+
+priv fn parse_hex_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len > 16 { return .None }
+    let n: u64 = 0
+    for c in bytes {
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() }
+            else { return .None }
+        n = (n << 4) | d
+    }
+    .Some(n)
+}
+
+priv fn find_crlf(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 1 < data.len {
+        if data[i] == '\r' && data[i + 1] == '\n' { return i }
+        i += 1
+    }
+    data.len
+}
+
+priv fn find_crlf_crlf(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 3 < data.len {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' { return i }
+        i += 1
+    }
+    data.len
+}
+
+priv fn safe_ascii(bytes: [u8]) -> str {
+    let limit = std.num.min(bytes.len, 128)
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0..limit {
+        let c = bytes[i]
+        out.push_byte(if c >= 32 && c < 127 { c } else { '?' })
+    }
+    out.into_str() ?? ""
+}

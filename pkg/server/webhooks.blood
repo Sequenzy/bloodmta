@@ -1,0 +1,1197 @@
+/// Non-blocking remote webhook delivery engine, shared watermarks, and Prometheus metrics.
+///
+/// The mail loop never waits on webhook sockets or buffers unacknowledged events in RAM.
+/// On v8/v9 retained journals, webhook workers read committed segments directly from disk;
+/// on other spools, committed events are appended to `<spool>/webhooks/wal/` in one write
+/// per commit batch and tailed asynchronously from disk.
+namespace server
+
+pub struct WebhookWatermark {
+    pub journal_mode: bool
+    pub stream: str = ""
+    pub total_events: u64 = 0
+    pub total_bytes: u64 = 0
+    pub journal_marks: Vec<spool.SegmentMark> = []
+    pub admin_len: u64 = 0
+    pub wal_segments: Vec<webhook.WalSegMark> = []
+}
+
+pub struct WebhookMetrics {
+    pub endpoint: str
+    pub acked_segment: u64 = 0
+    pub acked_offset: u64 = 0
+    pub acked_source_events: u64 = 0
+    pub oldest_unsent_ms: u64 = 0
+    pub deliveries_success: u64 = 0
+    pub deliveries_temp_fail: u64 = 0
+    pub deliveries_perm_fail: u64 = 0
+    pub events_delivered: u64 = 0
+    pub events_dead_letter: u64 = 0
+    pub halted: bool = false
+}
+
+/// Shareable handle handed to one background webhook worker task.
+pub linear struct WebhookHub {
+    pub spool_dir: str
+    pub journal_mode: bool
+    pub sources: Vec<webhook.SourceAddress>
+    pub smart_host_name: str
+    pub smart_host_addr: str
+    pub watermark: std.sync.Shared<std.sync.Mutex<WebhookWatermark>>
+    pub metrics: std.sync.Shared<std.sync.Mutex<Vec<WebhookMetrics>>>
+    pub pending_acks: std.sync.Shared<std.sync.Mutex<Vec<webhook.ConsumerAckEvent>>>
+    pub wake: std.sync.Channel<u8>
+}
+
+pub fn WebhookHub.release(move hub: WebhookHub) {
+    let WebhookHub { watermark, metrics, pending_acks, wake, .. } = move hub
+    std.sync.Shared.release_mutex(move watermark)
+    std.sync.Shared.release_mutex(move metrics)
+    std.sync.Shared.release_mutex(move pending_acks)
+    std.sync.Channel.release(move wake)
+}
+
+/// Shareable monitor allowing `app` to check webhook flush completion even after `Server.finish()`.
+pub linear struct WebhookMonitor {
+    priv spool_dir: str
+    priv endpoints: Vec<str>
+    priv watermark: std.sync.Shared<std.sync.Mutex<WebhookWatermark>>
+    priv metrics: std.sync.Shared<std.sync.Mutex<Vec<WebhookMetrics>>>
+}
+
+pub fn WebhookMonitor.caught_up(mon: WebhookMonitor) -> bool needs { std.sys.Fs } {
+    let (total_events, admin_len, journal_mode) = std.sync.Shared.with_mutex(mon.watermark, { mut wm =>
+        (wm.total_events, wm.admin_len, wm.journal_mode)
+    })
+    let all_done = std.sync.Shared.with_mutex(mon.metrics, { mut list =>
+        for m in list {
+            if !m.halted && m.acked_source_events < total_events { break false }
+        } else { true }
+    })
+    if !all_done { return false }
+    if journal_mode && admin_len > 0 {
+        for name in mon.endpoints {
+            if (try webhook.load_consumer_position(mon.spool_dir, name)) is .Ok(.Some(p)) {
+                if p.acknowledged_admin_offset < admin_len { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn WebhookMonitor.release(move mon: WebhookMonitor) {
+    let WebhookMonitor { watermark, metrics, .. } = move mon
+    std.sync.Shared.release_mutex(move watermark)
+    std.sync.Shared.release_mutex(move metrics)
+}
+
+priv linear struct WebhookState {
+    priv spool_dir: str
+    priv journal_mode: bool
+    priv wal: Option<webhook.WalWriter>
+    priv sources: Vec<webhook.SourceAddress>
+    priv smart_host_name: str
+    priv smart_host_addr: str
+    priv watermark: std.sync.Shared<std.sync.Mutex<WebhookWatermark>>
+    priv metrics: std.sync.Shared<std.sync.Mutex<Vec<WebhookMetrics>>>
+    priv pending_acks: std.sync.Shared<std.sync.Mutex<Vec<webhook.ConsumerAckEvent>>>
+    priv wakes: Vec<std.sync.Sink<u8>>
+    priv receivers: Vec<std.sync.Channel<u8>>
+    priv endpoints: Vec<str>
+    priv initial_acks: Vec<webhook.ConsumerAckEvent> = []
+    priv journal_events: u64 = 0
+    priv journal_bytes: u64 = 0
+    priv admin_len: u64 = 0
+    priv wal_failed: bool = false
+}
+
+priv fn release_webhook_state(move st: WebhookState) needs { std.sys.Fs } {
+    let WebhookState { wal, watermark, metrics, pending_acks, wakes, receivers, .. } = move st
+    match move wal {
+        .Some(w) => w.close()
+        .None => {}
+    }
+    std.sync.Shared.release_mutex(move watermark)
+    std.sync.Shared.release_mutex(move metrics)
+    std.sync.Shared.release_mutex(move pending_acks)
+    for s in move wakes { std.sync.Sink.release(move s) }
+    for ch in move receivers {
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+priv fn source_addresses(sources: [Source]) -> Vec<webhook.SourceAddress> {
+    let out = Vec.with_capacity<webhook.SourceAddress>(sources.len)
+    for src in sources {
+        let addr = match src.ipv4 {
+            .Some(v4) => format_ipv4(v4)
+            .None => match src.ipv6 {
+                .Some(v6) => format_ipv6(v6)
+                .None => ""
+            }
+        }
+        out.push(webhook.SourceAddress { name: src.name.clone(), address: addr })
+    }
+    out
+}
+
+priv fn format_ipv4(ip: std.sys.Ipv4Addr) -> str {
+    let a = (ip.addr >> 24) & 255
+    let b = (ip.addr >> 16) & 255
+    let c = (ip.addr >> 8) & 255
+    let d = ip.addr & 255
+    "$a.$b.$c.$d"
+}
+
+priv fn format_ipv6(ip: std.sys.Ipv6Addr) -> str { "$ip" }
+
+priv fn format_sockaddr(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, port } => "${format_ipv4(ip)}:${port.to_u64()}"
+        .V6 { ip, port } => "[${format_ipv6(ip)}]:${port.to_u64()}"
+    }
+}
+
+priv fn lookup_source_addr(sources: [webhook.SourceAddress], name: str) -> str {
+    if name.is_empty() { return "" }
+    for s in sources {
+        if s.name == name { return s.address.clone() }
+    }
+    ""
+}
+
+/// Counts existing projected events across all committed v8/v9 journal segments on startup
+/// so `blodmta_webhook_backlog_events` is exact even after a restart.
+priv fn count_journal_events(dir: str, marks: [spool.SegmentMark]) -> (u64, u64) needs { std.sys.Fs } {
+    let events = 0u64
+    let bytes = 0u64
+    for mark in marks {
+        bytes += mark.committed_len
+        let _ = try spool.read_segment_range(dir, mark, 0) { _at, _next, _item, _payload =>
+            events += 1
+            true
+        }
+    }
+    (events, bytes)
+}
+
+priv fn start_webhooks(config: Config, dir: str, engine: mta.Engine) -> Option<WebhookState> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StartError } {
+    if config.webhooks.is_empty() { return .None }
+    let journal_mode = config.api is .Some(a) && a.event_journal_bytes != 0
+    let sources = source_addresses(config.sources.view_of())
+    let stream = ""
+    let wm = WebhookWatermark { journal_mode }
+    let journal_events = 0u64
+    let journal_bytes = 0u64
+    let admin_len = 0u64
+
+    let wal: Option<webhook.WalWriter> = if journal_mode {
+        let (s_id, marks) = engine.event_marks()
+        stream = s_id
+        let (cnt, bytes) = count_journal_events(dir, marks.view_of())
+        journal_events = cnt
+        journal_bytes = bytes
+        let admin_path = webhook.admin_events_path(dir)
+        if (try std.sys.Fs.lstat(admin_path)) is .Ok(st) { admin_len = st.len }
+        wm = WebhookWatermark {
+            journal_mode: true, stream: stream.clone(), total_events: cnt,
+            total_bytes: bytes, journal_marks: move marks, admin_len,
+        }
+        .None
+    } else {
+        let seed_bytes = std.sys.Random.bytes(32) catch { _ => fail .Listen { kind: .Invalid } }
+        let seed = [0u8; 32]
+        for i in 0..32u64 { seed[i] = seed_bytes[i] }
+        let (writer, snap) = webhook.WalWriter.open(dir, seed) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        stream = snap.stream.clone()
+        wm = WebhookWatermark {
+            journal_mode: false, stream: snap.stream, total_events: snap.total_events,
+            total_bytes: snap.total_bytes, wal_segments: snap.segments,
+        }
+        .Some(move writer)
+    }
+    errdefer { match move wal { .Some(w) => w.close(), .None => {} } }
+
+    // Ensure every configured endpoint has an explicit durable position file on disk
+    // before serving so journal cleanup can always observe every consumer.
+    let metrics_vec = Vec.with_capacity<WebhookMetrics>(config.webhooks.len())
+    let wakes = Vec.new_linear<std.sync.Sink<u8>>()
+    errdefer { for s in move wakes { std.sync.Sink.release(move s) } }
+    let receivers = Vec.new_linear<std.sync.Channel<u8>>()
+    errdefer { for ch in move receivers { std.sync.Channel.release(move ch) } }
+    let endpoints = Vec.with_capacity<str>(config.webhooks.len())
+    let initial_acks = Vec.with_capacity<webhook.ConsumerAckEvent>(config.webhooks.len())
+    let now = now_ms()
+    for ep in config.webhooks {
+        let loaded = webhook.load_consumer_position(dir, ep.name) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        let pos = match loaded {
+            .Some(existing) => existing
+            .None => {
+                let init = webhook.ConsumerPosition {
+                    endpoint: ep.name.clone(),
+                    consumer: webhook.consumer_name(ep.name),
+                    source: if journal_mode { webhook.SOURCE_JOURNAL } else { webhook.SOURCE_WAL },
+                    stream: stream.clone(),
+                    updated_ms: now,
+                }
+                webhook.save_consumer_position(dir, init) catch {
+                    std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+                }
+                init
+            }
+        }
+        if journal_mode {
+            initial_acks.push(webhook.ConsumerAckEvent {
+                stream: if !pos.stream.is_empty() { pos.stream.clone() } else { stream.clone() },
+                consumer: webhook.consumer_name(ep.name),
+                cursor: pos.acknowledged_cursor,
+                updated_ms: pos.updated_ms,
+            })
+        }
+        metrics_vec.push(WebhookMetrics {
+            endpoint: ep.name.clone(),
+            acked_segment: pos.acknowledged_segment,
+            acked_offset: pos.acknowledged_offset,
+            acked_source_events: pos.acknowledged_event_seq,
+        })
+        let ch = std.sync.Channel.new<u8>(1)
+        wakes.push_linear(ch.sink())
+        receivers.push_linear(move ch)
+        endpoints.push(ep.name.clone())
+    }
+
+    .Some(WebhookState {
+        spool_dir: dir.clone(),
+        journal_mode,
+        wal: move wal,
+        sources,
+        smart_host_name: config.smart_host_name.clone(),
+        smart_host_addr: config.smart_host_addr.clone(),
+        watermark: std.sync.Shared.new_mutex<WebhookWatermark>(move wm),
+        metrics: std.sync.Shared.new_mutex<Vec<WebhookMetrics>>(move metrics_vec),
+        pending_acks: std.sync.Shared.new_mutex<Vec<webhook.ConsumerAckEvent>>([]),
+        wakes: move wakes,
+        receivers: move receivers,
+        endpoints,
+        initial_acks,
+        journal_events,
+        journal_bytes,
+        admin_len,
+    })
+}
+
+/// Returns initial journal-mode consumer registrations (`(stream, consumer, cursor, updated_ms)`)
+/// so journal cleanup (`Store.record_ack`) can register every configured webhook endpoint
+/// before any event it needs can be reclaimed.
+pub fn Server.webhook_consumers(s: Server) -> Vec<webhook.ConsumerAckEvent> {
+    let .Some(wh) = s.webhooks else { return [] }
+    wh.initial_acks.clone()
+}
+
+/// Drains monotonic journal-mode consumer acknowledgments produced by webhook workers
+/// since the last call, ready to forward to `Engine.record_event_ack`.
+pub fn Server.drain_webhook_acks(s: Server) -> Vec<webhook.ConsumerAckEvent> {
+    let .Some(wh) = s.webhooks else { return [] }
+    std.sync.Shared.with_mutex(wh.pending_acks, { mut list =>
+        std.mem.replace(mut list, Vec.new<webhook.ConsumerAckEvent>())
+    })
+}
+
+/// Takes per-endpoint worker hubs and a flush monitor (call once after `Server.start`).
+pub fn Server.take_webhook_hubs(mut s: Server) -> (Vec<WebhookHub>, Option<WebhookMonitor>) needs { std.sys.Fs } {
+    let hubs = Vec.new_linear<WebhookHub>()
+    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return (move hubs, .None) }
+    let recs = std.mem.replace(mut wh.receivers, Vec.new_linear<std.sync.Channel<u8>>())
+    for ch in move recs {
+        hubs.push_linear(WebhookHub {
+            spool_dir: wh.spool_dir.clone(),
+            journal_mode: wh.journal_mode,
+            sources: wh.sources.clone(),
+            smart_host_name: wh.smart_host_name.clone(),
+            smart_host_addr: wh.smart_host_addr.clone(),
+            watermark: wh.watermark.share(),
+            metrics: wh.metrics.share(),
+            pending_acks: wh.pending_acks.share(),
+            wake: move ch,
+        })
+    }
+    let mon = WebhookMonitor {
+        spool_dir: wh.spool_dir.clone(),
+        endpoints: wh.endpoints.clone(),
+        watermark: wh.watermark.share(),
+        metrics: wh.metrics.share(),
+    }
+    let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
+    match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
+    (move hubs, .Some(move mon))
+}
+
+priv fn convert_detail(move d: mta.DetailedEvent, sources: [webhook.SourceAddress]) -> webhook.Event {
+    let meta = Vec.with_capacity<webhook.MetaField>(d.meta.len())
+    for m in d.meta { meta.push(webhook.MetaField { key: m.key.clone(), value: m.value.clone() }) }
+    webhook.Event {
+        kind: d.kind,
+        timestamp_ms: d.timestamp_ms,
+        created_ms: d.created_ms,
+        message_id: "${d.id}",
+        sender: d.sender,
+        recipient: d.recipient,
+        queue_name: d.queue,
+        tenant: d.tenant,
+        campaign: d.campaign,
+        domain: d.domain,
+        source_name: d.source.clone(),
+        source_address: lookup_source_addr(sources, d.source),
+        destination_site: d.site,
+        destination_server: d.server,
+        destination_address: d.peer_addr,
+        reply_code: d.reply_code,
+        enhanced_code: d.enhanced_code,
+        reply_text: d.reply_text,
+        reason: d.reason,
+        attempt: d.attempt,
+        next_attempt_ms: d.until_ms,
+        meta,
+    }
+}
+
+/// Publishes newly committed events to the webhook WAL or retained-journal watermark
+/// and wakes background endpoint workers. No-op when webhooks are not configured.
+priv fn publish_webhooks(mut s: Server) needs { std.sys.Fs } {
+    if s.webhooks is .None { return }
+    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return }
+    defer {
+        let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
+        match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
+    }
+    let details = s.engine.take_detailed()
+    if details.is_empty() && !wh.journal_mode { return }
+    let woke = false
+    if wh.journal_mode {
+        let (stream, marks) = s.engine.event_marks()
+        let added = 0u64
+        let admin_changed = false
+        for d in move details {
+            if d.kind == "admin_rebind" {
+                let ev = convert_detail(move d, wh.sources.view_of())
+                if (try webhook.append_admin_event(wh.spool_dir, stream, ev)) is .Ok(new_len) {
+                    wh.admin_len = new_len
+                    admin_changed = true
+                }
+            } else {
+                added += 1
+            }
+        }
+        let total_bytes = 0u64
+        for m in marks { total_bytes += m.committed_len }
+        let committed_grew = total_bytes != wh.journal_bytes
+        if added > 0 || admin_changed || committed_grew {
+            wh.journal_events += added
+            wh.journal_bytes = total_bytes
+            let cur_events = wh.journal_events
+            let cur_admin = wh.admin_len
+            std.sync.Shared.with_mutex(wh.watermark, { mut wm =>
+                wm.stream = stream.clone()
+                wm.total_events = cur_events
+                wm.total_bytes = total_bytes
+                wm.journal_marks = move marks
+                wm.admin_len = cur_admin
+            })
+            if committed_grew || admin_changed { woke = true }
+        }
+    } else if !details.is_empty() {
+        let converted = Vec.with_capacity<webhook.Event>(details.len())
+        for d in move details { converted.push(convert_detail(move d, wh.sources.view_of())) }
+        let snap_opt: Option<webhook.WalSnapshot> = .None
+        if std.mem.replace(mut wh.wal, .None) is .Some(writer) {
+            match try writer.append_batch(converted.view_of(), false) {
+                .Ok(snap) => snap_opt = .Some(move snap)
+                .Err(_) => wh.wal_failed = true
+            }
+            let prev = std.mem.replace(mut wh.wal, .Some(move writer))
+            match move prev { .Some(old) => old.close(), .None => {} }
+        }
+        if move snap_opt is .Some(snap) {
+            std.sync.Shared.with_mutex(wh.watermark, { mut wm =>
+                wm.stream = snap.stream
+                wm.total_events = snap.total_events
+                wm.total_bytes = snap.total_bytes
+                wm.wal_segments = snap.segments
+            })
+            woke = true
+        }
+    }
+    if woke {
+        for sink in wh.wakes { let _ = sink.try_send(1u8) }
+    }
+}
+
+/// Reclaims old internal WAL segments acknowledged by every endpoint (non-v8/v9 only).
+/// Never touches mail spool segments.
+priv fn reclaim_webhook_wal(mut s: Server) needs { std.sys.Fs } {
+    if s.webhooks is .None { return }
+    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return }
+    defer {
+        let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
+        match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
+    }
+    if wh.journal_mode { return }
+    let min_seg = std.sync.Shared.with_mutex(wh.metrics, { mut list =>
+        let floor = std.u64.MAX
+        for m in list { floor = std.num.min(floor, m.acked_segment) }
+        if floor == std.u64.MAX { 0u64 } else { floor }
+    })
+    if min_seg <= 1 { return }
+    if std.mem.replace(mut wh.wal, .None) is .Some(writer) {
+        if (try writer.reclaim_before(min_seg)) is .Ok(removed) && removed > 0 {
+            let snap = writer.snapshot()
+            std.sync.Shared.with_mutex(wh.watermark, { mut wm =>
+                wm.wal_segments = snap.segments
+            })
+        }
+        let prev = std.mem.replace(mut wh.wal, .Some(move writer))
+        match move prev { .Some(old) => old.close(), .None => {} }
+    }
+}
+
+/// Emits Prometheus webhook metrics into `out` when at least one endpoint is configured.
+priv fn append_webhook_metrics(mut out: std.bytes.Bytes, s: Server, now: u64) {
+    let .Some(wh) = s.webhooks else { return }
+    let (total_events, journal_mode, j_marks, w_segs, stream_present) = std.sync.Shared.with_mutex(wh.watermark, { mut wm =>
+        (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone(), !wm.stream.is_empty())
+    })
+    let rows = std.sync.Shared.with_mutex(wh.metrics, { mut list => list.clone() })
+    if rows.is_empty() { return }
+    let _ = stream_present
+
+    out.push_str("# TYPE blodmta_webhook_backlog_events gauge\n")
+    for r in rows {
+        let backlog = total_events.saturating_sub(r.acked_source_events)
+        out.push_str("blodmta_webhook_backlog_events{endpoint=\"${r.endpoint}\"} $backlog\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_backlog_bytes gauge\n")
+    for r in rows {
+        let bbytes = if journal_mode {
+            webhook.journal_backlog_bytes(j_marks.view_of(), r.acked_segment, r.acked_offset)
+        } else {
+            let snap = webhook.WalSnapshot { stream: "", total_events, total_bytes: 0, segments: w_segs.clone() }
+            webhook.wal_backlog_bytes(snap, r.acked_segment, r.acked_offset)
+        }
+        out.push_str("blodmta_webhook_backlog_bytes{endpoint=\"${r.endpoint}\"} $bbytes\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_oldest_unsent_age_seconds gauge\n")
+    for r in rows {
+        let backlog = total_events.saturating_sub(r.acked_source_events)
+        let age = if backlog > 0 && r.oldest_unsent_ms > 0 && now > r.oldest_unsent_ms {
+            (now - r.oldest_unsent_ms) / 1000
+        } else { 0u64 }
+        out.push_str("blodmta_webhook_oldest_unsent_age_seconds{endpoint=\"${r.endpoint}\"} $age\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_deliveries_total counter\n")
+    for r in rows {
+        out.push_str("blodmta_webhook_deliveries_total{endpoint=\"${r.endpoint}\",outcome=\"success\"} ${r.deliveries_success}\n")
+        out.push_str("blodmta_webhook_deliveries_total{endpoint=\"${r.endpoint}\",outcome=\"temporary_failure\"} ${r.deliveries_temp_fail}\n")
+        out.push_str("blodmta_webhook_deliveries_total{endpoint=\"${r.endpoint}\",outcome=\"permanent_failure\"} ${r.deliveries_perm_fail}\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_events_delivered_total counter\n")
+    for r in rows {
+        out.push_str("blodmta_webhook_events_delivered_total{endpoint=\"${r.endpoint}\"} ${r.events_delivered}\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_events_dead_letter_total counter\n")
+    for r in rows {
+        out.push_str("blodmta_webhook_events_dead_letter_total{endpoint=\"${r.endpoint}\"} ${r.events_dead_letter}\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_halted gauge\n")
+    for r in rows {
+        let h: u64 = if r.halted { 1 } else { 0 }
+        out.push_str("blodmta_webhook_halted{endpoint=\"${r.endpoint}\"} $h\n")
+    }
+    out.push_str("# TYPE blodmta_webhook_acknowledged_segment gauge\n")
+    for r in rows {
+        out.push_str("blodmta_webhook_acknowledged_segment{endpoint=\"${r.endpoint}\"} ${r.acked_segment}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background per-endpoint delivery loop & HTTP/HTTPS client
+// ---------------------------------------------------------------------------
+
+priv linear struct WebhookConn {
+    priv fd: std.os.Fd
+    priv tls: Option<secure.Id>
+    priv raw: std.bytes.Bytes
+    priv wire: std.bytes.Bytes
+}
+
+priv fn close_conn(move conn: WebhookConn) needs { std.sys.Net, secure.Tls } {
+    let WebhookConn { fd, tls, .. } = move conn
+    if tls is .Some(id) { secure.Tls.close(id) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv struct NetProblem { priv why: str }
+priv fn net_err(why: str) -> NetProblem { NetProblem { why: why.clone() } }
+
+priv fn resolve_endpoint(mut cache: dns.Cache, resolver: dns.ResolverConfig, url: webhook.EndpointUrl, now_s: u32) -> Vec<std.sys.SocketAddr> needs { dns.Transport } fails { NetProblem } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    if url.is_ip {
+        if (try std.sys.Ipv4Addr.parse(url.host)) is .Ok(v4) {
+            out.push(std.sys.SocketAddr.v4(v4, url.port))
+            return out
+        }
+        if (try std.sys.Ipv6Addr.parse(url.host)) is .Ok(v6) {
+            out.push(std.sys.SocketAddr.v6(v6, url.port))
+            return out
+        }
+        fail net_err("invalid IP address")
+    }
+    if url.host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, url.port))
+        out.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0, lo: 1 }, url.port))
+        return out
+    }
+    let why = "no address found"
+    for kind in [dns.Kind.A, dns.Kind.Aaaa] {
+        match try dns.resolve(mut cache, resolver, url.host, kind, now_s) {
+            .Ok(.Found { data, .. }) => for d in data {
+                if d is .Address { address } {
+                    let sock: std.sys.SocketAddr = match address {
+                        .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, url.port)
+                        .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, url.port)
+                    }
+                    // Plain HTTP must never leave loopback even if DNS resolves elsewhere.
+                    if !url.https && !is_loopback_sockaddr(sock) { continue }
+                    if out.len() < 8 { out.push(sock) }
+                }
+            }
+            .Ok(_) => {}
+            .Err(e) => why = e.why
+        }
+    }
+    if out.is_empty() { fail net_err("DNS lookup failed: $why") }
+    out
+}
+
+priv fn is_loopback_sockaddr(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.addr >> 24 == 127
+        .V6 { ip, .. } => ip.hi == 0 && ip.lo == 1
+    }
+}
+
+priv fn poll_fd(fd: std.os.Fd, what: std.sys.InterestFlag, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Poll, std.sys.Clock } fails { NetProblem } {
+    let poller = std.sys.Poll.open() catch { _ => fail net_err("cannot open poller") }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what)) catch { _ => fail net_err("cannot poll socket") }
+    let events = Vec.new<std.sys.PollEvent>()
+    while events.is_empty() {
+        if stop.load(.Acquire) { fail net_err("shutting down") }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail net_err("timed out") }
+        let left = std.num.min(deadline_ns - now, 100_000_000)
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left)) catch {
+            e => {
+                if e.kind.is_interrupted() { continue }
+                fail net_err("poll error")
+            }
+        }
+    }
+}
+
+priv fn write_all_polled(fd: std.os.Fd, data: [u8], deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetProblem } {
+    let buf = std.bytes.Bytes.with_capacity(data.len)
+    buf.push_bytes(data)
+    let sent = 0u64
+    while sent < buf.len() {
+        match try std.sys.Net.send_from(fd, buf, sent) {
+            .Ok(n) => {
+                if n == 0 { fail net_err("connection closed during write") }
+                sent += n
+            }
+            .Err(e) => {
+                if is_retry(e.kind) { poll_fd(fd, .Writable, deadline_ns, stop)? }
+                else { fail net_err("write failed: ${e.kind.message()}") }
+            }
+        }
+    }
+}
+
+priv fn recv_some_polled(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetProblem } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut into, 16_384) {
+            .Ok(n) => return n
+            .Err(e) => {
+                if is_retry(e.kind) { poll_fd(fd, .Readable, deadline_ns, stop)? }
+                else { fail net_err("read failed: ${e.kind.message()}") }
+            }
+        }
+    }
+}
+
+priv fn dial_webhook(addrs: [std.sys.SocketAddr], url: webhook.EndpointUrl, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> WebhookConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let last_err = "no address"
+    for addr in addrs {
+        if stop.load(.Acquire) { fail net_err("shutting down") }
+        if std.sys.Clock.now() >= deadline_ns { fail net_err("connect timed out") }
+        let started = std.sys.Net.connect_start(addr) catch { e => { last_err = "connect failed: ${e.kind.message()}"; continue } }
+        let (fd, waiting): (std.os.Fd, bool) = match move started {
+            .Connected { fd } => (move fd, false)
+            .InProgress { fd } => (move fd, true)
+        }
+        let ok = true
+        if waiting {
+            if (try poll_fd(fd, .Writable, deadline_ns, stop)) is .Err(e) { last_err = e.why; ok = false }
+            else if (try std.sys.Net.connect_finish(fd)) is .Err(e) { last_err = "connect failed: ${e.kind.message()}"; ok = false }
+        }
+        if !ok {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if !url.https {
+            return WebhookConn { fd: move fd, tls: .None, raw: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new() }
+        }
+        // Strict certificate + hostname/IP verification for every HTTPS webhook.
+        let tls_id = secure.Tls.connect(url.host, true) catch { e => {
+            std.sys.Net.close_quiet(move fd)
+            fail net_err("TLS setup failed: ${e.why}")
+        } }
+        let wire = std.bytes.Bytes.new()
+        let raw = std.bytes.Bytes.new()
+        let hs_res = try {
+            let progress = secure.Tls.handshake(tls_id, b"", mut wire) catch { e => fail net_err("TLS handshake failed: ${e.why}") }
+            while progress == .NeedInput {
+                if !wire.is_empty() {
+                    write_all_polled(fd, wire.view_of(), deadline_ns, stop)?
+                    wire.clear()
+                }
+                raw.clear()
+                let n = recv_some_polled(fd, mut raw, deadline_ns, stop)?
+                if n == 0 { fail net_err("TLS peer closed during handshake") }
+                progress = secure.Tls.handshake(tls_id, raw.view_of(), mut wire) catch { e => fail net_err("TLS handshake failed: ${e.why}") }
+            }
+            if !wire.is_empty() {
+                write_all_polled(fd, wire.view_of(), deadline_ns, stop)?
+                wire.clear()
+            }
+        }
+        if hs_res is .Err(e) {
+            secure.Tls.close(tls_id)
+            std.sys.Net.close_quiet(move fd)
+            last_err = e.why
+            continue
+        }
+        return WebhookConn { fd: move fd, tls: .Some(tls_id), raw, wire }
+    }
+    fail net_err(last_err)
+}
+
+priv fn exchange_http(mut conn: WebhookConn, request: [u8], deadline_ns: u64, now_s: u64, stop: std.sync.Atomic<bool>) -> webhook.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        secure.Tls.seal(id, request, mut conn.wire) catch { e => fail net_err("TLS write failed: ${e.why}") }
+        write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)?
+        conn.wire.clear()
+    } else {
+        write_all_polled(conn.fd, request, deadline_ns, stop)?
+    }
+    let parser = webhook.ResponseParser.new()
+    let plain = std.bytes.Bytes.new()
+    loop {
+        conn.raw.clear()
+        let n = recv_some_polled(conn.fd, mut conn.raw, deadline_ns, stop)?
+        if n == 0 {
+            match parser.eof() {
+                .Done { response } => return response
+                .Error { why } => fail net_err(why)
+                .NeedMore => fail net_err("unexpected EOF from webhook endpoint")
+            }
+        }
+        let chunk: [u8] = if conn.tls is .Some(id) {
+            plain.clear()
+            conn.wire.clear()
+            let more = secure.Tls.open(id, conn.raw.view_of(), mut plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+            if !conn.wire.is_empty() {
+                let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+                conn.wire.clear()
+            }
+            if plain.is_empty() && !more {
+                match parser.eof() {
+                    .Done { response } => return response
+                    .Error { why } => fail net_err(why)
+                    .NeedMore => fail net_err("TLS peer closed before HTTP response completed")
+                }
+            }
+            plain.view_of()
+        } else {
+            conn.raw.view_of()
+        }
+        if chunk.is_empty() { continue }
+        match parser.feed(chunk, now_s) {
+            .NeedMore => {}
+            .Done { response } => return response
+            .Error { why } => fail net_err(why)
+        }
+    }
+}
+
+priv struct FrozenBatch {
+    priv body: std.bytes.Bytes
+    priv count: u64
+    priv oldest_ms: u64
+    priv next_pos: webhook.ConsumerPosition
+    priv next_source_events: u64
+}
+
+priv fn update_metrics_success(hub: WebhookHub, idx: u64, pos: webhook.ConsumerPosition, source_events: u64, delivered: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].acked_segment = pos.acknowledged_segment
+            list[idx].acked_offset = pos.acknowledged_offset
+            list[idx].acked_source_events = source_events
+            list[idx].oldest_unsent_ms = 0
+            list[idx].deliveries_success += 1
+            list[idx].events_delivered += delivered
+        }
+    })
+}
+
+priv fn update_metrics_skip(hub: WebhookHub, idx: u64, pos: webhook.ConsumerPosition, source_events: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].acked_segment = pos.acknowledged_segment
+            list[idx].acked_offset = pos.acknowledged_offset
+            list[idx].acked_source_events = source_events
+            list[idx].oldest_unsent_ms = 0
+        }
+    })
+}
+
+priv fn update_metrics_temp_fail(hub: WebhookHub, idx: u64, oldest_ms: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].deliveries_temp_fail += 1
+            if oldest_ms > 0 { list[idx].oldest_unsent_ms = oldest_ms }
+        }
+    })
+}
+
+priv fn update_metrics_perm_quarantine(hub: WebhookHub, idx: u64, pos: webhook.ConsumerPosition, source_events: u64, quarantined: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].acked_segment = pos.acknowledged_segment
+            list[idx].acked_offset = pos.acknowledged_offset
+            list[idx].acked_source_events = source_events
+            list[idx].oldest_unsent_ms = 0
+            list[idx].deliveries_perm_fail += 1
+            list[idx].events_dead_letter += quarantined
+        }
+    })
+}
+
+priv fn update_metrics_perm_halt(hub: WebhookHub, idx: u64, oldest_ms: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].deliveries_perm_fail += 1
+            list[idx].halted = true
+            if oldest_ms > 0 { list[idx].oldest_unsent_ms = oldest_ms }
+        }
+    })
+}
+
+priv fn update_metrics_oldest(hub: WebhookHub, idx: u64, oldest_ms: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() { list[idx].oldest_unsent_ms = oldest_ms }
+    })
+}
+
+priv fn wait_interruptible(wake: std.sync.Channel<u8>, ms: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    if ms == 0 || stop.load(.Acquire) { return }
+    let deadline = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+    loop {
+        if stop.load(.Acquire) { return }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        let slice = std.num.min(deadline - now, 100_000_000)
+        match wake.recv_timeout(slice) {
+            .Ok(_) => return
+            .Err(.Closed) => return
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn sleep_backoff(ms: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    if ms == 0 || stop.load(.Acquire) { return }
+    let deadline = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+    while !stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        let slice_ms = std.num.max(1u64, std.num.min((deadline - now) / 1_000_000, 100))
+        std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+    }
+}
+
+/// Builds a batch JSON body directly from raw pre-encoded WAL event payloads.
+priv fn encode_raw_batch(stream: str, endpoint: str, raw_events: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let cap = 128u64
+    for r in raw_events { cap += r.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"schema\":")
+    std.json.push_str(mut out, webhook.SCHEMA_VERSION)
+    out.push_str(",\"stream\":")
+    std.json.push_str(mut out, stream)
+    out.push_str(",\"endpoint\":")
+    std.json.push_str(mut out, endpoint)
+    out.push_str(",\"events\":[")
+    for i in 0..raw_events.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(raw_events[i].view_of())
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn publish_ack(hub: WebhookHub, pos: webhook.ConsumerPosition) {
+    if !hub.journal_mode || pos.stream.is_empty() { return }
+    let consumer = if pos.consumer.is_empty() { webhook.consumer_name(pos.endpoint) } else { pos.consumer.clone() }
+    std.sync.Shared.with_mutex(hub.pending_acks, { mut list =>
+        for i in 0..list.len() {
+            if list[i].consumer == consumer {
+                if pos.acknowledged_cursor > list[i].cursor {
+                    list[i].cursor = pos.acknowledged_cursor
+                    list[i].updated_ms = pos.updated_ms
+                }
+                return
+            }
+        }
+        list.push(webhook.ConsumerAckEvent {
+            stream: pos.stream.clone(),
+            consumer,
+            cursor: pos.acknowledged_cursor,
+            updated_ms: pos.updated_ms,
+        })
+    })
+}
+
+/// Runs one webhook endpoint delivery loop until `stop` is set.
+/// Must be provided its own task-local `secure.Tls` layer (e.g. `ossl.ClientTls`).
+pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx: u64,
+    resolver: dns.ResolverConfig, flush: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport, std.sys.Stdio } {
+    let cfg = config
+    let pos: webhook.ConsumerPosition = match try webhook.load_consumer_position(hub.spool_dir, cfg.name) {
+        .Ok(.Some(existing)) => existing
+        _ => webhook.ConsumerPosition {
+            endpoint: cfg.name.clone(),
+            consumer: webhook.consumer_name(cfg.name),
+            source: if hub.journal_mode { webhook.SOURCE_JOURNAL } else { webhook.SOURCE_WAL },
+        }
+    }
+    let cache = dns.Cache.new(256) catch { std.sys.IoError { .. } => return }
+    let projector = webhook.JournalProjector.new(hub.sources, hub.smart_host_name, hub.smart_host_addr)
+    let rng = std.hash.mix64(std.sys.Clock.now() ^ (idx + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    let conn: Option<WebhookConn> = .None
+    defer { match move conn { .Some(c) => close_conn(move c), .None => {} } }
+
+    let pending_raw = Vec.new<std.bytes.Bytes>()
+    let pending_bytes = 128u64
+    let batch_deadline_ns = 0u64
+    let oldest_ms = 0u64
+    let read_seg = pos.acknowledged_segment
+    let read_off = pos.acknowledged_offset
+    let read_cursor = pos.acknowledged_cursor
+    let read_seq = pos.acknowledged_event_seq
+    let read_admin_off = pos.acknowledged_admin_offset
+    let read_source_events = pos.acknowledged_event_seq
+
+    let frozen: Option<FrozenBatch> = .None
+    let failures: u32 = 0
+
+    while !stop.load(.Acquire) {
+        // 1. If we have a frozen batch waiting for delivery or retry, deliver it now.
+        if frozen is .Some(batch) {
+            let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
+            let (idem, sig) = webhook.sign_body(cfg.secret, now_s, batch.body.view_of())
+            let req = webhook.build_request(cfg.url, cfg.name, now_s, idem, sig, batch.count, batch.body.view_of())
+            let deadline_ns = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+            let outcome: webhook.DeliveryOutcome = deliver_once(mut conn, mut cache, resolver, cfg.url, req.view_of(), deadline_ns, now_s, stop)
+            if stop.load(.Acquire) { break }
+            match outcome {
+                .Success => {
+                    let save_pos = webhook.ConsumerPosition { consumer: webhook.consumer_name(cfg.name), updated_ms: now_ms(), ..batch.next_pos.clone() }
+                    if (try webhook.save_consumer_position(hub.spool_dir, save_pos)) is .Ok(_) {
+                        pos = save_pos.clone()
+                        publish_ack(hub, pos)
+                        update_metrics_success(hub, idx, pos, batch.next_source_events, batch.count)
+                        failures = 0
+                        frozen = .None
+                    } else {
+                        failures = failures.saturating_add(1)
+                        update_metrics_temp_fail(hub, idx, batch.oldest_ms)
+                        rng = std.hash.mix64(rng)
+                        sleep_backoff(webhook.next_backoff_ms(failures, cfg.retry_first_ms, cfg.retry_max_ms, .None, rng), stop)
+                    }
+                }
+                .Temporary { retry_after_ms, .. } => {
+                    failures = failures.saturating_add(1)
+                    update_metrics_temp_fail(hub, idx, batch.oldest_ms)
+                    rng = std.hash.mix64(rng)
+                    let wait = webhook.next_backoff_ms(failures, cfg.retry_first_ms, cfg.retry_max_ms, retry_after_ms, rng)
+                    sleep_backoff(wait, stop)
+                }
+                .Permanent { status, reason } => {
+                    match cfg.permanent_action {
+                        .Quarantine => {
+                            let now = now_ms()
+                            let dl_res = try webhook.append_dead_letter(hub.spool_dir, cfg.name, status, reason, batch.next_pos, batch.body.view_of(), now)
+                            if dl_res is .Ok(_) {
+                                let save_pos = webhook.ConsumerPosition { consumer: webhook.consumer_name(cfg.name), updated_ms: now, ..batch.next_pos.clone() }
+                                if (try webhook.save_consumer_position(hub.spool_dir, save_pos)) is .Ok(_) {
+                                    std.sys.Stdio.eprintln("BloodMTA: webhook \"${cfg.name}\" permanently rejected (${status.to_u64()}); quarantined ${batch.count} event(s) to dead-letter")
+                                    pos = save_pos.clone()
+                                    publish_ack(hub, pos)
+                                    update_metrics_perm_quarantine(hub, idx, pos, batch.next_source_events, batch.count)
+                                    failures = 0
+                                    frozen = .None
+                                    continue
+                                }
+                            }
+                            // Disk failure while quarantining: never drop, retry later.
+                            failures = failures.saturating_add(1)
+                            update_metrics_temp_fail(hub, idx, batch.oldest_ms)
+                            rng = std.hash.mix64(rng)
+                            sleep_backoff(webhook.next_backoff_ms(failures, cfg.retry_first_ms, cfg.retry_max_ms, .None, rng), stop)
+                        }
+                        .Halt => {
+                            std.sys.Stdio.eprintln("BloodMTA: webhook \"${cfg.name}\" halted on permanent HTTP ${status.to_u64()} ($reason); durable position preserved")
+                            update_metrics_perm_halt(hub, idx, batch.oldest_ms)
+                            while !stop.load(.Acquire) {
+                                std.sys.Clock.sleep(std.time.millis(100))
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        // 2. Read newly committed events from the journal or WAL into the pending batch.
+        let wm = std.sync.Shared.with_mutex(hub.watermark, { mut cur =>
+            WebhookWatermark {
+                journal_mode: cur.journal_mode,
+                stream: cur.stream.clone(),
+                total_events: cur.total_events,
+                total_bytes: cur.total_bytes,
+                journal_marks: cur.journal_marks.clone(),
+                admin_len: cur.admin_len,
+                wal_segments: cur.wal_segments.clone(),
+            }
+        })
+        if !wm.stream.is_empty() && pos.stream.is_empty() { pos.stream = wm.stream.clone() }
+        let hit_limit = false
+        let advanced_any = false
+
+        if wm.journal_mode {
+            // Ensure start segment is at least the oldest remaining segment (cleanup-friendly!).
+            if !wm.journal_marks.is_empty() && read_seg < wm.journal_marks[0].id {
+                read_seg = wm.journal_marks[0].id
+                read_off = 0
+            }
+            if !wm.journal_marks.is_empty() && pending_raw.len() < cfg.batch_size {
+                let room_events = cfg.batch_size - pending_raw.len()
+                let room_bytes = cfg.batch_bytes.saturating_sub(pending_bytes)
+                let allow_bytes = if pending_raw.is_empty() { std.num.max(room_bytes, 131_072) } else { room_bytes }
+                let proj_res = try projector.read_batch(
+                    hub.spool_dir, wm.stream, wm.journal_marks.view_of(),
+                    read_seg, read_off, read_seq, room_events, allow_bytes, []
+                )
+                if proj_res is .Ok((evs, next_seg, next_off, recs, next_seq)) {
+                    if next_seg != read_seg || next_off != read_off { advanced_any = true }
+                    read_seg = next_seg
+                    read_off = next_off
+                    read_cursor += recs
+                    read_source_events += evs.len()
+                    read_seq = next_seq
+                    for ev in move evs {
+                        if !cfg.matches_event(ev.kind) { continue }
+                        let line = std.bytes.Bytes.with_capacity(320)
+                        webhook.append_event_json(mut line, ev)
+                        if oldest_ms == 0 && ev.timestamp_ms > 0 { oldest_ms = ev.timestamp_ms }
+                        pending_bytes += line.len() + 1
+                        pending_raw.push(move line)
+                    }
+                    if pending_raw.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes { hit_limit = true }
+                }
+            }
+            // Also read any v8/v9 `admin_rebind` sidecar events.
+            if wm.admin_len > read_admin_off && pending_raw.len() < cfg.batch_size && !hit_limit {
+                let _ = try webhook.read_admin_events(hub.spool_dir, read_admin_off, wm.admin_len) { rec =>
+                    let (kind, ts) = webhook.parse_wal_meta(rec.json.view_of())
+                    let wanted = cfg.matches_event(kind)
+                    if wanted && !pending_raw.is_empty() && pending_bytes + rec.json.len() + 1 > cfg.batch_bytes {
+                        hit_limit = true
+                        return false
+                    }
+                    read_admin_off = rec.next_offset
+                    advanced_any = true
+                    if wanted {
+                        if oldest_ms == 0 && ts > 0 { oldest_ms = ts }
+                        pending_bytes += rec.json.len() + 1
+                        pending_raw.push(rec.json.clone())
+                        if pending_raw.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes {
+                            hit_limit = true
+                            return false
+                        }
+                    }
+                    true
+                }
+            }
+        } else {
+            // WAL mode
+            if !wm.wal_segments.is_empty() && read_seg < wm.wal_segments[0].id {
+                read_seg = wm.wal_segments[0].id
+                read_off = 0
+            }
+            let snap = webhook.WalSnapshot {
+                stream: wm.stream.clone(), total_events: wm.total_events,
+                total_bytes: wm.total_bytes, segments: wm.wal_segments.clone(),
+            }
+            if !snap.segments.is_empty() && pending_raw.len() < cfg.batch_size {
+                let _ = try webhook.read_wal_records(hub.spool_dir, snap, read_seg, read_off) { rec =>
+                    let (kind, ts) = webhook.parse_wal_meta(rec.json.view_of())
+                    let wanted = cfg.matches_event(kind)
+                    if wanted && !pending_raw.is_empty() && pending_bytes + rec.json.len() + 1 > cfg.batch_bytes {
+                        hit_limit = true
+                        return false
+                    }
+                    read_seg = rec.segment_id
+                    read_off = rec.next_offset
+                    read_cursor += 1
+                    read_seq = rec.seq
+                    read_source_events = rec.seq
+                    advanced_any = true
+                    if wanted {
+                        if oldest_ms == 0 && ts > 0 { oldest_ms = ts }
+                        pending_bytes += rec.json.len() + 1
+                        pending_raw.push(rec.json.clone())
+                        if pending_raw.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes {
+                            hit_limit = true
+                            return false
+                        }
+                    }
+                    true
+                }
+            }
+        }
+
+        // If we skipped filtered-out events and have nothing buffered, still advance the durable position!
+        if pending_raw.is_empty() {
+            if advanced_any {
+                let next_pos = webhook.ConsumerPosition {
+                    endpoint: cfg.name.clone(),
+                    consumer: webhook.consumer_name(cfg.name),
+                    source: if wm.journal_mode { webhook.SOURCE_JOURNAL } else { webhook.SOURCE_WAL },
+                    stream: wm.stream.clone(),
+                    acknowledged_segment: read_seg,
+                    acknowledged_offset: read_off,
+                    acknowledged_cursor: read_cursor,
+                    acknowledged_event_seq: read_seq,
+                    acknowledged_admin_offset: read_admin_off,
+                    updated_ms: now_ms(),
+                }
+                if (try webhook.save_consumer_position(hub.spool_dir, next_pos)) is .Ok(_) {
+                    pos = next_pos
+                    publish_ack(hub, pos)
+                    update_metrics_skip(hub, idx, pos, read_source_events)
+                }
+            }
+            wait_interruptible(hub.wake, 200, stop)
+            continue
+        }
+
+        update_metrics_oldest(hub, idx, oldest_ms)
+        let now_ns = std.sys.Clock.now()
+        if batch_deadline_ns == 0 {
+            batch_deadline_ns = now_ns.saturating_add(cfg.batch_timeout_ms.saturating_mul(1_000_000))
+        }
+        let ready = hit_limit || pending_raw.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes ||
+            now_ns >= batch_deadline_ns || flush.load(.Acquire)
+        if !ready {
+            let left_ms = std.num.max(1u64, (batch_deadline_ns - now_ns) / 1_000_000)
+            wait_interruptible(hub.wake, std.num.min(left_ms, 50), stop)
+            continue
+        }
+
+        // Freeze this batch for delivery!
+        let batch_items = std.mem.replace(mut pending_raw, Vec.new<std.bytes.Bytes>())
+        let body = encode_raw_batch(wm.stream, cfg.name, batch_items.view_of())
+        let count = batch_items.len()
+        let next_pos = webhook.ConsumerPosition {
+            endpoint: cfg.name.clone(),
+            source: if wm.journal_mode { webhook.SOURCE_JOURNAL } else { webhook.SOURCE_WAL },
+            stream: wm.stream.clone(),
+            acknowledged_segment: read_seg,
+            acknowledged_offset: read_off,
+            acknowledged_cursor: read_cursor,
+            acknowledged_event_seq: read_seq,
+            acknowledged_admin_offset: read_admin_off,
+            updated_ms: 0,
+        }
+        frozen = .Some(FrozenBatch {
+            body: move body,
+            count,
+            oldest_ms,
+            next_pos: move next_pos,
+            next_source_events: read_source_events,
+        })
+        pending_bytes = 128
+        batch_deadline_ns = 0
+        oldest_ms = 0
+    }
+}
+
+priv fn deliver_once(mut conn: Option<WebhookConn>, mut cache: dns.Cache, resolver: dns.ResolverConfig,
+    url: webhook.EndpointUrl, req: [u8], deadline_ns: u64, now_s: u64, stop: std.sync.Atomic<bool>)
+    -> webhook.DeliveryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } {
+    // Try existing keep-alive connection first; on stale-socket failure reconnect once.
+    if std.mem.replace(mut conn, .None) is .Some(existing) {
+        match try exchange_http(mut existing, req, deadline_ns, now_s, stop) {
+            .Ok(resp) => {
+                if resp.keep_alive {
+                    let prev = std.mem.replace(mut conn, .Some(move existing))
+                    match move prev { .Some(old) => close_conn(move old), .None => {} }
+                } else { close_conn(move existing) }
+                return webhook.classify_status(resp.status, resp.retry_after_ms, resp.reason)
+            }
+            .Err(_) => {
+                close_conn(move existing)
+                if stop.load(.Acquire) { return .Temporary { retry_after_ms: .None, reason: "shutting down" } }
+            }
+        }
+    }
+    let addrs = resolve_endpoint(mut cache, resolver, url, now_s.to_u32()) catch {
+        e => return .Temporary { retry_after_ms: .None, reason: e.why }
+    }
+    let fresh = dial_webhook(addrs.view_of(), url, deadline_ns, stop) catch {
+        e => return .Temporary { retry_after_ms: .None, reason: e.why }
+    }
+    match try exchange_http(mut fresh, req, deadline_ns, now_s, stop) {
+        .Ok(resp) => {
+            if resp.keep_alive {
+                let prev = std.mem.replace(mut conn, .Some(move fresh))
+                match move prev { .Some(old) => close_conn(move old), .None => {} }
+            } else { close_conn(move fresh) }
+            webhook.classify_status(resp.status, resp.retry_after_ms, resp.reason)
+        }
+        .Err(e) => {
+            close_conn(move fresh)
+            .Temporary { retry_after_ms: .None, reason: e.why }
+        }
+    }
+}
