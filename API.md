@@ -10,12 +10,16 @@ credential. See [static DKIM profiles](docs/dkim-identities.md) and
 [retained events](#retained-event-journal) for additional opt-in settings.
 
 For KumoMTA clients, enable [native Static injection](docs/kumo-native.md)
-to post raw MIME to `/api/inject/v1` with a journal account. The separate
+to post raw MIME to `/api/inject/v1` with a journal account, or enable
+[native templates](docs/templates.md) (`templates = true`) for MiniJinja
+templates, structured MIME content, per-recipient substitutions, and
+crash-safe deferred body generation directly on both `/api/inject/v1` and
+`/v1/submissions`. The separate
 [Python adapter](docs/kumo-static.md) also supports a single-recipient
 [MIME builder](docs/kumo-builder.md) and opt-in
-[simple substitutions](docs/kumo-substitutions.md). Both paths require
-a bearer token and a stable key. Both confirm a durable receipt before
-returning HTTP 200, even with a zero deferred-generation counter.
+[simple substitutions](docs/kumo-substitutions.md). All paths require
+a bearer token and a stable key, and confirm a durable receipt before
+returning HTTP 200/201, even with a zero deferred-generation counter.
 Keep the original path for recovery because the adapter hashes translated JSON.
 
 ## What we learned from KumoMTA
@@ -38,7 +42,7 @@ response cannot infer the original result from those counts alone.
 |---|---|---|
 | Discover how to submit | Read limits and supported content through `GET /v1/capabilities` | One account per listener |
 | Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
-| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. Personalization requires separate requests. No deferred generation queue |
+| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply; opt-in `api.templates` supports multi-recipient Jinja/Static personalization, structured MIME, and crash-safe deferred generation | Deferred generation requires eager mode if `on_message` must change routing labels |
 | Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
 | Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional retained journals (`v10`/`v11`, and legacy `v8`/`v9`) support [live admin reads](docs/live-events.md) and offline export | One reader per relay. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
 | Manage queued mail | An optional admin token permits inspection, suspension, bounce and label changes | Temporary rules persist until removed or expired. Assigned work can still finish. No live trace or routing changes |
@@ -155,6 +159,15 @@ unknown properties and repeated JSON keys fail validation. A missing Date and Me
 are added before signing. Normalized message bytes including Date, multiplied by the number
 of recipients, must fit in 32 MiB. Queue records have separate space for trace, signatures
 and envelope metadata.
+
+With `templates = true` in `[api]`, `/v1/submissions`, `/v1/validate`, and
+(when `journal_receipts = true`) `/api/inject/v1` also accept bounded
+MiniJinja/Static templates, `global_substitutions` (and `substitutions` on
+`/api/inject/v1`), per-recipient `name` and `substitutions`, structured MIME
+`content` (`from`, `reply_to`, `subject`, `text_body`, `html_body`,
+`amp_html_body`, `headers`, `attachments`), and `deferred_generation`. Plain
+raw-body and `{"subject", "text"}` requests stay on the existing zero-overhead
+fast path. See [templates and deferred generation](docs/templates.md).
 
 With `queue_labels = true` in `[api]`, a trusted client may also specify
 `queue_tenant` and `queue_campaign` as [queue labels](docs/queue-admin.md).

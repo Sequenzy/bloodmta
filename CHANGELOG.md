@@ -4,6 +4,18 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add bounded [email templates, per-recipient substitutions, and deferred body
+  generation](docs/templates.md) (`pkg/template`, `caps: []`, opt-in
+  `api.templates = true`). Supports a safe MiniJinja core subset (variables,
+  dotted/bracket access, defaults, conditionals, loops, safe filters, HTML
+  auto-escaping, strict step/loop/depth/AST/output limits, and strict CRLF
+  header-injection rejection), structured MIME building with attachments,
+  atomic multi-recipient personalization on `/v1/submissions`, `/v1/validate`,
+  and `/api/inject/v1` while keeping raw-body submissions on their existing
+  zero-overhead fast path, and crash-safe `BLODTPL1` deferred generation with
+  shared-suffix spool deduplication and delivery-time `on_message`, tracking
+  header, and DKIM signing.
+
 - Accept SMTP and authenticated loopback HTTP submissions. Validate requests
   and look up durable receipts by idempotency key.
 - Recover a disk-backed queue after restart, retry temporary failures and
