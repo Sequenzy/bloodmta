@@ -395,42 +395,57 @@ priv fn run_host_reload(
             return
         }
     }
-    let _ = ring.commit(move staged_keys)
+    let min_pinned = s.min_pinned_dkim_generation()
+    let _ = ring.commit_pinned(move staged_keys, min_pinned)
     stamp_dkim_generation(mut sp.signing, ring.generation())
     let res = s.commit_host_reload(trigger, move sp, move ep, move srv_staged)
     say("reloaded configuration (epoch ${res.epoch}, ${res.dkim_identities} DKIM identities, ${res.sources} sources, ${res.pools} pools)")
 }
 
+priv enum WorkerDecision {
+    Pending,
+    Commit { epoch: u64, sp: server.ReloadServerPatch, ep: mta.ReloadPatch },
+    Abort,
+}
+
 priv struct WorkerReloadItem {
     priv epoch: u64 = 0
     priv prepare_epoch: u64 = 0
+    priv decision_prep: u64 = 0
+    priv committed: bool = false
     priv prepared: Vec<u64> = []
+    priv prepare_errs: Vec<str> = []
+    priv worker_pins: Vec<u64> = []
     priv applied: Vec<u64> = []
-    priv server_patch: Option<server.ReloadServerPatch> = .None
-    priv engine_patch: Option<mta.ReloadPatch> = .None
+    priv candidate_sp: Option<server.ReloadServerPatch> = .None
+    priv candidate_ep: Option<mta.ReloadPatch> = .None
+    priv committed_sp: Option<server.ReloadServerPatch> = .None
+    priv committed_ep: Option<mta.ReloadPatch> = .None
 }
 
 priv struct WorkerReloadBus {
     priv prepare_ver: std.sync.Shared<std.sync.Atomic<u64>>
-    priv version: std.sync.Shared<std.sync.Atomic<u64>>
+    priv decision_ver: std.sync.Shared<std.sync.Atomic<u64>>
     priv state: std.sync.Shared<std.sync.Mutex<WorkerReloadItem>>
 }
 
 priv fn new_worker_reload_bus(worker_count: u64) -> WorkerReloadBus {
     WorkerReloadBus {
         prepare_ver: std.sync.Shared.new_atomic(0u64),
-        version: std.sync.Shared.new_atomic(0u64),
+        decision_ver: std.sync.Shared.new_atomic(0u64),
         state: std.sync.Shared.new_mutex(WorkerReloadItem {
             prepared: Vec.filled<u64>(worker_count, 0u64),
+            prepare_errs: Vec.filled<str>(worker_count, ""),
+            worker_pins: Vec.filled<u64>(worker_count, 0u64),
             applied: Vec.filled<u64>(worker_count, 0u64),
         }),
     }
 }
 
 priv fn release_worker_reload_bus(move b: WorkerReloadBus) {
-    let WorkerReloadBus { prepare_ver, version, state } = move b
+    let WorkerReloadBus { prepare_ver, decision_ver, state } = move b
     std.sync.Shared.release_atomic(move prepare_ver)
-    std.sync.Shared.release_atomic(move version)
+    std.sync.Shared.release_atomic(move decision_ver)
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -438,44 +453,88 @@ priv fn bus_prepare_current(b: WorkerReloadBus) -> u64 {
     b.prepare_ver.with({ v => v.load(.Acquire) })
 }
 
-priv fn bus_begin_prepare(b: WorkerReloadBus) -> u64 {
+priv fn bus_begin_prepare(b: WorkerReloadBus, sp: server.ReloadServerPatch, ep: mta.ReloadPatch) -> u64 {
     let gen = std.sync.Shared.with_mutex(b.state, { mut st =>
         st.prepare_epoch += 1
+        st.candidate_sp = .Some(sp.clone())
+        st.candidate_ep = .Some(ep.clone())
+        for i in 0..st.prepare_errs.len() { st.prepare_errs[i] = "" }
         st.prepare_epoch
     })
     b.prepare_ver.with({ v => v.store(gen, .Release) })
     gen
 }
 
-priv fn bus_ack_prepare(b: WorkerReloadBus, worker_idx: u64, prep_gen: u64) {
-    std.sync.Shared.with_mutex(b.state, { mut st =>
-        if worker_idx < st.prepared.len() && prep_gen > st.prepared[worker_idx] {
-            st.prepared[worker_idx] = prep_gen
+priv fn bus_take_candidate(b: WorkerReloadBus, prep_gen: u64) -> Option<(server.ReloadServerPatch, mta.ReloadPatch)> {
+    std.sync.Shared.with_mutex(b.state, { st =>
+        if st.prepare_epoch != prep_gen { return .None }
+        match (st.candidate_sp, st.candidate_ep) {
+            (.Some(sp), .Some(ep)) => .Some((sp.clone(), ep.clone()))
+            _ => .None
         }
     })
 }
 
-priv fn bus_prepared_count(b: WorkerReloadBus, prep_gen: u64) -> u64 {
+priv fn bus_report_prepare(b: WorkerReloadBus, worker_idx: u64, prep_gen: u64, err: str, min_pin: u64) {
+    std.sync.Shared.with_mutex(b.state, { mut st =>
+        if worker_idx < st.prepared.len() && prep_gen > st.prepared[worker_idx] {
+            st.prepared[worker_idx] = prep_gen
+            st.prepare_errs[worker_idx] = err.clone()
+            st.worker_pins[worker_idx] = min_pin
+        }
+    })
+}
+
+priv fn bus_prepared_status(b: WorkerReloadBus, prep_gen: u64) -> (u64, str, u64) {
     std.sync.Shared.with_mutex(b.state, { st =>
         let n = 0u64
-        for g in st.prepared { if g >= prep_gen { n += 1 } }
-        n
+        let first_err = ""
+        let min_pin = 0u64
+        for i in 0..st.prepared.len() {
+            if st.prepared[i] >= prep_gen {
+                n += 1
+                if first_err.is_empty() && !st.prepare_errs[i].is_empty() {
+                    first_err = st.prepare_errs[i].clone()
+                }
+                let p = st.worker_pins[i]
+                if p != 0 && (min_pin == 0 || p < min_pin) { min_pin = p }
+            }
+        }
+        (n, first_err, min_pin)
     })
 }
 
-priv fn bus_current(b: WorkerReloadBus) -> u64 {
-    b.version.with({ v => v.load(.Acquire) })
-}
-
-priv fn bus_publish(b: WorkerReloadBus, move sp: server.ReloadServerPatch, move ep: mta.ReloadPatch) -> u64 {
+priv fn bus_commit(b: WorkerReloadBus, prep_gen: u64, move sp: server.ReloadServerPatch, move ep: mta.ReloadPatch) -> u64 {
     let epoch = std.sync.Shared.with_mutex(b.state, { mut st =>
         st.epoch += 1
-        st.server_patch = .Some(move sp)
-        st.engine_patch = .Some(move ep)
+        st.committed_sp = .Some(move sp)
+        st.committed_ep = .Some(move ep)
+        st.decision_prep = prep_gen
+        st.committed = true
         st.epoch
     })
-    b.version.with({ v => v.store(epoch, .Release) })
+    b.decision_ver.with({ v => v.store(prep_gen, .Release) })
     epoch
+}
+
+priv fn bus_abort(b: WorkerReloadBus, prep_gen: u64) {
+    std.sync.Shared.with_mutex(b.state, { mut st =>
+        st.decision_prep = prep_gen
+        st.committed = false
+    })
+    b.decision_ver.with({ v => v.store(prep_gen, .Release) })
+}
+
+priv fn bus_decision(b: WorkerReloadBus, prep_gen: u64) -> WorkerDecision {
+    if b.decision_ver.with({ v => v.load(.Acquire) }) < prep_gen { return .Pending }
+    std.sync.Shared.with_mutex(b.state, { st =>
+        if st.decision_prep < prep_gen { return .Pending }
+        if !st.committed || st.decision_prep != prep_gen { return .Abort }
+        match (st.committed_sp, st.committed_ep) {
+            (.Some(sp), .Some(ep)) => .Commit { epoch: st.epoch, sp: sp.clone(), ep: ep.clone() }
+            _ => .Abort
+        }
+    })
 }
 
 priv fn bus_ack_commit(b: WorkerReloadBus, worker_idx: u64, epoch: u64) {
@@ -491,14 +550,5 @@ priv fn bus_applied_count(b: WorkerReloadBus, epoch: u64) -> u64 {
         let n = 0u64
         for g in st.applied { if g >= epoch { n += 1 } }
         n
-    })
-}
-
-priv fn bus_take_copy(b: WorkerReloadBus) -> Option<(u64, server.ReloadServerPatch, mta.ReloadPatch)> {
-    std.sync.Shared.with_mutex(b.state, { mut st =>
-        match (st.server_patch, st.engine_patch) {
-            (.Some(sp), .Some(ep)) => .Some((st.epoch, sp.clone(), ep.clone()))
-            _ => .None
-        }
     })
 }

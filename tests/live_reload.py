@@ -852,7 +852,38 @@ parallel_dkim = true
             for t in threads:
                 t.join(timeout=5)
 
-    # 4. Restart BloodMTA with policy B on the crashed mixed-generation spool and release sink!
+    # 4a. Unrelated/incompatible config C (without alpha.example.org) MUST be refused on startup
+    #     even though signing-policies-v1 exists on disk!
+    bad_conf_c = work / "sod_bad_c.toml"
+    atomic_write(bad_conf_c, f"""
+hostname = "sod.example.org"
+listen = ["127.0.0.1:{smtp_port}"]
+relay_from = []
+smart_host = "127.0.0.1"
+remote_port = {sink_port}
+outbound_tls = "off"
+spool = "{spool_dir}"
+
+[[dkim]]
+domain = "beta.example.org"
+selector = "b1"
+key_file = "{b_priv}"
+
+[api]
+port = {api_port}
+username = "api-sod"
+token_sha256 = "{api_sha}"
+admin_token_sha256 = "{admin_sha}"
+sender_domains = ["beta.example.org"]
+max_receipts = 500
+journal_receipts = true
+sign_on_delivery = true
+parallel_dkim = true
+""")
+    bad_run = subprocess.run([binary, "serve", str(bad_conf_c)], capture_output=True, text=True, timeout=10, env=sod_env)
+    assert bad_run.returncode != 0, f"expected unrelated config C to fail startup on mixed spool, got rc=0"
+
+    # 4b. Restart BloodMTA with validated successor policy B on the crashed mixed-generation spool and release sink!
     sink.defer_all = False
     proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)], env=sod_env)
     try:
