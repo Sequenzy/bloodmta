@@ -100,12 +100,14 @@ ratios against the older build. They retain its measurements.
 From the repository root, run `python3 bench/mta/results/deferred/dkim-stack/chart_data.py`
 with `--output` pointing to an empty directory. Compare the resulting
 `benchmarks.json` and `trials.csv` with the files in [site](../../../../../site).
-The CSV retains all 648 trials. The 252 original trials keep their
+The CSV retains all 684 trials. The 252 original trials keep their
 labels. Each of the four server v7 series adds 36 BloodMTA and 36 KumoMTA
 trials. The [tuned report](TUNED.md) links to the earlier builds, both
 clients and individual rounds. The CSV numbers the second run’s three
-rounds 4–6 in each six-round series. The 108 retained-journal trials
-follow the original 540 rows. They use the confirmed window and leave
+rounds 4–6 in each six-round series. The 144 retained-journal trials
+follow the original 540 rows. The last 36 rows cover the
+[fc0b856 release build](RETAINED.md#release-build-fc0b856).
+All retained trials use the confirmed window and leave
 delivery-only, write-volume and POST latency fields blank.
 
 Run `node bench/mta/results/deferred/dkim-stack/check_site.js` from the

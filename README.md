@@ -59,25 +59,29 @@ The [retained-journal benchmark](bench/mta/results/deferred/dkim-stack/RETAINED.
 used synthetic messages and a loopback SMTP sink. Follow the pinned build
 instructions to reproduce the measurements.
 
-The server chart uses the v9 stream run. All nine dual-signature pairs
-cleared 2× with a median of **3.026× KumoMTA**. All six single-key text
-and HTML pairs missed. With prebuilt requests, every workload median
-cleared 2× and two individual pairs missed. The append control was slower
-than KumoMTA on single-key text and HTML. No pair reached 4×.
+The server HTTP 201 chart uses the release build at
+[`fc0b856`](https://github.com/Sequenzy/bloodmta/commit/fc0b856d6f2826373886447f8311f55f0cb133a2).
+The median paired rate was **2.417× KumoMTA**. All nine dual-signature
+pairs cleared 2×, as did all three single-signature attachment pairs.
+Single-signature text and HTML missed in all six rounds. No pair reached
+4×. The two-key tests used less CPU time per message but a larger share
+of the four CPUs at BloodMTA's higher throughput.
 
 | HTTP 201 journal and client | Confirmed/s | Speed | ≥2× | ≥4× | CPU usage % | CPU µs/msg | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| v9 prewritten, stream | 960 / 364 | 2.495× | 12/18 | 0/18 | 37.3 / 50.1 | 1,733.4 / 5,566.4 | 10.9 / 152.0 |
-| v8 append, stream | 452 / 359 | 1.215× | 0/18 | 0/18 | 22.8 / 48.7 | 2,358.4 / 5,429.7 | 10.7 / 147.3 |
-| v9 prewritten, prebuilt | 1,052 / 361 | 2.887× | 16/18 | 0/18 | 40.1 / 48.4 | 1,650.4 / 5,380.9 | 11.0 / 155.9 |
+| v9 stream, fc0b856 | 1,000 / 385 | 2.417× | 12/18 | 0/18 | 39.7 / 50.4 | 1,801.8 / 5,156.2 | 11.1 / 153.3 |
+| Earlier v9 stream | 960 / 364 | 2.495× | 12/18 | 0/18 | 37.3 / 50.1 | 1,733.4 / 5,566.4 | 10.9 / 152.0 |
+| Earlier v8 append, stream | 452 / 359 | 1.215× | 0/18 | 0/18 | 22.8 / 48.7 | 2,358.4 / 5,429.7 | 10.7 / 147.3 |
+| Earlier v9 prebuilt | 1,052 / 361 | 2.887× | 16/18 | 0/18 | 40.1 / 48.4 | 1,650.4 / 5,380.9 | 11.0 / 155.9 |
 
-Paired values show BloodMTA / KumoMTA. These native benchmarks exclude
+Paired values show independent medians for BloodMTA / KumoMTA. Speed
+uses the median of within-round ratios. These native benchmarks exclude
 the application, TLS and notification delivery. v9 prepares the first
 8 MiB segment before timing. Later segments count toward elapsed time.
 Both formats require a fresh finite spool and keep all history. See
-[all 54 pairs, build patches and limits](bench/mta/results/deferred/dkim-stack/RETAINED.md).
-These results apply to the linked builds. Later changes on `main` include
-RSA signing, CPU placement and spool reads. The table predates those changes.
+[all 72 pairs, measured builds and limits](bench/mta/results/deferred/dkim-stack/RETAINED.md).
+The earlier candidates use different builds. Each series has its own
+KumoMTA controls.
 
 ### Earlier candidates
 

@@ -6,8 +6,8 @@ synthetic message. The client verifies a durable 201 from BloodMTA or
 a generator handoff from KumoMTA before sending the next request.
 The tests exclude TLS, adapters and notification delivery.
 
-The [reproduction steps](#reproduce) pin the experimental builds used
-for these numbers. For a separate correctness check on current source,
+The [reproduction steps](#reproduce) pin each measured build. For a
+separate correctness check on current source,
 run the [crash and replay drill](../../../../../docs/retained-drill.md).
 It covers process crashes. Device power loss remains untested.
 
@@ -18,6 +18,44 @@ median of the paired confirmed-rate ratios. Counts use unrounded values.
 Throughput, CPU and peak RSS are independent medians measured at each
 MTA's own rate. The denominator for every speed comparison is the matched
 KumoMTA trial.
+
+### Release build fc0b856
+
+The Linux HTTP 201 chart uses [commit fc0b856](https://github.com/Sequenzy/bloodmta/commit/fc0b856d6f2826373886447f8311f55f0cb133a2),
+measured on 28 December 2026. This is a regular release build with v9
+enabled in the test configuration. The subsequent admin request limits
+and test changes are outside the measured revision. Download the
+[one-key report](server/http-201-retained-v9mainsingle.json.gz) and
+[two-key report](server/http-201-retained-v9main.json.gz) as gzipped JSON.
+
+| Stream client | Confirmed/s | Speed | ≥2× | ≥4× | CPU % | CPU µs/msg | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| All | 1,000 / 385 | 2.417× | 12/18 | 0/18 | 39.7 / 50.4 | 1,801.8 / 5,156.2 | 11.1 / 153.3 |
+| 1 DKIM | 967 / 513 | 1.902× | 3/9 | 0/9 | 28.6 / 55.5 | 1,152.3 / 4,052.7 | 11.1 / 147.6 |
+| 2 DKIM | 1,006 / 368 | 2.727× | 9/9 | 0/9 | 52.2 / 48.8 | 2,148.4 / 5,341.8 | 11.1 / 154.5 |
+
+| Body and signatures | Rounds in order | Median | Confirmed/s | CPU % | CPU µs/msg | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|
+| Text, 1 | 1.9524×, 1.8148×, 1.6599× | 1.8148× | 1,009 / 572 | 27.1 / 56.0 | 1,084.0 / 4,033.2 | 10.7 / 138.4 |
+| HTML, 1 | 1.9023×, 1.8730×, 1.8834× | 1.8834× | 967 / 513 | 27.9 / 55.5 | 1,152.3 / 4,052.7 | 11.1 / 147.6 |
+| Attachment, 1 | 2.1761×, 2.3310×, 2.2676× | 2.2676× | 729 / 322 | 29.0 / 49.5 | 1,601.6 / 6,259.8 | 11.6 / 205.2 |
+| Text, 2 | 2.7285×, 2.6492×, 2.5029× | 2.6492× | 1,018 / 387 | 52.6 / 50.5 | 2,050.8 / 5,097.7 | 11.0 / 144.4 |
+| HTML, 2 | 2.7272×, 2.7237×, 2.8985× | 2.7272× | 1,006 / 368 | 53.1 / 48.9 | 2,109.4 / 5,341.8 | 11.1 / 152.1 |
+| Attachment, 2 | 2.8746×, 2.6811×, 3.0643× | 2.8746× | 734 / 255 | 49.5 / 46.8 | 2,695.3 / 7,294.9 | 11.6 / 203.0 |
+
+All six single-signature text and HTML pairs missed 2×. Every other
+pair cleared it. CPU time per message and peak RSS were lower for
+BloodMTA in all 18 pairs. Dual signing consumed a larger share of
+the four CPUs by median. Across both MTAs the sinks verified 36,864
+deliveries and 55,296 RSA-2048 signatures. Each of the 18,432 BloodMTA
+receipts matched one recovered acceptance and one delivery. There were
+no pending responses. Host scheduling, storage latency and build flags
+can all differ between series. These runs cannot establish the effect
+of a single code change.
+
+### Earlier experimental builds
+
+The following 54 pairs use the earlier patches and separate controls.
 
 | Journal and HTTP client | Confirmed/s | Speed | ≥2× | ≥4× | CPU % | CPU µs/msg | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -167,8 +205,45 @@ Use a private disposable Linux environment with the four selected CPUs,
 no external networking during tests, a local disk and a full clone of the
 repository. Install [the prerequisites](REPRODUCE.md), Blood 0.0.23,
 OpenSSL, Python 3.12, dkimpy 1.1.8, multidict 7.3.0 and uvloop 0.24.0.
-Set `KUMOD` to an absolute path for the KumoMTA executable. The native
-patch is self-contained against the public commit below. Apply it once.
+Set `KUMOD` to an absolute path for the KumoMTA executable.
+
+### Release build used by the chart
+
+Run from the root of a clone containing the reports. The build host
+used Ubuntu 24.04, Clang 18.1.3 and OpenSSL 3.0.13. Use a fresh ext4
+working directory on the benchmark volume. The measured executable's
+SHA-256 was `f586b46b274b7f73958b7c4743ee9951c5770379d0151e30f2998e43a072e641`.
+The drivers and helpers in this revision also validate the archived data.
+
+```bash
+set -euo pipefail
+umask 077
+unset BLOOD_THREADS BLOOD_CPU
+export REPORT="$PWD/bench/mta/results/deferred/dkim-stack"
+mkdir -p .blood
+RUN=$(mktemp -d "$PWD/.blood/release.XXXXXXXX")
+mkdir "$RUN/src"
+git archive fc0b856d6f2826373886447f8311f55f0cb133a2 | tar -xf - -C "$RUN/src"
+cd "$RUN/src"
+mkdir -p .blood
+blood pkg fetch
+blood check
+blood test
+blood build bloodmta.main --release -o .blood/bloodmta
+for driver in pilot_single pilot_bench; do
+  key=v9main
+  if [ "$driver" = pilot_single ]; then key=v9mainsingle; fi
+  gzip -dc "$REPORT/server/http-201-retained-$key.json.gz" >"$RUN/audit-$key.json"
+  python3 -B "$REPORT/code/$driver.py" --validate "$RUN/audit-$key.json"
+  python3 -B "$REPORT/code/$driver.py" --reserved --bloodmta "$PWD/.blood/bloodmta" \
+    --kumod "$KUMOD" --root "$RUN/spools" --output "$RUN/$key.json"
+done
+```
+
+### Earlier patched builds
+
+Start again from the repository root. The native patch is self-contained
+against the public commit below. Apply it once.
 
 ```bash
 set -euo pipefail
