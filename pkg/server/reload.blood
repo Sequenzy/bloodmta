@@ -59,31 +59,45 @@ pub struct StagedReload {
     priv migration: Option<mta.PoolMigration> = .None
 }
 
+priv fn dkim_generation_of(signing: [dkim.Setup]) -> u64 {
+    if signing.is_empty() { 0u64 } else { signing[0].generation }
+}
+
 priv struct WorkerSnapshot {
     priv version: u64 = 0
+    priv generation: u64 = 0
     priv config: Config
     priv prior_policies: Vec<str> = []
+    /// Per-worker pinned DKIM key-ring generations (0 = idle/exited).
+    priv worker_pins: Vec<u64> = []
 }
 
 /// Atomic-versioned config snapshot shared with background signing, sealing, and HTTP workers.
 ///
 /// Workers keep a local copy and execute a single atomic Acquire load per job, acquiring
-/// the mutex only when the version changes after a live reload.
+/// the mutex only when the version changes after a live reload. Each worker also pins its
+/// active DKIM generation under `state` (and split-signature pairs pin via `pair_gen`),
+/// guaranteeing the native key ring retains every in-flight generation across arbitrarily
+/// many reloads.
 priv struct LiveConfig {
     priv version: std.sync.Shared<std.sync.Atomic<u64>>
+    priv pair_gen: std.sync.Shared<std.sync.Atomic<u64>>
     priv state: std.sync.Shared<std.sync.Mutex<WorkerSnapshot>>
 }
 
 priv fn new_live_config(move config: Config, move prior_policies: Vec<str>) -> LiveConfig {
+    let gen = dkim_generation_of(config.signing.view_of())
     LiveConfig {
         version: std.sync.Shared.new_atomic(0u64),
-        state: std.sync.Shared.new_mutex(WorkerSnapshot { version: 0, config, prior_policies }),
+        pair_gen: std.sync.Shared.new_atomic(0u64),
+        state: std.sync.Shared.new_mutex(WorkerSnapshot { version: 0, generation: gen, config, prior_policies, worker_pins: [] }),
     }
 }
 
 priv fn release_live_config_val(move c: LiveConfig) {
-    let LiveConfig { version, state } = move c
+    let LiveConfig { version, pair_gen, state } = move c
     std.sync.Shared.release_atomic(move version)
+    std.sync.Shared.release_atomic(move pair_gen)
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -91,19 +105,59 @@ priv fn live_version(c: LiveConfig) -> u64 {
     c.version.with({ v => v.load(.Acquire) })
 }
 
-priv fn live_load(c: LiveConfig) -> WorkerSnapshot {
+priv fn live_register_and_load(c: LiveConfig) -> (u64, WorkerSnapshot) {
     std.sync.Shared.with_mutex(c.state, { mut st =>
+        let slot = st.worker_pins.len()
+        st.worker_pins.push(st.generation)
+        (slot, WorkerSnapshot {
+            version: st.version,
+            generation: st.generation,
+            config: st.config.clone(),
+            prior_policies: st.prior_policies.clone(),
+        })
+    })
+}
+
+priv fn live_reload_slot(c: LiveConfig, slot: u64) -> WorkerSnapshot {
+    std.sync.Shared.with_mutex(c.state, { mut st =>
+        if slot < st.worker_pins.len() { st.worker_pins[slot] = st.generation }
         WorkerSnapshot {
             version: st.version,
+            generation: st.generation,
             config: st.config.clone(),
             prior_policies: st.prior_policies.clone(),
         }
     })
 }
 
+priv fn live_release_slot(c: LiveConfig, slot: u64) {
+    std.sync.Shared.with_mutex(c.state, { mut st =>
+        if slot < st.worker_pins.len() { st.worker_pins[slot] = 0u64 }
+    })
+}
+
+priv fn live_set_pair_pin(c: LiveConfig, gen: u64) {
+    c.pair_gen.with({ p => p.store(gen, .Release) })
+}
+
+priv fn live_min_pinned(c: LiveConfig) -> u64 {
+    let min_gen = std.sync.Shared.with_mutex(c.state, { st =>
+        let m = st.generation
+        for g in st.worker_pins {
+            if g != 0 && (m == 0 || g < m) { m = g }
+        }
+        m
+    })
+    let pg = c.pair_gen.with({ p => p.load(.Acquire) })
+    if pg != 0 && (min_gen == 0 || pg < min_gen) { min_gen = pg }
+    min_gen
+}
+
 priv fn live_publish(c: LiveConfig, move config: Config, move prior_policies: Vec<str>) {
+    let gen = dkim_generation_of(config.signing.view_of())
     let next = std.sync.Shared.with_mutex(c.state, { mut st =>
         st.version = st.version.wrapping_add(1)
+        st.generation = gen
         st.config = move config
         st.prior_policies = move prior_policies
         st.version
@@ -117,7 +171,18 @@ priv fn ensure_live_config(mut s: Server) -> LiveConfig {
         release_live_config(move old)
     }
     let .Some(lc) = s.live_config else { assert false; return new_live_config(s.config.clone(), s.prior_policies.clone()) }
-    LiveConfig { version: lc.version.share(), state: lc.state.share() }
+    LiveConfig { version: lc.version.share(), pair_gen: lc.pair_gen.share(), state: lc.state.share() }
+}
+
+/// Minimum DKIM key-ring generation currently pinned by the main loop, background signing
+/// workers, or an in-flight `parallel_dkim` split-signature pair (`0` when unpinned).
+pub fn Server.min_pinned_dkim_generation(s: Server) -> u64 {
+    let m = dkim_generation_of(s.config.signing.view_of())
+    if s.live_config is .Some(lc) {
+        let lm = live_min_pinned(lc)
+        if lm != 0 && (m == 0 || lm < m) { m = lm }
+    }
+    m
 }
 
 priv fn release_live_config(move lc: Option<LiveConfig>) {
@@ -302,13 +367,23 @@ pub fn Server.take_reload_request(mut s: Server) -> bool {
     true
 }
 
-/// Atomically installs validated server and engine patches (used both by single-loop reload
-/// and by each worker in multi-worker mode after the coordinator commits `KeyRing`).
+/// Phase 1 helper for multi-worker mode: validates all live queued envelopes on this
+/// worker read-only BEFORE the coordinator commits keys, quotas, or patches.
+pub fn Server.prepare_worker_migration(s: Server, pools: [mta.Pool]) -> Result<Option<mta.PoolMigration>, str> needs { std.sys.Fs } {
+    match s.engine.prepare_pool_migration(pools) {
+        .Ok(m) => .Ok(move m)
+        .Err(why) => .Err("cannot verify queued message envelopes for pool migration: $why")
+    }
+}
+
+/// Atomically installs validated server and engine patches (used in tests and single-loop reload).
 pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
     s.apply_worker_reload_with(move sp, move ep, .None)
 }
 
-priv fn Server.apply_worker_reload_with(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch, move migration: Option<mta.PoolMigration>) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+/// Atomically installs validated server and engine patches using envelopes pre-validated
+/// during Phase 1 (so Phase 2 performs zero fallible disk reads on commit).
+pub fn Server.apply_worker_reload_with(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch, move migration: Option<mta.PoolMigration>) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
     let changed_sources = find_changed_sources(s.config.sources, sp.sources)
 
     s.config.signing = move sp.signing
@@ -444,7 +519,9 @@ priv fn dkim_setup_compatible(old_setup: dkim.Setup, next_setups: [dkim.Setup]) 
         match (old_setup.identity, fresh.identity) {
             (.None, .None) => return true
             (.Some(oid), .Some(nid)) => {
-                if oid.platform == nid.platform && oid.from_domain == nid.from_domain { return true }
+                if oid.platform == nid.platform && oid.from_domain == nid.from_domain && oid.signing_domain == nid.signing_domain {
+                    return true
+                }
             }
             _ => {}
         }
@@ -522,10 +599,12 @@ pub fn Server.prepare_reload_commit(
         .Some(move rules)
     } else { .None }
 
-    // Persist durable signing-policy compatibility list BEFORE notifying compiled policy so
-    // an accepting policy hook is never followed by a host-side failure or rollback.
+    // Persist generation-bound signing-policy compatibility snapshot (with pre-reload fallback)
+    // BEFORE notifying compiled policy so an accepting policy hook is never followed by a host
+    // failure, and even an interrupted rejection/SyncDir fault preserves exact recovery for the
+    // prior config while rejecting unrelated startup configs.
     if next_prior is .Some(pp) {
-        s.engine.persist_prior_policies(pp.clone()) catch {
+        s.engine.persist_signing_policy_state(sp.signing_policy, pp.clone(), s.config.signing_policy, s.prior_policies.clone()) catch {
             std.sys.IoError { kind, .. } => return .Err(ReloadError {
                 code: "spool_io",
                 field: "dkim",
@@ -547,7 +626,7 @@ pub fn Server.prepare_reload_commit(
         }
         if policy.Policy.on_reload(ctx) is .Reject { why } {
             if next_prior is .Some(_) {
-                let _ = try s.engine.persist_prior_policies(s.prior_policies.clone())
+                let _ = try s.engine.persist_signing_policy_state(s.config.signing_policy, s.prior_policies.clone(), "", [])
             }
             let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
             return .Err(ReloadError { code: "policy_rejected", field: "policy", detail })

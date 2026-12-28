@@ -451,9 +451,10 @@ void blodmta_table_free(uint64_t table_handle) {
 }
 
 /* Phase 2: infallible pointer swap installing a pre-built rsa_table at `epoch`.
- * Retains the last RING_HISTORY generations plus any older table still held by
- * an active worker's TLS cache; reaps unreferenced old tables outside the lock. */
-void blodmta_ring_install(uint64_t ring_handle, uint64_t epoch, uint64_t table_handle) {
+ * Retains the last RING_HISTORY generations, any table with active TLS refs, AND
+ * any table with epoch >= min_pinned_epoch (explicitly pinned by in-flight signing
+ * workers or split-signature helpers); reaps unreferenced old tables outside the lock. */
+void blodmta_ring_install(uint64_t ring_handle, uint64_t epoch, uint64_t table_handle, uint64_t min_pinned_epoch) {
     rsa_ring *ring = (rsa_ring *)(uintptr_t)ring_handle;
     rsa_table *fresh = (rsa_table *)(uintptr_t)table_handle;
     if (!ring || !fresh || epoch == 0) {
@@ -476,7 +477,8 @@ void blodmta_ring_install(uint64_t ring_handle, uint64_t epoch, uint64_t table_h
     rsa_table **prev = &ring->retired;
     while (*prev) {
         rsa_table *cur = *prev;
-        if (kept < RING_HISTORY || atomic_load_explicit(&cur->refs, memory_order_acquire) > 1) {
+        int pinned = (min_pinned_epoch > 0 && cur->epoch >= min_pinned_epoch);
+        if (kept < RING_HISTORY || pinned || atomic_load_explicit(&cur->refs, memory_order_acquire) > 1) {
             kept += 1;
             prev = &cur->next_retired;
         } else {

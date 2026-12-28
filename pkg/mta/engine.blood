@@ -137,6 +137,8 @@ pub struct Outbound {
     pub queue: u32
     /// The queue may be rebound while we are waiting for an SMTP verdict.
     priv site: u32
+    /// Engine pool generation captured at dispatch so retries never reuse a stale lane.
+    priv pool_gen: u64 = 0
     pub id: u64
     pub message: smtp.Outgoing
     priv envelope: mail.Envelope
@@ -217,6 +219,7 @@ priv struct Arrival {
     priv sender: str = ""
     priv recipient: str = ""
     priv raw_tenant: str = ""
+    priv raw_campaign: str = ""
     priv env_pool: str = ""
     priv event: Event
     priv detail: Option<DetailedEvent> = .None
@@ -309,17 +312,45 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
 priv const SIGNING_POLICIES_FILE: str = "signing-policies-v1"
 priv const MAX_SIGNING_POLICIES_BYTES: u64 = 131_072
 
+@derive(std.Json)
+priv struct SigningPolicyState {
+    priv current: str = ""
+    priv prior: Vec<str> = []
+    @std.Json(omit_empty) priv fallback_current: str = ""
+    @std.Json(omit_empty) priv fallback_prior: Vec<str> = []
+}
+
+priv fn signing_policies_image(json: str) -> str {
+    let digest = label_hash("signing-policies-v1\n$json")
+    "$digest\n$json"
+}
+
+priv fn valid_policy_list(items: Vec<str>) -> bool {
+    for h in items { if !label_digest(h) { return false } }
+    true
+}
+
 priv fn load_signing_policies(mut e: Engine, dir: str) needs { std.sys.Fs } fails { spool.Error } {
     let path = std.path.join(dir, SIGNING_POLICIES_FILE)
     let .Some(raw) = read_control(path)? else { return }
-    let out = Vec.new<str>()
-    for line in raw.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() { continue }
-        if !label_digest(trimmed) { fail .Corrupt }
-        if !out.contains(trimmed) { out.push(trimmed.clone()) }
+    if (raw.find("\n") ?? 0) != 64 { fail .Corrupt }
+    let json = raw[65..raw.len()]
+    if raw != signing_policies_image(json) { fail .Corrupt }
+    let state = std.json.decode<SigningPolicyState>(json) catch { _ => fail spool.Error.Corrupt }
+    if (!state.current.is_empty() && !label_digest(state.current)) || !valid_policy_list(state.prior) ||
+        (!state.fallback_current.is_empty() && !label_digest(state.fallback_current)) || !valid_policy_list(state.fallback_prior) {
+        fail .Corrupt
     }
-    e.prior_policies = move out
+    // Bind durable prior compatibility strictly to the validated successor policy
+    // (or the pre-reload fallback policy if interrupted before commit). Unrelated
+    // startup configurations never inherit historical hashes.
+    if !e.settings.signing_policy.is_empty() {
+        if state.current == e.settings.signing_policy {
+            e.prior_policies = move state.prior
+        } else if !state.fallback_current.is_empty() && state.fallback_current == e.settings.signing_policy {
+            e.prior_policies = move state.fallback_prior
+        }
+    }
 }
 
 /// Durable prior signing policy hashes accepted across live DKIM reloads.
@@ -330,20 +361,29 @@ pub fn Engine.set_prior_policies(mut e: Engine, policies: Vec<str>) {
     e.prior_policies = policies.clone()
 }
 
-/// Atomically persists prior `sign_on_delivery` policy hashes inside the spool
-/// directory with fsync + rename + dir fsync so crash recovery reopens mixed-generation
-/// queues cleanly.
-pub fn Engine.persist_prior_policies(mut e: Engine, policies: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Atomically persists a generation-bound signing-policy compatibility snapshot inside
+/// the spool directory (with SHA-256 header + fsync + rename + dir fsync) so crash
+/// recovery reopens mixed-generation queues ONLY under the validated successor policy
+/// or the pre-reload fallback policy, never under an unrelated configuration.
+pub fn Engine.persist_signing_policy_state(
+    mut e: Engine,
+    current: str,
+    prior: Vec<str>,
+    fallback_current: str,
+    fallback_prior: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     if e.spool_dir.is_empty() { return }
     let path = std.path.join(e.spool_dir, SIGNING_POLICIES_FILE)
-    let buf = std.bytes.Bytes.new()
-    for p in policies {
-        buf.push_str(p)
-        buf.push_byte('\n')
+    let state = SigningPolicyState {
+        current: current.clone(),
+        prior: prior.clone(),
+        fallback_current: fallback_current.clone(),
+        fallback_prior: fallback_prior.clone(),
     }
-    if buf.len() > MAX_SIGNING_POLICIES_BYTES { fail std.sys.io(.Invalid, "too many signing policy generations") }
+    let data = signing_policies_image(std.json.encode(state))
+    if data.len() > MAX_SIGNING_POLICIES_BYTES { fail std.sys.io(.Invalid, "too many signing policy generations") }
     let file = std.sys.AtomicFile.create(path, 384)?
-    file.write_all(buf.view_of()) catch {
+    file.write_all(std.bytes.of_str(data)) catch {
         err => { file.abort(); fail err }
     }
     match try file.commit_durable_staged(.Stable) {
@@ -519,10 +559,10 @@ priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 needs 
     lane_queue(mut e, queue_name(envelope, lane), lane)
 }
 
-/// Returns `old_queue` in O(1) when its lane matches the current pool generation;
-/// otherwise recomputes the message's lane against the reloaded pool configuration.
-priv fn current_queue_for(mut e: Engine, old_queue: u32, envelope: mail.Envelope, id: u64) -> u32 needs { policy.Policy } {
-    if old_queue.to_u64() < e.lanes.len() && e.lanes[old_queue.to_u64()].pool_gen == e.pool_generation {
+/// Returns `old_queue` in O(1) when the message was dispatched under the current
+/// pool generation; otherwise recomputes its lane against the reloaded pool table.
+priv fn current_queue_for_gen(mut e: Engine, old_queue: u32, dispatched_gen: u64, envelope: mail.Envelope, id: u64) -> u32 needs { policy.Policy } {
+    if dispatched_gen == e.pool_generation {
         return old_queue
     }
     queue_for(mut e, envelope, id)
@@ -662,17 +702,29 @@ pub fn Engine.apply_reload_with(mut e: Engine, move patch: ReloadPatch, move mig
         }
     }
 
+    // Update all provider groups unconditionally (even when no queue has an active DNS binding)
+    // so expired/historical provider groups never preserve obsolete configured limits.
+    for p in e.settings.providers {
+        e.scheduler.update_provider_groups(p.name, p.limits)
+    }
+
     // Rebind every queue whose DNS binding is still live (unexpired and targets retained)
-    // while preserving its original DNS TTL expiration timestamp.
+    // while preserving its original DNS TTL expiration; explicitly detach expired or
+    // targetless bindings back to unresolved so they never deliver under obsolete policy/TLS.
     let rebind = Vec.new<(u32, dns.Route, u32)>()
     for q in 0..e.lanes.len() {
         let qid = q.to_u32()
-        let until = e.scheduler.queue_bound_until(qid)
-        if until <= e.now { continue }
         let site = e.scheduler.queue_site(qid)
         if site == 0 { continue }
-        let .Some(way) = e.routes.get_view(site) else { continue }
-        if way.route.hosts.is_empty() { continue }
+        let until = e.scheduler.queue_bound_until(qid)
+        let .Some(way) = e.routes.get_view(site) else {
+            e.scheduler.unbind(qid)
+            continue
+        }
+        if until <= e.now || way.route.hosts.is_empty() {
+            e.scheduler.unbind(qid)
+            continue
+        }
         let orig_site = if !way.orig_site.is_empty() { way.orig_site.clone() } else { way.route.site.clone() }
         rebind.push((qid, dns.Route { site: orig_site, hosts: way.route.hosts.clone() }, until))
     }
@@ -732,6 +784,11 @@ priv fn lane_queue(mut e: Engine, name: str, lane: Lane) -> u32 {
         else if held { refresh_hold(mut e, id) }
     } else {
         e.lanes[id.to_u64()].pool_gen = e.pool_generation
+        e.lanes[id.to_u64()].pool = lane.pool.clone()
+        if e.lanes[id.to_u64()].policy_held != lane.policy_held {
+            e.lanes[id.to_u64()].policy_held = lane.policy_held
+            refresh_hold(mut e, id)
+        }
     }
     id
 }
@@ -995,7 +1052,8 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
             sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
-            raw_tenant: envelope.tenant.clone(), env_pool: envelope.pool.clone(),
+            raw_tenant: envelope.tenant.clone(), raw_campaign: envelope.campaign.clone(),
+            env_pool: envelope.pool.clone(),
             event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), tracking_id: tracking_id.clone(), meta: envelope.meta.clone() },
             detail: move detail,
         })
@@ -1142,7 +1200,7 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
                 eight_bit: false,
                 utf8: false,
                 tenant: a.raw_tenant,
-                campaign: a.lane.campaign.clone(),
+                campaign: a.raw_campaign,
                 pool: a.env_pool,
             }
             queue_for(mut e, env, a.ref.id)
