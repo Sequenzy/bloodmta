@@ -27,7 +27,8 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             let limit = s.config.max_message
             let max_rcpt = recipient_limit(api.login.message_rate.count)
             let lookup = if api.journal_receipts { MAX_LOOKUP_KEYS } else { 0 }
-            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]}" }
+            let kumo = if api.kumo_static && api.journal_receipts { ",\"kumo_static\":true" } else { "" }
+            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo}" }
         }
         if request.path == "/v1/health" { return health(s, api.max_receipts) }
         if request.path == "/v1/metrics" { return metrics(s) }
@@ -54,6 +55,7 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
         }
         if !commit_journal(mut s, at_ms) { return unknown() }
+        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
         return queued(201, ids, intent.hash)
     }
     let saved = save_receipt(intent.path, intent.name, intent.hash, [])
@@ -72,9 +74,10 @@ priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Inte
 
 /// Runs fast admission checks (replay, schema, suppression) before offloading
 /// Hook 2 (`on_message`) to a background worker when `async_inbound` is true.
-priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> Submission needs { std.sys.Fs } fails { Answer } {
+priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> (Submission, Option<u64>) needs { std.sys.Fs } fails { Answer } {
     let validate = request.path == "/v1/validate"
-    if !validate && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
     if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
     let name = receipt_name(api.login.username, request.key)
     let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
@@ -82,11 +85,29 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
     if !validate {
         let known = journal_lookup(s, request, "")
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
-        if prior is .Some(result) { fail result }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                let saved = kumo_request(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(kumo_success_count(saved))
+            }
+            fail result
+        }
         require_events(event_status(s))?
         if s.receipt_count + s.pending_api.len() >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
     }
-    let message = parse_labeled_submission(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels) catch {
+    let kumo_success: Option<u64> = .None
+    let message = try {
+        if kumo {
+            let job = kumo_request(request.body)?
+            kumo_success = .Some(kumo_success_count(job))
+            kumo_message(move job, api.login.sender_domains.view_of(), s.config.max_message)?
+        } else {
+            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels)?
+        }
+    } catch {
         error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
     }
     if api.suppressed_recipients is .Some(supp) {
@@ -97,11 +118,11 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
     if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
         fail problem(422, "reserved_campaign", "queue_campaign", false)
     }
-    move message
+    (move message, kumo_success)
 }
 
 /// Completes an HTTP submission after an async Hook 2 (`on_message`) worker returns.
-priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move message: Submission, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
+priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
     let asynchronous = api.async_submissions && request.prefer_async &&
         request.method == "POST" && request.path == "/v1/submissions"
@@ -112,7 +133,7 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
     let intent = finish_submit_intent(
         s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas,
         request, journal_lookup(s, request, ""), event_status(s),
-        move message, meta, pool, tenant_override,
+        move message, kumo_success, meta, pool, tenant_override,
         s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
     ) catch { answer => return answer }
     if api.journal_receipts {
@@ -122,6 +143,7 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
             return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
         }
         if !commit_journal(mut s, at_ms) { return unknown() }
+        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
         return queued(201, ids, intent.hash)
     }
     let saved = save_receipt(intent.path, intent.name, intent.hash, [])
@@ -189,6 +211,7 @@ priv fn recipient_limit(bucket: u32) -> u64 {
 }
 
 priv struct Intent {
+    priv kumo_success: Option<u64> = .None
     priv path: str
     priv name: str
     priv hash: str
@@ -228,20 +251,43 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let validate = request.path == "/v1/validate"
-    if !validate && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
     if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
     let name = receipt_name(api.login.username, request.key)
     let path = if api.journal_receipts { "" } else { std.path.join(directory, name) }
     let hash = if validate { "" } else { fingerprint(request.body) }
     if !validate {
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
-        if prior is .Some(result) { fail result }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                // The exact request digest has matched. Reproduce the original
+                // counters even if policy or limits have changed since commit.
+                // A native submission can have this key and digest without
+                // satisfying the Static schema. Its outcome is still known.
+                let saved = kumo_request(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(kumo_success_count(saved))
+            }
+            fail result
+        }
         // Keep replays and conflicts authoritative, even after losing a log
         // record. Refuse fresh keys before writing an intent or charging quota.
         require_events(events)?
         if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
     }
-    let message = parse_labeled_submission(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels) catch {
+    let kumo_success: Option<u64> = .None
+    let message = try {
+        if kumo {
+            let job = kumo_request(request.body)?
+            kumo_success = .Some(kumo_success_count(job))
+            kumo_message(move job, api.login.sender_domains.view_of(), limit)?
+        } else {
+            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels)?
+        }
+    } catch {
         error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
     }
     // A changed policy cannot revoke a receipt. A fresh batch is all or
@@ -265,21 +311,31 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
         pool = move p
         tenant_override = move t
     }
-    finish_submit_intent(config, directory, counted, quotas, request, known, events, move message, meta, pool, tenant_override, round, now, ticks)?
+    finish_submit_intent(config, directory, counted, quotas, request, known, events, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
 }
 
-priv fn finish_submit_intent(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move message: Submission, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+priv fn finish_submit_intent(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let bucket = api.login.message_rate.count
     let max_rcpt = recipient_limit(bucket)
     let validate = request.path == "/v1/validate"
+    let kumo = kumo_success is .Some(_)
     let name = receipt_name(api.login.username, request.key)
     let path = if api.journal_receipts { "" } else { std.path.join(directory, name) }
     let hash = if validate { "" } else { fingerprint(request.body) }
     if !validate {
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
-        if prior is .Some(result) { fail result }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                let saved = kumo_request(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(kumo_success_count(saved))
+            }
+            fail result
+        }
         require_events(events)?
         if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
     }
@@ -354,7 +410,7 @@ priv fn finish_submit_intent(config: Config, directory: str, counted: u64, quota
         helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant, campaign: move message.campaign,
         pool: pool.clone(), meta: meta.clone(),
     }
-    Intent { path, name, hash, incoming, top, body: move message.body, debit }
+    Intent { path, name, hash, incoming, top, body: move message.body, debit, kumo_success }
 }
 
 priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {

@@ -31,18 +31,24 @@ First experimental preview. Use only with local test mail.
 - Add an optional SMTP suppression list. Reject individual recipients at
   `RCPT TO` and keep the HTTP list independent.
 - Read up to 128 journal receipts with `tools/submit.py lookup`.
-- Reject empty scheduled queue lists and null selector fields to prevent
-  unintended broad holds, bounces or rebinds. Omit unused selectors.
+- Accept [exact queue names and compound durations](docs/queue-admin.md)
+  from Kumo clients. Reject empty lists and ambiguous selectors.
+- Expose [queue and provider gauges, traffic counters and redacted server
+  information](docs/kumo-monitor.md) with the admin token.
+- Add opt-in [native Static injection](docs/kumo-native.md) with durable
+  journal receipts. Extend the [Python adapter](docs/kumo-static.md)
+  with single-recipient MIME building, attachments and optional simple
+  substitutions. Add raw and structured loopback comparisons with KumoMTA.
 - Add [compiled policy hooks](docs/policy-hooks.md) (`pkg/policy`) covering
-  SMTP recipient checks, SMTP and HTTP message inspection/header edits/durable
-  metadata/labels/pools/rejections, queue retry and pool overrides, source
-  selection, runtime-updatable per-site limits and TLS mode, per-message DKIM
-  selection, and a log record observer. Add optional background policy workers
-  for slow inbound lookups, optional `pool.name` in TOML, and an
+  SMTP recipient checks, SMTP and HTTP (including Static `/api/inject/v1`)
+  message inspection/header edits/durable metadata/labels/pools/rejections,
+  queue retry and pool overrides, source selection, runtime-updatable per-site
+  limits and TLS mode, per-message DKIM selection, and a log record observer.
+  Add optional background policy workers for slow inbound lookups, optional
+  `pool.name` in TOML, and an
   [outside-consumer example](examples/custom-policy/README.md).
 
-The optional [Static adapter](docs/kumo-static.md) supports a small
-subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)
+A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.
 
 Check [storage compatibility](docs/configuration.md#spool-compatibility)

@@ -460,6 +460,26 @@ def main() -> int:
             assert "X-Policy-Applied: example\r\n" in hfast_m["body"] and "X-Tag: normalized\r\n" in hfast_m["body"]
             print(f"ok   hook2_http_and_async_non_stalling ({hfast_elapsed * 1000:.0f}ms)")
 
+            # 4b. Hook 2 over Kumo Static /api/inject/v1 (async path, header edits, metadata, rejection).
+            st_kumo, body_kumo = http_post(api_port, "/api/inject/v1", api_token, "k-kumo-ok", {
+                "template_dialect": "Static",
+                "envelope_sender": "a@example.org",
+                "recipients": [{"email": "hkumo@example.net"}],
+                "content": "From: a@example.org\r\nX-Tag: old\r\nX-Trace-Id: kumo-static\r\n\r\nstatic body\r\n",
+            })
+            assert st_kumo == 200 and '"success_count":1' in body_kumo, f"unexpected kumo response: {st_kumo} {body_kumo}"
+            st_krej, body_krej = http_post(api_port, "/api/inject/v1", api_token, "k-kumo-rej", {
+                "template_dialect": "Static",
+                "envelope_sender": "a@example.org",
+                "recipients": [{"email": "hkrej@example.net"}],
+                "content": "From: a@example.org\r\nX-Policy-Deny: yes\r\n\r\nbody\r\n",
+            })
+            assert st_krej == 422 and "policy_rejected" in body_krej
+            wait_for(lambda: len(sink.messages) >= 7, msg="expected Kumo Static delivery")
+            hkumo_m = [m for m in sink.messages if "hkumo@example.net" in m["rcpts"][0]][0]
+            assert "X-Policy-Applied: example\r\n" in hkumo_m["body"] and "X-Tag: normalized\r\n" in hkumo_m["body"]
+            print("ok   hook2_kumo_static_inject")
+
             # 5. Hook 5 + Hook 7 runtime slowdown without restart:
             # Trigger one 421 deferral -> Hook 7 sets slowed=true -> Hook 5 drops per_connection to 1!
             with sink.lock:

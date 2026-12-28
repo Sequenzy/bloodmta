@@ -36,10 +36,17 @@ repository or external mail account is required.
   after a crash. These opt-in formats require a fresh finite spool, retain
   message bodies and change DSN handling. Stop the relay before export.
 
-The [Static adapter](docs/kumo-static.md) accepts raw MIME at
-`POST /api/inject/v1` on a separate loopback listener. It requires a stable
-idempotency key and confirms the native receipt before replying. The
-[live sender](docs/live-events.md) forwards committed v8 and v9 events to a
+For KumoMTA clients, [native Static injection](docs/kumo-native.md)
+accepts raw MIME at `POST /api/inject/v1` on an opt-in journal account.
+The [Python adapter](docs/kumo-static.md) adds single-recipient
+[MIME building and attachments](docs/kumo-builder.md) and optional
+[simple substitutions](docs/kumo-substitutions.md). Both require a
+bearer token and an idempotency key. Both wait for a durable receipt.
+The [raw](docs/kumo-compare.md) and [structured](docs/kumo-compare-builder.md)
+loopback checks compare the delivered messages with KumoMTA. See
+[monitoring](docs/kumo-monitor.md) for queue depths and traffic counters.
+
+The [live sender](docs/live-events.md) forwards committed v8 and v9 events to a
 signed loopback inbox. Compare the result against a [stopped journal
 export](docs/notifications.md). A [report importer](docs/feedback.md)
 matches collector-authenticated feedback to delivered mail for manual review.

@@ -7,11 +7,18 @@ priv fn admin_test_config() -> Config {
     c
 }
 
-test "admin durations use bounded whole seconds and an explicit deadline" {
+test "admin durations use bounded whole milliseconds and an explicit deadline" {
     assert admin_duration("30 seconds")? == 30_000
     assert admin_duration("24h")? == 86_400_000
     assert admin_duration("5m")? == 300000
-    for bad in ["0s", "-1s", "1.5", "1", "25h", "1111111111111111111111111111s"] {
+    assert admin_duration("1day")? == 86_400_000
+    assert admin_duration("23h 59m 59s 999ms")? == 86_399_999
+    assert admin_duration("1m 30s")? == 90_000
+    assert admin_duration("1h30m")? == 5_400_000
+    assert admin_duration("1ms")? == 1
+    for bad in ["", "0s", "-1s", "1.5", "1", "25h", "1111111111111111111111111111s",
+                "18446744073709551615d", "86400001ms", "1day 1ms", "23h 60m 1s", "1s 2s",
+                "30s 1m", "1m 2", "1m -2s", "1s 1us", "500ns", "1µs", "1s extra"] {
         assert (try admin_duration(bad)) is .Err(_)
     }
     let body = r#"{"reason":"maintenance","queue_names":["campaign:user@example.org"],"expires":"2027-01-01T00:01:00Z"}"#
@@ -24,8 +31,76 @@ test "admin durations use bounded whole seconds and an explicit deadline" {
     let both = r#"{"reason":"maintenance","tenant":"t","duration":"5s","expires":"2027-01-01T00:01:00Z"}"#
     let mixed: Option<AdminRequest> = try admin_input(both, .Some(.Suspend), false, 1_798_761_600_000)
     assert mixed is .None
+    let precise = r#"{"tenant":"t","reason":"x","expires":"2027-01-01T01:00:00.001999999+01:00","duration":null}"#
+    assert admin_input(precise, .Some(.Suspend), false, 1_798_761_600_000)?.expires == 1_798_761_600_001
+    let too_soon: Option<AdminRequest> = try admin_input(precise, .Some(.Suspend), false, 1_798_761_600_001)
+    assert too_soon is .None
     assert admin_id("01234567-89ab-cdef-0123-456789abcdef")
     assert !admin_id("0123456789ab-cdef-0123-456789abcdef-")
+}
+
+test "admin JSON seconds require exact milliseconds within one day" {
+    let body = r#"{"tenant":"t","reason":"x","duration":90}"#
+    assert admin_input(body, .Some(.Suspend), false, 10)?.expires == 90_010
+    for (number, ms) in [("0.001", 1u64), ("1.5", 1500u64), ("90.01", 90_010u64),
+                         ("86399.999", 86_399_999u64), ("86400.000", 86_400_000u64)] {
+        let payload = "{\"tenant\":\"t\",\"reason\":\"x\",\"duration\": $number }"
+        assert admin_input(payload, .Some(.Bounce), false, 1000)?.expires == 1000 + ms
+    }
+    for bad in ["-1", "-0", "0", "0.000", "0.0001", "86400.001", "86400.00000000001",
+                "18446744073709551616", "1e2", "1e-3", "true", "[]", "{}", "01", "1.", "1.2.3"] {
+        let payload = "{\"tenant\":\"t\",\"reason\":\"x\",\"duration\":$bad}"
+        let invalid: Option<AdminRequest> = try admin_input(payload, .Some(.Bounce), false, 1000)
+        assert invalid is .None
+    }
+}
+
+test "Kumo serialized admin requests preserve exact names, defaults and rebind flags" {
+    let hold = r#"{"campaign":null,"tenant":null,"domain":null,"reason":"review","duration":"1m 30s","queue_names":["c:t@mx.test","other.test"]}"#
+    let suspend = admin_input(hold, .Some(.Suspend), false, 1000)?
+    assert suspend.selector.queue_names == ["c:t@mx.test", "other.test"] && suspend.expires == 91_000
+    let cancel = r#"{"campaign":null,"tenant":null,"domain":null,"routing_domain":null,"reason":"review","suppress_logging":false,"queue_names":["c:t@mx.test"]}"#
+    let bounce = admin_input(cancel, .Some(.Bounce), false, 1000)?
+    assert bounce.selector.queue_names == ["c:t@mx.test"] && bounce.expires == 301_000
+    let name_first = r#"{"queue_names":["mx.test"],"domain":null,"reason":"x","campaign":null,"tenant":null}"#
+    assert admin_input(name_first, .Some(.Suspend), false, 1000)?.selector.queue_names == ["mx.test"]
+    let site = r#"{"name":"source->mx.test@smtp_client","reason":"review","duration":"1s 500ms"}"#
+    assert admin_input(site, .Some(.Ready), false, 1000)?.expires == 2500
+    let labels = r#"{"campaign":"c","tenant":"t","domain":"mx.test","routing_domain":null,"reason":"review","suppress_logging":false,"data":{"campaign":"next"},"trigger_rebind_event":false,"always_flush":false}"#
+    let rebind = admin_input(labels, .None, false, 1000)?
+    assert rebind.selector.tenant == "t" && rebind.selector.campaign == "c" && rebind.selector.domain == "mx.test"
+    assert rebind.campaign == "next" && !rebind.flush
+}
+
+test "Kumo exact bounce spares a neighboring queue and stops at the millisecond deadline" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(admin_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        assert route_api(mut s, submit_request("target"), now).status == 201
+        let other = submit_request("other")
+        other.body = other.body.replace("Example.NET", "other.test")
+        assert route_api(mut s, other, now).status == 201
+        let names = s.engine.admin_counts()
+        assert names.len() == 2 && names[0].name != names[1].name
+        let queue_names = "[${std.json.encode(names[0].name)}]"
+        let list = HttpRequest { method: "GET", path: "/api/admin/bounce/v1", authorized: true }
+        let fields = r#""campaign":null,"tenant":null,"domain":null,"routing_domain":null,"suppress_logging":false"#
+        let body = "{$fields,\"queue_names\":$queue_names,\"duration\":\"1s 500ms\",\"reason\":\"review\"}"
+        let bounce = HttpRequest { method: "POST", body, ..list.clone() }
+        assert route_api(mut s, bounce, now).status == 200
+        let rows = s.engine.admin_counts()
+        assert rows[0].held && !rows[1].held
+        s.engine.admin_tick(now + 1499)?
+        let last = route_api(mut s, list, now + 1499)
+        assert last.body.contains("\"queue_names\":$queue_names") && last.body.contains("\"total_bounced\":1")
+        assert last.body.contains("\"duration\":\"1s\"")
+        assert route_api(mut s, list, now + 1500).body == "[]"
+        assert route_api(mut s, submit_request("after"), now + 1500).status == 201
+        s.engine.admin_tick(now + 1599)?
+        let kept = s.engine.admin_counts()
+        assert kept[0].count == 1 && kept[1].count == 1 && !kept[0].held && !kept[1].held
+    }
 }
 
 test "admin rules keep their remaining duration and expire once across a wall clock rollback" {
@@ -109,6 +184,14 @@ test "admin selectors reject duplicate, ambiguous, unsupported and empty fields"
               r#"{"campaign":null,"tenant":"t","reason":"x"}"#,
               r#"{"domain":null,"campaign":"c","reason":"x"}"#,
               r#"{"domain":null,"queue_names":["other.test"],"reason":"x"}"#,
+              r#"{"domain":null,"tenant":null,"queue_names":["other.test"],"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"domain":null,"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"domain":null,"queue_names":[],"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"domain":null,"queue_names":[""],"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"domain":null,"queue_names":["q","q"],"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"tenant":null,"queue_names":["q"],"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"domain":"mx.test","queue_names":["q"],"reason":"x"}"#,
+              r#"{"campaign":null,"tenant":null,"domain":null,"queue_names":["q"],"suppress_logging":true,"reason":"x"}"#,
               r#"{"domain":"example.org","routing_domain":"other.test","reason":"x"}"#,
               r#"{"tenant":null,"queue_names":[],"reason":"x"}"#,
               r#"{"tenant":"t","reason":"x","suppress_logging":true}"#,
@@ -121,6 +204,12 @@ test "admin selectors reject duplicate, ambiguous, unsupported and empty fields"
     let broad = r#"{"domain":"example.org","tenant":null,"data":{"campaign":"next"},"reason":"x"}"#
     let rebind: Option<AdminRequest> = try admin_input(broad, .None, false, 1000)
     assert rebind is .None
+    for bad in [r#"{"campaign":null,"tenant":null,"domain":null,"queue_names":["q"],"data":{"tenant":"t"},"reason":"x"}"#,
+                r#"{"domain":"mx.test","data":{"tenant":"t"},"trigger_rebind_event":true,"reason":"x"}"#,
+                r#"{"domain":"mx.test","data":{"tenant":"t"},"suppress_logging":true,"reason":"x"}"#] {
+        let invalid: Option<AdminRequest> = try admin_input(bad, .None, false, 1000)
+        assert invalid is .None
+    }
     assert (try inspect_query("/api/admin/inspect-message/v1?id=5&id=6", true, false)) is .Err(_)
     assert (try inspect_query("/api/admin/inspect-message/v1?id=5&want_body=true", true, false)) is .Err(_)
     assert (try inspect_query("/api/admin/inspect-sched-q/v1?queue_name=bad%2", false, false)) is .Err(_)
