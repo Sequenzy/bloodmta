@@ -455,10 +455,10 @@ with the spool. Older executables may ignore holds and cancellations.
 files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
-The optional envelope fields `pool`, `meta`, `routing_domain` and `suppress_dsn`
-use flag bits 8, 16, 32 and 64 respectively. Unset fields leave the encoding unchanged. Drain
-messages using a new flag before downgrading to a binary that rejects it as
-`BadEnvelope`.
+The optional envelope fields `pool`, `meta`, `routing_domain`, `suppress_dsn`,
+and `expires_at` use flag bits 8, 16, 32, 64, and 128 respectively. Unset fields
+leave the encoding unchanged. Drain messages using a new flag before downgrading
+to a binary that rejects it as `BadEnvelope`.
 
 An optional `name` key on `[[pool]]` names a pool so compiled policy hooks can
 select it explicitly without matching `sender_domains`.

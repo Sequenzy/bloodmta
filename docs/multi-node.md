@@ -111,8 +111,8 @@ Every transferred message follows a strict confirm-before-retire handoff:
 3. Destination validates authentication (`cluster.xfer_token_sha256`, distinct
    from submission, admin, and SMTP AUTH tokens), checks its bounded `xfer_id`
    deduplication ring, stages the message preserving durable `mail.Envelope.meta`,
-   `pool`, `received`, `expires_at`, `attempts`, `due`, and `routing_domain`,
-   and **commits (`fsync`) to disk BEFORE returning `200 OK`**.
+   `pool`, `received`, `expires_at`, `attempts`, `due`, `routing_domain`, and
+   `suppress_dsn`, and **commits (`fsync`) to disk BEFORE returning `200 OK`**.
 4. Only after receiving `200 OK` does source durably finish the message and emit
    a `transferred` JSON-lines event. On timeout, connection reset, HTTP error,
    cancellation, or crash, unconfirmed messages remain durable on source and are
