@@ -75,7 +75,8 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
-- [ ] Remote webhook delivery, downstream reconciliation and automatic event retention
+- [x] [Remote webhook delivery](docs/webhooks.md) with HTTPS verification, HMAC signing, batching, durable per-endpoint positions and retries
+- [ ] Downstream reconciliation and automatic event retention
 - [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce and label changes
 - [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
 - [ ] Routing changes and live trace

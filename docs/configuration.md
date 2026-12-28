@@ -270,6 +270,8 @@ Keep a new spool for each [journal format](../API.md#inline-receipt-journal).
 The [retained event formats](event-atomicity.md) require a full spool backup.
 Keep [administrative snapshots and companions](queue-admin.md#restore-controls-with-the-spool)
 with the spool. Older executables may ignore holds and cancellations.
+[Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
+files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 New server spools can share repeated payloads within one commit. Keep the entire private
 spool directory together, including its `LOCK` directory and receipts. Old executables cannot
