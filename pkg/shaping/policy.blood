@@ -1,0 +1,234 @@
+/// Thread-safe handle and composable [[policy.Policy]] wrapping layer for TOML traffic shaping.
+///
+/// Operators can stack [[Layer]] on top of [[policy.Default]] or on top of their own
+/// custom compiled `policy.Policy` layer using Blood's `provide { CustomPolicy(...), shaping.Layer(handle) }`.
+namespace shaping
+
+/// Result summary returned on successful live configuration reload.
+@derive(Eq, Show)
+pub struct ReloadResult {
+    pub files: Vec<str>
+    pub loaded_rules: u64
+    pub reloads_total: u64
+}
+
+/// Shareable runtime handle to the traffic shaping engine.
+pub struct Handle {
+    priv state: std.sync.Shared<std.sync.Mutex<Engine>>
+    priv has_delivery_rules: std.sync.Shared<std.sync.Atomic<bool>>
+    priv has_rules: std.sync.Shared<std.sync.Atomic<bool>>
+    priv has_queue_suspensions: std.sync.Shared<std.sync.Atomic<bool>>
+    priv next_expiry: std.sync.Shared<std.sync.Atomic<u64>>
+    priv version: std.sync.Shared<std.sync.Atomic<u64>>
+    priv inner_dynamic: std.sync.Shared<std.sync.Atomic<bool>>
+    priv paths: Vec<str>
+}
+
+pub fn Handle.from_ruleset(move rules: RuleSet, paths: Vec<str>) -> Handle needs { std.sys.Random } fails { std.sys.IoError } {
+    let has_deliv = rules.has_delivery_rules
+    let any_rules = rules.total_rules > 0
+    let eng = Engine.new(move rules)?
+    Handle {
+        state: std.sync.Shared.new_mutex(move eng),
+        has_delivery_rules: std.sync.Shared.new_atomic(has_deliv),
+        has_rules: std.sync.Shared.new_atomic(any_rules),
+        has_queue_suspensions: std.sync.Shared.new_atomic(false),
+        next_expiry: std.sync.Shared.new_atomic(std.u64.MAX),
+        version: std.sync.Shared.new_atomic(0u64),
+        inner_dynamic: std.sync.Shared.new_atomic(false),
+        paths: paths.clone(),
+    }
+}
+
+pub fn Handle.from_files(paths: Vec<str>) -> Handle needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let rules = load_files(paths)?
+    Handle.from_ruleset(move rules, paths) catch {
+        std.sys.IoError { kind, .. } => fail serr("cannot initialize shaping state: ${kind.message()}")
+    }
+}
+
+/// Creates a shared reference to the same underlying shaping engine.
+/// Call [[Handle.release]] on every shared copy when shutting down.
+pub fn Handle.share(h: Handle) -> Handle {
+    Handle {
+        state: h.state.share(),
+        has_delivery_rules: h.has_delivery_rules.share(),
+        has_rules: h.has_rules.share(),
+        has_queue_suspensions: h.has_queue_suspensions.share(),
+        next_expiry: h.next_expiry.share(),
+        version: h.version.share(),
+        inner_dynamic: h.inner_dynamic.share(),
+        paths: h.paths.clone(),
+    }
+}
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { state, has_delivery_rules, has_rules, has_queue_suspensions, next_expiry, version, inner_dynamic, .. } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move has_delivery_rules)
+    std.sync.Shared.release_atomic(move has_rules)
+    std.sync.Shared.release_atomic(move has_queue_suspensions)
+    std.sync.Shared.release_atomic(move next_expiry)
+    std.sync.Shared.release_atomic(move version)
+    std.sync.Shared.release_atomic(move inner_dynamic)
+}
+
+pub fn Handle.paths(h: Handle) -> Vec<str> { h.paths.clone() }
+pub fn Handle.version(h: Handle) -> u64 { h.version.with({ v => v.load(.Acquire) }) }
+pub fn Handle.inner_dynamic(h: Handle) -> bool { h.inner_dynamic.with({ f => f.load(.Acquire) }) }
+
+priv fn sync_atomics(h: Handle, eng: Engine, bump_version: bool) {
+    h.has_queue_suspensions.with({ f => f.store(eng.has_queue_suspensions(), .Release) })
+    let next = eng.next_expiry_ms() ?? std.u64.MAX
+    h.next_expiry.with({ v => v.store(next, .Release) })
+    if bump_version {
+        h.version.with({ v => v.store(v.load(.Relaxed) + 1, .Release) })
+    }
+}
+
+/// Observes a log record. Skips locking altogether for non-delivery/non-error events
+/// (and for `Delivered` when no rule explicitly opts into delivery events).
+pub fn Handle.observe(h: Handle, record: policy.LogRecord) -> bool {
+    if !h.has_rules.with({ f => f.load(.Acquire) }) { return false }
+    let relevant = match record.kind {
+        .Deferred | .Bounced => true
+        .Delivered => h.has_delivery_rules.with({ f => f.load(.Acquire) })
+        _ => false
+    }
+    if !relevant { return false }
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.observe(record)
+        if changed { sync_atomics(h, eng, true) }
+        changed
+    })
+}
+
+pub fn Handle.apply_site_config(h: Handle, ctx: policy.SiteContext, base: policy.SiteConfig, now_ms: u64) -> policy.SiteConfig {
+    std.sync.Shared.with_mutex(h.state, { mut eng => eng.apply_site_config(ctx, base, now_ms) })
+}
+
+pub fn Handle.apply_queue_config(h: Handle, ctx: policy.QueueContext, base: policy.QueueConfig, now_ms: u64) -> policy.QueueConfig {
+    if base.suspended || !h.has_queue_suspensions.with({ f => f.load(.Acquire) }) {
+        return base.clone()
+    }
+    std.sync.Shared.with_mutex(h.state, { mut eng => eng.apply_queue_config(ctx, base, now_ms) })
+}
+
+pub fn Handle.expire(h: Handle, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.expire(now_ms)
+        if changed { sync_atomics(h, eng, true) }
+        changed
+    })
+}
+
+pub fn Handle.next_expiry_ms(h: Handle) -> Option<u64> {
+    let v = h.next_expiry.with({ f => f.load(.Acquire) })
+    if v == std.u64.MAX { .None } else { .Some(v) }
+}
+
+pub fn Handle.take_events(h: Handle) -> Vec<Event> {
+    std.sync.Shared.with_mutex(h.state, { mut eng => eng.take_events() })
+}
+
+pub fn Handle.metrics(h: Handle, now_ms: u64) -> Metrics {
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.expire(now_ms)
+        if changed { sync_atomics(h, eng, true) }
+        eng.metrics(now_ms)
+    })
+}
+
+pub fn Handle.snapshot(h: Handle, now_ms: u64) -> Snapshot {
+    std.sync.Shared.with_mutex(h.state, { mut eng =>
+        let changed = eng.expire(now_ms)
+        if changed { sync_atomics(h, eng, true) }
+        eng.snapshot(now_ms)
+    })
+}
+
+/// Re-reads and validates all configured shaping files outside the lock.
+/// Keeps the previous valid rules active if reading, parsing, or validation fails.
+pub fn Handle.reload(h: Handle, now_ms: u64) -> ReloadResult needs { std.sys.Fs } fails { Error } {
+    if h.paths.is_empty() { fail serr("no shaping files configured for reload") }
+    let fresh = load_files(h.paths) catch {
+        err => {
+            std.sync.Shared.with_mutex(h.state, { mut eng => eng.record_reload_error(err.why.clone(), now_ms) })
+            fail err
+        }
+    }
+    let has_deliv = fresh.has_delivery_rules
+    let any_rules = fresh.total_rules > 0
+    let files = fresh.files.clone()
+    let loaded_rules = fresh.total_rules
+    let reloads_total = std.sync.Shared.with_mutex(h.state, { mut eng =>
+        eng.swap_rules(move fresh, now_ms)
+        h.has_delivery_rules.with({ f => f.store(has_deliv, .Release) })
+        h.has_rules.with({ f => f.store(any_rules, .Release) })
+        let m = eng.metrics(now_ms)
+        sync_atomics(h, eng, true)
+        m.reloads_total
+    })
+    ReloadResult { files, loaded_rules, reloads_total }
+}
+
+/// Replaces rules from in-memory TOML documents (for testing reload and rollback).
+pub fn Handle.reload_memory(h: Handle, inputs: Vec<NamedToml>, now_ms: u64) -> ReloadResult fails { Error } {
+    let fresh = parse_and_merge(inputs) catch {
+        err => {
+            std.sync.Shared.with_mutex(h.state, { mut eng => eng.record_reload_error(err.why.clone(), now_ms) })
+            fail err
+        }
+    }
+    let has_deliv = fresh.has_delivery_rules
+    let any_rules = fresh.total_rules > 0
+    let files = fresh.files.clone()
+    let loaded_rules = fresh.total_rules
+    let reloads_total = std.sync.Shared.with_mutex(h.state, { mut eng =>
+        eng.swap_rules(move fresh, now_ms)
+        h.has_delivery_rules.with({ f => f.store(has_deliv, .Release) })
+        h.has_rules.with({ f => f.store(any_rules, .Release) })
+        let m = eng.metrics(now_ms)
+        sync_atomics(h, eng, true)
+        m.reloads_total
+    })
+    ReloadResult { files, loaded_rules, reloads_total }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+}
+
+/// Composable [[policy.Policy]] wrapping layer that applies TOML shaping rules
+/// and dynamic automation overrides on top of any underlying [[policy.Policy]] layer.
+pub layer Layer(handle: Handle): policy.Policy needs { policy.Policy, std.sys.Clock } {
+    fn active() -> policy.Active {
+        let inner = policy.Policy.active()
+        handle.inner_dynamic.with({ f => f.store(inner.site || inner.queue, .Release) })
+        policy.Active.merge(inner, policy.Active { queue: true, site: true, log: true })
+    }
+    fn on_rcpt(ctx: policy.RcptContext) -> policy.RcptDecision {
+        policy.Policy.on_rcpt(ctx)
+    }
+    fn on_message(ctx: policy.MessageContext) -> policy.MessageDecision {
+        policy.Policy.on_message(ctx)
+    }
+    fn queue_config(ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig {
+        let inner = policy.Policy.queue_config(ctx, base)
+        handle.apply_queue_config(ctx, inner, wall_ms())
+    }
+    fn select_source(ctx: policy.SourceContext, default_source: str) -> str {
+        policy.Policy.select_source(ctx, default_source)
+    }
+    fn site_config(ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig {
+        let inner = policy.Policy.site_config(ctx, base)
+        handle.apply_site_config(ctx, inner, wall_ms())
+    }
+    fn dkim_sign(ctx: policy.DkimContext, available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        policy.Policy.dkim_sign(ctx, available, default_setups)
+    }
+    fn observe_log(record: policy.LogRecord) {
+        let _ = handle.observe(record)
+        policy.Policy.observe_log(record)
+    }
+}

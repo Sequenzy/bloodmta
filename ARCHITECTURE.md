@@ -25,6 +25,7 @@ real sockets.
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
 | `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
+| `pkg/shaping` | KumoMTA-compatible TOML traffic shaping, bounded Thompson NFA regex, dynamic slowdown/suspension layer | `[.Fs, .Clock, .Random]` |
 | `pkg/server` | SMTP and loopback HTTP, policy workers, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random, .Scheduler, .Stdio]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |

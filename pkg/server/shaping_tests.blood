@@ -1,0 +1,393 @@
+namespace server
+
+priv struct JournalCapture {
+    priv lines: Vec<str> = []
+}
+
+priv layer ShapingJournal(cap: std.sync.Shared<std.sync.Mutex<JournalCapture>>): Journal {
+    fn write(lines: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_slice(lines) ?? ""
+        std.sync.Shared.with_mutex(cap, { mut c =>
+            for line in text.split("\n") {
+                if !line.is_empty() { c.lines.push(line.clone()) }
+            }
+        })
+    }
+}
+
+/// Custom operator policy composed underneath shaping.Layer to prove clean stacking.
+priv layer OperatorHeaderLayer: policy.Policy {
+    fn active() -> policy.Active { policy.Active { message: true, site: true } }
+    fn on_rcpt(_ctx: policy.RcptContext) -> policy.RcptDecision { .Accept }
+    fn on_message(_ctx: policy.MessageContext) -> policy.MessageDecision {
+        .Accept {
+            mutation: policy.MessageMutation {
+                headers: [.Add { name: "X-Operator", value: "compiled" }],
+                meta: [mail.Meta { key: "layer", value: "operator" }],
+            },
+        }
+    }
+    fn queue_config(_ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig { base.clone() }
+    fn select_source(_ctx: policy.SourceContext, default_source: str) -> str { default_source.clone() }
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig {
+        policy.SiteConfig { per_connection: 40, ..base }
+    }
+    fn dkim_sign(_ctx: policy.DkimContext, _available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        default_setups.clone()
+    }
+    fn observe_log(_record: policy.LogRecord) {}
+}
+
+test "shaping engine drives live site slowdown, suspension, TTL recovery, admin API, reload, metrics and events" {
+    let shaping_toml_v1 = """
+["example.net"]
+connection_limit = 4
+max_deliveries_per_connection = 20
+idle_timeout = "5s"
+
+[["example.net".automation]]
+name = "slow-421"
+regex = '421 4\\.7\\.0 slow'
+action = [
+    { SetConfig = { name = "connection_limit", value = 1 } },
+    { SetConfig = { name = "max_deliveries_per_connection", value = 2 } },
+    { SetConfig = { name = "idle_timeout", value = "2s" } }
+]
+duration = "5s"
+
+[["example.net".automation]]
+name = "halt-451"
+regex = '451 4\\.7\\.0 suspend-site'
+action = "Suspend"
+duration = "5s"
+
+[["example.net".automation]]
+name = "halt-tenant"
+regex = '550 5\\.7\\.1 block-tenant'
+action = "SuspendTenant"
+duration = "5s"
+"""
+    let shaping_toml_bad = "[\"example.net\"]\nnot_a_valid_key = 99\n"
+    let shaping_toml_v2 = """
+["example.net"]
+connection_limit = 6
+max_deliveries_per_connection = 30
+"""
+
+    let journal_cap = std.sync.Shared.new_mutex(JournalCapture {})
+    defer std.sync.Shared.release_mutex(move journal_cap)
+
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups,
+        ShapingJournal(journal_cap)
+    } {
+        std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml_v1))?
+        let handle = shaping.Handle.from_files(["/shaping.toml"]) catch { _ => { assert false; return } }
+        defer handle.release()
+
+        provide { OperatorHeaderLayer, shaping.Layer(handle) } {
+            let cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+                api: .Some(ApiConfig {
+                    port: 8000,
+                    login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+                    admin_token_sha256: .Some([2u8; 32]),
+                    max_receipts: 32, journal_receipts: true,
+                }),
+            }
+            let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+            defer s.stop_now()
+            s.use_shaping(handle.share())
+
+            // Submit 3 recipients via SMTP so OperatorHeaderLayer runs on_message while shaping.Layer wraps it!
+            let fd = signing_client(mut s)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, b"EHLO c.example.org\r\nMAIL FROM:<a@example.org>\r\nRCPT TO:<u1@example.net>\r\nRCPT TO:<u2@example.net>\r\nRCPT TO:<u3@example.net>\r\nDATA\r\nFrom: a@example.org\r\n\r\nhi\r\n.\r\n")?
+            s.turn(0)?
+            assert read_replies(fd)?.contains("250 2.0.0 Queued\r\n")
+
+            // turn() already handed queue 0 to NoLookups, so bind queue 0 directly.
+            let t0 = now_ms()
+            s.engine.advance(seconds(t0))
+            s.engine.routed(0, dns.Route { site: "example.net", hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 1 }] }] }, seconds(t0))
+            assert s.engine.site_per_connection(1) == .Some(20)
+            assert s.engine.site_idle_timeout_ms(1) == .Some(5000)
+
+            // Take m1 and m2 on one connection, refuse m1 with 421 -> SetConfig slowdown takes effect!
+            let .Some((site, _)) = s.engine.connect(t0) else { assert false; return }
+            s.engine.connected(site)
+            let .Send { message: m1 } = s.engine.take(site, t0) else { assert false; return }
+            let .Send { message: m2 } = s.engine.take(site, t0) else { assert false; return }
+            let wire = std.text.from_utf8_slice(m1.bytes.view_range(m1.body_from, m1.bytes.len())) ?? ""
+            assert wire.contains("X-Operator: compiled\r\n")
+            s.engine.refused(move m1, "mx.example.net", smtp.Reply { code: 421, enhanced: "4.7.0", lines: ["slow"] }, seconds(t0))
+            s.turn(0)?
+            assert s.engine.site_per_connection(site) == .Some(2)
+            assert s.engine.site_idle_timeout_ms(site) == .Some(2000)
+            // connection_limit dropped to 1 while `site` is still open, so no 2nd connection is allowed.
+            assert s.engine.connect(t0 + 50) is .None
+
+            // Admin inspection endpoint shows the active dynamic overrides.
+            let inspect = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/shaping/v1", authorized: true }, t0 + 100)
+            assert inspect.status == 200
+            assert inspect.body.contains("\"enabled\":true")
+            assert inspect.body.contains("\"setting\":\"connection_limit\"")
+            assert inspect.body.contains("\"setting\":\"max_deliveries_per_connection\"")
+
+            // Prometheus metrics include shaping counters and gauges.
+            let prom = route_api(mut s, HttpRequest { method: "GET", path: "/metrics", authorized: true }, t0 + 100)
+            assert prom.status == 200
+            assert prom.body.contains("bloodmta_shaping_rule_hits_total 1\n")
+            assert prom.body.contains("bloodmta_shaping_active_overrides 3\n")
+
+            // 451 on m2 triggers Suspend -> even after closing `site`, u3 is held (connect returns None)!
+            s.engine.refused(move m2, "mx.example.net", smtp.Reply { code: 451, enhanced: "4.7.0", lines: ["suspend-site"] }, seconds(t0 + 200))
+            s.engine.closed(site)
+            s.turn(0)?
+            assert s.engine.connect(t0 + 300) is .None
+            let inspect2 = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/shaping/v1", authorized: true }, t0 + 300)
+            assert inspect2.body.contains("\"action\":\"suspend\"")
+
+            // Invalid reload fails with 422 and preserves previous valid rules!
+            std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml_bad))?
+            let bad_reload = route_api(mut s, HttpRequest { method: "POST", path: "/api/admin/shaping/reload/v1", authorized: true, body: "{}" }, t0 + 400)
+            assert bad_reload.status == 422 && bad_reload.body.contains("shaping_reload_failed")
+
+            // Valid reload succeeds with 200 and updates static limits after dynamic TTL expires!
+            std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml_v2))?
+            let ok_reload = route_api(mut s, HttpRequest { method: "POST", path: "/api/admin/shaping/reload/v1", authorized: true }, t0 + 500)
+            assert ok_reload.status == 200 && ok_reload.body.contains("\"reloads_total\":1")
+
+            // Advance simulated clock past 5s TTL -> expiry fires and normal limits from v2 (30) resume!
+            std.sys.Clock.sleep(std.time.millis(6000))
+            s.turn(0)?
+            assert s.engine.site_per_connection(site) == .Some(30)
+
+            // Structured journal events recorded activation, reload, and expiry.
+            let logged = std.sync.Shared.with_mutex(journal_cap, { c => c.lines.clone() })
+            assert logged.any({ l => l.contains("\"event\":\"shaping_activated\"") })
+            assert logged.any({ l => l.contains("\"event\":\"shaping_expired\"") })
+            assert logged.any({ l => l.contains("\"event\":\"shaping_reloaded\"") })
+        }
+    }
+}
+
+test "admin shaping endpoints report disabled state cleanly when shaping is not configured" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(admin_test_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let inspect = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/shaping/v1", authorized: true }, 1000)
+        assert inspect.status == 200 && inspect.body.contains("\"enabled\":false")
+        let reload = route_api(mut s, HttpRequest { method: "POST", path: "/api/admin/shaping/reload/v1", authorized: true }, 1000)
+        assert reload.status == 404 && reload.body.contains("shaping_not_configured")
+        let prom = route_api(mut s, HttpRequest { method: "GET", path: "/metrics", authorized: true }, 1000)
+        assert prom.status == 200 && !prom.body.contains("bloodmta_shaping_")
+    }
+}
+
+test "was_rollup=false holds only affected domain on shared MX, queue_admin holds new/rebound queues, and /v1/metrics expires with request clock" {
+    let shaping_toml = """
+["a.example"]
+[["a.example".automation]]
+name = "a-dom-only"
+regex = '451 4\\.7\\.0 dom-only'
+was_rollup = false
+action = "Suspend"
+duration = "5s"
+
+["t.example"]
+[["t.example".automation]]
+name = "t-suspend"
+regex = '550 5\\.7\\.1 block-t'
+action = "SuspendTenant"
+duration = "5s"
+"""
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups,
+        DiscardJournal
+    } {
+        std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml))?
+        let handle = shaping.Handle.from_files(["/shaping.toml"]) catch { _ => { assert false; return } }
+        defer handle.release()
+
+        provide { policy.Default, shaping.Layer(handle) } {
+            let cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+                api: .Some(ApiConfig {
+                    port: 8000,
+                    login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+                    admin_token_sha256: .Some([2u8; 32]),
+                    max_receipts: 32, journal_receipts: true, queue_labels: true,
+                }),
+            }
+            let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+            defer s.stop_now()
+            s.use_shaping(handle.share())
+
+            let t0 = now_ms()
+            // 1. Submit mail for a.example and b.example sharing mx.shared.test.
+            let r_a = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "ka",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@a.example\"}],\"content\":\"From: s@example.org\\r\\n\\r\\na\"}",
+            }, t0)
+            let r_b = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kb",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@b.example\"}],\"content\":\"From: s@example.org\\r\\n\\r\\nb\"}",
+            }, t0)
+            assert r_a.status == 201 && r_b.status == 201
+
+            // Route a.example first, then b.example onto the SAME rolled-up site mx.shared.test.
+            let .Some((qa, _)) = s.engine.unresolved() else { assert false; return }
+            let .Some((qb, _)) = s.engine.unresolved() else { assert false; return }
+            let shared_route = dns.Route { site: "mx.shared.test", hosts: [dns.Host { name: "mx.shared.test", addresses: [.V4 { bits: 1 }] }] }
+            s.engine.routed(qa, shared_route.clone(), seconds(t0))
+            s.engine.routed(qb, shared_route, seconds(t0))
+
+            // Trigger was_rollup=false Suspend on a.example!
+            let _ = handle.observe(policy.LogRecord {
+                ms: t0, kind: .Deferred, recipient: "u@a.example", domain: "a.example",
+                site: "unspecified->mx.shared.test@smtp_client", text: "451 4.7.0 dom-only", reply_code: 451,
+            })
+            s.refresh_site_policies()
+            // b.example MUST still be deliverable on the shared site, while a.example is held!
+            let .Some((site, _)) = s.engine.connect(t0) else { assert false; return }
+            s.engine.connected(site)
+            let .Send { message: delivered_b } = s.engine.take(site, t0) else { assert false; return }
+            assert delivered_b.queue == qb
+            assert !(s.engine.take(site, t0) is .Send { .. })
+            s.engine.delivered(move delivered_b, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+            s.engine.closed(site)
+
+            // 2. With queue_admin == true and e.admin.rules empty, trigger SuspendTenant for ("bad-t", "t.example"),
+            //    then create a NEW queue for ("bad-t", "t.example") -> MUST be held immediately before refresh_site_policies!
+            let _ = handle.observe(policy.LogRecord {
+                ms: t0, kind: .Bounced, recipient: "u@t.example", domain: "t.example",
+                tenant: "bad-t", campaign: "c1", text: "550 5.7.1 block-t", reply_code: 550,
+            })
+            let r_t = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kt1",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@t.example\"}],\"queue_tenant\":\"bad-t\",\"queue_campaign\":\"c2\",\"content\":\"From: s@example.org\\r\\n\\r\\nt\"}",
+            }, t0)
+            assert r_t.status == 201
+            // Must be held immediately -> unresolved() returns None!
+            assert s.engine.unresolved() is .None
+
+            // 3. Submit mail under an unaffected tenant ("good-t"), then admin_rebind into suspended "bad-t" -> MUST be held immediately!
+            let r_good = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kt2",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@t.example\"}],\"queue_tenant\":\"good-t\",\"queue_campaign\":\"c2\",\"content\":\"From: s@example.org\\r\\n\\r\\ng\"}",
+            }, t0)
+            assert r_good.status == 201
+            let rebind = route_api(mut s, HttpRequest {
+                method: "POST", path: "/api/admin/rebind/v1", authorized: true,
+                body: "{\"tenant\":\"good-t\",\"domain\":\"t.example\",\"data\":{\"tenant\":\"bad-t\"},\"reason\":\"test\"}",
+            }, t0)
+            assert rebind.status == 200 && rebind.body.contains("\"rebound\":1")
+            // Rebound message is held immediately without needing an extra refresh_site_policies pass!
+            assert s.engine.unresolved() is .None
+        }
+    }
+
+    // 4. GET /v1/metrics without admin_token_sha256 expires stale suspensions using request at_ms.
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups,
+        DiscardJournal
+    } {
+        std.sys.Fs.write("/shaping.toml", std.bytes.of_str(shaping_toml))?
+        let handle = shaping.Handle.from_files(["/shaping.toml"]) catch { _ => { assert false; return } }
+        defer handle.release()
+        provide { policy.Default, shaping.Layer(handle) } {
+            let cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+                api: .Some(ApiConfig {
+                    port: 8000,
+                    login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+                    admin_token_sha256: .None,
+                    max_receipts: 32, journal_receipts: true,
+                }),
+            }
+            let (s, _) = Server.start(move cfg, "/q2", mta.Settings { hostname: "mx.example.org" })?
+            defer s.stop_now()
+            s.use_shaping(handle.share())
+
+            let t0 = now_ms()
+            let _ = handle.observe(policy.LogRecord {
+                ms: t0, kind: .Bounced, recipient: "u@t.example", domain: "t.example",
+                tenant: "bad-t", campaign: "c1", text: "550 5.7.1 block-t", reply_code: 550,
+            })
+            let m1 = route_api(mut s, HttpRequest { method: "GET", path: "/v1/metrics", authorized: true }, t0 + 100)
+            assert m1.status == 200 && m1.body.contains("bloodmta_shaping_active_suspensions 1\n")
+            let m2 = route_api(mut s, HttpRequest { method: "GET", path: "/v1/metrics", authorized: true }, t0 + 6000)
+            assert m2.status == 200 && m2.body.contains("bloodmta_shaping_active_suspensions 0\n")
+        }
+    }
+
+    // 5. mx_rollup = false preserves name-matched [provider."..."] static rules across refresh_site
+    //    and allows [[provider."...".automation]] rules to fire on deferrals.
+    let prov_toml = """
+[provider."myprov"]
+max_deliveries_per_connection = 15
+
+[[provider."myprov".automation]]
+name = "prov-slow"
+regex = '421 4\\.7\\.0 prov-slow'
+action = { SetConfig = { name = "max_deliveries_per_connection", value = 3 } }
+duration = "5s"
+
+["iso.example"]
+mx_rollup = false
+"""
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups,
+        DiscardJournal
+    } {
+        std.sys.Fs.write("/prov.toml", std.bytes.of_str(prov_toml))?
+        let handle = shaping.Handle.from_files(["/prov.toml"]) catch { _ => { assert false; return } }
+        defer handle.release()
+        provide { policy.Default, shaping.Layer(handle) } {
+            let cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+                api: .Some(ApiConfig {
+                    port: 8000,
+                    login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+                    max_receipts: 32, journal_receipts: true,
+                }),
+            }
+            let prov_settings = mta.Settings {
+                hostname: "mx.example.org",
+                providers: [mta.Provider { name: "myprov", domains: ["iso.example"] }],
+            }
+            let (s, _) = Server.start(move cfg, "/q3", move prov_settings)?
+            defer s.stop_now()
+            s.use_shaping(handle.share())
+
+            let t0 = now_ms()
+            let r = route_api(mut s, HttpRequest {
+                method: "POST", path: "/v1/submissions", authorized: true, key: "kp",
+                body: "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u@iso.example\"}],\"content\":\"From: s@example.org\\r\\n\\r\\np\"}",
+            }, t0)
+            assert r.status == 201
+            let .Some((q, _)) = s.engine.unresolved() else { assert false; return }
+            s.engine.routed(q, dns.Route { site: "mx.myprov.test", hosts: [dns.Host { name: "mx.myprov.test", addresses: [.V4 { bits: 1 }] }] }, seconds(t0))
+            assert s.engine.site_per_connection(1) == .Some(15)
+            // After refresh_site, name-matched [provider."myprov"] static limit MUST remain 15!
+            s.refresh_site_policies()
+            assert s.engine.site_per_connection(1) == .Some(15)
+            // Deferral triggers [[provider."myprov".automation]] because Way.provider was preserved!
+            let .Some((site, _)) = s.engine.connect(t0) else { assert false; return }
+            s.engine.connected(site)
+            let .Send { message: m } = s.engine.take(site, t0) else { assert false; return }
+            s.engine.refused(move m, "mx.myprov.test", smtp.Reply { code: 421, enhanced: "4.7.0", lines: ["prov-slow"] }, seconds(t0))
+            s.turn(0)?
+            assert s.engine.site_per_connection(site) == .Some(3)
+        }
+    }
+}

@@ -100,6 +100,9 @@ priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
         limits,
         per_connection: std.num.max(cfg.per_connection, 1),
         tls: cfg.tls,
+        idle_timeout_ms: cfg.idle_timeout_ms,
+        mx_rollup: cfg.mx_rollup,
+        suspended: cfg.suspended,
     }
 }
 
@@ -107,10 +110,17 @@ priv fn ready_label_parts(source: str, site: str) -> str {
     if source.is_empty() { "unspecified->$site@smtp_client" } else { "$source->$site@smtp_client" }
 }
 
+priv fn route_mx_names(hosts: Vec<dns.Host>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(hosts.len())
+    for h in hosts { out.push(dns.to_lower(h.name)) }
+    out
+}
+
 pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) needs { policy.Policy } {
     // Servers judge each address by itself, so each source has its own limits and pauses.
     let source = e.lanes[queue.to_u64()].source.clone()
     let pool = e.lanes[queue.to_u64()].pool.clone()
+    let lane_domain = e.lanes[queue.to_u64()].domain.clone()
     let target_domain = lookup_domain(e.lanes[queue.to_u64()])
     let until = now.saturating_add(e.settings.route_ttl)
     let per_connection = e.settings.per_connection
@@ -123,14 +133,22 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         base_limits = p.limits
         per_connection = p.per_connection
     }
+    let active_site = policy.Policy.active().site
+    let mx_hosts = if active_site { route_mx_names(route.hosts) } else { Vec.new<str>() }
     let base_site = policy.SiteConfig { limits: base_limits, per_connection, tls: e.settings.outbound_tls }
-    let effective = if policy.Policy.active().site {
+    let effective = if active_site {
         clamp_site_config(policy.Policy.site_config(policy.SiteContext {
             source: source.clone(), site: route.site.clone(), provider: provider_name.clone(),
             ready_name: ready_label_parts(source, route.site),
+            domain: lane_domain.clone(), mx_hosts: mx_hosts.clone(),
         }, base_site))
     } else { base_site }
-    let site: u32 = if !provider_name.is_empty() {
+    let stored_route = if effective.mx_rollup { route.clone() } else {
+        dns.Route { hosts: route.hosts.clone(), site: lane_domain.clone() }
+    }
+    let site: u32 = if !effective.mx_rollup {
+        e.scheduler.bind(queue, "$source\n\ndomain:$lane_domain", effective.limits, until)
+    } else if !provider_name.is_empty() {
         // The provider's name keeps this site apart from the same servers outside the provider.
         let own = if effective.limits == base_limits {
             queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..base_limits }
@@ -140,15 +158,43 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         if effective.limits != base_limits { e.scheduler.update_site_limits(id, own) }
         id
     } else { e.scheduler.bind(queue, "$source\n\n${route.site}", effective.limits, until) }
+    let mx_rollup = effective.mx_rollup
+    let shared_domains = false
+    let way_domain = if active_site || !mx_rollup { lane_domain.clone() } else { "" }
+    if mx_rollup {
+        if e.routes.get_view(site) is .Some(prev) {
+            if prev.shared_domains || (!prev.domain.is_empty() && prev.domain != lane_domain) {
+                shared_domains = true
+                way_domain = ""
+            }
+        }
+        if shared_domains && active_site {
+            effective = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
+                source: source.clone(), site: route.site.clone(), provider: provider_name.clone(),
+                ready_name: ready_label_parts(source, route.site),
+                domain: "", mx_hosts: mx_hosts.clone(),
+            }, base_site))
+            let site_limits = if !provider_name.is_empty() && effective.limits == base_limits {
+                queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..base_limits }
+            } else { effective.limits }
+            e.scheduler.update_site_limits(site, site_limits)
+        }
+    }
     let at = e.routes.put(site, Way {
-        provider, route: route.clone(), source, pool, per_connection: effective.per_connection,
-        tls: effective.tls, base_site,
+        provider,
+        route: move stored_route, source, pool, per_connection: effective.per_connection,
+        tls: effective.tls, idle_timeout_ms: effective.idle_timeout_ms,
+        mx_rollup, suspended: effective.suspended,
+        shared_domains,
+        domain: way_domain,
+        mx_hosts,
+        base_site,
     })
     // A DNS answer can rebind a queue already visited in this pass.
     // New entries are appended outside the pass's snapshot.
     if at == e.route_sweep.keep.len() { e.route_sweep.keep.push(false) }
     if at < e.route_sweep.sites { e.route_sweep.keep[at] = true }
-    if !e.admin.rules.is_empty() { refresh_hold(mut e, queue) }
+    if !e.admin.rules.is_empty() || effective.suspended || policy.Policy.active().queue { refresh_hold(mut e, queue) }
 }
 
 /// Re-evaluates Hook 5 (`site_config`) for one bound site at runtime without restart.
@@ -160,29 +206,51 @@ pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
     let cfg = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
         source: way.source.clone(), site: way.route.site.clone(), provider: provider_name,
         ready_name: ready_label(way),
+        domain: way.domain.clone(), mx_hosts: way.mx_hosts.clone(),
     }, way.base_site))
-    let site_limits = if way.provider is .Some(_) && cfg.limits == way.base_site.limits {
+    let site_limits = if way.mx_rollup && way.provider is .Some(_) && cfg.limits == way.base_site.limits {
         queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..way.base_site.limits }
     } else { cfg.limits }
     e.scheduler.update_site_limits(site, site_limits)
     e.routes.with_value_mut(i) { mut w =>
         w.per_connection = cfg.per_connection
         w.tls = cfg.tls
+        w.idle_timeout_ms = cfg.idle_timeout_ms
+        w.suspended = cfg.suspended
     }
 }
 
-/// Re-evaluates Hook 5 (`site_config`) for every known site at runtime.
+/// Re-evaluates Hook 5 (`site_config`) for every known site and Hook 3 holds for every queue at runtime.
 pub fn Engine.refresh_sites(mut e: Engine) needs { policy.Policy } {
-    if !policy.Policy.active().site || e.routes.is_empty() { return }
-    let sites = Vec.with_capacity<u32>(e.routes.len())
-    for site in e.routes.keys_view() { sites.push(site) }
-    for site in sites { e.refresh_site(site) }
+    let active = policy.Policy.active()
+    if !active.site && !active.queue { return }
+    if active.site && !e.routes.is_empty() {
+        let sites = Vec.with_capacity<u32>(e.routes.len())
+        for site in e.routes.keys_view() { sites.push(site) }
+        for site in sites { e.refresh_site(site) }
+    }
+    if active.queue {
+        for lane in mut e.lanes {
+            let cfg = policy.Policy.queue_config(policy.QueueContext {
+                domain: lane.domain.clone(), tenant: lane.tenant.clone(), campaign: lane.campaign.clone(),
+                sender: "", pool: lane.pool.clone(), source: lane.source.clone(),
+            }, policy.QueueConfig { retry: e.settings.retry, pool: lane.pool.clone() })
+            lane.policy_held = cfg.suspended
+        }
+    }
+    for i in 0..e.lanes.len() { refresh_hold(mut e, i.to_u32()) }
 }
 
 /// Current live `per_connection` limit for a bound site, used to update open connections.
 pub fn Engine.site_per_connection(e: Engine, site: u32) -> Option<u32> {
     let .Some(way) = e.routes.get_view(site) else { return .None }
     .Some(way.per_connection)
+}
+
+/// Current live `idle_timeout_ms` limit for a bound site (`0` = server default).
+pub fn Engine.site_idle_timeout_ms(e: Engine, site: u32) -> Option<u32> {
+    let .Some(way) = e.routes.get_view(site) else { return .None }
+    .Some(way.idle_timeout_ms)
 }
 
 priv const ROUTE_TIDY_STEPS: u64 = 4096
@@ -498,6 +566,22 @@ priv fn attempt_labels(e: Engine, attempted: Option<u32>) -> (str, str) {
     (way.source.clone(), ready_label(way))
 }
 
+priv fn attempt_policy_info(e: Engine, attempted: Option<u32>) -> (str, Vec<str>) {
+    let .Some(site) = attempted else { return ("", Vec.new<str>()) }
+    let .Some(way) = e.routes.get_view(site) else { return ("", Vec.new<str>()) }
+    let pname = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
+    (pname, way.mx_hosts.clone())
+}
+
+priv fn effective_event_labels(e: Engine, id: u64, envelope: mail.Envelope) -> (str, str) {
+    if e.admin.labels.len() > 0 && e.admin.labels.get_view(id) is .Some(ov) {
+        let tenant = if !ov.tenant.is_empty() { visible_tenant(ov.tenant) } else { "" }
+        return (tenant, ov.campaign.clone())
+    }
+    let tenant = if !envelope.tenant.is_empty() { visible_tenant(envelope.tenant) } else { "" }
+    (tenant, envelope.campaign.clone())
+}
+
 /// The remote server took the message.
 pub fn Engine.delivered(mut e: Engine, move m: Outbound, reply: smtp.Reply) {
     let _ = e.delivered_buffer(move m, reply)
@@ -517,6 +601,10 @@ pub fn Engine.delivered_buffer_from(mut e: Engine, move m: Outbound, server: str
         touch_queue(mut e, m.queue, e.now.to_u64() * 1000)
     }
     let (source, site) = attempt_labels(e, .Some(m.site))
+    let (tenant, campaign) = if e.observe_log { effective_event_labels(e, m.id, m.envelope) } else { ("", "") }
+    let (provider, mx_hosts) = if e.observe_log {
+        attempt_policy_info(e, .Some(m.site))
+    } else { ("", Vec.new<str>()) }
     let now = e.now
     let summary = reply.summary()
     let detail: Option<DetailedEvent> = if e.settings.record_details {
@@ -525,7 +613,10 @@ pub fn Engine.delivered_buffer_from(mut e: Engine, move m: Outbound, server: str
         .Some(detailed_for(e, "delivered", m.id, m.envelope, now, src_name, raw_site, server, peer_addr,
             reply.code, reply.enhanced, reply_body_text(reply), summary, attempt, 0))
     } else { .None }
-    record_verdict_detailed(mut e, ref, m.queue, .Delivered { id: m.id, recipient: move m.message.recipient, reply: summary, source, site, meta: move m.envelope.meta }, move detail, now)
+    record_verdict_detailed(mut e, ref, m.queue, .Delivered {
+        id: m.id, recipient: move m.message.recipient, reply: summary, source, site,
+        meta: move m.envelope.meta, tenant, campaign, provider, mx_hosts,
+    }, move detail, now)
     if m.bytes.cap() > 65_536 { return std.bytes.Bytes.new() }
     m.bytes.clear()
     move m.bytes
@@ -636,13 +727,22 @@ priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option
     let (source, site) = attempt_labels(e, attempted)
     let category = classify_failure(e, reply_code, status, why)
     if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
+    let observe = policy.Policy.active().log
+    let (tenant, campaign, provider, mx_hosts) = if observe {
+        let (p, mx) = attempt_policy_info(e, attempted)
+        let (t, c) = effective_event_labels(e, ref.id, envelope)
+        (t, c, p, mx)
+    } else { ("", "", "", Vec.new<str>()) }
     let detail: Option<DetailedEvent> = if e.settings.record_details {
         let (src_name, raw_site) = raw_attempt_site(e, attempted)
         let d = detailed_for(e, "deferred", ref.id, envelope, now, src_name, raw_site, server, peer_addr,
             reply_code, status, reply_text, why, attempts, due)
         .Some(with_category(move d, category))
     } else { .None }
-    record_verdict_detailed(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site, category, meta: envelope.meta.clone() }, move detail, now)
+    record_verdict_detailed(mut e, ref, queue, .Deferred {
+        id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(),
+        source, site, category, meta: envelope.meta.clone(), tenant, campaign, provider, mx_hosts,
+    }, move detail, now)
 }
 
 /// The committed HTTP receipt covers every recipient, including eager
@@ -658,7 +758,16 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
     let category = classify_failure(e, if expired { 0u16 } else { reply_code }, status, why)
     let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category: category.clone(), meta: envelope.meta.clone() } } else {
         let (source, site) = attempt_labels(e, attempted)
-        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site, category: category.clone(), meta: envelope.meta.clone() }
+        let observe = policy.Policy.active().log
+        let (tenant, campaign, provider, mx_hosts) = if observe {
+            let (p, mx) = attempt_policy_info(e, attempted)
+            let (t, c) = effective_event_labels(e, ref.id, envelope)
+            (t, c, p, mx)
+        } else { ("", "", "", Vec.new<str>()) }
+        .Bounced {
+            id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site,
+            category: category.clone(), meta: envelope.meta.clone(), tenant, campaign, provider, mx_hosts,
+        }
     }
     let (src_name, raw_site) = if e.settings.record_details { raw_attempt_site(e, attempted) } else { ("", "") }
     let attempt = if e.settings.record_details {
