@@ -110,7 +110,8 @@ batch_timeout_ms = 50
             dst.codes.clear()
             m.start()
             assert api.request(INJECT, payload, "group")[0] == 200
-            eventually(lambda: len(m.events("delivered")) == 4)
+            hook.wait_events(lambda ev: len({r["recipient"] for r in ev if r["type"] == "delivered"}) == 4)
+            assert {r["to"] for r in m.events("delivered")} == set(expected) - {"bad@example.org"}
             # A lone recipient signs on the HTTP worker after the journal sync.
             expected["signed@example.org"] = {"part": "1"}
             single = encode(dict(JOB, content=dst.large, recipients=[{"email": "signed@example.org", "metadata": {"part": 1}}]))
@@ -234,7 +235,7 @@ def attachment(mib, version):
         marker.parent.mkdir(parents=True)
         marker.touch()
     with api.Receiver(0) as sink:
-        sink.rules["file@example.org"] = ["451 try later"]
+        sink.rules["file@example.org"] = ["451 try later"] * 100
         m = api.ApiMta(name, sink.server_address[1], relay="[]", extra=extra,
                        top=f"max_message_size = 36700160\nmax_inbound_bytes = {7 * len(body)}\n",
                        env={"BLOOD_THREADS": "3"})
@@ -246,6 +247,8 @@ def attachment(mib, version):
         eventually(lambda: m.events("deferred"))
         m.stop(signal.SIGKILL)
         m.log.close()
+        with sink.lock:
+            sink.rules.clear()
         m.start()
         (_, _, raw), = sink.wait_for(1, seconds=30)
         eventually(lambda: m.events("delivered"))
