@@ -36,6 +36,11 @@ reserved journal. Each layout starts from an empty spool.
    shut down cleanly and verify that the export is byte-identical.
    Check the envelope, original content and both signatures on every
    captured copy.
+5. The [signed notification tools](notifications.md) synchronize the
+   acceptance prefix and then the full export. At each step a second sync
+   must append zero bytes. After the final sync the notifier must deliver
+   all ten events in one batch and restart with nothing pending. The
+   receiver database must reproduce every exported event in order.
 
 | Recipient | SMTP behavior | Retained events in order | Copies stored |
 | --- | --- | --- | ---: |

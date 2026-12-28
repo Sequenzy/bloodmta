@@ -31,6 +31,14 @@ repository or external mail account is required.
   after a crash. These opt-in formats require a fresh finite spool, retain
   message bodies and change DSN handling. Stop the relay before export.
 
+The [Static adapter](docs/kumo-static.md) accepts raw MIME at
+`POST /api/inject/v1` on a separate loopback listener. It requires a stable
+idempotency key and confirms the native receipt before replying. The
+[signed notifier](docs/notifications.md) forwards offline exports to a
+durable local inbox. The [crash drill](docs/retained-drill.md) exercises
+both journal layouts and shows how a lost final SMTP reply can still
+produce duplicate delivery.
+
 The [feature checklist](FEATURES.md) tracks remaining gaps with KumoMTA.
 These features are experimental. Test with synthetic messages only.
 

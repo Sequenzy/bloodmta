@@ -23,5 +23,9 @@ First experimental preview. Use only with local test mail.
   Use `export-events` on a stopped retained journal. These layouts keep
   all history and suppress SMTP DSNs for receipt-bound mail.
 
+The optional [Static adapter](docs/kumo-static.md) supports a small
+subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)
+can exchange retained events over loopback after offline export.
+
 Check [storage compatibility](docs/configuration.md#spool-compatibility)
 before reusing a test queue. The new RSA signer has had no independent review.

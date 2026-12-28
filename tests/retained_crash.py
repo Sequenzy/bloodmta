@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Crash a retained-event relay, replay durable HTTP receipts and audit SMTP outcomes on loopback."""
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
+import select
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
@@ -18,6 +22,7 @@ from e2e import BIN, WORK, Handler, Receiver, free_port
 from event_export import export
 from queue_admin import eventually
 
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
 HOST = "127.0.0.1"
 CASES = ("direct", "later", "gone")
 TEMPORARY = "451 4.2.0 retry later"
@@ -154,6 +159,45 @@ def history(config, receipts, final=False):
     return data
 
 
+def sync_export(config, expected, previous=0):
+    """Ship only a complete native export. A second sync must have no work."""
+    feed = config.parent / "feed"
+    if not previous:
+        feed.mkdir(mode=0o700)
+    path = feed / "events.jsonl"
+    command = [sys.executable, "-B", TOOLS / "sync_events.py", "--config", config,
+               "--binary", BIN, "--events", path]
+    for initial in (previous, len(expected)):
+        result = subprocess.run(command, capture_output=True, timeout=20, check=True)
+        assert not result.stderr and path.read_bytes() == expected
+        assert json.loads(result.stdout) == dict(ok=True, bytes=len(expected), events=expected.count(b"\n"),
+                                                appended_bytes=len(expected) - initial)
+
+
+def check_inbox(root, final):
+    feed = root / "feed/events.jsonl"
+    inbox = root / "inbox"
+    env = {"BLOODMTA_NOTIFY_SECRET": secrets.token_hex(32)}
+    receiver = [sys.executable, "-B", TOOLS / "event_receiver.py", "--state", inbox, "--init", "--port", "0"]
+    with subprocess.Popen(receiver, stdout=subprocess.PIPE, env=env) as peer:
+        try:
+            assert select.select([peer.stdout], [], [], 5)[0]
+            port = json.loads(peer.stdout.readline())["port"]
+            command = [sys.executable, "-B", TOOLS / "notify.py", "--state", root / "outbox",
+                       "--events", feed, "--port", str(port), "--once"]
+            for extra in (["--init"], []):
+                result = subprocess.run(command + extra, capture_output=True, env=env, timeout=20, check=True)
+                report = json.loads(result.stdout)
+                assert report["sent"] == 10 and not result.stderr
+                assert not any(report[k] for k in ("active", "pending", "failed_posts", "unread_bytes"))
+        finally:
+            peer.kill()
+    with closing(sqlite3.connect((inbox / "receiver.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        history = [json.loads(row[0]) for row in db.execute("SELECT record FROM events ORDER BY seq")]
+        assert history == [json.loads(line) for line in final.splitlines()]
+        assert db.execute("SELECT count(*) FROM batches").fetchone() == (1,)
+
+
 def exercise(reserved):
     layout = "v9" if reserved else "v8"
     root = Path(WORK, layout)
@@ -173,6 +217,7 @@ def exercise(reserved):
                 proc.kill()
                 assert proc.wait(5) == -signal.SIGKILL
     prefix = history(config, receipts)
+    sync_export(config, prefix)
     with Peer(port) as sink:
         try:
             sink.rules = {address("later"): [TEMPORARY], address("gone"): [PERMANENT]}
@@ -192,6 +237,8 @@ def exercise(reserved):
                 assert proc.wait(5) == -signal.SIGKILL
             final = history(config, receipts, final=True)
             assert final.startswith(prefix)
+            sync_export(config, final, len(prefix))
+            check_inbox(root, final)
             with serve(config) as proc:
                 assert drained()
                 replay(receipts, queued=False)
@@ -211,7 +258,7 @@ def exercise(reserved):
             verify(raw)
             seen[key] += 1
         assert seen == {"direct": 1, "later": 1, "uncertain": 2}, seen
-    print(f"ok   {layout} two SIGKILLs, 4 durable receipts, 10 retained events, 451 retry, 550 without DSN, "
+    print(f"ok   {layout} two SIGKILLs, 4 durable receipts, 10 retained events in signed inbox, 451 retry, 550 without DSN, "
           "lost SMTP reply caused two copies, all 8 DKIM signatures verified")
 
 
