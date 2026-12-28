@@ -163,8 +163,11 @@ unrecognized files or directories for inspection.
 
 ## Additional local tools
 
-- [Static HTTP adapter](../docs/kumo-static.md) accepts raw MIME and
-  verifies each submission against a durable native receipt.
+- [Static HTTP adapter](../docs/kumo-static.md) accepts raw MIME,
+  [structured messages](../docs/kumo-builder.md) and opt-in
+  [simple placeholders](../docs/kumo-substitutions.md). For raw MIME
+  on a journal account, [native injection](../docs/kumo-native.md)
+  works without a separate adapter.
 - [Signed notifications](../docs/notifications.md) synchronize the
   stopped relay's retained events and send them to a loopback inbox with
   authenticated acknowledgments. Use dedicated private storage.

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise static injection with a local BloodMTA binary and an isolated SMTP receiver."""
 from contextlib import closing
+from email import policy
+from email.parser import BytesParser
 import hashlib
 import http.client
 import json
@@ -13,7 +15,7 @@ if not __debug__:
     sys.exit("run without -O to enable the SMTP and signature checks")
 
 import api
-from test_kumo_static import JOB, adapter, serve
+from test_kumo_static import JOB, TEMPLATE, adapter, serve
 
 
 def run():
@@ -22,7 +24,8 @@ def run():
               'suppressed_recipients = ["excluded@example.test"]\n')
     extra, _, verify = api.delivery_policy(config)
     token = "bm1_" + secrets.token_hex(32)
-    with api.Receiver(0) as sink, serve(adapter.Server(0, api.PORT, token, api.TOKEN)) as port:
+    with api.Receiver(0) as sink, serve(adapter.Server(0, api.PORT, token, api.TOKEN,
+                                                     simple_substitutions=True)) as port:
         mta = api.ApiMta("static", sink.server_address[1], relay="[]", extra=extra)
 
         def post(body, key, expected=200):
@@ -51,15 +54,30 @@ def run():
             assert post(body.replace(b"Notice", b"Changed"), key, 409) == {"error": "idempotency_conflict"}
             assert api.request(api.POST + "/" + key) == (200, receipt)
         assert len(ids) == 2
-        sink.wait_for(2)
+        template = adapter.encode(dict(TEMPLATE, recipients=[dict(TEMPLATE["recipients"][0], email="c@example.test")]))
+        accepted = post(template, "templated")
+        assert accepted == dict(success_count=1, fail_count=0, failed_recipients=[], errors=[])
+        assert post(template, "templated") == accepted
+        assert post(template.replace(b"R&D", b"Sales"), "templated", 409) == {"error": "idempotency_conflict"}
+        status, receipt = api.request(api.POST + "/templated")
+        wire, _, _ = adapter.translate(template, simple_substitutions=True)
+        assert status == 200 and receipt["request_sha256"] == hashlib.sha256(wire).hexdigest()
+        assert len(receipt["message_ids"]) == 1 and receipt["message_ids"][0] not in ids
+        sink.wait_for(3)
         mta.stop()
         mta.log.close()
-        assert len(sink.mail) == 2
-        assert sorted(rcpt for _, rcpt, _ in sink.mail) == [[row["email"]] for row in JOB["recipients"]]
-        for sender, _, message in sink.mail:
-            assert sender == JOB["envelope_sender"] and message.endswith("Héllo {{ literal }}\r\n".encode())
+        assert len(sink.mail) == 3
+        assert sorted(rcpt for _, rcpt, _ in sink.mail) == [[row["email"]] for row in JOB["recipients"]] + [["c@example.test"]]
+        for sender, rcpt, message in sink.mail:
+            assert sender == JOB["envelope_sender"]
+            if rcpt == ["c@example.test"]:
+                rendered = BytesParser(policy=policy.default).parsebytes(message)
+                assert rendered["Subject"] == "Hello Alex"
+                assert [part.get_content() for part in rendered.iter_parts()] == ["R&D", "<p>R&amp;D</p>"]
+            else:
+                assert message.endswith("Héllo {{ literal }}\r\n".encode())
             verify(message)
-    print("ok   suppressed mixed batch, two receipts, two replays, two conflicts, two SMTP deliveries, four valid signatures")
+    print("ok   suppression, Static and substitutions, three receipts, replays, conflicts, three deliveries, six signatures")
 
 
 if __name__ == "__main__":

@@ -165,6 +165,10 @@ def decode(command, status, data, token, keys=None):
                 if type(lookup) is not int or lookup not in (0, LOOKUP_LIMIT):
                     invalid_response()
                 capabilities["max_receipt_lookup_keys"] = lookup
+            if "kumo_static" in result:
+                if type(result["kumo_static"]) is not bool:
+                    invalid_response()
+                capabilities["kumo_static"] = result["kumo_static"]
             return capabilities
     invalid_response()
 
