@@ -68,7 +68,13 @@ finally:
 
 ## Acceptance and recovery
 
-On a new submission HTTP 200 follows a successful journal sync. An exact
+On a new submission HTTP 200 follows a successful journal sync. Independent
+requests on different connections can share that sync, including requests to
+`/v1/submissions`. Each request still needs its own key. Reads and duplicate
+keys wait for earlier writes. For [metered accounts](../API.md#inline-receipt-journal),
+the server can prepare requests together when it has enough credit for every
+request at maximum fanout. It stages them and charges actual recipients in
+request order. A failed sync returns HTTP 409 for the affected writes. An exact
 replay returns the original counters without charging quota or sending
 again. The sample response is
 

@@ -1,0 +1,120 @@
+/// Split only a lone delivery. The socket owner still sees exactly one
+/// completion. No worker waits for another worker or touches the queue.
+namespace server
+
+priv const MAX_PAIR_COOLDOWN: u64 = 32
+
+@derive(Copy)
+priv enum SplitStatus { Ordinary, Fallback, Parallel, Slow }
+
+priv fn record_split(mut s: Server, status: SplitStatus) {
+    if status is .Ordinary { return }
+    s.pair_pending = false
+    if status is .Fallback { return }
+    s.parallel_pairs = s.parallel_pairs.saturating_add(1)
+    if status is .Slow {
+        s.parallel_backoffs = s.parallel_backoffs.saturating_add(1)
+        s.serial_seals = s.pair_cooldown
+        s.pair_cooldown = std.num.min(MAX_PAIR_COOLDOWN, s.pair_cooldown * 2)
+    } else {
+        s.pair_cooldown = 2
+    }
+}
+
+priv enum Assignment {
+    Message { work: Seal, split: bool },
+    Digest { input: dkim.SignInput },
+}
+
+priv fn assign(to: std.sync.Channel<Assignment>, move job: Seal, split: bool) -> Option<Seal> {
+    let item = Assignment.Message { work: move job, split }
+    let back = match to.try_send(move item) {
+        .Ok(_) => return .None,
+        .Err(error) => match move error { .Full { item } => move item, .Closed { item } => move item },
+    }
+    let .Message { work, .. } = move back else { assert false; return .None }
+    .Some(move work)
+}
+
+priv fn allow_pair(mut s: Server) -> bool {
+    let cooling = s.serial_seals > 0
+    s.serial_seals = s.serial_seals.saturating_sub(s.seals.len())
+    if s.pair_pending || s.sealing != 1 || s.seals.len() != 1 || !s.api_ready.is_empty() || !s.pending_api.is_empty() || s.stopping {
+        s.serial_seals = std.num.max(s.serial_seals, 2)
+        return false
+    }
+    !cooling
+}
+
+priv fn claim_lone(c: Crew) -> bool {
+    let width = c.lanes.len()
+    if width < 2 { return false }
+    let full = (1u64 << width) - 1
+    let (_, ok) = c.idle.compare_exchange(full, full ^ 1, .SeqCst, .SeqCst)
+    ok
+}
+
+/// While the first worker prepares the hashes, another message might
+/// occupy a lane. Split only if all other workers are still idle.
+priv fn send_digest(c: Crew, input: dkim.SignInput) -> bool {
+    let others = (1u64 << c.lanes.len()) - 2
+    let (_, ok) = c.idle.compare_exchange(others, others ^ 2, .SeqCst, .SeqCst)
+    if !ok { return false }
+    c.lanes[1].try_send(.Digest { input: input.clone() }) is .Ok(_)
+}
+
+priv struct First {
+    priv socket: Waiting
+    priv pair: mta.SignPair
+    priv signature: Option<Vec<u8>>
+    priv started: u64
+}
+
+priv struct Join {
+    priv first: Option<First> = .None
+    priv second: Option<Option<Vec<u8>>> = .None
+    priv arrived: u64 = 0
+}
+
+/// The loop counts the job until finish_seal. It cannot admit another
+/// split while this slot contains either half. Last arrival owns assembly.
+priv fn collect_pair(crew: Crew, move first: Option<First>, move second: Option<Option<Vec<u8>>>) -> Option<Sealed> needs { std.sys.Clock } {
+    let helper = second is .Some(_)
+    let now = std.sys.Clock.now()
+    let both: Option<Join> = crew.join.with { mut slot =>
+        if first is .Some(_) { assert slot.first is .None; slot.first = move first }
+        else { assert slot.second is .None; slot.second = move second }
+        if slot.first is .Some(_) && slot.second is .Some(_) { .Some(std.mem.replace(mut slot, Join {})) }
+        else { slot.arrived = now; .None }
+    }
+    let .Some(Join { first: .Some(a), second: .Some(b), arrived }) = move both else { return .None }
+    // A faster helper costs no additional wait. Back off when waiting for
+    // it takes longer than another signature at the primary worker's speed.
+    // Use the timestamps of each worker, independent of mutex arrival order.
+    let primary_at = if helper { arrived } else { now }
+    let helper_at = if helper { now } else { arrived }
+    let late = helper_at.saturating_sub(primary_at) > primary_at.saturating_sub(a.started)
+    let status: SplitStatus = if late { .Slow } else { .Parallel }
+    .Some(Sealed { socket: a.socket, result: a.pair.finish(a.signature, b), status })
+}
+
+priv fn perform(crew: Crew, move assignment: Assignment, signing: Vec<dkim.Setup>, policy: str) -> Option<Sealed> needs { dkim.Signer, std.sys.Clock } {
+    let work = match move assignment {
+        .Digest { input } => return collect_pair(crew, .None, .Some(input.sign())),
+        .Message { work, split } => {
+            if !split { return .Some(seal_work(move work, signing, policy)) }
+            move work
+        },
+    }
+    let Seal { socket, job } = move work
+    let (pair, first, second) = match job.prepare_pair(signing, policy) {
+        .Err(back) => return .Some(Sealed { socket, result: back.sign(signing, policy), status: .Fallback }),
+        .Ok(items) => move items,
+    }
+    let started = std.sys.Clock.now()
+    if !send_digest(crew, second) {
+        return .Some(Sealed { socket, result: pair.finish(first.sign(), second.sign()), status: .Fallback })
+    }
+    let a = First { socket, pair: move pair, signature: first.sign(), started }
+    collect_pair(crew, .Some(move a), .None)
+}

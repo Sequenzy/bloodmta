@@ -195,8 +195,8 @@ receipts can allow duplicates.
 The default writer keeps individual v1 intents and v2 completed receipts. It can group a
 contiguous run of authorized submissions with distinct keys, with up to 16 clients and
 1 MiB of combined request bodies. The group stops at a repeated key, read, validation,
-expired connection or receipt capacity boundary. A login with a recipient quota uses
-the serial path. Large fan-outs can trigger separate commits within a group.
+expired connection or receipt capacity boundary. With file receipts, a login with a recipient
+quota uses the serial path. Large fan-outs can trigger separate commits within a group.
 
 For a new deployment, setting `group_receipts = true` in `[api]` also allows immutable
 v3 receipt files. A ready burst of at least two submissions can collect more requests
@@ -258,11 +258,24 @@ Preserve the spool and reconcile it with independent records before resuming.
 Removal of an entire tail without a trace is indistinguishable from an earlier
 snapshot. This journal cannot replace backups.
 
-For an unmetered HTTP-only sender with `relay_from = []` and no SMTP logins, available
-Blood tasks prepare distinct submissions while the loop serves sockets. Independent
-requests can finish out of order. Duplicate keys, reads and quota checks remain
-ordered. Metered accounts retain serial admission. A configured smart host can
-reuse outbound sessions across gaps up to 50 ms.
+For an HTTP-only sender with `relay_from = []` and no SMTP logins, available
+Blood tasks can sign distinct submissions while the loop serves sockets.
+Independent unmetered requests can finish out of order. Duplicate keys and reads
+wait for earlier writes. A configured smart host can reuse outbound sessions
+across gaps up to 50 ms.
+
+With `message_rate`, the server may prepare a group when the available allowance
+covers 100 recipients per request, starting at two requests. It admits requests
+in order and charges only the recipients actually staged. Replays, conflicts
+and rejected requests consume no allowance. A failed sync leaves the outcome
+uncertain and retains those charges until restart. The server falls back to
+individual checks when credit runs low. This does not change the rate or require
+a configuration change.
+
+With signing on delivery, metered grouping also pauses while the queue holds
+at least 16 messages. This limits how far a burst can get ahead of the signers.
+Single submissions can still enter the queue. A metered submission requesting
+an enabled provisional response always takes the individual path.
 
 ## Sign on delivery
 
@@ -383,6 +396,33 @@ a private JSONL file and deliver its contents to a local inbox. Preserve
 the marker, all segments and `event-tip-v1` together. See
 [recovery and limits](docs/event-atomicity.md) before relying on this mode.
 
+### Optional parallel DKIM signing
+
+Set `parallel_dkim = true` under `[api]` to reduce the wait for two
+RSA signatures on a lone delivery. The option defaults to false and
+requires `sign_on_delivery = true`. It uses existing delivery workers
+and leaves the receipt, spool, signing policy and DKIM field order
+unchanged. You can turn it off on restart with mail still queued.
+
+For exactly two matching RSA selectors, an idle worker can sign the
+second digest while the first signs the first digest. Both must succeed.
+Failure follows the usual signing retry path. Other key combinations,
+one-worker configurations and busy queues use whole-message signing.
+The loop allows only one split at a time. It checks for queued API work
+before dispatch and the worker checks idle capacity again after hashing.
+A burst delays splitting for at least two subsequent signing jobs. When
+the helper finishes more than one primary signing interval after the
+primary, the next cooldown starts at two jobs and doubles on consecutive
+slow splits up to 32. A timely split resets that penalty.
+
+When enabled, `GET /v1/metrics` includes `blodmta_parallel_dkim_pairs`
+(completed splits, including failures) and `blodmta_parallel_dkim_backoffs`
+(slow splits). Both start at zero on restart. Compare CPU use and tail
+latency with the [paired delivery benchmark](bench/mta/signing_delivery.md).
+A second busy CPU can increase power use and contention. This option
+targets latency on lightly loaded relays and offers no extra signing
+capacity when all cores are busy.
+
 ### Optional CPU placement on Linux
 
 With `sign_on_delivery = true`, the server can place the socket and journal
@@ -394,6 +434,9 @@ the chosen CPUs.
 
 On mixed-speed machines the loop gets a fast core. Signers take slow cores
 first, then fast cores in other clusters, leaving at least one core free.
+With `parallel_dkim` and multiple selectors for a domain, automatic placement
+puts two fast signers first when the selected CPUs allow it, preferring
+a shared clock cluster. The loop CPU and spare cores stay the same.
 On equal cores, the server normally leaves one core free when five or
 more are available. Four equal cores can run the loop and three signers.
 If Linux reports no `cpu_capacity` values, the server assumes equal speeds. Partial

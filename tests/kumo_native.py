@@ -142,8 +142,8 @@ def admission():
 
 
 def concurrent_replays():
-    # Eager signing allows native HTTP workers alongside synchronous Static
-    # requests. Each key gets two exact replays and one changed body.
+    # Eager workers can prepare both endpoints in one group. Each key gets
+    # two exact replays and one changed body.
     extra, _, verify = api.delivery_policy(CONFIG + "kumo_static = true\n")
     extra = extra.replace("sign_on_delivery = true\n", "sign_on_delivery = false\n")
     jobs = []
