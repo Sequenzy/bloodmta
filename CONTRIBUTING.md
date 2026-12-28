@@ -18,10 +18,15 @@ sh .github/test.sh
 ```
 
 Review diagnostics with `blood lint`. For changes to the spool, queue or
-engine, exercise additional simulated crashes and disk failures.
+engine, exercise additional simulated crashes, disk failures, network faults
+and parser fuzzing seeds (see [testing proof](docs/testing-proof.md)).
 
 ```sh
 blood test pkg/mta -k "every promised" --seeds 1000
+blood test pkg/mta -k "network simulation" --seeds 100
+blood test -k "fuzz" --seeds 200
+python3 tests/network_faults.py .blood/bloodmta
+python3 fuzz/run_smoke.py .blood/bloodmta
 ```
 
 Include the failure case and a regression test with a fix. Describe effects

@@ -111,8 +111,8 @@ reviewed on `main`. Nothing else counts as done.
 ## Proof
 
 - [x] Crash simulations check acknowledged messages against modeled failures. Physical power loss remains untested.
-- [ ] Network simulation: resets, partitions and slow peers never lose or corrupt mail
-- [ ] Fuzzing for every parser that reads network bytes
+- [x] [Network simulation](docs/testing-proof.md): resets, partitions and slow peers never lose or corrupt mail
+- [x] [Fuzzing](docs/testing-proof.md) for every parser that reads network bytes
 - [x] Real-disk SIGKILL tests for the spool and live SMTP server
 - [x] [Endurance driver](docs/endurance.md) and restart capacity regression on a retained journal
 - [x] Reproducible benchmark against KumoMTA: DKIM on, durable mode, same hardware
