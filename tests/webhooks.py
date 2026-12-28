@@ -620,7 +620,7 @@ def test_permanent_errors_quarantine_and_halt():
 
 
 def test_sigkill_journal_and_outage_durability(reserved=False):
-    layout = "v9" if reserved else "v8"
+    layout = "v11" if reserved else "v10"
     root = Path(WORK, f"{layout}-sigkill")
     root.mkdir()
     secret = secrets.token_hex(32)
@@ -736,28 +736,53 @@ def test_sigkill_journal_and_outage_durability(reserved=False):
             assert pos["acknowledged_offset"] > 0
             assert pos["acknowledged_event_seq"] == 16, pos
 
-            # Verify exact cursor parity with `/api/admin/events/v1/` (HistoryCursor / Store.ack_position).
-            cur = 0
+            # Verify webhook consumer ack is joined into `/api/admin/events/v1/ack` and matches exact cursor parity.
+            deadline = time.monotonic() + 5.0
+            ack_state = None
+            while time.monotonic() < deadline:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{api_port}/api/admin/events/v1/ack",
+                    headers={"Authorization": f"Bearer {ADMIN}"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    ack_state = json.loads(resp.read().decode())
+                by_name = {c["name"]: c["cursor"] for c in ack_state["consumers"]}
+                if by_name.get("webhook.journal_hook") == pos["acknowledged_cursor"]:
+                    break
+                time.sleep(0.05)
+            assert ack_state is not None and ack_state["acknowledged"] == pos["acknowledged_cursor"], (ack_state, pos)
+
+            cur = ack_state["floor"]
+            reclaimed_at_read = ack_state["reclaimed_events"]
             api_events = []
             while True:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{api_port}/api/admin/events/v1/{cur}",
                     headers={"Authorization": f"Bearer {ADMIN}"},
                 )
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    assert resp.status == 200
-                    page = json.loads(resp.read().decode())
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        assert resp.status == 200
+                        page = json.loads(resp.read().decode())
+                except urllib.error.HTTPError as err:
+                    assert err.code == 410, err
+                    gone = json.loads(err.read().decode())
+                    cur = gone["floor"]
+                    reclaimed_at_read = gone["reclaimed_events"]
+                    api_events.clear()
+                    continue
                 api_events.extend(page["events"])
                 cur = page["next"]
                 if not page["more"]:
                     break
-            assert len(api_events) == 16
             assert pos["acknowledged_cursor"] == cur, (pos, cur)
+            assert len(api_events) + reclaimed_at_read == 16, (len(api_events), reclaimed_at_read)
 
-        # Verify offline `export-events` is completely unaffected and matches the exact 16 events!
+        # Verify offline `export-events` succeeds and retained + intentionally reclaimed events total exactly 16!
         exp = subprocess.run([BIN, "export-events", str(cfg_live)], capture_output=True, text=True, check=True)
         exported_lines = [json.loads(line) for line in exp.stdout.splitlines()]
-        assert len(exported_lines) == 16
+        reclaimed = json.loads(exp.stderr)["reclaimed_events"] if exp.stderr.strip() else 0
+        assert len(exported_lines) + reclaimed == 16, (len(exported_lines), reclaimed, exp.stderr)
     finally:
         rx.close()
         smtp_sink.shutdown()
