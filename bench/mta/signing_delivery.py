@@ -22,6 +22,8 @@ import http_groups as groups
 require = groups.require
 MODES = ("sparse", "mixed", "saturated")
 WIDTH = 8
+API_CONNECTIONS = 16
+SUSTAINED_JOURNAL = 384 << 20
 
 
 class TimedMail(dict):
@@ -63,15 +65,15 @@ def latencies(starts, responses, arrivals, indices):
     return result
 
 
-async def drive(mode, n, submit):
+async def drive(mode, n, submit, clients=WIDTH, *, wait_delivery=False):
     """A sparse send and a complete mixed burst drain before the next phase."""
-    if mode == "saturated":
+    if mode in ("saturated", "sustained"):
         async def lane(j):
-            for i in range(j, n, WIDTH):
-                await submit(j, i, False)
+            for i in range(j, n, clients):
+                await submit(j, i, wait_delivery)
 
         async with asyncio.TaskGroup() as group:
-            for j in range(WIDTH):
+            for j in range(clients):
                 group.create_task(lane(j))
         return
 
@@ -103,7 +105,34 @@ def split_counts(data, count):
     return values
 
 
-async def measure(bench, pid, port, bodies, token, receiver, clients, route, *, mode, parallel=False):
+def sustained_window(starts, responses, arrivals, warmup, begin, elapsed):
+    """Measure completed pairs, independent of HTTP or SMTP arrival order."""
+    n = len(starts)
+    require(0 < warmup < n - warmup and len(responses) == len(arrivals) == n, "invalid sample window")
+    completed = [max(h, s) for h, s in zip(responses, arrivals, strict=True)]
+    order = sorted(range(n), key=completed.__getitem__)
+    accept = max(responses) - begin
+    start = completed[order[warmup - 1]]
+    keep = order[warmup:n - warmup]
+    end = completed[keep[-1]]
+    require(begin < start < end and 0 < accept <= elapsed, "invalid sample clock")
+    samples = []
+    left, at = 0, start
+    windows = min(8, len(keep))
+    for k in range(1, windows + 1):
+        right = len(keep) * k // windows
+        stop = completed[keep[right - 1]]
+        require(stop > at, "invalid sample clock")
+        samples.append(dict(count=right - left, seconds=stop - at, confirmed=(right - left) / (stop - at)))
+        left, at = right, stop
+    return dict(steady_confirmed=len(keep) / (end - start), steady_seconds=end - start,
+                warmup_seconds=start - begin, submit_seconds=accept, drain_seconds=elapsed - accept,
+                steady_post_overlap=max(0, min(max(responses), end) - start),
+                steady_latency=latencies(starts, responses, arrivals, keep), samples=samples)
+
+
+async def measure(bench, pid, port, bodies, token, receiver, clients, route, *, mode, parallel=False, warmup=0,
+                  wait_delivery=False):
     require(route == "native", "expected native receipts")
     url = f"http://{bench.HOST}:{port}{groups.ROUTES[route]}"
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
@@ -140,7 +169,7 @@ async def measure(bench, pid, port, bodies, token, receiver, clients, route, *, 
                 group.create_task(watch_receiver())
                 before, initial_bytes = bench.counters(pid)
                 begin = time.perf_counter()
-                await drive(mode, n, submit)
+                await drive(mode, n, submit, clients, wait_delivery=wait_delivery)
         except ExceptionGroup as errors:
             # Keep the original receipt or sink diagnostic in the saved report.
             if len(errors.exceptions) == 1:
@@ -161,6 +190,8 @@ async def measure(bench, pid, port, bodies, token, receiver, clients, route, *, 
                 require(response.status == 200, "parallel DKIM metrics unavailable")
                 result.update(split_counts(await response.read(), n))
     result.update(latencies(starts, responses, arrivals, range(n)))
+    if mode == "sustained":
+        result.update(sustained_window(starts, responses, arrivals, warmup, begin, elapsed))
     if mode == "mixed":
         result["phases"] = {
             label: latencies(starts, responses, arrivals, [i for i in range(n) if i // WIDTH % 2 == phase])
@@ -169,7 +200,7 @@ async def measure(bench, pid, port, bodies, token, receiver, clients, route, *, 
     return result, receipts
 
 
-def configure(original, cpus, parallel, work, *args):
+def configure(original, cpus, parallel, work, *args, rate=None):
     command = original(work, *args)
     config = work / "config.toml"
     contents = config.read_text()
@@ -179,6 +210,9 @@ def configure(original, cpus, parallel, work, *args):
     extra = f"delivery_cpus = {json.dumps(cpus)}\n" if cpus else ""
     if parallel:
         extra += "parallel_dkim = true\n"
+    if rate is not None:
+        require("message_rate" not in contents, "unexpected rate template")
+        extra += f'message_rate = "{rate}/s"\n'
     if extra:
         config.write_text(contents.replace(marker, marker + extra))
     return command
@@ -191,41 +225,61 @@ async def compare(bench, args):
     inputs = dict(programs, driver=Path(__file__), groups=groups.HERE, evidence=Path(groups.evidence.__file__),
                   fixtures=Path(bench.__file__), load=Path(bench.load.__file__), compare=Path(bench.compare.__file__))
     hashes = bench.inputs(inputs)
-    require(args.parallel_dkim or hashes["baseline"] != hashes["candidate"], "expected different binaries")
+    sustained = args.mode == ["sustained"]
+    placements = {role: getattr(args, role + "_delivery_cpus") or args.delivery_cpus for role in programs}
+    options = dict(baseline=args.baseline_parallel_dkim, candidate=args.parallel_dkim)
+    require(options["baseline"] != options["candidate"] or placements["baseline"] != placements["candidate"]
+            or hashes["baseline"] != hashes["candidate"], "expected different binaries or settings")
     cpus = sorted(os.sched_getaffinity(0))
-    require(set(args.delivery_cpus).issubset(cpus), "requested CPU outside inherited mask")
+    require(all(set(ids).issubset(cpus) for ids in placements.values()), "requested CPU outside inherited mask")
     report = dict(complete=False, started=bench.compare.now(), route="native", messages=args.messages,
                   modes=args.mode, rounds=args.rounds, cases=args.case, sha256=hashes, cpus=cpus,
                   delivery_cpus=args.delivery_cpus, candidate_parallel_dkim=args.parallel_dkim,
                   architecture=platform.machine(), kernel=platform.release(), python=platform.python_version(),
                   filesystem=subprocess.check_output(["stat", "-f", "-c", "%T", root], text=True).strip(), trials=[])
+    if sustained:
+        report.update(clients=args.clients, warmup=args.warmup, sign_on_submit=args.sign_on_submit,
+                      wait_delivery=args.wait_delivery,
+                      event_journal_bytes=0 if args.sign_on_submit else SUSTAINED_JOURNAL,
+                      delivery_cpus_by_role=placements, baseline_parallel_dkim=args.baseline_parallel_dkim)
+    if args.rate_per_second is not None:
+        report["rate_per_second"] = args.rate_per_second
     with args.output.open("x"):
         pass
     save = bench.compare.save
     save(args.output, report)
     try:
         keys = [bench.load.signing_key(), bench.load.signing_key()]
-        schedule = groups.schedule(product(args.mode, args.case), args.rounds)
-        for pair, ((mode, case), number, order) in enumerate(schedule):
-            clients = 1 if mode == "sparse" else WIDTH
+        cases = ((mode, case, width) for mode, case in product(args.mode, args.case)
+                 for width in (args.clients if sustained else [1 if mode == "sparse" else WIDTH]))
+        schedule = groups.schedule(cases, args.rounds)
+        for pair, ((mode, case, clients), number, order) in enumerate(schedule):
             profile, signatures = case.split(":")
             expected = [bench.message(profile, pair * args.messages + i) for i in range(args.messages)]
             for role in order:
-                parallel = role == "candidate" and args.parallel_dkim
+                parallel = options[role]
                 row = dict(mode=mode, case=case, round=number, bin=role, clients=clients,
                            parallel_dkim=parallel, ok=False)
                 report["trials"].append(row)
                 save(args.output, report)
                 require(sorted(os.sched_getaffinity(0)) == cpus, "changed CPU mask")
                 # Trials run serially. Scope both hooks to this one disposable relay.
-                config = partial(configure, bench.configure, args.delivery_cpus, parallel)
-                with patch.object(bench, "configure", config), patch.object(groups, "measure", partial(measure, mode=mode, parallel=parallel)):
+                config = partial(configure, bench.configure, placements[role], parallel, rate=args.rate_per_second)
+                timer = partial(measure, mode=mode, parallel=parallel, warmup=args.warmup,
+                                wait_delivery=args.wait_delivery)
+                limits = {}
+                if sustained:
+                    limits = {"sign_on_submit": True} if args.sign_on_submit else {"journal_bytes": SUSTAINED_JOURNAL}
+                with patch.object(bench, "configure", config), patch.object(groups, "measure", timer):
                     row.update(await groups.trial(bench, programs[role], root, expected, keys[:int(signatures)],
-                                                  clients, "native"))
-                require(set(args.delivery_cpus).issubset(row["pinned_cpus"]), "requested CPU missing from worker masks")
+                                                  clients, "native", **limits))
+                require(set(placements[role]).issubset(row["pinned_cpus"]), "requested CPU missing from worker masks")
                 row["ok"] = True
                 save(args.output, report)
-                print(mode, case, number, role, round(row["confirmed"], 1), flush=True)
+                status = [mode, case, number, role, round(row["confirmed"], 1)]
+                if sustained:
+                    status.extend(["clients", clients, "steady", round(row["steady_confirmed"], 1)])
+                print(*status, flush=True)
         require(hashes == bench.inputs(inputs), "inputs changed")
         report.update(complete=True, finished=bench.compare.now())
     except BaseException as exc:
@@ -242,7 +296,15 @@ def parse_args(argv=None):
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--messages", type=int, default=256)
     parser.add_argument("--case", action="append", choices=groups.CASES, help="repeatable, default text:2")
-    parser.add_argument("--mode", action="append", choices=MODES, help="repeatable, default all modes")
+    parser.add_argument("--mode", action="append", choices=(*MODES, "sustained"), help="sustained runs separately, default sparse/mixed/saturated")
+    parser.add_argument("--clients", type=int, action="append", help="sustained concurrent clients, 1–16, repeatable")
+    parser.add_argument("--warmup", type=int, help="sustained completions to omit at each end of the steady window")
+    parser.add_argument("--rate-per-second", type=int, help="configure the same API message rate on both relays")
+    parser.add_argument("--sign-on-submit", action="store_true", help="sustained only, use v5 and sign before 201 on both sides")
+    parser.add_argument("--wait-delivery", action="store_true", help="sustained only, wait for each lane's HTTP reply and SMTP body")
+    parser.add_argument("--baseline-parallel-dkim", action="store_true", help="sustained only")
+    parser.add_argument("--baseline-delivery-cpus", help="sustained only, replaces --delivery-cpus on baseline")
+    parser.add_argument("--candidate-delivery-cpus", help="sustained only, replaces --delivery-cpus on candidate")
     parser.add_argument("--parallel-dkim", action="store_true", help="enable api.parallel_dkim on the candidate only")
     parser.add_argument("--delivery-cpus", help="ordered loop and signer CPUs for both builds, comma-separated IDs 0–1023")
     args = parser.parse_args(argv)
@@ -250,18 +312,43 @@ def parse_args(argv=None):
     args.case = args.case or ["text:2"]
     if len(set(args.case)) != len(args.case) or len(set(args.mode)) != len(args.mode):
         parser.error("duplicate case or mode")
-    minimum = max({"sparse": 1, "mixed": 2 * WIDTH, "saturated": WIDTH}[mode] for mode in args.mode)
-    if not (minimum <= args.messages <= 1024 and args.rounds >= 1):
-        parser.error(f"use {minimum}–1024 messages and positive rounds")
-    cpus = []
-    if args.delivery_cpus is not None:
-        fields = [field.strip() for field in args.delivery_cpus.split(",")]
-        if not all(re.fullmatch(r"[0-9]{1,4}", field) for field in fields):
-            parser.error("expected a comma-separated list of CPU IDs from 0 to 1023")
-        cpus = list(map(int, fields))
-        if not (2 <= len(cpus) <= 17 and len(set(cpus)) == len(cpus) and max(cpus) <= 1023):
-            parser.error("specify one loop and 1–16 distinct signer CPUs from 0 to 1023")
-    args.delivery_cpus = cpus
+    if args.rate_per_second is not None and not 1 <= args.rate_per_second <= 1_000_000_000:
+        parser.error("message rate must be 1–1000000000 per second")
+    if "sustained" in args.mode:
+        if args.mode != ["sustained"] or args.case != ["text:2"]:
+            parser.error("sustained runs separately with text:2")
+        if args.sign_on_submit and (args.parallel_dkim or args.baseline_parallel_dkim or args.delivery_cpus is not None
+                                    or args.baseline_delivery_cpus is not None or args.candidate_delivery_cpus is not None):
+            parser.error("signing on submit excludes parallel DKIM and delivery CPU overrides")
+        args.clients = args.clients or [WIDTH]
+        if len(set(args.clients)) != len(args.clients) or not all(1 <= n <= API_CONNECTIONS for n in args.clients):
+            parser.error("choose distinct client counts between 1 and 16")
+        width = max(args.clients)
+        if args.warmup is None:
+            args.warmup = max(width, args.messages // 8)
+        if not (width <= args.warmup and 2 * args.warmup + width <= args.messages <= 32768 and args.rounds >= 1):
+            parser.error("require at least one wave per warmup, steady and tail, at most 32768 messages and positive rounds")
+    else:
+        if args.sign_on_submit or args.wait_delivery:
+            parser.error("--sign-on-submit and --wait-delivery require --mode sustained")
+        if (args.clients is not None or args.warmup is not None or args.baseline_parallel_dkim or
+                args.baseline_delivery_cpus is not None or args.candidate_delivery_cpus is not None):
+            parser.error("client widths, warmup and per-side overrides require --mode sustained")
+        minimum = max({"sparse": 1, "mixed": 2 * WIDTH, "saturated": WIDTH}[mode] for mode in args.mode)
+        if not (minimum <= args.messages <= 1024 and args.rounds >= 1):
+            parser.error(f"use {minimum}–1024 messages and positive rounds")
+        args.warmup = 0
+    for name in ("delivery_cpus", "baseline_delivery_cpus", "candidate_delivery_cpus"):
+        raw = getattr(args, name)
+        cpus = []
+        if raw is not None:
+            fields = [field.strip() for field in raw.split(",")]
+            if not all(re.fullmatch(r"[0-9]{1,4}", field) for field in fields):
+                parser.error("expected a comma-separated list of CPU IDs from 0 to 1023")
+            cpus = list(map(int, fields))
+            if not (2 <= len(cpus) <= 17 and len(set(cpus)) == len(cpus) and max(cpus) <= 1023):
+                parser.error("specify one loop and 1–16 distinct signer CPUs from 0 to 1023")
+        setattr(args, name, cpus)
     return args
 
 

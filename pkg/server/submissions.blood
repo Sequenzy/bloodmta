@@ -1,11 +1,31 @@
-/// Only independent, already readable requests can share a queue commit.
-/// Stop at reads, repeated keys and any quota a preceding request could consume.
+/// Already readable requests can share a commit. Observations, duplicate
+/// keys and provisional metered requests remain ordering barriers.
 namespace server
 
-priv fn submission_count(s: Server, now: u64) -> u64 {
+priv fn metered_api(s: Server, api: ApiConfig) -> bool {
+    api.login.message_rate.count != 0 || s.quotas.any({ q => q.username == api.login.username })
+}
+
+priv fn submission_count(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
     let .Some(api) = s.config.api else { return 0 }
-    if api.login.message_rate.count != 0 || s.quotas.any({ q => q.username == api.login.username }) { return 0 }
+    let metered = metered_api(s, api)
+    if metered && !api.journal_receipts { return 0 }
     let slots = api.max_receipts.saturating_sub(s.receipt_count)
+    // A worker must never sign a request which an earlier debit could
+    // disallow. Budget every slot at its largest legal fanout. With fewer
+    // than two safe slots use the ordinary, exact single-request check.
+    if metered {
+        // Avoid building a long delivery backlog behind deferred signers.
+        // Fall back to the existing per-request sync after one full wave.
+        if api.sign_on_delivery && s.held() >= API_CONNECTIONS { return 0 }
+        let fanout = MAX_SUBMISSION_RECIPIENTS
+        if slots < 2 || s.api_ready.len() < 2 || api.login.message_rate.count.to_u64() < 2 * fanout { return 0 }
+        let ticks = std.sys.Clock.now() / 1_000_000
+        let .Ok(.Some(debit)) = try check_quota(s.quotas, api.login.username, 2 * fanout, ticks) else { return 0 }
+        let cost = s.quotas[debit.index].rate.per_ms.to_u64() * fanout
+        if cost == 0 { return 0 }
+        slots = std.num.min(slots, 2 + debit.credit / cost)
+    }
     let keys = Vec.new<str>()
     let bytes = 0u64
     for w in s.api_ready {
@@ -15,6 +35,7 @@ priv fn submission_count(s: Server, now: u64) -> u64 {
         let .Some(r) = c.request else { break }
         if !r.authorized || r.method != "POST" || r.key.is_empty() || keys.contains(r.key) { break }
         if r.path != "/v1/submissions" && !(api.journal_receipts && api.kumo_static && r.path == "/api/inject/v1") { break }
+        if metered && r.path == "/v1/submissions" && api.async_submissions && r.prefer_async { break }
         bytes += r.body.len()
         if bytes > HTTP_BODY_LIMIT { break }
         keys.push(r.key.clone())
