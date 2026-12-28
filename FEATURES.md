@@ -25,7 +25,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Append-only segment log, checksummed records
 - [x] Group commit: one fsync covers many messages, `250 OK` only after it
 - [x] Crash recovery: torn tails truncated, corruption reported and never delivered
-- [x] Segment reclaim for ordinary layouts. [Retained layouts](docs/event-atomicity.md) keep every segment.
+- [x] Segment reclaim for ordinary layouts and consumer-acknowledged cleanup/compaction for retained `v10`/`v11` layouts. Legacy `v8`/`v9` spools keep every segment.
 - [x] Compact in-memory index (target: 32 bytes per queued message)
 - [x] Disk-full handling: refuse new mail with 452, keep delivering
 
@@ -67,20 +67,22 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Client-side MIME attachment builder
 - [x] [Single-recipient structured MIME](docs/kumo-builder.md) and [simple placeholders](docs/kumo-substitutions.md) through the adapter
 - [ ] Full templates, multi-recipient personalization and deferred generation
-- [ ] Bounce classification, VERP, bounce mailbox parsing
+- [x] [Bounce classification, VERP and bounce email parsing](docs/bounces-feedback.md)
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
-- [ ] Built-in feedback collection and automated complaint handling
+- [x] [Built-in ARF feedback collection and tracking headers](docs/bounces-feedback.md)
+- [ ] Automated complaint handling and suppression
 - [x] [Native Static injection](docs/kumo-native.md) with a journal receipt and required idempotency key
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
-- [ ] Remote webhook delivery, downstream reconciliation and automatic event retention
-- [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce and label changes
+- [x] [Remote webhook delivery](docs/webhooks.md) with HTTPS verification, HMAC signing, batching, durable per-endpoint positions and retries
+- [ ] Downstream reconciliation and automatic event retention
+- [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce, label changes, log suppression and KumoMTA compatibility
 - [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
-- [ ] Routing changes and live trace
+- [x] [Routing changes and live trace](docs/queue-admin.md#rebind-routing-changes-and-expire)
 - [x] Basic Prometheus gauges, liveness and readiness through the local API
-- [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic
+- [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic with bounded label cardinality
 - [x] Aggregate SMTP input and body buffer limit with backpressure
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
 - [x] [Receipt capacity checks](docs/receipt-capacity.md) and offline event recovery for finite batches
@@ -97,7 +99,8 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Automatic shaping from provider responses](docs/traffic-shaping.md) (KumoMTA-compatible TOML rules, linear-time regex triggers, automatic slowdown/suspension and TTL recovery, live reload, admin inspection and metrics)
 - [ ] Shared throttles (Redis), moving queues between nodes
 - [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
-- [ ] SPF, DKIM and DMARC checks on inbound mail, ARC
+- [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
+- [ ] ARC (Authenticated Received Chain)
 - [ ] HAProxy PROXY protocol and SOCKS5 egress
 - [ ] Log sinks: Kafka, AMQP, NATS
 - [ ] Secrets from Vault

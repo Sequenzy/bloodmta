@@ -12,6 +12,14 @@ First experimental preview. Use only with local test mail.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
+- Add opt-in [parallel signing](API.md#optional-parallel-dkim-signing)
+  for two RSA selectors and a [paired delivery benchmark](bench/mta/signing_delivery.md).
+- Prepare concurrent journal submissions for rate-limited accounts when
+  enough credit is available. Preserve ordered quota checks and durable
+  acknowledgments. Add sustained delivery and restart checks to the benchmark.
+- Reduce redundant worker wakeups and overlap small v5 journal commits
+  with socket work. Size batches by connection count and prefer fast
+  cores on supported hybrid systems. See [CPU per delivery](bench/mta/results/delivery-cpu/README.md).
 - Add optional queue inspection, holds, cancellation and label changes with
   a dedicated admin token. Preserve holds and labels across restart.
 - Support static customer and platform DKIM profiles. Verified TLS to a
@@ -31,6 +39,16 @@ First experimental preview. Use only with local test mail.
 - Add an optional SMTP suppression list. Reject individual recipients at
   `RCPT TO` and keep the HTTP list independent.
 - Read up to 128 journal receipts with `tools/submit.py lookup`.
+- Add automatic, crash-safe cleanup and live-message compaction for new
+  retained event journals (`LOCK/v10` append and `LOCK/v11` reserved), gated
+  by durable multi-consumer acknowledgments (`GET`/`POST`/`DELETE
+  /api/admin/events/v1/ack`, slowest consumer decides) and optional
+  `api.event_retention_seconds`. Preserve submission receipts in archived
+  chains, distinguish intentional cleanup (`410 Gone` on live feed,
+  `event-floor-v1`, stderr boundary summary on `export-events`) from missing
+  or damaged files, expose journal cleanup Prometheus gauges, add `--ack` to
+  `tools/live_events.py`, and keep existing `LOCK/v8` and `LOCK/v9` spools
+  untouched without conversion.
 - Accept [exact queue names and compound durations](docs/queue-admin.md)
   from Kumo clients. Reject empty lists and ambiguous selectors.
 - Expose [queue and provider gauges, traffic counters and redacted server
@@ -39,6 +57,39 @@ First experimental preview. Use only with local test mail.
   journal receipts. Extend the [Python adapter](docs/kumo-static.md)
   with single-recipient MIME building, attachments and optional simple
   substitutions. Add raw and structured loopback comparisons with KumoMTA.
+- Add native [remote webhook delivery](docs/webhooks.md) (`[[webhook]]`) in
+  Blood with verified HTTPS (plain HTTP restricted to loopback), HMAC-SHA256
+  signing over timestamp and exact body, count/size/time batching, durable
+  per-endpoint consumer positions, `Retry-After` and jittered backoff,
+  dead-letter quarantine or halt on permanent errors, and Prometheus metrics.
+- Add optional per-listener [inbound SPF, DKIM and DMARC checks](docs/inbound-auth.md)
+  with RFC 8601 `Authentication-Results` headers, forged-header stripping,
+  OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
+  loading, `inbound_auth` JSON events and optional DMARC enforcement.
+- Expand [KumoMTA 2026.12.14 admin API compatibility](docs/queue-admin.md):
+  add `/api/check-liveness/v1`, `last_changed` and `queue_config` on
+  `inspect-sched-q`, pool/constraints/MX/dispatcher details on
+  `inspect-ready-q`, repeated `queues=` filters, case-insensitive UUID
+  cancellation, and explicit field-level errors for unsupported fields.
+- Bound dynamic Prometheus label cardinality on `/metrics` (256 distinct
+  values per family, folding overflow into `__other__`) and export
+  `total_connection_count` and `blodmta_metrics_label_limit`.
+- Support routing changes for already queued mail via
+  `POST /api/admin/rebind/v1` (`data.egress_pool` with named/standby
+  `[[pool]]` sections and `data.routing_domain`) and `routing_domain`
+  selection on bounces and rebinds.
+- Support `suppress_logging` on `POST /api/admin/bounce/v1` and
+  `POST /api/admin/rebind/v1`.
+- Add bounded, filtered WebSocket live SMTP tracing on
+  `/api/admin/trace-smtp-server/v1` and `/api/admin/trace-smtp-client/v1`
+  with credentials always redacted and message bodies hidden by default.
+- Add optional [bounce classification, VERP, outbound tracking headers, and
+  inbound DSN/ARF report processing](docs/bounces-feedback.md): operator-editable
+  TOML rule files with a built-in IANA rule set (`rules/iana-bounces.toml`),
+  HMAC-authenticated and client-chosen VERP, AES-256-GCM tracking headers added
+  before DKIM signing, durable fsynced `oob_bounce`, `feedback` and
+  `report_unparseable` events with inbound SPF/DKIM/DMARC outcomes, and bounded
+  quarantine for unparseable mail.
 - Add [compiled policy hooks](docs/policy-hooks.md) (`pkg/policy`) covering
   SMTP recipient checks, SMTP and HTTP (including Static `/api/inject/v1`)
   message inspection/header edits/durable metadata/labels/pools/rejections,

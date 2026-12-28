@@ -1,0 +1,625 @@
+/// DKIM verification (RFC 6376, RFC 8301, RFC 8463): DNS public key lookup,
+/// simple and relaxed canonicalization, RSA-SHA256 and Ed25519, multiple signatures,
+/// body length limits (`l=`), expiry (`x=`), and weak-key rejection.
+namespace mailauth
+
+priv const MAX_KEY_RECORD_BYTES: u64 = 8192
+priv const MAX_DKIM_SIG_BYTES: u64 = 16_384
+priv const MAX_TAG_COUNT: u64 = 64
+priv const MAX_H_NAMES: u64 = 256
+
+/// Standalone DKIM verification for callers and unit tests.
+pub fn verify_dkim(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    message: [u8],
+    now: u32,
+    max_signatures: u64,
+) -> Vec<DkimSignatureResult> needs { dns.Transport, dkim.Verifier } {
+    let budget = new_budget(64, resolver.deadline_ms, now)
+    verify_dkim_with_budget(mut cache, resolver, mut budget, message, now, max_signatures)
+}
+
+@derive(Copy)
+priv struct CachedBodyHash {
+    priv form: dkim.Form
+    priv limit: Option<u64>
+    priv hash: Option<[u8; 32]>
+}
+
+priv fn verify_dkim_with_budget(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    message: [u8],
+    now: u32,
+    max_signatures: u64,
+) -> Vec<DkimSignatureResult> needs { dns.Transport, dkim.Verifier } {
+    verify_dkim_prioritized(mut cache, resolver, mut budget, message, now, max_signatures, "", "", Psl.builtin())
+}
+
+priv fn verify_dkim_prioritized(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    message: [u8],
+    now: u32,
+    max_signatures: u64,
+    prefer_from: str,
+    prefer_org: str,
+    psl: Psl,
+) -> Vec<DkimSignatureResult> needs { dns.Transport, dkim.Verifier } {
+    if max_signatures == 0 { return [] }
+    let (fields, body_at) = dkim.split_message(message) catch { dkim.BadMessage.Header | dkim.BadMessage.TooManyFields => return [] }
+    let sig_indices = Vec.new<u64>()
+    for i in 0..fields.len() {
+        if dkim.has_name(message, fields[i], "dkim-signature") { sig_indices.push(i) }
+    }
+    if sig_indices.is_empty() { return [] }
+    // When checking DMARC, prioritize signatures whose `d=` aligns with the From domain so
+    // unaligned signatures cannot crowd out or exhaust lookup budgets ahead of aligned ones.
+    let ordered = if !prefer_from.is_empty() && sig_indices.len() > 1 {
+        let aligned = Vec.new<u64>()
+        let other = Vec.new<u64>()
+        for idx in sig_indices {
+            let f = fields[idx]
+            let raw = message[f.from..f.end]
+            let dom = peek_dkim_domain(raw, f.value - f.from)
+            let is_pref = !dom.is_empty() && (dom == prefer_from || (!prefer_org.is_empty() && psl.organizational_domain(dom) == prefer_org))
+            if is_pref { aligned.push(idx) } else { other.push(idx) }
+        }
+        for idx in other { aligned.push(idx) }
+        aligned
+    } else {
+        sig_indices
+    }
+    let results = Vec.new<DkimSignatureResult>()
+    let body_cache = Vec.new<CachedBodyHash>()
+    let body = message[body_at..message.len]
+    for idx in ordered {
+        if results.len() >= max_signatures { break }
+        let res = verify_one_signature(mut cache, resolver, mut budget, message, fields, body, idx, now, mut body_cache)
+        results.push(res)
+    }
+    results
+}
+
+priv fn peek_dkim_domain(raw: [u8], start: u64) -> str {
+    if raw.len > MAX_DKIM_SIG_BYTES { return "" }
+    let .Some(tags) = parse_tag_list(raw, start) else { return "" }
+    match find_tag(tags, "d") {
+        .Some(t) => normalize_domain(tag_atomic(raw, t) ?? "")
+        .None => ""
+    }
+}
+
+priv fn cached_body_hash(
+    body: [u8],
+    form: dkim.Form,
+    limit: Option<u64>,
+    mut body_cache: Vec<CachedBodyHash>,
+) -> Option<[u8; 32]> {
+    for entry in body_cache {
+        if entry.form == form && entry.limit == limit { return entry.hash }
+    }
+    let h = dkim.body_hash_limited(body, form, limit)
+    body_cache.push(CachedBodyHash { form, limit, hash: h })
+    h
+}
+
+priv struct DkimTag {
+    priv name: str
+    /// Raw value slice bounds within the header field (excluding trailing CRLF).
+    priv from: u64
+    priv to: u64
+}
+
+priv fn parse_tag_list(raw: [u8], start: u64) -> Option<Vec<DkimTag>> {
+    let tags = Vec.new<DkimTag>()
+    let at = start
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, ';')
+        let eq = std.bytes.find_byte(raw, at, end, '=')
+        if eq == end {
+            // Trailing whitespace after the last semicolon is allowed.
+            if end < raw.len { return .None }
+            if !all_fws(raw[at..end]) { return .None }
+            break
+        }
+        let name = trim_tag_name(raw[at..eq])?
+        if name.is_empty() || !is_dkim_tag_name(name) { return .None }
+        if tags.len() >= MAX_TAG_COUNT { return .None }
+        for existing in tags { if existing.name == name { return .None } }
+        let stop = end
+        if end == raw.len && stop >= eq + 3 && raw[stop - 2] == '\r' && raw[stop - 1] == '\n' {
+            stop -= 2
+        }
+        tags.push(DkimTag { name, from: eq + 1, to: stop })
+        at = end + 1
+    }
+    .Some(tags)
+}
+
+priv fn is_fws_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn all_fws(bytes: [u8]) -> bool {
+    for c in bytes { if !is_fws_byte(c) { return false } }
+    true
+}
+
+priv fn trim_tag_name(bytes: [u8]) -> Option<str> {
+    let a: u64 = 0
+    while a < bytes.len && is_fws_byte(bytes[a]) { a += 1 }
+    let b = bytes.len
+    while b > a && is_fws_byte(bytes[b - 1]) { b -= 1 }
+    if a == b { return .None }
+    for c in bytes[a..b] { if c < 33 || c > 126 { return .None } }
+    try std.text.from_utf8_slice(bytes[a..b])
+}
+
+priv fn is_dkim_tag_name(name: str) -> bool {
+    if name.is_empty() || !is_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(is_alpha(c) || is_digit(c) || c == '_') { return false }
+    }
+    true
+}
+
+priv fn find_tag(tags: Vec<DkimTag>, name: str) -> Option<DkimTag> {
+    for t in tags { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+/// Strips all FWS/WSP and validates printable ASCII for base64 DKIM tag values (`b=`, `bh=`, `p=`).
+priv fn tag_squeezed(raw: [u8], t: DkimTag) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for c in raw[t.from..t.to] {
+        if is_fws_byte(c) { continue }
+        if c < 33 || c > 126 { return .None }
+        out.push_byte(c)
+    }
+    try out.into_str()
+}
+
+/// Trims outer FWS and rejects any internal whitespace or control bytes (for atomic tags like
+/// `v=`, `a=`, `d=`, `s=`, `l=`, `t=`, `x=`, `k=`).
+priv fn tag_atomic(raw: [u8], t: DkimTag) -> Option<str> {
+    trim_atomic_slice(raw[t.from..t.to])
+}
+
+priv fn trim_atomic_slice(slice: [u8]) -> Option<str> {
+    let a: u64 = 0
+    while a < slice.len && is_fws_byte(slice[a]) { a += 1 }
+    let b = slice.len
+    while b > a && is_fws_byte(slice[b - 1]) { b -= 1 }
+    for c in slice[a..b] {
+        if c < 33 || c > 126 { return .None }
+    }
+    try std.text.from_utf8_slice(slice[a..b])
+}
+
+/// Splits a delimited DKIM tag value (`:` or `/`), trimming FWS around delimiters while rejecting
+/// internal whitespace inside individual items (RFC 6376 section 3.5).
+priv fn tag_split_trimmed(raw: [u8], t: DkimTag, sep: u8, max_items: u64) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    let at = t.from
+    loop {
+        let next = std.bytes.find_byte(raw, at, t.to, sep)
+        if out.len() >= max_items { return .None }
+        let part = trim_atomic_slice(raw[at..next])?
+        out.push(part)
+        if next == t.to { break }
+        at = next + 1
+    }
+    .Some(out)
+}
+
+/// Trims leading/trailing FWS while preserving internal bytes (for `i=` / `n=` / `z=`).
+priv fn tag_trimmed(raw: [u8], t: DkimTag) -> Option<str> {
+    let a = t.from
+    while a < t.to && is_fws_byte(raw[a]) { a += 1 }
+    let b = t.to
+    while b > a && is_fws_byte(raw[b - 1]) { b -= 1 }
+    let out = std.bytes.Bytes.new()
+    let i = a
+    while i < b {
+        let c = raw[i]
+        if c == '\r' && i + 1 < b && raw[i + 1] == '\n' { i += 2; continue }
+        if c < 32 && c != '\t' { return .None }
+        if c == 127 { return .None }
+        out.push_byte(c)
+        i += 1
+    }
+    try out.into_str()
+}
+
+priv fn parse_canon_parts(parts: Vec<str>) -> Option<(dkim.Form, dkim.Form)> {
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let hdr = canon_form(dns.to_lower(parts[0]))?
+    let body = if parts.len() == 2 { canon_form(dns.to_lower(parts[1]))? } else { dkim.Form.Simple }
+    .Some((hdr, body))
+}
+
+priv fn canon_form(s: str) -> Option<dkim.Form> {
+    match s { "simple" => .Some(.Simple), "relaxed" => .Some(.Relaxed), _ => .None }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 { return .None }
+    for i in 0..s.len() { if !is_digit(s.byte(i)) { return .None } }
+    try std.num.parse_u64(s)
+}
+
+priv fn dkim_perm(domain: str, selector: str, algorithm: str, auid: str, header_b: str, body_length: Option<u64>, reason: str) -> DkimSignatureResult {
+    DkimSignatureResult {
+        result: .PermError, domain: domain.clone(), selector: selector.clone(), algorithm: algorithm.clone(),
+        auid: auid.clone(), header_b: header_b.clone(), body_length, testing: false, reason: reason.clone(),
+    }
+}
+
+priv fn verify_one_signature(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    message: [u8],
+    fields: Vec<dkim.Field>,
+    body: [u8],
+    own: u64,
+    now: u32,
+    mut body_cache: Vec<CachedBodyHash>,
+) -> DkimSignatureResult needs { dns.Transport, dkim.Verifier } {
+    let f = fields[own]
+    let raw = message[f.from..f.end]
+    if raw.len > MAX_DKIM_SIG_BYTES {
+        return dkim_perm("", "", "", "", "", .None, "DKIM-Signature header too large")
+    }
+    let .Some(tags) = parse_tag_list(raw, f.value - f.from) else {
+        return dkim_perm("", "", "", "", "", .None, "malformed DKIM-Signature tag list")
+    }
+    let dom = match find_tag(tags, "d") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let sel = match find_tag(tags, "s") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let alg = match find_tag(tags, "a") { .Some(t) => dns.to_lower(tag_atomic(raw, t) ?? ""), .None => "" }
+    let i_opt = find_tag(tags, "i")
+    let auid = match i_opt { .Some(t) => tag_trimmed(raw, t) ?? "", .None => "" }
+    let b_str = match find_tag(tags, "b") { .Some(t) => tag_squeezed(raw, t) ?? "", .None => "" }
+    let header_b = if b_str.len() >= 8 { b_str[0..8].clone() } else { b_str.clone() }
+
+    // Required tags (RFC 6376 section 3.5).
+    for needed in ["v", "a", "b", "bh", "d", "h", "s"] {
+        if find_tag(tags, needed) is .None {
+            return dkim_perm(dom, sel, alg, auid, header_b, .None, "missing required tag $needed")
+        }
+    }
+    let .Some(v_tag) = find_tag(tags, "v") else { return dkim_perm(dom, sel, alg, auid, header_b, .None, "missing v") }
+    if (tag_atomic(raw, v_tag) ?? "") != "1" {
+        return dkim_perm(dom, sel, alg, auid, header_b, .None, "unsupported DKIM version")
+    }
+    if dom.is_empty() || !dns.is_host_name(dom) || sel.is_empty() || !dns.is_host_name(sel) {
+        return dkim_perm(dom, sel, alg, auid, header_b, .None, "invalid d or s tag")
+    }
+    // RFC 8301: rsa-sha1 is rejected; only rsa-sha256 and ed25519-sha256 (RFC 8463) are accepted.
+    let is_ed25519 = match alg {
+        "rsa-sha256" => false
+        "ed25519-sha256" => true
+        _ => return dkim_perm(dom, sel, alg, auid, header_b, .None, "unsupported algorithm $alg")
+    }
+    // Check `q=` query method if present.
+    if find_tag(tags, "q") is .Some(q_tag) {
+        let .Some(q_parts) = tag_split_trimmed(raw, q_tag, ':', 16) else {
+            return dkim_perm(dom, sel, alg, auid, header_b, .None, "malformed q tag")
+        }
+        let has_dns_txt = false
+        for method in q_parts {
+            if dns.to_lower(method) == "dns/txt" { has_dns_txt = true }
+        }
+        if !has_dns_txt {
+            return dkim_perm(dom, sel, alg, auid, header_b, .None, "unsupported query method")
+        }
+    }
+    // Check `c=` canonicalization.
+    let (hdr_form, body_form) = match find_tag(tags, "c") {
+        .Some(c_tag) => {
+            let .Some(c_parts) = tag_split_trimmed(raw, c_tag, '/', 4) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, .None, "malformed c tag")
+            }
+            let .Some(pair) = parse_canon_parts(c_parts) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, .None, "invalid canonicalization")
+            }
+            pair
+        }
+        .None => (dkim.Form.Simple, dkim.Form.Simple)
+    }
+    // Check `l=` body length limit.
+    let body_limit: Option<u64> = match find_tag(tags, "l") {
+        .Some(l_tag) => {
+            let .Some(l_str) = tag_atomic(raw, l_tag) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, .None, "malformed l tag")
+            }
+            let .Some(n) = parse_u64_strict(l_str) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, .None, "invalid l tag")
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+    // Check `i=` AUID domain relationship with `d=` (RFC 6376 section 3.5).
+    // Present-but-empty or malformed `i=` must fail with PermError, never collapse to absent.
+    let auid_domain = ""
+    if i_opt is .Some(i_tag) {
+        let .Some(val) = tag_trimmed(raw, i_tag) else {
+            return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "malformed i tag")
+        }
+        if val.is_empty() {
+            return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "empty i tag")
+        }
+        let .Some(at_pos) = auid_at_index(val) else {
+            return dkim_perm(dom, sel, alg, val, header_b, body_limit, "invalid i tag")
+        }
+        auid_domain = normalize_domain(val[at_pos + 1..val.len()])
+        if auid_domain.is_empty() || !dns.is_host_name(auid_domain) || !domain_is_or_subdomain(auid_domain, dom) {
+            return dkim_perm(dom, sel, alg, val, header_b, body_limit, "i domain is not a subdomain of d")
+        }
+    }
+    // Check `t=` and `x=` timestamps (RFC 6376 section 3.5 & 6.1.1).
+    let sig_t: Option<u64> = match find_tag(tags, "t") {
+        .Some(t_tag) => {
+            let .Some(t_str) = tag_atomic(raw, t_tag) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "malformed t tag")
+            }
+            let .Some(n) = parse_u64_strict(t_str) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "invalid t tag")
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let sig_x: Option<u64> = match find_tag(tags, "x") {
+        .Some(x_tag) => {
+            let .Some(x_str) = tag_atomic(raw, x_tag) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "malformed x tag")
+            }
+            let .Some(n) = parse_u64_strict(x_str) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "invalid x tag")
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+    if sig_t is .Some(tv) && sig_x is .Some(xv) && xv <= tv {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "x timestamp is not after t")
+    }
+    if sig_x is .Some(xv) && now.to_u64() > xv {
+        return DkimSignatureResult {
+            result: .Fail, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: false, reason: "signature expired",
+        }
+    }
+    // Check `h=` header list: bounded, non-empty valid names, and must include `from` (RFC 6376 section 5.4).
+    let .Some(h_tag) = find_tag(tags, "h") else {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "missing h tag")
+    }
+    let .Some(h_parts) = tag_split_trimmed(raw, h_tag, ':', MAX_H_NAMES) else {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "malformed or oversized h tag")
+    }
+    let h_names = Vec.new<str>()
+    let signs_from = false
+    for part in h_parts {
+        if part.is_empty() {
+            return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "empty header name in h tag")
+        }
+        if dns.to_lower(part) == "from" { signs_from = true }
+        h_names.push(part.clone())
+    }
+    if !signs_from {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "From header not signed")
+    }
+    // Decode `bh=` and `b=`.
+    let .Some(bh_tag) = find_tag(tags, "bh") else {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "missing bh tag")
+    }
+    let .Some(bh_str) = tag_squeezed(raw, bh_tag) else {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "malformed bh tag")
+    }
+    let claimed_bh = std.enc.base64_decode_vec(std.bytes.of_str(bh_str), .Standard) catch {
+        std.Malformed { .. } => return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "invalid base64 in bh")
+    }
+    if b_str.is_empty() {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "empty b tag")
+    }
+    let sig_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b_str), .Standard) catch {
+        std.Malformed { .. } => return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "invalid base64 in b")
+    }
+
+    // Verify body hash before spending DNS lookups (cheap local check; also checks `l=` bounds).
+    let .Some(actual_bh) = cached_body_hash(body, body_form, body_limit, mut body_cache) else {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "body length limit l exceeds canonical body")
+    }
+    if !std.bytes.eq(claimed_bh, actual_bh) {
+        return DkimSignatureResult {
+            result: .Fail, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: false, reason: "body hash did not verify",
+        }
+    }
+
+    // Look up public key in DNS at `<selector>._domainkey.<domain>`.
+    let qname = "$sel._domainkey.$dom"
+    if !dns.is_host_name(qname) {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "invalid DNS key name")
+    }
+    let key_ans = resolve_budgeted(mut cache, resolver, mut budget, qname, .Txt) catch {
+        e => return DkimSignatureResult {
+            result: .TempError, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: false, reason: e.why,
+        }
+    }
+    let key_txt = match key_ans {
+        .NoName | .NoData => return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "no key for signature")
+        .Found { data, .. } => {
+            let .Some(raw_key) = pick_dkim_key_txt(data) else {
+                return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "no valid key record")
+            }
+            raw_key
+        }
+    }
+    if key_txt.len() > MAX_KEY_RECORD_BYTES {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "key record too large")
+    }
+    let key_rec = parse_dkim_key_record(key_txt) catch {
+        e => return dkim_perm(dom, sel, alg, auid, header_b, body_limit, e.why)
+    }
+    // Check key record constraints (RFC 6376 section 3.6.1).
+    let expected_k = if is_ed25519 { "ed25519" } else { "rsa" }
+    if key_rec.key_type != expected_k {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "key type mismatch")
+    }
+    if !key_rec.allows_sha256 {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "key does not allow sha256")
+    }
+    if !key_rec.allows_email {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "key service type does not allow email")
+    }
+    if key_rec.strict_domain && !auid_domain.is_empty() && auid_domain != dom {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "strict domain alignment violated by i tag")
+    }
+    if key_rec.public_key.is_empty() {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "key revoked")
+    }
+
+    // Compute header digest with `b=` value stripped (RFC 6376 section 3.7).
+    let .Some(b_tag) = find_tag(tags, "b") else {
+        return dkim_perm(dom, sel, alg, auid, header_b, body_limit, "missing b tag")
+    }
+    let empty_sig = std.bytes.Bytes.with_capacity(raw.len)
+    empty_sig.push_bytes(raw[0..b_tag.from])
+    empty_sig.push_bytes(raw[b_tag.to..raw.len])
+    let digest = dkim.signature_digest(message, fields, h_names, own, empty_sig.view_of(), hdr_form)
+
+    // Verify cryptographically through OpenSSL (`dkim.Verifier`).
+    let check = if is_ed25519 {
+        dkim.Verifier.verify_ed25519_sha256(key_rec.public_key, digest, sig_bytes)
+    } else {
+        dkim.Verifier.verify_rsa_sha256(key_rec.public_key, digest, sig_bytes)
+    }
+    match check {
+        .Valid => DkimSignatureResult {
+            result: .Pass, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: key_rec.testing, reason: "",
+        }
+        .BadSignature => DkimSignatureResult {
+            result: .Fail, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: key_rec.testing, reason: "signature did not verify",
+        }
+        .WeakKey => DkimSignatureResult {
+            result: .PermError, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: key_rec.testing, reason: "weak key (below 1024 bits)",
+        }
+        .TooLargeKey => DkimSignatureResult {
+            result: .PermError, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: key_rec.testing, reason: "key exceeds 4096 bits",
+        }
+        .BadKey => DkimSignatureResult {
+            result: .PermError, domain: dom, selector: sel, algorithm: alg,
+            auid, header_b, body_length: body_limit, testing: key_rec.testing, reason: "unusable public key",
+        }
+    }
+}
+
+priv fn auid_at_index(auid: str) -> Option<u64> {
+    let i = auid.len()
+    while i > 0 {
+        i -= 1
+        if auid.byte(i) == '@' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pick_dkim_key_txt(data: Vec<dns.Data>) -> Option<Vec<u8>> {
+    let first: Option<Vec<u8>> = .None
+    for item in data {
+        if item is .Txt { text } {
+            if first is .None { first = .Some(text.clone()) }
+            if looks_like_dkim_key(text) { return .Some(text.clone()) }
+        }
+    }
+    first
+}
+
+priv fn looks_like_dkim_key(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len && is_fws_byte(bytes[i]) { i += 1 }
+    if i >= bytes.len || bytes[i] != 'v' { return false }
+    i += 1
+    while i < bytes.len && is_fws_byte(bytes[i]) { i += 1 }
+    if i >= bytes.len || bytes[i] != '=' { return false }
+    i += 1
+    while i < bytes.len && is_fws_byte(bytes[i]) { i += 1 }
+    if bytes.len - i < 5 || !std.bytes.eq(bytes[i..i + 5], b"DKIM1") { return false }
+    let j = i + 5
+    while j < bytes.len && is_fws_byte(bytes[j]) { j += 1 }
+    j == bytes.len || bytes[j] == ';'
+}
+
+priv struct DkimKeyRecord {
+    priv key_type: str
+    priv public_key: Vec<u8>
+    priv allows_sha256: bool
+    priv allows_email: bool
+    priv testing: bool
+    priv strict_domain: bool
+}
+
+priv fn parse_dkim_key_record(raw: [u8]) -> DkimKeyRecord fails { ParseError } {
+    let .Some(tags) = parse_tag_list(raw, 0) else { fail parse_err("malformed DKIM key record") }
+    // RFC 6376 section 3.6.1: if `v=` is present, it MUST be the first tag and equal "DKIM1".
+    if find_tag(tags, "v") is .Some(v_tag) {
+        if tags.is_empty() || tags[0].name != "v" { fail parse_err("v tag must be first in DKIM key record") }
+        let .Some(v_val) = tag_atomic(raw, v_tag) else { fail parse_err("malformed v tag in key record") }
+        if v_val != "DKIM1" { fail parse_err("unsupported DKIM key version") }
+    }
+    let key_type = match find_tag(tags, "k") {
+        .Some(k_tag) => dns.to_lower(tag_atomic(raw, k_tag) ?? { fail parse_err("malformed k tag") })
+        .None => "rsa"
+    }
+    let allows_sha256 = match find_tag(tags, "h") {
+        .Some(h_tag) => {
+            let h_parts = tag_split_trimmed(raw, h_tag, ':', 16) ?? { fail parse_err("malformed h tag in key") }
+            let ok = false
+            for alg in h_parts { if dns.to_lower(alg) == "sha256" { ok = true } }
+            ok
+        }
+        .None => true
+    }
+    let allows_email = match find_tag(tags, "s") {
+        .Some(s_tag) => {
+            let s_parts = tag_split_trimmed(raw, s_tag, ':', 16) ?? { fail parse_err("malformed s tag in key") }
+            let ok = false
+            for svc in s_parts {
+                let low = dns.to_lower(svc)
+                if low == "*" || low == "email" { ok = true }
+            }
+            ok
+        }
+        .None => true
+    }
+    let testing = false
+    let strict_domain = false
+    if find_tag(tags, "t") is .Some(t_tag) {
+        let t_parts = tag_split_trimmed(raw, t_tag, ':', 16) ?? { fail parse_err("malformed t tag in key") }
+        for flag in t_parts {
+            let low = dns.to_lower(flag)
+            if low == "y" { testing = true }
+            else if low == "s" { strict_domain = true }
+        }
+    }
+    let .Some(p_tag) = find_tag(tags, "p") else { fail parse_err("missing p tag in DKIM key record") }
+    let p_str = tag_squeezed(raw, p_tag) ?? { fail parse_err("malformed p tag in DKIM key record") }
+    let public_key = if p_str.is_empty() {
+        Vec.new<u8>()
+    } else {
+        std.enc.base64_decode_vec(std.bytes.of_str(p_str), .Standard) catch {
+            _ => fail parse_err("invalid base64 in p tag")
+        }
+    }
+    DkimKeyRecord { key_type, public_key, allows_sha256, allows_email, testing, strict_domain }
+}

@@ -163,11 +163,16 @@ int32_t bloodmta_pin_fast(void) { return 0; }
 #endif
 
 #include <stdatomic.h>
+#if defined(__aarch64__) && !defined(__clang__) && defined(__ARM_ACLE)
+#include <arm_acle.h>
+#endif
 
 void bloodmta_relax(void) {
     for (unsigned i = 0; i < 256; ++i) {
 #if defined(__aarch64__) && defined(__clang__)
         __builtin_arm_yield();
+#elif defined(__aarch64__) && defined(__ARM_ACLE)
+        __yield();
 #elif defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #else

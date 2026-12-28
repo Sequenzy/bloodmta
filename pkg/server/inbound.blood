@@ -15,12 +15,17 @@ priv fn take_clients(mut s: Server, listener: u64) needs { std.sys.Net, std.sys.
             true
         }
         if raw < 0 { return }
-        add_client(mut s, raw)
+        add_client_on(mut s, raw, listener)
     }
 }
 
 priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
+    add_client_on(mut s, raw, 0)
+}
+
+priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     let count = s.connections().0
+    s.total_in_connections += 1
     let place = s.free_inbound.pop() ?? s.inbound.len()
     s.serial = s.serial.wrapping_add(1)
     let link = new_link(raw, s.serial, now_ms() + INBOUND_IDLE_MS)
@@ -33,16 +38,31 @@ priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, s
     let may_relay = is_allowed(s.config.relay_from, ip)
     let fresh = Inbound { link, session, ip, may_relay, waiting: false }
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
+    if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
+    if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
         close_inbound(mut s, place)
         return
+    }
+    if s.trace_in > 0 {
+        let now = now_ms()
+        let serial = s.inbound[place].link.serial
+        let peer_ip = s.inbound[place].ip.clone()
+        emit_inbound_event(mut s, serial, peer_ip, "Connected", "", false, 0, now)
+        let greet = s.inbound[place].link.out.clone()
+        trace_inbound_write(mut s, place, greet.view_of(), now)
     }
     if !flush_link(mut s.inbound[place].link, mut s.poller, INBOUND, place) || count >= s.config.max_inbound { close_inbound(mut s, place) }
 }
 
 /// Closes a client's connection and lets go of all it held: a half-sent message can be large.
-priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if !s.inbound[i].link.live { return }
+    if s.trace_in > 0 {
+        let serial = s.inbound[i].link.serial
+        let peer_ip = s.inbound[i].ip.clone()
+        emit_inbound_event(mut s, serial, peer_ip, "Closed", "", false, 0, now_ms())
+    }
     close_link(mut s.inbound[i].link, mut s.poller)
     s.inbound_bytes -= s.inbound[i].held_bytes
     s.inbound[i].held_bytes = 0
@@ -51,6 +71,8 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
     clear_inbound_policy(mut s.inbound[i])
+    if !s.auth_slots.is_empty() { clear_auth_slot(mut s, i) }
+    if !s.tracking_ids.is_empty() && i < s.tracking_ids.len() { s.tracking_ids[i] = "" }
     s.free_inbound.push(i)
 }
 
@@ -92,12 +114,21 @@ priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.
             close_inbound(mut s, i)
             return
         }
-        .Secured => s.inbound[i].session.tls_started()
+        .Secured => {
+            s.inbound[i].session.tls_started()
+            if s.trace_in > 0 {
+                let serial = s.inbound[i].link.serial
+                let peer_ip = s.inbound[i].ip.clone()
+                emit_inbound_event(mut s, serial, peer_ip, "TlsStarted", "", false, 0, now)
+            }
+        }
         .Closed => { close_inbound(mut s, i); return }
         .Bytes => {}
     }
     s.inbound[i].link.deadline_ms = now + INBOUND_IDLE_MS
     grant_capacity(mut s, i)
+    if s.trace_in > 0 { s.inbound[i].session.set_tracing(true, has_inbound_body_tracer(s)) }
+    else { s.inbound[i].session.set_tracing(false, false) }
     // Keep the worker's hot receive buffer mapped. Moving it to every
     // large DATA session forces the next recv to fault new pages in.
     if s.config.worker != 0 { s.inbound[i].session.feed(s.buf.view_of()) }
@@ -118,9 +149,12 @@ priv fn grant_capacity(mut s: Server, i: u64) {
 
 /// Lets the session work until it needs more bytes or a commit. Once we are stopping, it
 /// has nothing more to say.
-priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
+priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     // Also called after a commit with the remainder of an earlier read.
     grant_capacity(mut s, i)
+    if s.trace_in > 0 { s.inbound[i].session.set_tracing(true, has_inbound_body_tracer(s)) }
+    else { s.inbound[i].session.set_tracing(false, false) }
+    let trace_from = if s.trace_in > 0 { s.inbound[i].link.out.len() } else { 0 }
     if s.stopping { s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Shutting down") }
     loop {
         let accounts = s.config.auth.view_of()
@@ -128,6 +162,15 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
             .NeedInput => break
             .Close => { s.inbound[i].link.closing = true; break }
             .StartTls => {
+                if s.trace_in > 0 {
+                    let items = s.inbound[i].session.take_trace()
+                    if !items.is_empty() { emit_inbound_trace_items(mut s, i, move items, now) }
+                    if s.inbound[i].link.out.len() > trace_from {
+                        let sent = std.bytes.Bytes.new()
+                        sent.push_bytes(s.inbound[i].link.out.view_range(trace_from, s.inbound[i].link.out.len()))
+                        trace_inbound_write(mut s, i, sent.view_of(), now)
+                    }
+                }
                 if !secure_link(mut s.inbound[i].link, false, "", false) { close_inbound(mut s, i); return }
                 break
             }
@@ -138,7 +181,12 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
             }
             .Message => {
                 clear_inbound_policy(mut s.inbound[i])
-                if s.async_policy && policy.Policy.active().message {
+                if !s.auth_slots.is_empty() && has_auth_slot(s, i) {
+                    start_inbound_auth(mut s, i, now)
+                    if s.inbound[i].waiting { break }
+                    continue
+                }
+                if s.async_policy && policy.Policy.active().message && !is_report_transaction(s, i) {
                     s.msg_pending.push(Waiting { at: i, serial: s.inbound[i].link.serial })
                 } else {
                     // Signed and stored together with the others of this turn: see `settle`.
@@ -149,6 +197,15 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
             }
         }
     }
+    if s.trace_in > 0 {
+        let items = s.inbound[i].session.take_trace()
+        if !items.is_empty() { emit_inbound_trace_items(mut s, i, move items, now) }
+        if s.inbound[i].link.out.len() > trace_from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[i].link.out.view_range(trace_from, s.inbound[i].link.out.len()))
+            trace_inbound_write(mut s, i, sent.view_of(), now)
+        }
+    }
     let held = s.inbound[i].session.buffer_bytes()
     s.inbound_bytes = s.inbound_bytes - s.inbound[i].held_bytes + held
     s.inbound[i].held_bytes = held
@@ -157,6 +214,30 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
 }
 
 priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } {
+    if !s.config.report_receivers.is_empty() {
+        let listener = report_listener_of(s, i)
+        let rx = match_report_receiver(s.config.report_receivers, listener, to)
+        let existing = s.inbound[i].session.recipients()
+        if existing.len > 0 {
+            let prev_rx = match_report_receiver(s.config.report_receivers, listener, existing[0])
+            if rx != prev_rx {
+                s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                    code: 451, enhanced: "4.5.3", text: "Report recipients cannot be mixed with relay or different report receivers",
+                })
+                return
+            }
+        }
+        if rx is .Some(_) {
+            if existing.len >= MAX_REPORT_RCPTS {
+                s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                    code: 452, enhanced: "4.5.3", text: "Too many report recipients",
+                })
+                return
+            }
+            s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            return
+        }
+    }
     if !s.inbound[i].may_relay && !s.inbound[i].session.authenticated() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Relaying denied" })
     } else if smtp.domain_of(to).is_empty() {
@@ -181,6 +262,33 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
 /// Whether the client is still the one that `w` was made for.
 priv fn is_there(s: Server, w: Waiting) -> bool { s.inbound[w.at].link.live && s.inbound[w.at].link.serial == w.serial }
 
+/// Strips any incoming header matching the configured tracking header name so a sender
+/// cannot inject a duplicate tracking field ahead of BloodMTA's authenticated one.
+priv fn strip_client_tracking(mut s: Server, at: u64) {
+    let .Some(tcfg) = s.config.tracking else { return }
+    let body = s.inbound[at].session.body()
+    let .Some(cleaned) = reports.strip_header(body, tcfg.header_name) else { return }
+    let _ = s.inbound[at].session.exchange_body(move cleaned)
+    let held = s.inbound[at].session.buffer_bytes()
+    s.inbound_bytes = s.inbound_bytes - s.inbound[at].held_bytes + held
+    s.inbound[at].held_bytes = held
+}
+
+priv fn single_recipient(session: smtp.Session) -> str {
+    let rcpts = session.recipients()
+    if rcpts.len == 1 { rcpts[0].clone() } else { "" }
+}
+
+priv fn set_tracking_id(mut s: Server, at: u64, move tid: str) {
+    if tid.is_empty() && s.tracking_ids.is_empty() { return }
+    while s.tracking_ids.len() <= at { s.tracking_ids.push("") }
+    s.tracking_ids[at] = move tid
+}
+
+priv fn take_tracking_id(mut s: Server, at: u64) -> str {
+    if at < s.tracking_ids.len() { std.mem.replace(mut s.tracking_ids[at], "") } else { "" }
+}
+
 /// Inline preparation for the unsigned server or a single turn without workers.
 priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
     let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
@@ -195,24 +303,58 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
         arrived = move kept
         if arrived.is_empty() { return }
     }
+    let has_tracking = s.config.tracking is .Some(_)
+    if has_tracking {
+        for w in arrived { if is_there(s, w) { strip_client_tracking(mut s, w.at) } }
+    }
     s.rounds = s.rounds.wrapping_add(1)
     let round = s.rounds
     if (!s.config.signing.is_empty() || active.dkim) && arrived.len() > 1 && parallel_width(s) > 1 && parallel_width(s) == std.tasks.Tasks.width() {
         let config = s.config
         let clients = s.inbound.view_of()
-        let tops: Vec<Result<std.bytes.Bytes, mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
+        if !has_tracking {
+            let tops: Vec<Result<std.bytes.Bytes, mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
+                let client = clients[w.at]
+                if !client.link.live || client.link.serial != w.serial { Result.Err(mta.Rejection.Busy) }
+                else { try mta.prepare(config.signing, config.hostname, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.body(), seconds(now)) }
+            }
+            for i in 0..arrived.len() {
+                if is_there(s, arrived[i]) { store_prepared(mut s, arrived[i], tops[i], now) }
+            }
+            return
+        }
+        let tops: Vec<Result<(std.bytes.Bytes, str), mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
             let client = clients[w.at]
             if !client.link.live || client.link.serial != w.serial { Result.Err(mta.Rejection.Busy) }
             else if !active.dkim {
-                try mta.prepare(config.signing, config.hostname, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.body(), seconds(now))
+                try mta.prepare_with_tracking(
+                    config.signing, config.hostname, message_tag(config.worker, round, w.at),
+                    client.session.sender().address, single_recipient(client.session),
+                    client.session.identity(), "", client.session.body(), seconds(now),
+                    config.worker, config.tracking,
+                )
             } else {
                 let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => client.session.identity() }
                 let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
-                prepare_with_dkim_policy(config, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.recipients().to_vec(), tenant, campaign, client.policy_meta.clone(), client.session.body(), seconds(now))
+                prepare_with_dkim_policy_tracking(
+                    config, message_tag(config.worker, round, w.at), client.session.sender().address,
+                    client.session.recipients().to_vec(), single_recipient(client.session),
+                    tenant, campaign, client.policy_meta.clone(), client.session.body(), seconds(now),
+                )
             }
         }
-        for i in 0..arrived.len() {
-            if is_there(s, arrived[i]) { store_prepared(mut s, arrived[i], tops[i], now) }
+        let i = 0u64
+        for item in move tops {
+            if is_there(s, arrived[i]) {
+                match move item {
+                    .Ok((bytes, tid)) => {
+                        set_tracking_id(mut s, arrived[i].at, move tid)
+                        store_prepared(mut s, arrived[i], .Ok(move bytes), now)
+                    }
+                    .Err(why) => store_prepared(mut s, arrived[i], .Err(why), now)
+                }
+            }
+            i += 1
         }
         return
     }
@@ -220,14 +362,34 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
         if !is_there(s, w) { continue }
         let client = s.inbound[w.at]
         let session = client.session
-        let top = if !active.dkim {
-            try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at), session.sender().address, session.body(), seconds(now))
+        if !has_tracking && !active.dkim {
+            let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at), session.sender().address, session.body(), seconds(now))
+            store_prepared(mut s, w, top, now)
+            continue
+        }
+        let res = if !active.dkim {
+            try mta.prepare_with_tracking(
+                s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at),
+                session.sender().address, single_recipient(session),
+                session.identity(), "", session.body(), seconds(now),
+                s.config.worker, s.config.tracking,
+            )
         } else {
             let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => session.identity() }
             let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
-            prepare_with_dkim_policy(s.config, message_tag(s.config.worker, round, w.at), session.sender().address, session.recipients().to_vec(), tenant, campaign, client.policy_meta, session.body(), seconds(now))
+            prepare_with_dkim_policy_tracking(
+                s.config, message_tag(s.config.worker, round, w.at), session.sender().address,
+                session.recipients().to_vec(), single_recipient(session),
+                tenant, campaign, client.policy_meta, session.body(), seconds(now),
+            )
         }
-        store_prepared(mut s, w, top, now)
+        match res {
+            .Ok((bytes, tid)) => {
+                if !tid.is_empty() { set_tracking_id(mut s, w.at, move tid) }
+                store_prepared(mut s, w, .Ok(bytes), now)
+            }
+            .Err(why) => store_prepared(mut s, w, .Err(why), now)
+        }
     }
 }
 
@@ -236,34 +398,51 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     // when the next successfully prepared message must wait for a new batch.
     if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
     let result: Result<(), smtp.Refusal> = match top {
-        .Ok(bytes) => store_for_login(mut s, w.at, bytes.view_of(), now)
-        .Err(why) => .Err(refusal_for(why))
+        .Ok(bytes) => {
+            if s.auth_slots.is_empty() {
+                store_for_login(mut s, w.at, bytes.view_of(), now)
+            } else {
+                store_with_auth_header(mut s, w.at, bytes.view_of(), now)
+            }
+        }
+        .Err(why) => {
+            if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+            if !s.tracking_ids.is_empty() && w.at < s.tracking_ids.len() { s.tracking_ids[w.at] = "" }
+            .Err(refusal_for(why))
+        }
     }
     clear_inbound_policy(mut s.inbound[w.at])
     match result {
         .Ok(_) => s.waiting.push(w)
         .Err(why) => {
             s.inbound[w.at].waiting = false
+            let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
             s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, why)
+            if s.trace_in > 0 && s.inbound[w.at].link.out.len() > from {
+                let sent = std.bytes.Bytes.new()
+                sent.push_bytes(s.inbound[w.at].link.out.view_range(from, s.inbound[w.at].link.out.len()))
+                trace_inbound_write(mut s, w.at, sent.view_of(), now)
+            }
             pump_inbound(mut s, w.at, now)
         }
     }
 }
 
 priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
-    stage_client(mut s.engine, s.inbound[i], top, now)
+    let tid = take_tracking_id(mut s, i)
+    stage_client(mut s.engine, s.inbound[i], top, tid, now)
 }
 
-priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], tracking_id: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let c = client.session
     let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => c.identity() }
     let campaign = match client.policy_campaign { .Some(v) => v.clone(), .None => "" }
     let m = mta.Incoming {
         sender: c.sender().address, recipients: c.recipients().to_vec(),
         eight_bit: c.body_is_eight_bit() || client.policy_eight_bit,
-        utf8: c.sender().utf8,
+        utf8: c.sender().utf8 || client.policy_eight_bit,
         tenant, campaign, pool: client.policy_pool.clone(), meta: client.policy_meta.clone(),
-        helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
+        tracking_id: tracking_id.clone(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
     }
     try engine.accept(m, top, c.body(), seconds(now))
 }

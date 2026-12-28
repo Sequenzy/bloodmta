@@ -370,7 +370,7 @@ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n
     (c_hi) += (uint64_t)(_c >> 64); \
 } while (0)
 
-#define LANES_BARRIER() atomic_signal_fence(memory_order_relaxed)
+#define LANES_BARRIER() atomic_signal_fence(memory_order_acq_rel)
 
 /* Constant-time CIOS 11-limb Montgomery multiplication: r = a * b * 2^-704 mod p->modulus. */
 LANES_NOINLINE void scalar_mul_683(uint64_t r[SCALAR_LIMBS], const uint64_t a[SCALAR_LIMBS], const uint64_t b[SCALAR_LIMBS], const scalar_prime *p) {

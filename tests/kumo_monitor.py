@@ -67,7 +67,7 @@ def samples():
         if line.startswith("# TYPE "):
             _, _, current, kind = line.split()
             assert current not in result
-            assert kind == ("counter" if current.startswith("total_messages_") else "gauge")
+            assert kind == ("counter" if current.startswith("total_") else "gauge")
             result[current] = {}
             continue
         name, label, value, count = re.fullmatch(r'(\w+)(?:\{(\w+)="([^"]*)"\})? (\d+)', line).groups()
@@ -76,7 +76,7 @@ def samples():
             assert label == "queue"
         elif name.endswith("_by_provider"):
             assert label == "provider"
-        elif name.startswith("total_messages_") or name in ("ready_count", "connection_count"):
+        elif name.startswith("total_") or name in ("ready_count", "connection_count"):
             assert label == "service"
         result[name][value] = int(count)
     return result

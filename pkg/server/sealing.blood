@@ -4,7 +4,7 @@ namespace server
 
 priv const MAX_SEALS: u64 = 16
 priv struct Seal { priv socket: Waiting, priv job: mta.Unsigned }
-priv struct Sealed { priv socket: Waiting, priv result: Result<mta.Outbound, mta.Unsigned> }
+priv struct Sealed { priv socket: Waiting, priv result: Result<mta.Outbound, mta.Unsigned>, priv status: SplitStatus = .Ordinary }
 
 priv fn seal_work(move work: Seal, signing: Vec<dkim.Setup>, policy_hash: str) -> Sealed needs { dkim.Signer, policy.Policy } {
     let Seal { socket, job } = move work
@@ -12,7 +12,8 @@ priv fn seal_work(move work: Seal, signing: Vec<dkim.Setup>, policy_hash: str) -
 }
 
 priv fn finish_seal(mut s: Server, move answer: Sealed, now: u64, running: bool) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
-    let Sealed { socket, result } = move answer
+    let Sealed { socket, result, status } = move answer
+    record_split(mut s, status)
     let i = socket.at
     s.sealing -= 1
     let valid = s.outbound[i].link.live && s.outbound[i].link.serial == socket.serial && s.outbound[i].sealing
@@ -21,7 +22,7 @@ priv fn finish_seal(mut s: Server, move answer: Sealed, now: u64, running: bool)
     match move result {
         .Err(job) => s.engine.sign_failed(move job, seconds(now))
         .Ok(message) => {
-            if valid && running && !s.stopping { send_envelope(mut s, i, move message) }
+            if valid && running && !s.stopping { send_envelope(mut s, i, move message, now) }
             else { s.engine.put_back(move message, seconds(now)) }
         }
     }
@@ -42,7 +43,7 @@ priv fn sign_inline(mut s: Server, now: u64) needs { std.sys.Fs, spool.Hardware,
 /// Only one result needs to interrupt a sleeping poll. Arm before checking
 /// the channel so a completion on either side of that check is observable.
 /// During a commit or a socket burst, workers can just enqueue their result.
-priv fn seal_wait(done: std.sync.Channel<Sealed>, armed: std.sync.Atomic<bool>, wait: u64) -> u64 {
+priv fn worker_wait<T>(done: std.sync.Channel<T>, armed: std.sync.Atomic<bool>, wait: u64) -> u64 {
     if wait == 0 || done.len() > 0 { return 0 }
     armed.store(true, .SeqCst)
     if done.len() > 0 { armed.store(false, .Release); return 0 }
@@ -61,16 +62,18 @@ priv fn claim_wake(armed: std.sync.Atomic<bool>) -> bool {
 /// signer empties before it sleeps.
 priv struct Crew {
     priv backlog: std.sync.Channel<Seal>
-    priv lanes: Vec<std.sync.Channel<Seal>>
+    priv lanes: Vec<std.sync.Channel<Assignment>>
+    priv parallel: bool = false
+    priv join: std.sync.Mutex<Join>
     /// Bit i is set while signer i sleeps on lane i. Whoever clears it owes
     /// that signer a job, or is the signer itself.
     priv idle: std.sync.Atomic<u64>
 }
 
 priv fn new_crew(width: u64) -> Crew {
-    let lanes = Vec.new_linear<std.sync.Channel<Seal>>()
-    for _ in 0..width { lanes.push_linear(std.sync.Channel.new<Seal>(0)) }
-    Crew { backlog: std.sync.Channel.new<Seal>(0), lanes: move lanes, idle: std.sync.Atomic.new(0u64) }
+    let lanes = Vec.new_linear<std.sync.Channel<Assignment>>()
+    for _ in 0..width { lanes.push_linear(std.sync.Channel.new<Assignment>(0)) }
+    Crew { backlog: std.sync.Channel.new<Seal>(0), lanes: move lanes, idle: std.sync.Atomic.new(0u64), join: std.sync.Mutex.new(Join {}) }
 }
 
 priv fn close_crew(c: Crew) {
@@ -79,7 +82,8 @@ priv fn close_crew(c: Crew) {
 }
 
 priv fn release_crew(move c: Crew) {
-    let Crew { backlog, lanes, idle } = move c
+    let Crew { backlog, lanes, idle, join, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move join)
     std.sync.Channel.release(move backlog)
     std.Vec.drain_with(move lanes) { move lane => std.sync.Channel.release(move lane) }
     let _ = std.sync.Atomic.into_inner(move idle)
@@ -114,12 +118,12 @@ priv fn Crew.first_idle(c: Crew) -> Option<u64> {
 
 /// Only the socket loop sends. Gives the job back once the crew has stopped.
 priv fn give_job(c: Crew, move job: Seal) -> Option<Seal> {
-    if c.first_idle() is .Some(i) { return put(c.lanes[i], move job) }
+    if c.first_idle() is .Some(i) { return assign(c.lanes[i], move job, false) }
     if put(c.backlog, move job) is .Some(back) { return .Some(move back) }
     // A signer may have gone to sleep just before the job arrived.
     if c.first_idle() is .Some(i) {
         match c.backlog.try_recv() {
-            .Ok(first) => return put(c.lanes[i], move first)
+            .Ok(first) => return assign(c.lanes[i], move first, false)
             // Someone else took it, so nobody owes this signer anything.
             .Err(_) => { let _ = c.idle.fetch_add(1u64 << i, .SeqCst) }
         }
@@ -136,9 +140,9 @@ priv fn put(to: std.sync.Channel<Seal>, move job: Seal) -> Option<Seal> {
 }
 
 /// The next job for signer i, or none once the crew is closed and empty.
-priv fn next_job(c: Crew, i: u64) -> Option<Seal> {
+priv fn next_job(c: Crew, i: u64) -> Option<Assignment> {
     loop {
-        if c.backlog.try_recv() is .Ok(job) { return .Some(move job) }
+        if c.backlog.try_recv() is .Ok(job) { return .Some(.Message { work: move job, split: false }) }
         let _ = c.idle.fetch_add(1u64 << i, .SeqCst)
         // Look again: a job may have arrived before the loop saw us idle.
         // If the loop has claimed us meanwhile, our lane gets a job.
@@ -146,15 +150,15 @@ priv fn next_job(c: Crew, i: u64) -> Option<Seal> {
     }
     let job = c.lanes[i].recv() catch { std.sync.ChannelClosed { .. } => {
         let _ = c.claim(i)
-        return if c.backlog.try_recv() is .Ok(last) { .Some(move last) } else { .None }
+        return if c.backlog.try_recv() is .Ok(last) { .Some(.Message { work: move last, split: false }) } else { .None }
     } }
     .Some(move job)
 }
 
-priv fn sealer(crew: Crew, at: u64, done: std.sync.Channel<Sealed>, armed: std.sync.Atomic<bool>, wake: Option<std.sys.Waker>, signing: Vec<dkim.Setup>, policy_hash: str) needs { dkim.Signer, policy.Policy } {
+priv fn sealer(crew: Crew, at: u64, done: std.sync.Channel<Sealed>, armed: std.sync.Atomic<bool>, wake: Option<std.sys.Waker>, signing: Vec<dkim.Setup>, policy_hash: str) needs { dkim.Signer, std.sys.Clock, policy.Policy } {
     loop {
         let .Some(job) = next_job(crew, at) else { return }
-        let answer = seal_work(move job, signing, policy_hash)
+        let .Some(answer) = perform(crew, move job, signing, policy_hash) else { continue }
         if done.try_send(move answer) is .Err(_) { return }
         if wake is .Some(signal) && claim_wake(armed) { signal.wake() }
     }
@@ -162,8 +166,12 @@ priv fn sealer(crew: Crew, at: u64, done: std.sync.Channel<Sealed>, armed: std.s
 
 priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
     if s.seals.is_empty() { return }
+    let split = crew.parallel && allow_pair(mut s)
     for job in move std.mem.replace(mut s.seals, Vec.new<Seal>()) {
-        if give_job(crew, move job) is .Some(back) { s.seals.push(move back) }
+        if split && claim_lone(crew) {
+            if assign(crew.lanes[0], move job, true) is .Some(back) { s.seals.push(move back) }
+            else { s.pair_pending = true }
+        } else if give_job(crew, move job) is .Some(back) { s.seals.push(move back) }
     }
     if !s.seals.is_empty() { fail std.sys.io(.Invalid, "delivery signer") }
 }

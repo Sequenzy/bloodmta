@@ -29,12 +29,22 @@ repository or external mail account is required.
   can inspect counts and manage temporary holds on individual queues.
 - [Signing profiles](docs/dkim-identities.md) bind each envelope domain
   to a visible From domain and up to two DKIM identities.
+  With delivery signing, [parallel DKIM](API.md#optional-parallel-dkim-signing)
+  can use a second idle worker for two RSA signatures on one message.
+  See [sustained delivery results](bench/mta/results/sustained/README.md)
+  for the effects of quota checks and signing time on throughput.
+  The [v5 delivery measurements](bench/mta/results/delivery-cpu/README.md)
+  compare CPU time per message and throughput at fixed CPU budgets.
 - [Delivery limits](docs/configuration.md) bound outbound connections,
   message buffers and outstanding MX lookups. A fixed relay with
   `outbound_tls = "verified"` now requires `smart_host_name`.
 - [Retained events](docs/event-atomicity.md) recover committed decisions
   after a crash. These opt-in formats require a fresh finite spool, retain
   message bodies and change DSN handling. Stop the relay before export.
+- [Bounce classification, VERP, and report processing](docs/bounces-feedback.md)
+  classifies SMTP failures using operator-editable rule files, rewrites or
+  decodes VERP return paths, adds an authenticated tracking header before DKIM
+  signing, and durably logs inbound RFC 3464 DSN and RFC 5965 ARF reports.
 
 For KumoMTA clients, [native Static injection](docs/kumo-native.md)
 accepts raw MIME at `POST /api/inject/v1` on an opt-in journal account.
@@ -46,9 +56,9 @@ The [raw](docs/kumo-compare.md) and [structured](docs/kumo-compare-builder.md)
 loopback checks compare the delivered messages with KumoMTA. See
 [monitoring](docs/kumo-monitor.md) for queue depths and traffic counters.
 
-The [live sender](docs/live-events.md) forwards committed v8 and v9 events to a
-signed loopback inbox. Compare the result against a [stopped journal
-export](docs/notifications.md). A [report importer](docs/feedback.md)
+The [live sender](docs/live-events.md) forwards committed retained journal
+events (`v10`/`v11`, and legacy `v8`/`v9`) to a signed loopback inbox. Compare
+the result against a [stopped journal export](docs/notifications.md). A [report importer](docs/feedback.md)
 matches collector-authenticated feedback to delivered mail for manual review.
 The [crash drill](docs/retained-drill.md) exercises
 both journal layouts and shows how a lost final SMTP reply can still
