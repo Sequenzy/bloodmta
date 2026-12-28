@@ -1,0 +1,377 @@
+namespace shaping
+
+priv fn base_site() -> policy.SiteConfig {
+    policy.SiteConfig {
+        limits: queue.Limits {
+            max_connections: 10,
+            connect_rate: queue.Rate { count: 100, per_ms: 60_000 },
+            message_rate: queue.Rate { count: 500, per_ms: 60_000 },
+        },
+        per_connection: 50,
+        tls: .Opportunistic,
+    }
+}
+
+priv fn site_ctx(source: str, site: str, domain: str, provider: str, mx: Vec<str>) -> policy.SiteContext {
+    let ready = if source.is_empty() { "unspecified->$site@smtp_client" } else { "$source->$site@smtp_client" }
+    policy.SiteContext {
+        source: source.clone(), site: site.clone(), provider: provider.clone(),
+        ready_name: ready, domain: domain.clone(), mx_hosts: mx.clone(),
+    }
+}
+
+priv fn deferred_log(ms: u64, source: str, ready_site: str, domain: str, tenant: str, campaign: str, text: str) -> policy.LogRecord {
+    policy.LogRecord {
+        ms,
+        kind: .Deferred,
+        id: 1,
+        recipient: "user@$domain",
+        text: text.clone(),
+        reply_code: policy.parse_reply_code(text),
+        source: source.clone(),
+        site: ready_site.clone(),
+        tenant: tenant.clone(),
+        campaign: campaign.clone(),
+        domain: domain.clone(),
+    }
+}
+
+test "TOML parsing, multi-file merge precedence, replace_base and per-source overrides" {
+    let file1 = """
+["default"]
+connection_limit = 8
+max_connection_rate = "60/min"
+max_deliveries_per_connection = 25
+enable_tls = "Opportunistic"
+idle_timeout = "30s"
+
+[provider."mailcorp"]
+match = [{ MXSuffix = ".mailcorp.test" }]
+connection_limit = 6
+max_message_rate = "120/min"
+
+["example.org"]
+connection_limit = 5
+max_deliveries_per_connection = 15
+
+["example.org".sources."src-a"]
+connection_limit = 2
+
+[["example.org".automation]]
+regex = "421 .* slow down"
+action = { SetConfig = { name = "connection_limit", value = 1 } }
+duration = "5m"
+"""
+    let file2 = """
+["example.org"]
+max_deliveries_per_connection = 10
+
+["example.org".sources."src-a"]
+max_message_rate = "10/s"
+
+[["example.org".automation]]
+regex = ["451 .* busy", "452 .* full"]
+trigger = { Threshold = [2, "1m"] }
+action = "Suspend"
+duration = "2m"
+
+["isolated.org"]
+mx_rollup = false
+connection_limit = 3
+enable_tls = "Required"
+"""
+    let rules = parse_and_merge([
+        NamedToml { name: "base.toml", content: file1.clone() },
+        NamedToml { name: "local.toml", content: file2 },
+    ])?
+    assert rules.total_rules == 2
+    assert !rules.has_delivery_rules
+
+    provide { std.sys.Random.Fixed } {
+        let eng = Engine.new(move rules)?
+        // Default section applies to unmatched domain.
+        let def = eng.apply_site_config(site_ctx("", "mx.other.test", "other.test", "", ["mx.other.test"]), base_site(), 1000)
+        assert def.limits.max_connections == 8 && def.per_connection == 25 && def.idle_timeout_ms == 30_000
+
+        // Provider match overlays default.
+        let prov = eng.apply_site_config(site_ctx("", "mx1.mailcorp.test", "cust.test", "", ["mx1.mailcorp.test"]), base_site(), 1000)
+        assert prov.limits.max_connections == 6 && prov.limits.message_rate == queue.Rate { count: 120, per_ms: 60_000 }
+
+        // Merged domain + per-source override from both files.
+        let dom_a = eng.apply_site_config(site_ctx("src-a", "mx.example.org", "example.org", "", ["mx.example.org"]), base_site(), 1000)
+        assert dom_a.limits.max_connections == 2 && dom_a.per_connection == 10 && dom_a.limits.message_rate == queue.Rate { count: 10, per_ms: 1000 }
+        let dom_b = eng.apply_site_config(site_ctx("src-b", "mx.example.org", "example.org", "", ["mx.example.org"]), base_site(), 1000)
+        assert dom_b.limits.max_connections == 5 && dom_b.per_connection == 10
+
+        // mx_rollup = false and Required TLS.
+        let iso = eng.apply_site_config(site_ctx("", "mx.shared.test", "isolated.org", "", ["mx.shared.test"]), base_site(), 1000)
+        assert !iso.mx_rollup && iso.limits.max_connections == 3 && iso.tls == .Required
+    }
+
+    // replace_base clears earlier settings and automation rules for that section.
+    let file3 = """
+["example.org"]
+replace_base = true
+connection_limit = 12
+"""
+    let replaced = parse_and_merge([
+        NamedToml { name: "base.toml", content: file1 },
+        NamedToml { name: "replace.toml", content: file3 },
+    ])?
+    assert replaced.total_rules == 0
+    provide { std.sys.Random.Fixed } {
+        let eng = Engine.new(move replaced)?
+        let cfg = eng.apply_site_config(site_ctx("src-a", "mx.example.org", "example.org", "", ["mx.example.org"]), base_site(), 1000)
+        // Base per-source override (2) and per_connection (15) were cleared by replace_base.
+        assert cfg.limits.max_connections == 12 && cfg.per_connection == 25
+    }
+}
+
+test "TOML loader rejects unsupported settings, invalid actions, bad rates/durations and malformed triggers" {
+    let bad_cases: Vec<str> = [
+        "[\"example.org\"]\nunknown_option = 5\n",
+        "[\"example.org\"]\nconnection_limit = 0\n",
+        "[\"example.org\"]\nmax_connection_rate = \"0/s\"\n",
+        "[\"example.org\"]\nenable_tls = \"Bogus\"\n",
+        "[\"example.org\"]\nidle_timeout = \"2000s\"\n",
+        "[[\"example.org\".automation]]\nregex = \"421\"\naction = \"Bounce\"\nduration = \"5m\"\n",
+        "[[\"example.org\".automation]]\nregex = \"421\"\naction = { SetConfig = { name = \"bogus\", value = 1 } }\nduration = \"5m\"\n",
+        "[[\"example.org\".automation]]\nregex = \"(bad\"\naction = \"Suspend\"\nduration = \"5m\"\n",
+        "[[\"example.org\".automation]]\nregex = \"421\"\ntrigger = { Threshold = [0, \"1m\"] }\naction = \"Suspend\"\nduration = \"5m\"\n",
+        "[[\"example.org\".automation]]\nregex = \"421\"\naction = \"Suspend\"\nduration = \"50ms\"\n",
+        "[[\"example.org\".automation]]\nregex = \"421\"\naction = \"Suspend\"\nduration = \"5m\"\nextra_checks = { unknown = 1 }\n",
+    ]
+    for src in bad_cases {
+        assert (try parse_and_merge([NamedToml { name: "bad.toml", content: src.clone() }])) is .Err(_)
+    }
+}
+
+test "immediate and threshold triggers, sliding window expiry, and overlapping stronger-rule precedence" {
+    let cfg = """
+["example.net"]
+connection_limit = 10
+max_message_rate = "100/s"
+max_deliveries_per_connection = 50
+
+[["example.net".automation]]
+name = "mild-slowdown"
+regex = '421 4\\.7\\.0 mild'
+trigger = "Immediate"
+action = [
+    { SetConfig = { name = "connection_limit", value = 4 } },
+    { SetConfig = { name = "max_message_rate", value = "10/s" } }
+]
+duration = "10s"
+
+[["example.net".automation]]
+name = "severe-slowdown"
+regex = '421 4\\.7\\.0 severe'
+trigger = { Threshold = [3, "5s"] }
+action = [
+    { SetConfig = { name = "connection_limit", value = 1 } },
+    { SetConfig = { name = "max_message_rate", value = "2/s" } },
+    { SetConfig = { name = "max_deliveries_per_connection", value = 3 } }
+]
+duration = "3s"
+"""
+    let rules = parse_and_merge([NamedToml { name: "rules.toml", content: cfg }])?
+    provide { std.sys.Random.Fixed } {
+        let eng = Engine.new(move rules)?
+        let ctx_a = site_ctx("src-a", "mx.example.net", "example.net", "", ["mx.example.net"])
+        let ctx_b = site_ctx("src-b", "mx.example.net", "example.net", "", ["mx.example.net"])
+
+        // Immediate mild rule fires on 1st match for src-a only.
+        assert eng.observe(deferred_log(10_000, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 mild throttle"))
+        let c1 = eng.apply_site_config(ctx_a, base_site(), 10_000)
+        assert c1.limits.max_connections == 4 && c1.limits.message_rate == queue.Rate { count: 10, per_ms: 1000 }
+        // Unrelated source src-b is unaffected!
+        let cb = eng.apply_site_config(ctx_b, base_site(), 10_000)
+        assert cb.limits.max_connections == 10 && cb.limits.message_rate == queue.Rate { count: 100, per_ms: 1000 }
+
+        // Threshold [3, 5s]: 2 hits spread out then old ones expire -> does NOT fire.
+        assert !eng.observe(deferred_log(11_000, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 severe"))
+        assert !eng.observe(deferred_log(12_000, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 severe"))
+        // Advance 6s (> 5s window): previous 2 hits aged out, so a single hit does not trigger.
+        assert !eng.observe(deferred_log(18_000, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 severe"))
+        assert !eng.observe(deferred_log(18_100, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 severe"))
+        // 3rd hit within 5s fires severe rule (active 18_200..21_200)!
+        assert eng.observe(deferred_log(18_200, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 severe"))
+
+        // While both mild (expires 20_000) and severe (expires 21_200) are active, stronger severe wins.
+        let c2 = eng.apply_site_config(ctx_a, base_site(), 18_500)
+        assert c2.limits.max_connections == 1 && c2.limits.message_rate == queue.Rate { count: 2, per_ms: 1000 } && c2.per_connection == 3
+
+        // Re-trigger mild with longer expiry (28_500) while severe expires at 21_200.
+        assert eng.observe(deferred_log(18_500, "src-a", "src-a->mx.example.net@smtp_client", "example.net", "", "", "421 4.7.0 mild"))
+        let still_severe = eng.apply_site_config(ctx_a, base_site(), 20_500)
+        assert still_severe.limits.max_connections == 1 && still_severe.limits.message_rate == queue.Rate { count: 2, per_ms: 1000 }
+
+        // After severe expires (21_300), mild (expires 28_500) remains active!
+        assert eng.expire(21_300)
+        let back_to_mild = eng.apply_site_config(ctx_a, base_site(), 21_300)
+        assert back_to_mild.limits.max_connections == 4 && back_to_mild.limits.message_rate == queue.Rate { count: 10, per_ms: 1000 } && back_to_mild.per_connection == 50
+
+        // After mild expires (29_000), baseline static limits resume automatically!
+        assert eng.expire(29_000)
+        let recovered = eng.apply_site_config(ctx_a, base_site(), 29_000)
+        assert recovered.limits.max_connections == 10 && recovered.limits.message_rate == queue.Rate { count: 100, per_ms: 1000 }
+        let evs = eng.take_events()
+        assert evs.any({ e => e is .Activated { .. } }) && evs.any({ e => e is .Expired { .. } })
+    }
+}
+
+test "source, site, domain (mx_rollup=false), tenant and campaign suspension scoping" {
+    let cfg = """
+["example.net"]
+[["example.net".automation]]
+regex = "421 .* site-halt"
+action = "Suspend"
+duration = "10s"
+
+[["example.net".automation]]
+regex = "550 .* tenant-block"
+action = "SuspendTenant"
+duration = "10s"
+
+[["example.net".automation]]
+regex = "550 .* campaign-block"
+action = "SuspendCampaign"
+duration = "10s"
+
+["no-rollup.test"]
+mx_rollup = false
+[["no-rollup.test".automation]]
+regex = "421 .* isolate"
+action = "Suspend"
+duration = "10s"
+"""
+    let rules = parse_and_merge([NamedToml { name: "scope.toml", content: cfg }])?
+    provide { std.sys.Random.Fixed } {
+        let eng = Engine.new(move rules)?
+
+        // 1. Site Suspend scopes to (src-a, mx.shared.test), NOT (src-b, mx.shared.test).
+        assert eng.observe(deferred_log(1000, "src-a", "src-a->mx.shared.test@smtp_client", "example.net", "t1", "c1", "421 4.7.0 site-halt"))
+        assert eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "example.net", "", []), base_site(), 1000).suspended
+        assert !eng.apply_site_config(site_ctx("src-b", "mx.shared.test", "example.net", "", []), base_site(), 1000).suspended
+
+        // 2. mx_rollup=false suspends only (src-a, no-rollup.test), NOT (src-a, other.test) on the same MX.
+        assert eng.observe(deferred_log(1000, "src-a", "src-a->mx.other.test@smtp_client", "no-rollup.test", "", "", "421 4.7.0 isolate"))
+        assert eng.apply_site_config(site_ctx("src-a", "mx.other.test", "no-rollup.test", "", []), base_site(), 1000).suspended
+        assert !eng.apply_site_config(site_ctx("src-a", "mx.other.test", "other.test", "", []), base_site(), 1000).suspended
+
+        // 3. SuspendTenant suspends (t1, example.net) regardless of campaign, NOT t2 or other domains; no-op without tenant.
+        let b_no_tenant = policy.LogRecord { ms: 1000, kind: .Bounced, recipient: "u@example.net", domain: "example.net", text: "550 5.7.1 tenant-block", reply_code: 550 }
+        assert !eng.observe(b_no_tenant)
+        let b_t1 = policy.LogRecord { ms: 1000, kind: .Bounced, recipient: "u@example.net", domain: "example.net", tenant: "t1", campaign: "c1", text: "550 5.7.1 tenant-block", reply_code: 550 }
+        assert eng.observe(b_t1)
+        let qbase = policy.QueueConfig { retry: queue.RetryPolicy {} }
+        assert eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t1", campaign: "c2", sender: "", pool: "" }, qbase, 1000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t2", campaign: "c1", sender: "", pool: "" }, qbase, 1000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "other.net", tenant: "t1", campaign: "c1", sender: "", pool: "" }, qbase, 1000).suspended
+
+        // 4. SuspendCampaign suspends only (t2, promo, example.net), NOT (t2, trans, example.net); falls back to SuspendTenant if campaign empty.
+        let b_camp = policy.LogRecord { ms: 1000, kind: .Bounced, recipient: "u@example.net", domain: "example.net", tenant: "t2", campaign: "promo", text: "550 5.7.1 campaign-block", reply_code: 550 }
+        assert eng.observe(b_camp)
+        assert eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t2", campaign: "promo", sender: "", pool: "" }, qbase, 1000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t2", campaign: "trans", sender: "", pool: "" }, qbase, 1000).suspended
+
+        let b_camp_fallback = policy.LogRecord { ms: 1000, kind: .Bounced, recipient: "u@example.net", domain: "example.net", tenant: "t3", campaign: "", text: "550 5.7.1 campaign-block", reply_code: 550 }
+        assert eng.observe(b_camp_fallback)
+        assert eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t3", campaign: "any", sender: "", pool: "" }, qbase, 1000).suspended
+
+        // All expire after 10s.
+        assert eng.expire(12_000)
+        assert !eng.apply_site_config(site_ctx("src-a", "mx.shared.test", "example.net", "", []), base_site(), 12_000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t1", campaign: "c2", sender: "", pool: "" }, qbase, 12_000).suspended
+        assert !eng.apply_queue_config(policy.QueueContext { domain: "example.net", tenant: "t2", campaign: "promo", sender: "", pool: "" }, qbase, 12_000).suspended
+    }
+}
+
+test "bounded state eviction caps triggers, active overrides, and active suspensions" {
+    let cfg = """
+["default"]
+[["default".automation]]
+regex = "421 .* slow"
+trigger = { Threshold = [5, "1m"] }
+action = { SetConfig = { name = "connection_limit", value = 1 } }
+duration = "1m"
+
+[["default".automation]]
+regex = "451 .* hit"
+action = { SetConfig = { name = "connection_limit", value = 2 } }
+duration = "1m"
+
+[["default".automation]]
+regex = "452 .* halt"
+action = "Suspend"
+duration = "1m"
+"""
+    let rules = parse_and_merge([NamedToml { name: "bounded.toml", content: cfg }])?
+    provide { std.sys.Random.Fixed } {
+        let eng = Engine.with_limits(move rules, EngineLimits {
+            max_trigger_entries: 4,
+            max_active_overrides: 3,
+            max_active_suspensions: 3,
+            max_pending_events: 8,
+            max_rules_per_observe: 128,
+        })?
+        // Flood 20 distinct domains into triggers, overrides, and suspensions.
+        for i in 0..20u64 {
+            let dom = "d$i.example.test"
+            let ready = "src->mx$i.test@smtp_client"
+            let _ = eng.observe(deferred_log(1000 + i, "src", ready, dom, "", "", "421 4.7.0 slow"))
+            let _ = eng.observe(deferred_log(1000 + i, "src", ready, dom, "", "", "451 4.7.0 hit"))
+            let _ = eng.observe(deferred_log(1000 + i, "src", ready, dom, "", "", "452 4.7.0 halt"))
+        }
+        let m = eng.metrics(1100)
+        assert m.trigger_entries <= 4
+        assert m.active_overrides <= 3
+        assert m.active_suspensions <= 3
+        assert m.evictions_total > 0
+        assert eng.take_events().len() <= 8
+    }
+}
+
+test "live reload swaps rules atomically and rolls back cleanly on invalid config" {
+    let v1 = """
+["example.org"]
+connection_limit = 5
+[["example.org".automation]]
+regex = "421 .* alpha"
+action = { SetConfig = { name = "connection_limit", value = 1 } }
+duration = "1m"
+"""
+    let invalid = """
+["example.org"]
+unknown_field = true
+"""
+    let v2 = """
+["example.org"]
+connection_limit = 7
+[["example.org".automation]]
+regex = "421 .* beta"
+action = { SetConfig = { name = "connection_limit", value = 2 } }
+duration = "1m"
+"""
+    provide { std.sys.Random.Fixed } {
+        let initial = parse_and_merge([NamedToml { name: "shaping.toml", content: v1 }])?
+        let handle = Handle.from_ruleset(move initial, ["shaping.toml"])?
+        defer handle.release()
+        let ctx = site_ctx("src", "mx.example.org", "example.org", "", [])
+        assert handle.apply_site_config(ctx, base_site(), 1000).limits.max_connections == 5
+
+        // Invalid reload fails and keeps v1 active!
+        assert (try handle.reload_memory([NamedToml { name: "shaping.toml", content: invalid }], 2000)) is .Err(_)
+        assert handle.apply_site_config(ctx, base_site(), 2000).limits.max_connections == 5
+        assert handle.metrics(2000).reload_errors_total == 1 && handle.metrics(2000).reloads_total == 0
+
+        // Valid reload swaps to v2 atomically!
+        let res = handle.reload_memory([NamedToml { name: "shaping.toml", content: v2 }], 3000)?
+        assert res.loaded_rules == 1 && res.reloads_total == 1
+        assert handle.apply_site_config(ctx, base_site(), 3000).limits.max_connections == 7
+        // Old alpha regex no longer triggers, new beta regex does!
+        assert !handle.observe(deferred_log(3100, "src", "src->mx.example.org@smtp_client", "example.org", "", "", "421 4.7.0 alpha"))
+        assert handle.observe(deferred_log(3200, "src", "src->mx.example.org@smtp_client", "example.org", "", "", "421 4.7.0 beta"))
+        assert handle.apply_site_config(ctx, base_site(), 3200).limits.max_connections == 2
+    }
+}
