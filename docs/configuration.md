@@ -107,6 +107,15 @@ listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
 Public Suffix List setup and license notes, `Authentication-Results` handling
 and event log fields.
 
+## Bounce classification, VERP, and report processing
+
+Bounce classification (`[bounce_classifier]`), VERP return-path rewriting and
+decoding (`[verp]`), authenticated outbound tracking headers
+(`[tracking_header]`), and inbound DSN/ARF report intake (`[[report_receiver]]`)
+are all off by default. See [bounce classification and report processing](bounces-feedback.md)
+for rule file syntax, forgery protection, unparseable mail handling, event
+schemas, and spool compatibility.
+
 ## SMTP memory limits
 
 Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity

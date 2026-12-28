@@ -38,6 +38,7 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
     let fresh = Inbound { link, session, ip, may_relay, waiting: false }
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
     if !s.config.inbound_auth.is_empty() { set_auth_slot(mut s, place, listener) }
+    if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
         close_inbound(mut s, place)
         return
@@ -56,6 +57,7 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
     if !s.auth_slots.is_empty() { clear_auth_slot(mut s, i) }
+    if !s.tracking_ids.is_empty() && i < s.tracking_ids.len() { s.tracking_ids[i] = "" }
     s.free_inbound.push(i)
 }
 
@@ -148,6 +150,24 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
 }
 
 priv fn judge_recipient(mut s: Server, i: u64, to: str) {
+    if !s.config.report_receivers.is_empty() {
+        let listener = report_listener_of(s, i)
+        let is_report = match_report_receiver(s.config.report_receivers, listener, to) is .Some(_)
+        let existing = s.inbound[i].session.recipients()
+        if existing.len > 0 {
+            let prev_report = match_report_receiver(s.config.report_receivers, listener, existing[0]) is .Some(_)
+            if is_report != prev_report {
+                s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                    code: 451, enhanced: "4.5.3", text: "Report recipients cannot be mixed with relay recipients",
+                })
+                return
+            }
+        }
+        if is_report {
+            s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            return
+        }
+    }
     if !s.inbound[i].may_relay && !s.inbound[i].session.authenticated() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Relaying denied" })
     } else if smtp.domain_of(to).is_empty() {
@@ -162,30 +182,104 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) {
 /// Whether the client is still the one that `w` was made for.
 priv fn is_there(s: Server, w: Waiting) -> bool { s.inbound[w.at].link.live && s.inbound[w.at].link.serial == w.serial }
 
+/// Strips any incoming header matching the configured tracking header name so a sender
+/// cannot inject a duplicate tracking field ahead of BloodMTA's authenticated one.
+priv fn strip_client_tracking(mut s: Server, at: u64) {
+    let .Some(tcfg) = s.config.tracking else { return }
+    let body = s.inbound[at].session.body()
+    let .Some(cleaned) = reports.strip_header(body, tcfg.header_name) else { return }
+    let old = s.inbound[at].session.exchange_body(move cleaned)
+    s.inbound_bytes = s.inbound_bytes - old.cap() + s.inbound[at].session.buffer_bytes()
+    s.inbound[at].held_bytes = s.inbound[at].session.buffer_bytes()
+}
+
+priv fn single_recipient(session: smtp.Session) -> str {
+    let rcpts = session.recipients()
+    if rcpts.len == 1 { rcpts[0].clone() } else { "" }
+}
+
+priv fn set_tracking_id(mut s: Server, at: u64, move tid: str) {
+    if tid.is_empty() && s.tracking_ids.is_empty() { return }
+    while s.tracking_ids.len() <= at { s.tracking_ids.push("") }
+    s.tracking_ids[at] = move tid
+}
+
+priv fn take_tracking_id(mut s: Server, at: u64) -> str {
+    if at < s.tracking_ids.len() { std.mem.replace(mut s.tracking_ids[at], "") } else { "" }
+}
+
 /// Inline preparation for the unsigned server or a single turn without workers.
 priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
     let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
     if arrived.is_empty() { return }
+    let has_tracking = s.config.tracking is .Some(_)
+    if has_tracking {
+        for w in arrived { if is_there(s, w) { strip_client_tracking(mut s, w.at) } }
+    }
     s.rounds = s.rounds.wrapping_add(1)
     let round = s.rounds
     if !s.config.signing.is_empty() && arrived.len() > 1 && parallel_width(s) > 1 && parallel_width(s) == std.tasks.Tasks.width() {
         let config = s.config
         let clients = s.inbound.view_of()
-        let tops: Vec<Result<std.bytes.Bytes, mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
+        if !has_tracking {
+            let tops: Vec<Result<std.bytes.Bytes, mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
+                let client = clients[w.at]
+                if !client.link.live || client.link.serial != w.serial { Result.Err(mta.Rejection.Busy) }
+                else { try mta.prepare(config.signing, config.hostname, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.body(), seconds(now)) }
+            }
+            for i in 0..arrived.len() {
+                if is_there(s, arrived[i]) { store_prepared(mut s, arrived[i], tops[i], now) }
+            }
+            return
+        }
+        let tops: Vec<Result<(std.bytes.Bytes, str), mta.Rejection>> = std.tasks.par_map_dynamic(arrived.view_of(), 1) { w =>
             let client = clients[w.at]
             if !client.link.live || client.link.serial != w.serial { Result.Err(mta.Rejection.Busy) }
-            else { try mta.prepare(config.signing, config.hostname, message_tag(config.worker, round, w.at), client.session.sender().address, client.session.body(), seconds(now)) }
+            else {
+                try mta.prepare_with_tracking(
+                    config.signing, config.hostname, message_tag(config.worker, round, w.at),
+                    client.session.sender().address, single_recipient(client.session),
+                    client.session.identity(), "", client.session.body(), seconds(now),
+                    config.worker, config.tracking,
+                )
+            }
         }
-        for i in 0..arrived.len() {
-            if is_there(s, arrived[i]) { store_prepared(mut s, arrived[i], tops[i], now) }
+        let i = 0u64
+        for item in move tops {
+            if is_there(s, arrived[i]) {
+                match move item {
+                    .Ok((bytes, tid)) => {
+                        set_tracking_id(mut s, arrived[i].at, move tid)
+                        store_prepared(mut s, arrived[i], .Ok(move bytes), now)
+                    }
+                    .Err(why) => store_prepared(mut s, arrived[i], .Err(why), now)
+                }
+            }
+            i += 1
         }
         return
     }
     for w in arrived {
         if !is_there(s, w) { continue }
         let session = s.inbound[w.at].session
-        let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at), session.sender().address, session.body(), seconds(now))
-        store_prepared(mut s, w, top, now)
+        if !has_tracking {
+            let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at), session.sender().address, session.body(), seconds(now))
+            store_prepared(mut s, w, top, now)
+            continue
+        }
+        let res = try mta.prepare_with_tracking(
+            s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at),
+            session.sender().address, single_recipient(session),
+            session.identity(), "", session.body(), seconds(now),
+            s.config.worker, s.config.tracking,
+        )
+        match res {
+            .Ok((bytes, tid)) => {
+                set_tracking_id(mut s, w.at, move tid)
+                store_prepared(mut s, w, .Ok(bytes), now)
+            }
+            .Err(why) => store_prepared(mut s, w, .Err(why), now)
+        }
     }
 }
 
@@ -203,6 +297,7 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
         }
         .Err(why) => {
             if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+            if !s.tracking_ids.is_empty() && w.at < s.tracking_ids.len() { s.tracking_ids[w.at] = "" }
             .Err(refusal_for(why))
         }
     }
@@ -217,14 +312,15 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
 }
 
 priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
-    stage_client(mut s.engine, s.inbound[i], top, now)
+    let tid = take_tracking_id(mut s, i)
+    stage_client(mut s.engine, s.inbound[i], top, tid, now)
 }
 
-priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], tracking_id: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware } {
     let c = client.session
     let m = mta.Incoming {
         sender: c.sender().address, recipients: c.recipients().to_vec(), eight_bit: c.body_is_eight_bit(), utf8: c.sender().utf8,
-        tenant: c.identity(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
+        tenant: c.identity(), tracking_id: tracking_id.clone(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
     }
     try engine.accept(m, top, c.body(), seconds(now))
 }

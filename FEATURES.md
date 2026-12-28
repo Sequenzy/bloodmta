@@ -67,10 +67,11 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Client-side MIME attachment builder
 - [x] [Single-recipient structured MIME](docs/kumo-builder.md) and [simple placeholders](docs/kumo-substitutions.md) through the adapter
 - [ ] Full templates, multi-recipient personalization and deferred generation
-- [ ] Bounce classification, VERP, bounce mailbox parsing
+- [x] [Bounce classification, VERP and bounce email parsing](docs/bounces-feedback.md)
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
-- [ ] Built-in feedback collection and automated complaint handling
+- [x] [Built-in ARF feedback collection and tracking headers](docs/bounces-feedback.md)
+- [ ] Automated complaint handling and suppression
 - [x] [Native Static injection](docs/kumo-native.md) with a journal receipt and required idempotency key
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports

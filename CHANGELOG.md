@@ -43,6 +43,13 @@ First experimental preview. Use only with local test mail.
   with RFC 8601 `Authentication-Results` headers, forged-header stripping,
   OpenSSL RSA-SHA256 and Ed25519 verification, configurable Public Suffix List
   loading, `inbound_auth` JSON events and optional DMARC enforcement.
+- Add optional [bounce classification, VERP, outbound tracking headers, and
+  inbound DSN/ARF report processing](docs/bounces-feedback.md): operator-editable
+  TOML rule files with a built-in IANA rule set (`rules/iana-bounces.toml`),
+  HMAC-authenticated and client-chosen VERP, AES-256-GCM tracking headers added
+  before DKIM signing, durable fsynced `oob_bounce`, `feedback` and
+  `report_unparseable` events with inbound SPF/DKIM/DMARC outcomes, and bounded
+  quarantine for unparseable mail.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

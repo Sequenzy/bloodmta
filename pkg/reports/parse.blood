@@ -1,0 +1,736 @@
+/// Safe, bounded parser for RFC 3464 Delivery Status Notifications (DSN) and
+/// RFC 5965 Abuse Reporting Format (ARF) complaint reports.
+///
+/// Treats all input as untrusted. Enforces strict bounds on message size, MIME depth,
+/// part counts, header counts, field lengths, line counts, and recipient counts.
+/// Never traps on malformed, truncated, or adversarial bytes.
+namespace reports
+
+pub const DEFAULT_MAX_REPORT_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_MIME_DEPTH: u64 = 4
+pub const MAX_MIME_PARTS: u64 = 16
+pub const MAX_HEADER_BYTES: u64 = 65_536
+pub const MAX_HEADER_FIELDS: u64 = 256
+pub const MAX_FIELD_VALUE: u64 = 4_096
+pub const MAX_MACHINE_BYTES: u64 = 65_536
+pub const MAX_RETURNED_HEAD_BYTES: u64 = 65_536
+pub const MAX_REPORT_RECIPIENTS: u64 = 100
+pub const MAX_LIST_ITEMS: u64 = 32
+pub const MAX_SCAN_LINES: u64 = 32_768
+priv const MAX_BOUNDARY_LEN: u64 = 70
+
+@derive(Eq, Show)
+pub struct ReportError {
+    /// Fixed machine-readable reason code (never contains raw untrusted text).
+    pub code: str
+}
+
+priv fn rep_err(code: str) -> ReportError { ReportError { code: code.clone() } }
+
+/// Headers extracted from the returned original message part (Part 3), when present.
+@derive(Eq, Show)
+pub struct ReturnedHeaders {
+    pub message_id: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub tracking_raw: str = ""
+}
+
+/// One per-recipient entry in an RFC 3464 DSN (`message/delivery-status`).
+@derive(Eq, Show)
+pub struct DsnRecipient {
+    pub final_recipient: str
+    pub original_recipient: str = ""
+    pub action: str
+    pub status: str
+    pub remote_mta: str = ""
+    pub diagnostic_code: str = ""
+    pub last_attempt_date: str = ""
+    pub final_log_id: str = ""
+    pub will_retry_until: str = ""
+}
+
+/// Parsed RFC 3464 / RFC 6533 Delivery Status Notification.
+@derive(Eq, Show)
+pub struct DsnReport {
+    pub reporting_mta: str = ""
+    pub original_envelope_id: str = ""
+    pub received_from_mta: str = ""
+    pub arrival_date: str = ""
+    pub dsn_gateway: str = ""
+    pub recipients: Vec<DsnRecipient> = []
+    pub returned: ReturnedHeaders = ReturnedHeaders {}
+}
+
+/// Parsed RFC 5965 Abuse Reporting Format complaint report.
+@derive(Eq, Show)
+pub struct ArfReport {
+    pub feedback_type: str
+    pub user_agent: str
+    pub version: str
+    pub incidents: u32 = 1
+    pub original_mail_from: str = ""
+    pub original_rcpt_to: Vec<str> = []
+    pub original_envelope_id: str = ""
+    pub reporting_mta: str = ""
+    pub source_ip: str = ""
+    pub arrival_date: str = ""
+    pub reported_auth_results: str = ""
+    pub reported_domains: Vec<str> = []
+    pub reported_uris: Vec<str> = []
+    pub returned: ReturnedHeaders = ReturnedHeaders {}
+}
+
+@derive(Eq, Show)
+pub enum ParsedReport {
+    Dsn { report: DsnReport },
+    Arf { report: ArfReport },
+}
+
+pub struct ParseOptions {
+    /// Maximum total raw message bytes inspected. Larger messages fail with `report_too_large`.
+    pub max_bytes: u64 = DEFAULT_MAX_REPORT_BYTES
+    /// Lowercased tracking header name to extract from returned original headers (optional).
+    pub tracking_header: str = ""
+}
+
+priv struct HeaderField {
+    priv name: str
+    priv value: str
+}
+
+priv struct MimeEntity {
+    priv media_type: str
+    priv report_type: str
+    priv boundary: str
+    priv transfer_encoding: str
+    priv body_from: u64
+    priv body_to: u64
+}
+
+/// Parses an untrusted MIME message as either an RFC 3464 DSN or an RFC 5965 ARF report.
+pub fn parse_report(raw: [u8], opts: ParseOptions) -> ParsedReport fails { ReportError } {
+    if raw.len == 0 { fail rep_err("empty_message") }
+    let limit = if opts.max_bytes == 0 { DEFAULT_MAX_REPORT_BYTES } else { opts.max_bytes }
+    if raw.len > limit { fail rep_err("report_too_large") }
+    let tracking_lower = dns.to_lower(opts.tracking_header)
+    find_and_parse(raw, 0, raw.len, 0, tracking_lower)?
+}
+
+priv fn find_and_parse(raw: [u8], start: u64, end: u64, depth: u64, tracking_lower: str) -> ParsedReport fails { ReportError } {
+    if depth > MAX_MIME_DEPTH { fail rep_err("mime_depth_exceeded") }
+    if start >= end { fail rep_err("invalid_mime") }
+    let ent = parse_entity(raw, start, end, "text/plain")?
+    if ent.media_type == "multipart/report" {
+        return parse_multipart_report(raw, ent, tracking_lower)?
+    }
+    if ent.media_type.starts_with("multipart/") && !ent.boundary.is_empty() {
+        if depth >= MAX_MIME_DEPTH { fail rep_err("mime_depth_exceeded") }
+        let parts = split_multipart(raw, ent.body_from, ent.body_to, ent.boundary)?
+        for (p_start, p_end) in parts {
+            let sub = try find_and_parse(raw, p_start, p_end, depth + 1, tracking_lower)
+            match move sub {
+                .Ok(found) => return move found
+                .Err(e) => if e.code == "mime_depth_exceeded" { fail move e }
+            }
+        }
+        fail rep_err("not_multipart_report")
+    }
+    fail rep_err("not_multipart_report")
+}
+
+priv fn parse_multipart_report(raw: [u8], ent: MimeEntity, tracking_lower: str) -> ParsedReport fails { ReportError } {
+    if ent.boundary.is_empty() { fail rep_err("invalid_boundary") }
+    let rtype = ent.report_type
+    if rtype != "delivery-status" && rtype != "feedback-report" {
+        fail rep_err("unsupported_report_type")
+    }
+    let parts = split_multipart(raw, ent.body_from, ent.body_to, ent.boundary)?
+    if parts.len() < 2 { fail rep_err("missing_machine_part") }
+    let machine_bytes = std.bytes.Bytes.new()
+    let have_machine = false
+    let returned = ReturnedHeaders {}
+    let have_returned = false
+    for (p_start, p_end) in parts {
+        let sub = parse_entity(raw, p_start, p_end, "text/plain")?
+        if !have_machine && rtype == "delivery-status" &&
+            (sub.media_type == "message/delivery-status" || sub.media_type == "message/global-delivery-status") {
+            machine_bytes = decode_machine_part(raw[sub.body_from..sub.body_to], sub.transfer_encoding)?
+            have_machine = true
+        } else if !have_machine && rtype == "feedback-report" && sub.media_type == "message/feedback-report" {
+            machine_bytes = decode_machine_part(raw[sub.body_from..sub.body_to], sub.transfer_encoding)?
+            have_machine = true
+        } else if !have_returned && is_returned_media(sub.media_type) {
+            returned = parse_returned_headers(raw, sub.body_from, sub.body_to, tracking_lower)
+            have_returned = true
+        }
+    }
+    if !have_machine { fail rep_err("missing_machine_part") }
+    if rtype == "feedback-report" {
+        if !have_returned { fail rep_err("missing_returned_part") }
+        let arf = parse_arf_machine(machine_bytes.view_of(), move returned)?
+        return .Arf { report: arf }
+    }
+    let dsn = parse_dsn_machine(machine_bytes.view_of(), move returned)?
+    .Dsn { report: dsn }
+}
+
+priv fn is_returned_media(media: str) -> bool {
+    media == "message/rfc822" || media == "text/rfc822-headers" ||
+        media == "message/global" || media == "message/global-headers"
+}
+
+/// Reads the next line in `raw[pos..end]`, accepting CRLF or bare LF.
+/// Returns `(line_end_without_eol, next_pos)`.
+priv fn next_line(raw: [u8], pos: u64, end: u64) -> (u64, u64) {
+    let lf = std.bytes.find_byte(raw, pos, end, '\n')
+    if lf == end {
+        let stop = if end > pos && raw[end - 1] == '\r' { end - 1 } else { end }
+        return (stop, end)
+    }
+    let stop = if lf > pos && raw[lf - 1] == '\r' { lf - 1 } else { lf }
+    (stop, lf + 1)
+}
+
+/// Splits an entity's header section from its body and parses unfolded headers.
+priv fn split_headers_and_body(raw: [u8], start: u64, end: u64, max_head: u64) -> (Vec<HeaderField>, u64) fails { ReportError } {
+    let fields = Vec.new<HeaderField>()
+    let at = start
+    let head_limit = std.num.min(end, start.saturating_add(max_head))
+    let lines = 0u64
+    let cur_name = ""
+    let cur_val = std.bytes.Bytes.new()
+    while at < end {
+        lines += 1
+        if lines > MAX_SCAN_LINES { fail rep_err("too_many_lines") }
+        let (line_end, next) = next_line(raw, at, end)
+        if line_end == at {
+            if !cur_name.is_empty() {
+                fields.push(HeaderField { name: cur_name, value: finalize_value(cur_val.view_of()) })
+            }
+            return (fields, next)
+        }
+        if next > head_limit { fail rep_err("headers_too_large") }
+        let line = raw[at..line_end]
+        if line[0] == ' ' || line[0] == '\t' {
+            if cur_name.is_empty() { fail rep_err("invalid_header_fold") }
+            let trimmed = trim_ascii_slice(line)
+            if trimmed.len > 0 {
+                if !cur_val.is_empty() { cur_val.push_byte(' ') }
+                if cur_val.len() + trimmed.len > MAX_FIELD_VALUE { fail rep_err("field_too_large") }
+                cur_val.push_bytes(trimmed)
+            }
+        } else {
+            if !cur_name.is_empty() {
+                fields.push(HeaderField { name: cur_name, value: finalize_value(cur_val.view_of()) })
+                cur_val.clear()
+            }
+            let colon = std.bytes.find_byte(line, 0, line.len, ':')
+            if colon == 0 || colon == line.len { fail rep_err("invalid_header") }
+            let name_slice = trim_ascii_slice(line[0..colon])
+            if name_slice.len == 0 || name_slice.len > 78 { fail rep_err("invalid_header") }
+            for b in name_slice {
+                if b <= 32 || b >= 127 { fail rep_err("invalid_header") }
+            }
+            if fields.len() >= MAX_HEADER_FIELDS { fail rep_err("too_many_fields") }
+            let name_str = std.text.from_utf8_slice(name_slice) catch { _ => fail rep_err("invalid_header") }
+            cur_name = dns.to_lower(name_str)
+            let val_slice = trim_ascii_slice(line[colon + 1..line.len])
+            if val_slice.len > MAX_FIELD_VALUE { fail rep_err("field_too_large") }
+            cur_val.push_bytes(val_slice)
+        }
+        at = next
+    }
+    if !cur_name.is_empty() {
+        fields.push(HeaderField { name: cur_name, value: finalize_value(cur_val.view_of()) })
+    }
+    (fields, end)
+}
+
+priv fn trim_ascii_slice(s: [u8]) -> [u8] from { s } {
+    let a = 0u64
+    while a < s.len && (s[a] == ' ' || s[a] == '\t') { a += 1 }
+    let b = s.len
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1 }
+    s[a..b]
+}
+
+priv fn finalize_value(bytes: [u8]) -> str {
+    // Preserve valid UTF-8, replacing control bytes with spaces so downstream JSON/logs stay clean.
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes {
+        if b == '\t' { out.push_byte(' ') }
+        else if b < 32 || b == 127 { out.push_byte('?') }
+        else { out.push_byte(b) }
+    }
+    match try std.text.from_utf8_slice(out.view_of()) {
+        .Ok(s) => s.trim().clone()
+        .Err(_) => {
+            let safe = std.bytes.Bytes.with_capacity(bytes.len)
+            for b in bytes { safe.push_byte(if b >= 32 && b < 127 { b } else { '?' }) }
+            (safe.into_str() ?? "").trim().clone()
+        }
+    }
+}
+
+priv fn first_header(fields: Vec<HeaderField>, name: str) -> Option<str> {
+    for f in fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+priv fn parse_entity(raw: [u8], start: u64, end: u64, default_media: str) -> MimeEntity fails { ReportError } {
+    let (fields, body_from) = split_headers_and_body(raw, start, end, MAX_HEADER_BYTES)?
+    let cte = dns.to_lower(first_header(fields, "content-transfer-encoding") ?? "7bit").trim().clone()
+    let ct_raw = first_header(fields, "content-type") ?? default_media
+    let (media_type, report_type, boundary) = parse_content_type(ct_raw)?
+    MimeEntity { media_type, report_type, boundary, transfer_encoding: cte, body_from, body_to: end }
+}
+
+/// Strips top-level RFC 822 comments `( ... )` outside quotes from a Content-Type header.
+priv fn strip_comments(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let in_quote = false
+    let depth = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if in_quote {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < bytes.len() { i += 1; out.push_byte(bytes[i]) }
+            else if c == '"' { in_quote = false }
+            i += 1
+            continue
+        }
+        if depth > 0 {
+            if c == '\\' && i + 1 < bytes.len() { i += 2; continue }
+            if c == '(' { depth += 1 }
+            else if c == ')' { depth -= 1 }
+            i += 1
+            continue
+        }
+        if c == '(' { depth = 1; i += 1; continue }
+        if c == '"' { in_quote = true }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str() ?? ""
+}
+
+priv fn parse_content_type(raw: str) -> (str, str, str) fails { ReportError } {
+    let clean = strip_comments(raw)
+    let bytes = std.bytes.of_str(clean)
+    let semi = std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), ';')
+    let media = dns.to_lower((std.text.from_utf8_slice(bytes.view_of()[0..semi]) catch { _ => fail rep_err("invalid_content_type") }).trim())
+    if media.is_empty() || !media.contains("/") { fail rep_err("invalid_content_type") }
+    let report_type = ""
+    let boundary = ""
+    let at = if semi < bytes.len() { semi + 1 } else { bytes.len() }
+    let param_count = 0u64
+    while at < bytes.len() {
+        param_count += 1
+        if param_count > 32 { fail rep_err("invalid_content_type") }
+        while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\t' || bytes[at] == ';') { at += 1 }
+        if at >= bytes.len() { break }
+        let eq = std.bytes.find_byte(bytes.view_of(), at, bytes.len(), '=')
+        if eq == bytes.len() { break }
+        let pname = dns.to_lower((std.text.from_utf8_slice(bytes.view_of()[at..eq]) catch { _ => fail rep_err("invalid_content_type") }).trim())
+        at = eq + 1
+        while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+        let val = std.bytes.Bytes.new()
+        if at < bytes.len() && bytes[at] == '"' {
+            at += 1
+            while at < bytes.len() && bytes[at] != '"' {
+                if bytes[at] == '\\' && at + 1 < bytes.len() { at += 1 }
+                val.push_byte(bytes[at])
+                at += 1
+            }
+            if at >= bytes.len() || bytes[at] != '"' { fail rep_err("invalid_content_type") }
+            at += 1
+            // Advance to next semicolon.
+            while at < bytes.len() && bytes[at] != ';' { at += 1 }
+        } else {
+            let next_semi = std.bytes.find_byte(bytes.view_of(), at, bytes.len(), ';')
+            val.push_bytes(trim_ascii_slice(bytes.view_of()[at..next_semi]))
+            at = next_semi
+        }
+        let pval = val.into_str() ?? ""
+        if pname == "report-type" { report_type = dns.to_lower(pval) }
+        else if pname == "boundary" { boundary = pval }
+    }
+    if !boundary.is_empty() && (boundary.len() > MAX_BOUNDARY_LEN || !valid_boundary(boundary)) {
+        fail rep_err("invalid_boundary")
+    }
+    (media, report_type, boundary)
+}
+
+priv fn valid_boundary(b: str) -> bool {
+    if b.is_empty() || b.len() > MAX_BOUNDARY_LEN || b.ends_with(" ") { return false }
+    for c in std.bytes.of_str(b) {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '\'' || c == '(' || c == ')' || c == '+' || c == '_' || c == ',' || c == '-' ||
+            c == '.' || c == '/' || c == ':' || c == '=' || c == '?' || c == ' '
+        if !ok { return false }
+    }
+    true
+}
+
+/// Splits a multipart body by `--boundary` lines, returning `(start, end)` byte spans per part.
+priv fn split_multipart(raw: [u8], body_from: u64, body_to: u64, boundary: str) -> Vec<(u64, u64)> fails { ReportError } {
+    let marker = std.bytes.Bytes.with_capacity(2 + boundary.len())
+    marker.push_str("--")
+    marker.push_str(boundary)
+    let mview = marker.view_of()
+    let parts = Vec.new<(u64, u64)>()
+    let part_start: Option<u64> = .None
+    let at = body_from
+    let lines = 0u64
+    let closed = false
+    while at < body_to {
+        lines += 1
+        if lines > MAX_SCAN_LINES { fail rep_err("too_many_lines") }
+        let (line_end, next) = next_line(raw, at, body_to)
+        let line = raw[at..line_end]
+        if line.len >= mview.len && std.bytes.eq(line[0..mview.len], mview) {
+            let suffix = trim_ascii_slice(line[mview.len..line.len])
+            let is_close = std.bytes.eq(suffix, b"--")
+            let is_open = suffix.len == 0
+            if is_open || is_close {
+                if part_start is .Some(p0) {
+                    // Trim the single line break preceding the boundary delimiter per RFC 2046 §5.1.1.
+                    let p1 = at
+                    if p1 > p0 && raw[p1 - 1] == '\n' { p1 -= 1 }
+                    if p1 > p0 && raw[p1 - 1] == '\r' { p1 -= 1 }
+                    parts.push((p0, p1))
+                }
+                if is_close { closed = true; break }
+                if parts.len() >= MAX_MIME_PARTS { fail rep_err("too_many_parts") }
+                part_start = .Some(next)
+            }
+        }
+        at = next
+    }
+    if !closed || parts.is_empty() { fail rep_err("invalid_boundary") }
+    parts
+}
+
+priv fn decode_machine_part(body: [u8], cte: str) -> std.bytes.Bytes fails { ReportError } {
+    if cte == "7bit" || cte == "8bit" || cte == "binary" || cte.is_empty() {
+        if body.len > MAX_MACHINE_BYTES { fail rep_err("machine_part_too_large") }
+        let out = std.bytes.Bytes.with_capacity(body.len)
+        out.push_bytes(body)
+        return out
+    }
+    if cte == "quoted-printable" {
+        if body.len > MAX_MACHINE_BYTES * 3 { fail rep_err("machine_part_too_large") }
+        return decode_qp(body)?
+    }
+    if cte == "base64" {
+        if body.len > MAX_MACHINE_BYTES * 2 { fail rep_err("machine_part_too_large") }
+        let stripped = std.bytes.Bytes.with_capacity(body.len)
+        for b in body {
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+            stripped.push_byte(b)
+        }
+        let decoded = std.enc.base64_decode_vec(stripped.view_of(), .Standard) catch {
+            _ => fail rep_err("invalid_encoding")
+        }
+        if decoded.len() > MAX_MACHINE_BYTES { fail rep_err("machine_part_too_large") }
+        let out = std.bytes.Bytes.with_capacity(decoded.len())
+        out.push_bytes(decoded.view_of())
+        return out
+    }
+    fail rep_err("unsupported_encoding")
+}
+
+priv fn decode_qp(body: [u8]) -> std.bytes.Bytes fails { ReportError } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(body.len, MAX_MACHINE_BYTES))
+    let i = 0u64
+    while i < body.len {
+        if body[i] == '=' {
+            if i + 1 < body.len && body[i + 1] == '\n' { i += 2; continue }
+            if i + 2 < body.len && body[i + 1] == '\r' && body[i + 2] == '\n' { i += 3; continue }
+            if i + 2 < body.len {
+                if std.enc.hex_nibble(body[i + 1]) is .Some(hi) && std.enc.hex_nibble(body[i + 2]) is .Some(lo) {
+                    if out.len() >= MAX_MACHINE_BYTES { fail rep_err("machine_part_too_large") }
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if out.len() >= MAX_MACHINE_BYTES { fail rep_err("machine_part_too_large") }
+        out.push_byte(body[i])
+        i += 1
+    }
+    out
+}
+
+/// Reads only the header block of the returned message part (up to `MAX_RETURNED_HEAD_BYTES`).
+priv fn parse_returned_headers(raw: [u8], start: u64, end: u64, tracking_lower: str) -> ReturnedHeaders {
+    let bounded_end = std.num.min(end, start.saturating_add(MAX_RETURNED_HEAD_BYTES))
+    let .Ok((fields, _)) = try split_headers_and_body(raw, start, bounded_end, MAX_RETURNED_HEAD_BYTES) else {
+        return ReturnedHeaders {}
+    }
+    let out = ReturnedHeaders {}
+    for f in fields {
+        if f.name == "message-id" && out.message_id.is_empty() { out.message_id = bound_str(f.value, 256) }
+        else if f.name == "from" && out.from.is_empty() { out.from = bound_str(f.value, 256) }
+        else if f.name == "to" && out.to.is_empty() { out.to = bound_str(f.value, 256) }
+        else if !tracking_lower.is_empty() && f.name == tracking_lower && out.tracking_raw.is_empty() {
+            out.tracking_raw = bound_str(f.value, 900)
+        }
+    }
+    out
+}
+
+priv fn bound_str(s: str, lim: u64) -> str {
+    if s.len() <= lim { return s.clone() }
+    s[0..s.floor_char_boundary(lim)].clone()
+}
+
+/// Splits a `message/delivery-status` body into blank-line-separated blocks.
+priv fn split_blocks(machine: [u8]) -> Vec<(u64, u64)> fails { ReportError } {
+    let blocks = Vec.new<(u64, u64)>()
+    let at = 0u64
+    let block_start: Option<u64> = .None
+    let lines = 0u64
+    while at < machine.len {
+        lines += 1
+        if lines > MAX_SCAN_LINES { fail rep_err("too_many_lines") }
+        let (line_end, next) = next_line(machine, at, machine.len)
+        if line_end == at {
+            if block_start is .Some(b0) {
+                blocks.push((b0, at))
+                block_start = .None
+                if blocks.len() > MAX_REPORT_RECIPIENTS + 2 { fail rep_err("too_many_recipients") }
+            }
+        } else if block_start is .None {
+            block_start = .Some(at)
+        }
+        at = next
+    }
+    if block_start is .Some(b0) {
+        blocks.push((b0, machine.len))
+    }
+    blocks
+}
+
+/// Parses a DSN typed recipient (`rfc822; user@example.org` or `utf-8; ...`).
+priv fn parse_typed_recipient(raw: str) -> Option<str> {
+    let .Ok(semi) = try raw.find(";") else { return .None }
+    let kind = dns.to_lower(raw[0..semi].trim())
+    if kind != "rfc822" && kind != "utf-8" { return .None }
+    let addr = raw[semi + 1..raw.len()].trim()
+    if addr.starts_with("<") && addr.ends_with(">") && addr.len() >= 2 {
+        addr = addr[1..addr.len() - 1].trim()
+    }
+    if addr.is_empty() || addr.len() > 320 || !addr.contains("@") { return .None }
+    .Some(addr.clone())
+}
+
+/// Extracts an enhanced status code (`[245].Y.Z`), discarding an optional trailing `(comment)`.
+priv fn parse_status_code(raw: str) -> Option<str> {
+    let s = raw.trim()
+    // Stop at whitespace or opening paren.
+    let end = 0u64
+    let bytes = std.bytes.of_str(s)
+    while end < bytes.len() && bytes[end] != ' ' && bytes[end] != '\t' && bytes[end] != '(' {
+        end += 1
+    }
+    let code = s[0..end].clone()
+    let parts = code.split(".")
+    if parts.len() != 3 { return .None }
+    if parts[0] != "2" && parts[0] != "4" && parts[0] != "5" { return .None }
+    for idx in 1..3u64 {
+        let p = parts[idx]
+        if p.is_empty() || p.len() > 3 { return .None }
+        for b in std.bytes.of_str(p) { if b < '0' || b > '9' { return .None } }
+    }
+    .Some(code.clone())
+}
+
+priv fn action_matches_status(action: str, status: str) -> bool {
+    if status.is_empty() { return false }
+    let cls = status.byte(0)
+    match action {
+        "failed" => cls == '4' || cls == '5'
+        "delayed" => cls == '4'
+        "delivered" | "relayed" | "expanded" => cls == '2'
+        _ => false
+    }
+}
+
+priv fn parse_dsn_machine(machine: [u8], move returned: ReturnedHeaders) -> DsnReport fails { ReportError } {
+    let blocks = split_blocks(machine)?
+    if blocks.len() < 2 { fail rep_err("invalid_dsn") }
+    if blocks.len() - 1 > MAX_REPORT_RECIPIENTS { fail rep_err("too_many_recipients") }
+    let (b0, b1) = blocks[0]
+    let (general, _) = split_headers_and_body(machine, b0, b1, MAX_HEADER_BYTES)?
+    let report = DsnReport { returned }
+    for f in general {
+        match f.name {
+            "reporting-mta" => if report.reporting_mta.is_empty() { report.reporting_mta = bound_str(f.value, 256) }
+            "original-envelope-id" => if report.original_envelope_id.is_empty() { report.original_envelope_id = bound_str(f.value, 256) }
+            "received-from-mta" => if report.received_from_mta.is_empty() { report.received_from_mta = bound_str(f.value, 256) }
+            "arrival-date" => if report.arrival_date.is_empty() { report.arrival_date = bound_str(f.value, 128) }
+            "dsn-gateway" => if report.dsn_gateway.is_empty() { report.dsn_gateway = bound_str(f.value, 256) }
+            _ => {}
+        }
+    }
+    if report.reporting_mta.is_empty() { fail rep_err("invalid_dsn") }
+    for idx in 1..blocks.len() {
+        let (r0, r1) = blocks[idx]
+        let (fields, _) = split_headers_and_body(machine, r0, r1, MAX_HEADER_BYTES)?
+        let final_rcpt = ""
+        let orig_rcpt = ""
+        let action = ""
+        let status = ""
+        let remote_mta = ""
+        let diagnostic = ""
+        let last_attempt = ""
+        let final_log_id = ""
+        let will_retry = ""
+        for f in fields {
+            match f.name {
+                "final-recipient" => {
+                    let .Some(addr) = parse_typed_recipient(f.value) else { fail rep_err("invalid_dsn") }
+                    final_rcpt = addr
+                }
+                "original-recipient" => {
+                    if parse_typed_recipient(f.value) is .Some(addr) { orig_rcpt = addr }
+                }
+                "action" => {
+                    let word = dns.to_lower(f.value.trim())
+                    // RFC 3464 allows an optional trailing comment on Action.
+                    if (try word.find(" ")) is .Ok(sp) { word = word[0..sp].clone() }
+                    if (try word.find("(")) is .Ok(lp) { word = word[0..lp].trim().clone() }
+                    action = word
+                }
+                "status" => {
+                    let .Some(code) = parse_status_code(f.value) else { fail rep_err("invalid_dsn") }
+                    status = code
+                }
+                "remote-mta" => if remote_mta.is_empty() { remote_mta = bound_str(f.value, 256) }
+                "diagnostic-code" => if diagnostic.is_empty() { diagnostic = bound_str(f.value, 1024) }
+                "last-attempt-date" => if last_attempt.is_empty() { last_attempt = bound_str(f.value, 128) }
+                "final-log-id" => if final_log_id.is_empty() { final_log_id = bound_str(f.value, 256) }
+                "will-retry-until" => if will_retry.is_empty() { will_retry = bound_str(f.value, 128) }
+                _ => {}
+            }
+        }
+        if final_rcpt.is_empty() || action.is_empty() || !action_matches_status(action, status) {
+            fail rep_err("invalid_dsn")
+        }
+        report.recipients.push(DsnRecipient {
+            final_recipient: final_rcpt,
+            original_recipient: orig_rcpt,
+            action,
+            status,
+            remote_mta,
+            diagnostic_code: diagnostic,
+            last_attempt_date: last_attempt,
+            final_log_id,
+            will_retry_until: will_retry,
+        })
+    }
+    if report.recipients.is_empty() { fail rep_err("invalid_dsn") }
+    report
+}
+
+priv fn parse_arf_address(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.starts_with("<") && s.ends_with(">") && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim()
+    }
+    if s.is_empty() || s.len() > 320 || !s.contains("@") { return .None }
+    .Some(s.clone())
+}
+
+priv fn valid_arf_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_arf_machine(machine: [u8], move returned: ReturnedHeaders) -> ArfReport fails { ReportError } {
+    let (fields, _) = split_headers_and_body(machine, 0, machine.len, MAX_HEADER_BYTES)?
+    let feedback_type = ""
+    let user_agent = ""
+    let version = ""
+    let incidents: u32 = 1
+    let have_incidents = false
+    let original_mail_from = ""
+    let original_rcpt_to = Vec.new<str>()
+    let original_envelope_id = ""
+    let reporting_mta = ""
+    let source_ip = ""
+    let arrival_date = ""
+    let reported_auth = ""
+    let reported_domains = Vec.new<str>()
+    let reported_uris = Vec.new<str>()
+    for f in fields {
+        match f.name {
+            "feedback-type" => {
+                if !feedback_type.is_empty() { fail rep_err("invalid_arf") }
+                let ft = dns.to_lower(f.value.trim())
+                if !valid_arf_token(ft) { fail rep_err("invalid_arf") }
+                feedback_type = ft
+            }
+            "user-agent" => {
+                if !user_agent.is_empty() { fail rep_err("invalid_arf") }
+                user_agent = bound_str(f.value.trim(), 256)
+            }
+            "version" => {
+                if !version.is_empty() { fail rep_err("invalid_arf") }
+                version = f.value.trim().clone()
+            }
+            "incidents" => {
+                if have_incidents { fail rep_err("invalid_arf") }
+                let n = std.num.parse_u64(f.value.trim()) catch { _ => fail rep_err("invalid_arf") }
+                if n == 0 || n > std.u32.MAX.to_u64() { fail rep_err("invalid_arf") }
+                incidents = n.to_u32()
+                have_incidents = true
+            }
+            "original-mail-from" => {
+                if original_mail_from.is_empty() && parse_arf_address(f.value) is .Some(addr) {
+                    original_mail_from = addr
+                }
+            }
+            "original-rcpt-to" => {
+                if original_rcpt_to.len() >= MAX_REPORT_RECIPIENTS { fail rep_err("too_many_recipients") }
+                if parse_arf_address(f.value) is .Some(addr) { original_rcpt_to.push(addr) }
+            }
+            "original-envelope-id" => if original_envelope_id.is_empty() { original_envelope_id = bound_str(f.value, 256) }
+            "reporting-mta" => if reporting_mta.is_empty() { reporting_mta = bound_str(f.value, 256) }
+            "source-ip" => if source_ip.is_empty() { source_ip = bound_str(f.value, 64) }
+            "arrival-date" | "received-date" => if arrival_date.is_empty() { arrival_date = bound_str(f.value, 128) }
+            "authentication-results" => if reported_auth.is_empty() { reported_auth = bound_str(f.value, 512) }
+            "reported-domain" => {
+                if reported_domains.len() < MAX_LIST_ITEMS && !f.value.is_empty() {
+                    reported_domains.push(bound_str(f.value, 256))
+                }
+            }
+            "reported-uri" => {
+                if reported_uris.len() < MAX_LIST_ITEMS && !f.value.is_empty() {
+                    reported_uris.push(bound_str(f.value, 512))
+                }
+            }
+            _ => {}
+        }
+    }
+    if feedback_type.is_empty() || user_agent.is_empty() || version != "1" {
+        fail rep_err("invalid_arf")
+    }
+    ArfReport {
+        feedback_type, user_agent, version, incidents,
+        original_mail_from, original_rcpt_to, original_envelope_id,
+        reporting_mta, source_ip, arrival_date,
+        reported_auth_results: reported_auth,
+        reported_domains, reported_uris,
+        returned,
+    }
+}
