@@ -591,6 +591,82 @@ priv fn heap_pop(mut h: Vec<Parked>) -> Parked {
     top
 }
 
+/// Pre-flight result before popping a message from `site` when an external shared throttle is active.
+@derive(Copy, Eq, Show)
+pub enum TakeReady {
+    Ready { queue: u32 },
+    Wait { until_ms: u64 },
+    Empty,
+}
+
+/// Checks whether `site` has a ready message and local message-rate capacity right now,
+/// without spending any local rate tokens or popping a queue item.
+pub fn Scheduler.check_take(s: Scheduler, site: u32, now_ms: u64) -> TakeReady {
+    let queue = s.sites[site.to_u64()].first
+    if queue == NIL { return .Empty }
+    let own = s.sites[site.to_u64()].meter
+    let group = s.sites[site.to_u64()].group
+    let until_ms = bucket_wait(own.messages, own.limits.message_rate, now_ms) ?? 0
+    if group != NIL {
+        let shared = s.groups[group.to_u64()].meter
+        until_ms = std.num.max(until_ms, bucket_wait(shared.messages, shared.limits.message_rate, now_ms) ?? 0)
+    }
+    if until_ms > now_ms { return .Wait { until_ms } }
+    .Ready { queue }
+}
+
+/// Like [[Scheduler.connect]], checking an external non-blocking gate (for example a shared
+/// Redis connection-rate throttle) before spending a local connection slot or rate token.
+pub fn Scheduler.connect_gated(mut s: Scheduler, now_ms: u64, gate: |u32| -> Option<u64>) -> Option<u32> {
+    while s.parked.len() > 0 && s.parked[0].until <= now_ms {
+        let site = heap_pop(mut s.parked).site
+        s.hungry.push_back(site)
+    }
+    while s.hungry.pop_front() is .Some(site) {
+        let group = s.sites[site.to_u64()].group
+        s.sites[site.to_u64()].seeking = false
+        if !wants_connection(s.sites[site.to_u64()]) { call_next(mut s, group); continue }
+        let until = std.num.max(s.sites[site.to_u64()].paused_until, connect_time(s.sites[site.to_u64()].meter, now_ms))
+        if group != NIL && until <= now_ms {
+            let m = s.groups[group.to_u64()].meter
+            if m.open >= m.limits.max_connections {
+                s.sites[site.to_u64()].seeking = true
+                s.groups[group.to_u64()].blocked.push_back(site)
+                continue
+            }
+            until = connect_time(m, now_ms)
+        }
+        if until <= now_ms {
+            if gate(site) is .Some(shared_until) && shared_until > now_ms {
+                until = shared_until
+            } else {
+                count_connection(mut s.sites[site.to_u64()].meter, now_ms)
+                if group != NIL { count_connection(mut s.groups[group.to_u64()].meter, now_ms) }
+                s.sites[site.to_u64()].starting += 1
+                seek(mut s, site)
+                return .Some(site)
+            }
+        }
+        s.sites[site.to_u64()].seeking = true
+        s.parkings += 1
+        heap_push(mut s.parked, Parked { until, order: s.parkings, site })
+        call_next(mut s, group)
+    }
+    .None
+}
+
+/// Wakes parked sites whose pause has ended (for example when an async Redis lease arrives early).
+pub fn Scheduler.unpark_ready(mut s: Scheduler) {
+    for i in 0..s.parked.len() {
+        let site = s.parked[i].site
+        let until = s.sites[site.to_u64()].paused_until
+        if until < s.parked[i].until {
+            s.parked[i].until = until
+            heap_raise(mut s.parked, i)
+        }
+    }
+}
+
 /// Whether work would remain after filling available connection slots.
 pub fn Scheduler.backlogged(s: Scheduler, site: u32, idle: u64) -> bool {
     let x = s.sites[site.to_u64()]

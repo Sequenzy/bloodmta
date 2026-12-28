@@ -120,6 +120,18 @@ First experimental preview. Use only with local test mail.
   TTL recovery, live reload via `POST /api/admin/shaping/reload/v1` and
   `SIGHUP`, active state inspection via `GET /api/admin/shaping/v1`, structured
   shaping journal events, and Prometheus shaping metrics.
+- Add [multi-node coordination](docs/multi-node.md) (`pkg/cluster`):
+  non-blocking pooled Redis shared rate limits (`[cluster.redis]`,
+  `[[cluster.throttle]]`) with `rediss://` TLS + `AUTH`, atomic Lua lease
+  batching, bounded `std.SecureMap` local caches, configurable `fail_local` and
+  `strict_hold` degraded modes surfaced in health checks and Prometheus metrics,
+  and automatic composition with `pkg/policy` and `pkg/shaping`; plus crash-safe
+  authenticated queue transfer and node drain (`POST`/`GET`/`DELETE
+  /api/admin/xfer/v1`, `POST /api/admin/xfer/cancel/v1`,
+  `POST /api/xfer/inject/v1`, `GET /api/admin/cluster/v1`) over optional HTTPS
+  `cluster.xfer_listen` with durable destination `fsync` before source removal
+  and preservation of durable metadata, `pool`, `attempts`, `due`, `received`,
+  `expires_at`, and `routing_domain`.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

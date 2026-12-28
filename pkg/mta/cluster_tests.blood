@@ -1,0 +1,280 @@
+/// Unit and crash-safety tests for multi-node shared throttles and queue transfers in `pkg/mta`.
+namespace mta
+
+priv fn xfer_test_settings(name: str, max_age: u32) -> Settings {
+    Settings {
+        queue_admin: true,
+        hostname: name.clone(),
+        retry: queue.RetryPolicy { first: 60, longest: 600, max_age },
+        pools: [
+            Pool { name: "primary", members: [Member { source: "a", weight: 1 }], is_default: true },
+            Pool { name: "backup", members: [Member { source: "b", weight: 1 }], is_default: false },
+        ],
+    }
+}
+
+priv fn run_eng(dir: str, move s: Settings, salt: u64, now: u32, close_now: u32, body: |mut Engine| -> Result<(), spool.Error>) needs { spool.Hardware, std.sys.Fs, std.sys.Random, policy.Policy } fails { spool.Error } {
+    let (e, _) = Engine.open(dir, move s, salt, now)?
+    let res = body(mut e)
+    match res {
+        .Ok(_) => e.close(close_now)?
+        .Err(why) => { e.abandon(); fail why }
+    }
+}
+
+test "queue transfer preserves meta, pool, attempts, due, routing_domain and expires_at across restart" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        let now: u32 = 1_700_000_000
+        let route = dns.Route { hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }], site: "mx.example.net" }
+        let dst_id = 0u64
+
+        run_eng("/xfer-src", xfer_test_settings("src.example.org", 3_600), 11, now, now + 200) { mut src =>
+            try {
+                let body = b"From: sender@example.org\r\nTo: rcpt@example.net\r\nSubject: Xfer\r\n\r\nHello\xFF\r\n"
+                let ids = src.accept_with_ids(Incoming {
+                    sender: "sender@example.org",
+                    recipients: ["rcpt@example.net"],
+                    eight_bit: true,
+                    tenant: "acme",
+                    campaign: "launch",
+                    pool: "backup",
+                    meta: [mail.Meta { key: "k1", value: "v1" }, mail.Meta { key: "k2", value: "v2" }],
+                    helo: "client.example.org",
+                    client_ip: "192.0.2.10",
+                    protocol: "ESMTP",
+                }, b"", body, now) catch { _ => fail spool.Error.Corrupt }
+                src.commit(now)?
+                assert ids.len() == 1
+                let src_id = ids[0]
+
+                // Simulate 2 temporary failures so attempts == 2 and due > now.
+                for attempt in 0..2u32 {
+                    let t = now + attempt * 100
+                    src.advance(t)
+                    if src.unresolved() is .Some((q, _)) { src.routed(q, route.clone(), t) }
+                    if src.connect(t.to_u64() * 1000) is .Some((site, _)) {
+                        src.connected(site)
+                        if src.take(site, t.to_u64() * 1000) is .Send { message } {
+                            src.refused(move message, "mx.example.net", smtp.Reply { code: 451, enhanced: "4.7.1", lines: ["try later"] }, t)
+                        }
+                        src.closed(site)
+                    }
+                    src.commit(t)?
+                }
+                let _ = src.admin_rebind_with(Selection { domain: "example.net" }, RebindUpdate {
+                    routing_domain: "relay.example.net",
+                    reason: "route override",
+                }, now + 200)?
+                if src.admin_lookup(src_id)? is .Some(before_info) {
+                    assert before_info.attempts == 2
+                    assert before_info.egress_pool == "backup"
+                    assert before_info.routing_domain == "relay.example.net"
+                } else { assert false }
+
+                let items = src.withdraw_for_xfer(Selection { domain: "example.net" }, false, 10)
+                assert items.len() == 1
+                let loaded_opt = src.load_for_xfer(items[0])
+                assert loaded_opt is .Some(_)
+                if move loaded_opt is .Some(loaded) {
+                    assert loaded.attempts == 2
+                    assert loaded.expires_at == now + 3_600
+                    assert loaded.envelope.pool == "backup"
+                    assert loaded.routing_domain == "relay.example.net"
+                    assert loaded.envelope.meta.len() == 2
+
+                    let xmeta = cluster.XferMeta {
+                        xfer_id: "src:job1:$src_id",
+                        source_node: "src.example.org",
+                        sender: loaded.envelope.sender.clone(),
+                        recipient: loaded.envelope.recipient.clone(),
+                        received: loaded.envelope.received,
+                        due: loaded.due,
+                        attempts: loaded.attempts,
+                        expires_at: loaded.expires_at,
+                        eight_bit: loaded.envelope.eight_bit,
+                        utf8: loaded.envelope.utf8,
+                        tenant: loaded.envelope.tenant.clone(),
+                        campaign: loaded.envelope.campaign.clone(),
+                        pool: loaded.envelope.pool.clone(),
+                        routing_domain: loaded.routing_domain.clone(),
+                        meta: cluster.to_xfer_meta_entries(loaded.envelope.meta.view_of()),
+                    }
+                    let wire = cluster.encode_xfer_binary(xmeta, loaded.bytes.view_range(loaded.body_from, loaded.bytes.len())) catch { _ => fail spool.Error.Corrupt }
+
+                    // Destination has a LONGER max_age (86400), yet must still honor source's expires_at (now + 3600).
+                    let (dst, _) = Engine.open("/xfer-dst", xfer_test_settings("dst.example.org", 86_400), 22, now + 200)?
+                    let dst_res = try {
+                        let decoded = cluster.decode_xfer_binary(wire.view_of(), 10_000_000) catch { _ => fail spool.Error.Corrupt }
+                        dst_id = dst.accept_transferred(decoded, now + 200) catch { _ => fail spool.Error.Corrupt }
+                        dst.commit(now + 200)?
+                    }
+                    dst.abandon()
+                    dst_res?
+
+                    let ok = src.finish_transferred(
+                        loaded.queue, loaded.token, loaded.id, loaded.envelope.recipient,
+                        loaded.envelope.meta, "http://127.0.0.1:8002", "$dst_id", "src:job1:$src_id",
+                        "maintenance drain", now + 200,
+                    )?
+                    assert ok
+                }
+                assert src.held() == 0
+            }
+        }?
+
+        // Restart destination (simulate crash recovery) and verify ALL fields survived!
+        let expired_t = now + 3_601
+        run_eng("/xfer-dst", xfer_test_settings("dst.example.org", 86_400), 33, now + 201, expired_t) { mut dst2 =>
+            try {
+                assert dst2.held() == 1
+                if dst2.admin_lookup(dst_id)? is .Some(insp) {
+                    assert insp.sender == "sender@example.org"
+                    assert insp.recipient == "rcpt@example.net"
+                    assert insp.attempts == 2
+                    assert insp.received == now
+                    assert insp.tenant == "acme"
+                    assert insp.campaign == "launch"
+                    assert insp.egress_pool == "backup"
+                    assert insp.routing_domain == "relay.example.net"
+                    assert insp.meta.len() == 2 && insp.meta[0].key == "k1" && insp.meta[0].value == "v1"
+                } else { assert false }
+
+                // Advance past source's expires_at (now + 3601) — destination must expire it!
+                dst2.advance(expired_t)
+                if dst2.unresolved() is .Some((q2, dom)) {
+                    assert dom == "relay.example.net"
+                    dst2.routed(q2, route.clone(), expired_t)
+                } else { assert false }
+                if dst2.connect(expired_t.to_u64() * 1000) is .Some((site2, _)) {
+                    dst2.connected(site2)
+                    if dst2.take(site2, expired_t.to_u64() * 1000) is .Send { message: m2 } {
+                        dst2.refused(move m2, "mx.example.net", smtp.Reply { code: 451, enhanced: "4.7.1", lines: ["still busy"] }, expired_t)
+                    } else { assert false }
+                    dst2.closed(site2)
+                } else { assert false }
+                dst2.commit(expired_t)?
+                let evs = dst2.take_events()
+                assert evs.any({ ev => ev is .Expired { .. } })
+            }
+        }?
+    }
+}
+
+test "simulated crash mid-transfer never loses a message" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        let now: u32 = 1_700_000_000
+        let (src, _) = Engine.open("/crash-src", xfer_test_settings("src.example.org", 3_600), 101, now)?
+        let frame = std.bytes.Bytes.new()
+        let src_ok = try {
+            let _ = src.accept_with_ids(Incoming {
+                sender: "s@example.org",
+                recipients: ["r1@example.net", "r2@example.net"],
+                eight_bit: false,
+                helo: "c.example.org",
+                client_ip: "192.0.2.1",
+                protocol: "ESMTP",
+            }, b"", b"From: s@example.org\r\nSubject: Crash\r\n\r\nBody\r\n", now) catch { _ => fail spool.Error.Corrupt }
+            src.commit(now)?
+            let items = src.withdraw_for_xfer(Selection {}, true, 10)
+            assert items.len() == 2
+            if src.load_for_xfer(items[0]) is .Some(l0) {
+                let xmeta = cluster.XferMeta {
+                    xfer_id: "src:c1:${l0.id}",
+                    source_node: "src.example.org",
+                    sender: l0.envelope.sender.clone(),
+                    recipient: l0.envelope.recipient.clone(),
+                    received: l0.envelope.received,
+                    due: l0.due,
+                    attempts: l0.attempts,
+                    expires_at: l0.expires_at,
+                }
+                frame = cluster.encode_xfer_binary(xmeta, l0.bytes.view_range(l0.body_from, l0.bytes.len())) catch { _ => fail spool.Error.Corrupt }
+            } else { assert false }
+        }
+        src.abandon()
+        src_ok?
+
+        // Destination stages the transferred message then crashes BEFORE commit!
+        let (dst, _) = Engine.open("/crash-dst", xfer_test_settings("dst.example.org", 3_600), 102, now)?
+        let dst_ok = try {
+            let dec = cluster.decode_xfer_binary(frame.view_of(), 1_000_000) catch { _ => fail spool.Error.Corrupt }
+            let _ = dst.accept_transferred(dec, now) catch { _ => fail spool.Error.Corrupt }
+        }
+        dst.abandon()
+        dst_ok?
+
+        run_eng("/crash-src", xfer_test_settings("src.example.org", 3_600), 103, now + 1, now + 1) { mut src_rec =>
+            assert src_rec.held() == 2
+            .Ok(())
+        }?
+        run_eng("/crash-dst", xfer_test_settings("dst.example.org", 3_600), 104, now + 1, now + 1) { mut dst_rec =>
+            assert dst_rec.held() == 0
+            .Ok(())
+        }?
+    }
+}
+
+test "shared throttle gates engine take and connect" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        let now: u32 = 1_700_000_000
+        let settings = Settings {
+            hostname: "node1.example.org",
+            limits: queue.Limits {
+                max_connections: 4,
+                message_rate: queue.Rate { count: 10, per_ms: 1000 },
+                connect_rate: queue.Rate { count: 5, per_ms: 1000 },
+            },
+        }
+        let url = cluster.parse_redis_url("redis://127.0.0.1:6379")?
+        let th = cluster.ThrottleHandle.new(cluster.RedisConfig {
+            url,
+            url_raw: "redis://127.0.0.1:6379",
+            shared_site_limits: true,
+            lease_batch: 2,
+            lease_ttl_ms: 5_000,
+        })?
+        defer th.release()
+        th.set_health(true, false, 1, false)
+
+        run_eng("/throttle-q", move settings, 55, now, now + 1) { mut eng =>
+            try {
+                eng.use_throttle(th.share())
+                let _ = eng.accept_with_ids(Incoming {
+                    sender: "s@example.org",
+                    recipients: ["r@example.net"],
+                    eight_bit: false,
+                    helo: "c.example.org",
+                    client_ip: "192.0.2.1",
+                    protocol: "ESMTP",
+                }, b"", b"From: s@example.org\r\nSubject: Rate\r\n\r\nHi\r\n", now) catch { _ => fail spool.Error.Corrupt }
+                eng.commit(now)?
+
+                let t_ms = now.to_u64() * 1000
+                eng.advance(now)
+                if eng.unresolved() is .Some((q, _)) {
+                    eng.routed(q, dns.Route { hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }], site: "mx.example.net" }, now)
+                } else { assert false }
+
+                // First connect asks Redis for a connect_rate lease and parks cleanly.
+                assert eng.connect(t_ms) is .None
+                let creqs = th.drain_refills(8)
+                assert creqs.len() == 1
+                th.apply_lease_reply(creqs[0].key, 2, 0, 5_000, 1, t_ms + 2)
+                eng.unpark_throttled()
+
+                // Now connect succeeds!
+                if eng.connect(t_ms + 5) is .Some((site, _)) {
+                    eng.connected(site)
+                    // First take asks Redis for a message_rate lease and returns Wait.
+                    assert eng.take(site, t_ms + 5) is .Wait { .. }
+                    let mreqs = th.drain_refills(8)
+                    assert mreqs.len() == 1
+                    th.apply_lease_reply(mreqs[0].key, 2, 0, 5_000, 1, t_ms + 7)
+                    // Now take returns Send!
+                    assert eng.take(site, t_ms + 10) is .Send { .. }
+                    eng.closed(site)
+                } else { assert false }
+            }
+        }?
+    }
+}

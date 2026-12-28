@@ -97,7 +97,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Compiled policy hooks](docs/policy-hooks.md) in Blood (external consumer build, durable metadata, async slow hooks, runtime per-site settings)
 - [ ] Lua policy scripting
 - [x] [Automatic shaping from provider responses](docs/traffic-shaping.md) (KumoMTA-compatible TOML rules, linear-time regex triggers, automatic slowdown/suspension and TTL recovery, live reload, admin inspection and metrics)
-- [ ] Shared throttles (Redis), moving queues between nodes
+- [x] [Shared throttles (Redis), moving queues between nodes](docs/multi-node.md) (pooled non-blocking Redis client with local lease batching, `fail_local`/`strict_hold` degraded modes, `pkg/policy`/`pkg/shaping` composition, and crash-safe HTTPS queue transfer & node drain)
 - [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
 - [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
 - [ ] ARC (Authenticated Received Chain)
