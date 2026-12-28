@@ -48,7 +48,7 @@ def submit_sized(key, payload_bytes):
     return status, body, result
 
 
-def configure_cleanup(root, smtp_port, reserved, budget, retention=0):
+def configure_cleanup(root, smtp_port, reserved, budget, retention=0, kumo_static=False):
     extra_lines = f'''[api]
 port = {PORT}
 username = "demo"
@@ -59,6 +59,8 @@ event_journal_bytes = {budget}
 '''
     if retention:
         extra_lines += f"event_retention_seconds = {retention}\n"
+    if kumo_static:
+        extra_lines += "kumo_static = true\n"
     extra, _, verify = delivery_policy(extra_lines, reserved)
     config = root / "relay.toml"
     config.write_text(f'''hostname = "mx.relay.test"
@@ -327,6 +329,176 @@ def exercise_legacy():
     print("ok   existing v8 and v9 spools remain untouched and refuse cleanup")
 
 
+def parse_admin_metrics():
+    text = admin("/metrics")
+    assert text.endswith("\n") and "\r" not in text
+    current = None
+    result = {}
+    for line in text.splitlines():
+        if line.startswith("# TYPE "):
+            _, _, current, kind = line.split()
+            assert current not in result
+            assert kind == ("counter" if current.startswith("total_messages_") else "gauge")
+            result[current] = {}
+            continue
+        name, _, value, count = re.fullmatch(r'(\w+)(?:\{(\w+)="([^"]*)"\})? (\d+)', line).groups()
+        assert name == current and value not in result[name]
+        result[name][value] = int(count)
+    return result
+
+
+def kumo_inject(key, recipients, payload_bytes, deferred=False):
+    chunk = (hashlib.sha256(key.encode()).hexdigest() + "\r\n")
+    repeats = max(1, payload_bytes // len(chunk))
+    raw = (f"From: Ann <ann@example.org>\r\nTo: {recipients[0]}\r\nSubject: {key} {{{{literal}}}}\r\n"
+           f"Message-ID: <{key}@example.org>\r\n\r\n" + chunk * repeats)
+    job = dict(envelope_sender="ann@example.org", template_dialect="Static",
+               recipients=[{"email": r} for r in recipients], content=raw)
+    if deferred:
+        job["deferred_generation"] = True
+    body = json.dumps(job, ensure_ascii=False).encode()
+    status, result = request("/api/inject/v1", body, key)
+    return status, body, result
+
+
+def exercise_kumo_native_and_monitor(reserved):
+    layout = "v11" if reserved else "v10"
+    budget = 2 * SEGMENT if reserved else 2 * 1024 * 1024
+    msg_bytes = 600_000 if reserved else 200_000
+    root = Path(WORK, "cleanup-kumo-" + layout)
+    root.mkdir()
+    spool = root / "spool"
+    submitted = {}
+    expected_rcpts = set()
+    total_rcpts = 0
+
+    with QuickPeer(0) as sink:
+        config, verify = configure_cleanup(root, sink.server_address[1], reserved, budget, kumo_static=True)
+        stuck_rcpt = address("kumo-stuck")
+        sink.rules = {stuck_rcpt: [TEMPORARY] * 20}
+        sink.release.set()
+        try:
+            with serve(config) as proc:
+                assert (spool / "LOCK" / layout).is_file()
+                assert request("/v1/capabilities")[1]["kumo_static"] is True
+                info = admin("/api/machine-info")
+                assert info["process_kind"] == "bloodmta" and info["version"] == "BloodMTA experimental"
+                assert info["online_since"].endswith("Z") and info["hostname"] == ""
+
+                # Submit live Static message in Segment 1 (deferred -> must relocate forward),
+                # a 2-recipient Static batch (Kind.Shared), and a deferred_generation Static request.
+                st, body, ans = kumo_inject("kumo-stuck", [stuck_rcpt], 4096)
+                assert st == 200 and ans["success_count"] == 1, (st, ans)
+                submitted["kumo-stuck"] = (body, 1, request(POST + "/kumo-stuck")[1])
+                expected_rcpts.add(stuck_rcpt)
+                total_rcpts += 1
+
+                multi_rcpts = [address("kumo-m1"), address("kumo-m2")]
+                st, body, ans = kumo_inject("kumo-multi", multi_rcpts, 4096)
+                assert st == 200 and ans["success_count"] == 2, (st, ans)
+                submitted["kumo-multi"] = (body, 2, request(POST + "/kumo-multi")[1])
+                expected_rcpts.update(multi_rcpts)
+                total_rcpts += 2
+
+                def_rcpt = address("kumo-def")
+                st, body, ans = kumo_inject("kumo-def", [def_rcpt], 4096, deferred=True)
+                assert st == 200 and ans["success_count"] == 0, (st, ans)
+                submitted["kumo-def"] = (body, 0, request(POST + "/kumo-def")[1])
+                expected_rcpts.add(def_rcpt)
+                total_rcpts += 1
+
+                idx = 0
+                while True:
+                    key = f"kumo-fill-{idx}"
+                    rcpt = address(key)
+                    st, body, ans = kumo_inject(key, [rcpt], msg_bytes)
+                    if st == 503:
+                        assert ans["code"] == "event_journal_full", ans
+                        break
+                    assert st == 200 and ans["success_count"] == 1, (st, ans)
+                    submitted[key] = (body, 1, request(POST + "/" + key)[1])
+                    expected_rcpts.add(rcpt)
+                    total_rcpts += 1
+                    idx += 1
+                    assert idx < 40, "did not reach event_journal_full"
+
+                eventually(lambda: parse_metrics()["blodmta_queued_messages"] == 1)
+                eventually(lambda: parse_admin_metrics()["total_messages_transfail"]["smtp_client"] >= 1)
+                before = parse_admin_metrics()
+                assert before["blodmta_event_journal_full"][None] == 1
+                assert before["blodmta_event_journal_floor_cursor"][None] == 0
+                assert before["total_messages_received"]["http_listener"] == total_rcpts
+                assert before["total_messages_delivered"]["smtp_client"] == total_rcpts - 1
+                assert before["scheduled_count_total"][None] == 1
+
+                # Acknowledge all committed events -> relocate kumo-stuck and reclaim Segment 1.
+                ack_state = admin(ACK_PATH)
+                admin(ACK_PATH, {"stream": ack_state["stream"], "cursor": ack_state["head"], "consumer": "kumo"})
+                eventually(lambda: parse_admin_metrics()["blodmta_event_journal_floor_cursor"][None] > 0)
+                eventually(lambda: request("/v1/health")[0] == 200)
+
+                after = parse_admin_metrics()
+                floor = after["blodmta_event_journal_floor_cursor"][None]
+                assert floor > 0 and after["blodmta_event_journal_full"][None] == 0
+                assert after["blodmta_event_journal_bytes"][None] < budget
+                # Relocating kumo-stuck forward must NOT double-count received or delivered traffic.
+                assert after["total_messages_received"]["http_listener"] == total_rcpts
+                assert after["total_messages_delivered"]["smtp_client"] == total_rcpts - 1
+                assert after["scheduled_count_total"][None] == 1
+                assert admin("/api/machine-info") == info
+                assert not (spool / "seg-0000000000000001.log").exists()
+
+                # Replay every cleaned-up Static key while running: exact counters, no duplicate sends, 409 on conflict.
+                for key, (body, count, rec) in submitted.items():
+                    st, ans = request("/api/inject/v1", body, key)
+                    assert st == 200 and ans["success_count"] == count, (key, st, ans)
+                    assert request(POST + "/" + key) == (200, rec)
+                    assert request("/api/inject/v1", body + b" ", key)[0] == 409
+
+                # Release kumo-stuck and accept one more Static message after cleanup.
+                sink.rules.clear()
+                after_rcpt = address("kumo-after")
+                st, body, ans = kumo_inject("kumo-after", [after_rcpt], 4096)
+                assert st == 200 and ans["success_count"] == 1, (st, ans)
+                submitted["kumo-after"] = (body, 1, request(POST + "/kumo-after")[1])
+                expected_rcpts.add(after_rcpt)
+                total_rcpts += 1
+
+                eventually(lambda: parse_admin_metrics()["total_messages_delivered"]["smtp_client"] == total_rcpts)
+                drained = parse_admin_metrics()
+                assert drained["total_messages_received"]["http_listener"] == total_rcpts
+                assert drained["scheduled_count_total"][None] == 0
+                proc.terminate()
+                assert proc.wait(15) == 0
+
+            # Restart after cleanup: floor persists, traffic resets, online_since updates, replays still work.
+            with serve(config) as proc:
+                restarted = parse_admin_metrics()
+                assert restarted["blodmta_event_journal_floor_cursor"][None] == floor
+                assert restarted["total_messages_received"]["http_listener"] == 0
+                assert restarted["total_messages_delivered"]["smtp_client"] == 0
+                assert admin("/api/machine-info")["online_since"] != info["online_since"]
+                for key, (body, count, rec) in submitted.items():
+                    st, ans = request("/api/inject/v1", body, key)
+                    assert st == 200 and ans["success_count"] == count, (key, st, ans)
+                    assert request(POST + "/" + key) == (200, rec)
+                    assert request("/api/inject/v1", body + b" ", key)[0] == 409
+                assert parse_admin_metrics()["total_messages_received"]["http_listener"] == 0
+                proc.terminate()
+                assert proc.wait(15) == 0
+
+            delivered = [rcpt for _, (rcpt,), _ in sink.mail]
+            assert len(delivered) == len(expected_rcpts) and set(delivered) == expected_rcpts
+            for sender, _, raw in sink.mail:
+                assert sender == "ann@example.org"
+                verify(raw)
+        finally:
+            sink.release.set()
+            sink.shutdown()
+    print(f"ok   {layout} native Kumo Static injection + monitoring gauges/counters survive cleanup & restart "
+          f"({len(submitted)} keys, {total_rcpts} recipients)")
+
+
 if __name__ == "__main__":
     try:
         if not __debug__:
@@ -336,5 +508,7 @@ if __name__ == "__main__":
         exercise_layout(True)
         exercise_retention()
         exercise_legacy()
+        exercise_kumo_native_and_monitor(False)
+        exercise_kumo_native_and_monitor(True)
     finally:
         shutil.rmtree(WORK)

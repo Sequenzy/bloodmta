@@ -41,11 +41,16 @@ First experimental preview. Use only with local test mail.
   or damaged files, expose journal cleanup Prometheus gauges, add `--ack` to
   `tools/live_events.py`, and keep existing `LOCK/v8` and `LOCK/v9` spools
   untouched without conversion.
-- Reject empty scheduled queue lists and null selector fields to prevent
-  unintended broad holds, bounces or rebinds. Omit unused selectors.
+- Accept [exact queue names and compound durations](docs/queue-admin.md)
+  from Kumo clients. Reject empty lists and ambiguous selectors.
+- Expose [queue and provider gauges, traffic counters and redacted server
+  information](docs/kumo-monitor.md) with the admin token.
+- Add opt-in [native Static injection](docs/kumo-native.md) with durable
+  journal receipts. Extend the [Python adapter](docs/kumo-static.md)
+  with single-recipient MIME building, attachments and optional simple
+  substitutions. Add raw and structured loopback comparisons with KumoMTA.
 
-The optional [Static adapter](docs/kumo-static.md) supports a small
-subset of KumoMTA injection. A [signed outbox and inbox](docs/notifications.md)
+A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.
 
 Check [storage compatibility](docs/configuration.md#spool-compatibility)
