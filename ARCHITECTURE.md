@@ -26,7 +26,7 @@ real sockets.
 | `pkg/server` | SMTP and loopback HTTP, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
-| `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer` and `secure.Tls` | FFI |
+| `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer`, `dkim.Verifier` and `secure.Tls` | FFI |
 | `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
 

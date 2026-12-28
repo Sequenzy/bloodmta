@@ -16,6 +16,11 @@ pub fn evaluate_dmarc(
     evaluate_dmarc_with_budget(mut cache, resolver, mut budget, psl, message, spf, dkim_results, random)
 }
 
+priv enum DmarcDiscovery {
+    Ready { from_domain: str, org_domain: str, record: DmarcRecord },
+    Done { result: DmarcResult },
+}
+
 priv fn evaluate_dmarc_with_budget(
     mut cache: dns.Cache,
     resolver: dns.ResolverConfig,
@@ -26,37 +31,62 @@ priv fn evaluate_dmarc_with_budget(
     dkim_results: Vec<DkimSignatureResult>,
     random: u64,
 ) -> DmarcResult needs { dns.Transport } {
+    let state = discover_dmarc_policy(mut cache, resolver, mut budget, psl, message)
+    finish_dmarc_evaluation(move state, psl, spf, dkim_results, random)
+}
+
+priv fn discover_dmarc_policy(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    psl: Psl,
+    message: [u8],
+) -> DmarcDiscovery needs { dns.Transport } {
     let from_domain = extract_from_domain(message) catch {
-        e => return DmarcResult { result: .PermError, reason: e.why }
+        e => return .Done { result: DmarcResult { result: .PermError, malformed_message: true, reason: e.why } }
     }
     let org_domain = psl.organizational_domain(from_domain)
     if org_domain.is_empty() {
-        return DmarcResult { result: .PermError, from_domain, reason: "invalid From domain" }
+        return .Done { result: DmarcResult { result: .PermError, from_domain, malformed_message: true, reason: "invalid From domain" } }
     }
 
     // Policy discovery (RFC 7489 section 6.6.3):
     // 1) Query _dmarc.<from_domain>.
     // 2) If no DMARC record is published there and org_domain differs, query _dmarc.<org_domain>.
     let lookup = lookup_dmarc_record(mut cache, resolver, mut budget, from_domain, org_domain)
-    let record = match lookup {
-        .None => return DmarcResult {
+    match lookup {
+        .None => .Done { result: DmarcResult {
             result: .None, from_domain, org_domain, reason: "no DMARC record published",
-        }
-        .TempError { why } => return DmarcResult {
+        } }
+        .TempError { why } => .Done { result: DmarcResult {
             result: .TempError, from_domain, org_domain, reason: why,
-        }
-        .PermError { why } => return DmarcResult {
+        } }
+        .PermError { why } => .Done { result: DmarcResult {
             result: .PermError, from_domain, org_domain, reason: why,
-        }
-        .Found { record } => record
+        } }
+        .Found { record } => .Ready { from_domain, org_domain, record }
+    }
+}
+
+priv fn finish_dmarc_evaluation(
+    move state: DmarcDiscovery,
+    psl: Psl,
+    spf: SpfResult,
+    dkim_results: Vec<DkimSignatureResult>,
+    random: u64,
+) -> DmarcResult {
+    let (from_domain, org_domain, record) = match move state {
+        .Done { result } => return result
+        .Ready { from_domain, org_domain, record } => (from_domain, org_domain, record)
     }
 
     // Identifier alignment (RFC 7489 section 3.1).
+    // Per RFC 6376 section 3.6.1, testing-mode (`t=y`) DKIM keys are treated as unsigned.
     let spf_aligned = spf.result == .Pass && is_aligned(spf.domain, from_domain, org_domain, record.aspf, psl)
     let dkim_aligned = false
     let aligned_dkim_temp = false
     for sig in dkim_results {
-        if sig.domain.is_empty() { continue }
+        if sig.testing || sig.domain.is_empty() { continue }
         if !is_aligned(sig.domain, from_domain, org_domain, record.adkim, psl) { continue }
         if sig.result == .Pass { dkim_aligned = true }
         else if sig.result == .TempError { aligned_dkim_temp = true }
@@ -192,13 +222,19 @@ priv fn query_dmarc_domain(
     .Found { record: parsed }
 }
 
-/// RFC 7489 section 6.3: `v=DMARC1` is case-sensitive and must be the very first tag.
+/// RFC 7489 section 6.4: `dmarc-version = "v" *WSP "=" *WSP %x44.4d.41.52.43.31`
+/// (`DMARC1` is case-sensitive and must be the very first tag).
 priv fn is_dmarc1_record(bytes: [u8]) -> bool {
     let i: u64 = 0
     while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
-    if bytes.len - i < 8 { return false }
-    if !std.bytes.eq(bytes[i..i + 8], b"v=DMARC1") { return false }
-    let j = i + 8
+    if i >= bytes.len || (bytes[i] != 'v' && bytes[i] != 'V') { return false }
+    i += 1
+    while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    if i >= bytes.len || bytes[i] != '=' { return false }
+    i += 1
+    while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    if bytes.len - i < 6 || !std.bytes.eq(bytes[i..i + 6], b"DMARC1") { return false }
+    let j = i + 6
     while j < bytes.len && (bytes[j] == ' ' || bytes[j] == '\t') { j += 1 }
     j == bytes.len || bytes[j] == ';'
 }
@@ -208,7 +244,7 @@ pub fn parse_dmarc_record(raw: [u8], from_org_domain: bool) -> DmarcRecord fails
     if raw.len > 8192 { fail parse_err("DMARC record too large") }
     for c in raw { if c < 32 && c != '\t' || c == 127 { fail parse_err("control character in DMARC record") } }
     let .Some(tags) = parse_tag_list(raw, 0) else { fail parse_err("malformed DMARC tag list") }
-    if tags.is_empty() || tags[0].name != "v" { fail parse_err("v=DMARC1 must be the first tag") }
+    if tags.is_empty() || dns.to_lower(tags[0].name) != "v" { fail parse_err("v=DMARC1 must be the first tag") }
     let v_val = tag_trimmed(raw, tags[0]) ?? { fail parse_err("malformed v tag") }
     if v_val != "DMARC1" { fail parse_err("unsupported DMARC version") }
 
@@ -224,11 +260,16 @@ pub fn parse_dmarc_record(raw: [u8], from_org_domain: bool) -> DmarcRecord fails
     let ri: u32 = 86_400
     let rua = Vec.new<str>()
     let ruf = Vec.new<str>()
+    let seen = Vec.new<str>()
+    seen.push("v")
 
     for i in 1..tags.len() {
         let t = tags[i]
+        let low_name = dns.to_lower(t.name)
+        for s in seen { if s == low_name { fail parse_err("duplicate tag in DMARC record") } }
+        seen.push(low_name.clone())
         let val = tag_trimmed(raw, t) ?? { fail parse_err("malformed tag value") }
-        match t.name {
+        match low_name {
             "p" => policy = .Some(parse_dmarc_policy(val)?)
             "sp" => subdomain_policy = .Some(parse_dmarc_policy(val)?)
             "np" => np_policy = .Some(parse_dmarc_policy(val)?)
@@ -334,13 +375,14 @@ priv fn parse_from_domains(raw: [u8]) -> Vec<str> fails { ParseError } {
 }
 
 /// Splits a From header value by top-level `,` (ignoring commas inside `"..."`, `(...)`,
-/// and stripping RFC 5322 group prefixes `group: ...;`).
+/// and strictly validating RFC 5322 group syntax `display-name: [mailbox-list];`).
 priv fn split_rfc5322_mailboxes(raw: [u8]) -> Vec<Vec<u8>> fails { ParseError } {
     let out = Vec.new<Vec<u8>>()
     let cur = std.bytes.Bytes.new()
     let in_quote = false
     let comment_depth: u64 = 0
     let in_angle = false
+    let in_group = false
     let i: u64 = 0
     while i < raw.len {
         let c = raw[i]
@@ -368,16 +410,41 @@ priv fn split_rfc5322_mailboxes(raw: [u8]) -> Vec<Vec<u8>> fails { ParseError } 
         }
         if c == '(' { comment_depth = 1; cur.push_byte(' '); i += 1; continue }
         if c == '"' { in_quote = true; cur.push_byte(c); i += 1; continue }
-        if c == '<' { in_angle = true; cur.push_byte(c); i += 1; continue }
-        if c == '>' { in_angle = false; cur.push_byte(c); i += 1; continue }
+        if c == '<' {
+            if in_angle { fail parse_err("nested angle brackets in From header") }
+            in_angle = true
+            cur.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '>' {
+            if !in_angle { fail parse_err("unmatched closing angle bracket in From header") }
+            in_angle = false
+            cur.push_byte(c)
+            i += 1
+            continue
+        }
         if c == ':' && !in_angle {
-            // Group display name prefix `Group Name: a@b, c@d;` -> discard prefix.
+            if in_group { fail parse_err("nested group in From header") }
+            if !is_valid_phrase(cur.view_of(), true) {
+                fail parse_err("invalid group display-name in From header")
+            }
+            in_group = true
             cur.clear()
             i += 1
             continue
         }
-        if (c == ',' || c == ';') && !in_angle {
+        if c == ';' && !in_angle {
+            if !in_group { fail parse_err("unexpected semicolon in From header") }
             if !all_fws(cur.view_of()) { out.push(cur.view_of().to_vec()) }
+            cur.clear()
+            in_group = false
+            i += 1
+            continue
+        }
+        if c == ',' && !in_angle {
+            if !all_fws(cur.view_of()) { out.push(cur.view_of().to_vec()) }
+            else if !in_group { fail parse_err("empty mailbox in From header") }
             cur.clear()
             i += 1
             continue
@@ -385,9 +452,57 @@ priv fn split_rfc5322_mailboxes(raw: [u8]) -> Vec<Vec<u8>> fails { ParseError } 
         cur.push_byte(c)
         i += 1
     }
-    if in_quote || comment_depth > 0 { fail parse_err("unclosed quote or comment in From header") }
+    if in_quote || comment_depth > 0 || in_angle || in_group {
+        fail parse_err("unclosed quote, comment, angle-addr, or group in From header")
+    }
     if !all_fws(cur.view_of()) { out.push(cur.view_of().to_vec()) }
     out
+}
+
+/// RFC 5322 section 3.2.3 `atext` characters (also allows UTF-8 non-ASCII bytes for RFC 6532).
+priv fn is_atext(c: u8) -> bool {
+    if is_alpha(c) || is_digit(c) || c >= 0x80 { return true }
+    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
+        c == '+' || c == '-' || c == '/' || c == '=' || c == '?' || c == '^' || c == '_' ||
+        c == '`' || c == '{' || c == '|' || c == '}' || c == '~'
+}
+
+/// Validates an RFC 5322 `phrase` (`1*(atom / quoted-string / "." / FWS)`).
+/// Rejects unquoted `@`, `<`, `>`, `:`, `;`, `,`, `(`, `)`, `[`, `]`, `\\`, and control bytes.
+priv fn is_valid_phrase(bytes: [u8], require_non_empty: bool) -> bool {
+    let has_word = false
+    let i: u64 = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if is_fws_byte(c) { i += 1; continue }
+        if c == '"' {
+            has_word = true
+            i += 1
+            let closed = false
+            while i < bytes.len {
+                let q = bytes[i]
+                if q == '\\' {
+                    if i + 1 >= bytes.len { return false }
+                    let esc = bytes[i + 1]
+                    if esc < 32 && esc != '\t' || esc == 127 { return false }
+                    i += 2
+                    continue
+                }
+                if q == '"' { closed = true; i += 1; break }
+                if q < 32 && q != '\t' || q == 127 { return false }
+                i += 1
+            }
+            if !closed { return false }
+            continue
+        }
+        if is_atext(c) || c == '.' {
+            has_word = true
+            i += 1
+            continue
+        }
+        return false
+    }
+    !require_non_empty || has_word
 }
 
 priv fn extract_addr_spec(mb: [u8]) -> str fails { ParseError } {
@@ -417,6 +532,11 @@ priv fn extract_addr_spec(mb: [u8]) -> str fails { ParseError } {
     let slice: [u8] = match (open, close) {
         (.Some(a), .Some(b)) => {
             if b <= a + 1 { fail parse_err("empty angle-addr in From header") }
+            // RFC 5322 section 3.4: only CFWS may follow `>`, and prefix must be a valid display-name phrase.
+            if !all_fws(mb[b + 1..mb.len]) { fail parse_err("trailing tokens after angle-addr in From header") }
+            if !all_fws(mb[0..a]) && !is_valid_phrase(mb[0..a], false) {
+                fail parse_err("invalid display-name in From header")
+            }
             mb[a + 1..b]
         }
         (.None, .None) => mb
@@ -430,6 +550,41 @@ priv fn extract_addr_spec(mb: [u8]) -> str fails { ParseError } {
         fail parse_err("malformed route in From address")
     }
     text.trim()
+}
+
+/// Validates RFC 5322 `local-part` (`dot-atom` or `quoted-string`).
+priv fn is_valid_local_part(local: str) -> bool {
+    let b = std.bytes.of_str(local)
+    if b.is_empty() { return false }
+    if b[0] == '"' {
+        if b.len() < 2 || b[b.len() - 1] != '"' { return false }
+        let i: u64 = 1
+        while i + 1 < b.len() {
+            let c = b[i]
+            if c == '\\' {
+                if i + 2 >= b.len() { return false }
+                let esc = b[i + 1]
+                if esc < 32 && esc != '\t' || esc == 127 { return false }
+                i += 2
+                continue
+            }
+            if c == '"' || (c < 32 && c != '\t') || c == 127 { return false }
+            i += 1
+        }
+        return true
+    }
+    // dot-atom: non-empty labels of `atext` separated by single `.`
+    let label: u64 = 0
+    for c in b {
+        if c == '.' {
+            if label == 0 { return false }
+            label = 0
+            continue
+        }
+        if !is_atext(c) { return false }
+        label += 1
+    }
+    label > 0
 }
 
 priv fn extract_domain_from_addr(addr: str) -> str fails { ParseError } {
@@ -451,9 +606,15 @@ priv fn extract_domain_from_addr(addr: str) -> str fails { ParseError } {
         }
         i += 1
     }
+    if in_quote { fail parse_err("unclosed quote in From address") }
     let .Some(at) = at_pos else { fail parse_err("missing @ in From address") }
     if at == 0 || at + 1 >= addr.len() { fail parse_err("empty local-part or domain in From address") }
-    let raw_dom = addr[at + 1..addr.len()].trim()
+    let local = addr[0..at]
+    if !is_valid_local_part(local) { fail parse_err("invalid local-part in From address") }
+    let raw_dom = addr[at + 1..addr.len()].clone()
+    for c in std.bytes.of_str(raw_dom) {
+        if is_fws_byte(c) || c < 33 || c == 127 { fail parse_err("invalid character in From domain") }
+    }
     let ascii = if std.text.is_ascii(raw_dom) {
         normalize_domain(raw_dom)
     } else {
