@@ -1,0 +1,125 @@
+# KumoMTA Static injection on the native listener
+
+Use the native `POST /api/inject/v1` when a trusted local client already
+produces complete MIME, can send a bearer token and can retain an immutable
+request and idempotency key. This opt-in route writes to the same journal
+as `/v1/submissions`. It does not need a Python process.
+
+| Input | Listener | Digest to check after a lost response |
+|---|---|---|
+| Raw Static MIME, 1–100 recipients | Native API with `kumo_static` enabled | SHA-256 of the exact HTTP body bytes |
+| Raw Static MIME for 1–100 recipients or [structured content](kumo-builder.md) for one | [Python adapter](kumo-static.md) | Adapter `--digest` of the saved request |
+| [Simple placeholders](kumo-substitutions.md) in a single structured request | Adapter with `--simple-substitutions` | Adapter `--simple-substitutions --digest` |
+
+Keep the same listener, spool, account, key and body for recovery.
+The adapter translates to native submission JSON, so the two listeners
+calculate different receipt digests for the same incoming Static request.
+
+## Enable and test
+
+Start with the [local test setup](../tools/README.md#set-up-a-local-test)
+and a **fresh private spool**. Confirm that the only delivery target is
+the loopback SMTP sink. Use one worker. Add both settings inside the
+existing `[api]` section before the first start.
+
+```toml
+journal_receipts = true
+kumo_static = true
+```
+
+Read the [journal layout rules](../API.md#inline-receipt-journal) before
+reusing any spool. The route defaults to disabled. An authenticated
+`GET /v1/capabilities` or `python3 tools/submit.py capabilities` advertises
+`"kumo_static":true` when enabled. An absent field means the client should
+stop. The API token also authorizes ordinary native submissions. Give it
+only to clients trusted with that account.
+
+Save this UTF-8 request as `notice.json` in a private directory.
+
+```json
+{
+  "template_dialect": "Static",
+  "envelope_sender": "sender@example.org",
+  "recipients": [{"email":"reader@example.test"}],
+  "content": "From: Sender <sender@example.org>\r\nTo: reader@example.test\r\nSubject: Notice\r\n\r\nHello\r\n"
+}
+```
+
+Save a unique key alongside those exact bytes before sending. This example
+uses the same key on every invocation so the second call replays the first.
+
+```python
+import http.client
+import os
+from pathlib import Path
+
+client = http.client.HTTPConnection("127.0.0.1", 8000, timeout=30)
+try:
+    client.request("POST", "/api/inject/v1", Path("notice.json").read_bytes(), {
+        "Authorization": "Bearer " + os.environ["BLOODMTA_TOKEN"],
+        "Content-Type": "application/json",
+        "Idempotency-Key": "static-notice-001",
+    })
+    with client.getresponse() as reply:
+        print(reply.status, reply.read().decode())
+finally:
+    client.close()
+```
+
+## Acceptance and recovery
+
+On a new submission HTTP 200 follows a successful journal sync. An exact
+replay returns the original counters without charging quota or sending
+again. The sample response is
+
+```json
+{"success_count":1,"fail_count":0,"failed_recipients":[],"errors":[]}
+```
+
+`success_count` equals the recipient count unless `deferred_generation`
+is true, which sets the counter to zero. This flag only changes the
+response. There is no generator queue. The server always waits for durable
+acceptance on this route, even with `Prefer: respond-async`. Delivery
+and any configured signing on delivery can still fail.
+
+On timeout, disconnect or an ambiguous write, stop automatic retries.
+Look up the original key on the same account and spool.
+
+```sh
+sha256sum notice.json
+python3 tools/submit.py status --key=static-notice-001
+```
+
+Check `state` is `queued`, compare `request_sha256` and verify one distinct
+message ID per recipient in order. Even JSON whitespace and the counter
+flag affect this digest. A missing record can race an in-flight commit.
+HTTP 409 means a key conflict or uncertain outcome. Preserve the request
+and investigate before acting. Never change keys or transport to resolve
+uncertainty. Errors use the [native error schema](../openapi.yaml).
+
+## Supported input
+
+- Send HTTP/1.1 with an explicit length, UTF-8 JSON, no content encoding
+  and a key of 1–128 ASCII letters, digits, underscores or hyphens.
+  Headers fit in 8 KiB and the body in 1 MiB. The native message size,
+  32 MiB fan-out, sender policy, signing, receipt capacity, suppression
+  and account quota checks apply to the entire batch.
+- Require the exact dialect `Static`. Expressions stay literal.
+  Use an allowed envelope sender, distinct bare recipient addresses and
+  one complete raw MIME string. Duplicate checks normalize domains and
+  remove local-part quoting, preserving local-part case. The separate
+  suppression check also folds ASCII case. Include one nonempty From header and
+  a blank line before the body. Use LF or CRLF and at most 998 bytes per
+  line. Bcc and Resent-Bcc are refused. Everyone sees the same message
+  headers. BloodMTA normalizes line endings and can add its own headers.
+- Typed clients may send empty `substitutions` maps at either level,
+  recipient `metadata: {}` and `name: null`. Omit `trace_headers` or set
+  both `received_header` and `supplemental_header` to false. In that object
+  only `header_name: "X-KumoRef"` and `include_meta_names: []` are optional.
+  Omit `deferred_spool` or set it to false. Unknown and duplicate fields
+  fail the request.
+
+The route does not run Lua, copy arbitrary metadata, generate templates
+or return partial recipient successes. Use the [two-server comparison](kumo-compare.md)
+to check raw messages on loopback. Run `python3 -B tests/kumo_native.py .blood/bloodmta`
+to check authentication, admission, signing, receipt replay and recovery.

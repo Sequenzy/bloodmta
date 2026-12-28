@@ -65,12 +65,14 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Local submission API for raw UTF-8 mail, subject and text, batch recipients, validation and receipts
 - [x] Loopback setup, JSON config diagnostics and a client with receipt and queue lookup
 - [x] Client-side MIME attachment builder
-- [ ] Templates, recipient substitutions and deferred generation
+- [x] [Single-recipient structured MIME](docs/kumo-builder.md) and [simple placeholders](docs/kumo-substitutions.md) through the adapter
+- [ ] Full templates, multi-recipient personalization and deferred generation
 - [ ] Bounce classification, VERP, bounce mailbox parsing
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
 - [ ] Built-in feedback collection and automated complaint handling
-- [x] [Static raw HTTP adapter](docs/kumo-static.md) with a required idempotency key
+- [x] [Native Static injection](docs/kumo-native.md) with a journal receipt and required idempotency key
+- [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
 - [ ] Remote webhook delivery, downstream reconciliation and automatic event retention
@@ -78,6 +80,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
 - [ ] Routing changes and live trace
 - [x] Basic Prometheus gauges, liveness and readiness through the local API
+- [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic
 - [x] Aggregate SMTP input and body buffer limit with backpressure
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
 - [x] [Receipt capacity checks](docs/receipt-capacity.md) and offline event recovery for finite batches
