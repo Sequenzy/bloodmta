@@ -45,9 +45,33 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
     }
 }
 
-priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, config: Config, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement, policy.Policy } {
+priv fn sign_forever_live(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, live: LiveConfig, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer, policy.Policy } {
+    let snap = live_load(live)
+    while !stopping.load(.Acquire) {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if live_version(live) != snap.version { snap = live_load(live) }
+        let Work { client, worker, round, now, sender, recipients, recipient, tenant, campaign, meta, body } = move job
+        let at = client.at
+        let (top, tracking_id): (Result<std.bytes.Bytes, mta.Rejection>, str) = match prepare_with_dkim_policy_tracking(
+            snap.config, message_tag(worker, round, at), sender, recipients, recipient, tenant, campaign, meta, body.view_of(), now,
+        ) {
+            .Ok((bytes, tid)) => (.Ok(move bytes), tid)
+            .Err(why) => (.Err(why), "")
+        }
+        // The channel is unbounded, with at most max_inbound jobs charged
+        // across both channels. The receiver stays open until workers join.
+        if done.send(Prepared { client, top, tracking_id, body }) is .Err(_) { return }
+        let need = threshold.load(.SeqCst)
+        if need != 0 && wake is .Some(signal) && done.len() >= need {
+            let (_, claimed) = threshold.compare_exchange(need, 0, .AcqRel, .Relaxed)
+            if claimed { signal.wake() }
+        }
+    }
+}
+
+priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, live: LiveConfig, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement, policy.Policy } {
     let pinned = pin_fast_worker(ready, fast_only)
-    sign_forever(jobs, done, config, stopping, threshold, wake)
+    sign_forever_live(jobs, done, live, stopping, threshold, wake)
     if pinned && !Placement.unpin() { failed.store(true, .Release) }
 }
 
@@ -235,7 +259,8 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
     s.reserved = reserved + width
     s.signers = width
-    let config = s.config.clone()
+    let live = ensure_live_config(mut s)
+    defer release_live_config_val(move live)
     let jobs = std.sync.Channel.new<Work>(0)
     let done = std.sync.Channel.new<Prepared>(0)
     let stopping = std.sync.Atomic.new(false)
@@ -244,7 +269,9 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, config, stopping, threshold, wake, fast_only, ready, failed) }) }
+        for _ in 0..width {
+            workers.push_linear(fork { run_signer(jobs, done, live, stopping, threshold, wake, fast_only, ready, failed) })
+        }
         let bound = wait_fast_loop(ready, fast_only, width)
         result = run(mut s, jobs, done)
         if bound && !Placement.unpin() { failed.store(true, .Release) }

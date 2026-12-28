@@ -120,6 +120,20 @@ First experimental preview. Use only with local test mail.
   TTL recovery, live reload via `POST /api/admin/shaping/reload/v1` and
   `SIGHUP`, active state inspection via `GET /api/admin/shaping/v1`, structured
   shaping journal events, and Prometheus shaping metrics.
+- Add zero-downtime live configuration reload via
+  `POST /api/admin/reload/v1` and `SIGHUP`. Atomically validates and swaps
+  inline `[[dkim]]` and external `dkim_files` signing identities and RSA
+  keys (with permission checks and lock-free signing via refcounted key
+  handles), egress `[[source]]`/`[[pool]]` tables, `[limits]`, `[[provider]]`,
+  `[retry]`, `outbound_tls`, static recipient suppression lists,
+  `relay_from`, `[[auth]]`, `[api]` login/rate/token tables, per-listener
+  `[[inbound_auth]]` and `[[report_receiver]]`, `[bounce_classifier]`,
+  `[verp]`, `[tracking_header]`, `shaping_files`, and notifies compiled
+  `policy.Policy` layers via `on_reload`. Rolls back completely with HTTP
+  `422` on any parse, validation, permission, policy rejection, or
+  restart-only field change, emitting `config_reloaded` /
+  `config_reload_failed` JSONL events and Prometheus reload counters and
+  epoch gauges.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

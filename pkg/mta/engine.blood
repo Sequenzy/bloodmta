@@ -62,6 +62,20 @@ pub struct Settings {
     pub record_details: bool = false
 }
 
+/// Hot-reloadable subset of [[Settings]] applied atomically by [[Engine.apply_reload]].
+pub struct ReloadPatch {
+    pub retry: queue.RetryPolicy
+    pub limits: queue.Limits
+    pub per_connection: u32
+    pub providers: Vec<Provider>
+    pub pools: Vec<Pool>
+    pub outbound_tls: policy.TlsMode
+    pub classifier: Option<reports.Classifier> = .None
+    pub verp: Option<reports.VerpConfig> = .None
+    pub tracking: Option<reports.TrackingConfig> = .None
+    pub signing_policy: str = ""
+}
+
 /// A message as it arrived.
 pub struct Incoming {
     pub binding: Option<spool.Binding> = .None
@@ -424,7 +438,101 @@ priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 needs 
 
 pub fn Engine.has_pool(e: Engine, name: str) -> bool { has_pool(e.settings.pools, name) }
 
+/// Names of configured egress pools (unnamed pools are represented by `""`).
+pub fn Engine.pool_names(e: Engine) -> Vec<str> {
+    let out = Vec.with_capacity<str>(e.settings.pools.len())
+    for p in e.settings.pools { out.push(p.name.clone()) }
+    out
+}
+
 pub fn Engine.default_retry(e: Engine) -> queue.RetryPolicy { e.settings.retry }
+
+/// Configured source name for a bound site, if known.
+pub fn Engine.site_source(e: Engine, site: u32) -> Option<str> {
+    let .Some(way) = e.routes.get_view(site) else { return .None }
+    .Some(way.source.clone())
+}
+
+/// Atomically applies validated hot-reloadable engine settings (pools, limits,
+/// providers, retry policy, outbound TLS, bounce classifier, VERP, tracking header,
+/// and delivery signing policy), refreshing existing site baselines and policy holds.
+pub fn Engine.apply_reload(mut e: Engine, move patch: ReloadPatch) needs { policy.Policy } {
+    let old_provider_names = Vec.with_capacity<str>(e.settings.providers.len())
+    for p in e.settings.providers { old_provider_names.push(p.name.clone()) }
+
+    e.settings.retry = patch.retry
+    e.settings.limits = patch.limits
+    e.settings.per_connection = patch.per_connection
+    e.settings.providers = move patch.providers
+    e.settings.pools = move patch.pools
+    e.settings.outbound_tls = patch.outbound_tls
+    e.settings.classifier = move patch.classifier
+    e.settings.verp = move patch.verp
+    e.settings.tracking = move patch.tracking
+    e.settings.signing_policy = move patch.signing_policy
+
+    let active = policy.Policy.active()
+    if !e.routes.is_empty() {
+        let sites = Vec.with_capacity<u32>(e.routes.len())
+        for site in e.routes.keys_view() { sites.push(site) }
+        for site in sites {
+            let .Some(i) = e.routes.index_of_opt(site) else { continue }
+            let way = e.routes.values_view()[i]
+            let new_prov: Option<u64> = if !way.route.hosts.is_empty() {
+                provider_for(e.settings.providers, way.domain, way.route.hosts)
+            } else if way.provider is .Some(old_idx) && old_idx < old_provider_names.len() {
+                let want = old_provider_names[old_idx]
+                let found: Option<u64> = .None
+                for pi in 0..e.settings.providers.len() {
+                    if e.settings.providers[pi].name == want { found = .Some(pi); break }
+                }
+                found
+            } else { .None }
+            let base_limits = e.settings.limits
+            let per_conn = e.settings.per_connection
+            let prov_name = ""
+            if new_prov is .Some(pi) {
+                let p = e.settings.providers[pi]
+                prov_name = p.name.clone()
+                base_limits = p.limits
+                per_conn = p.per_connection
+            }
+            let base_site = policy.SiteConfig { limits: base_limits, per_connection: per_conn, tls: e.settings.outbound_tls }
+            let effective = if active.site {
+                clamp_site_config(policy.Policy.site_config(policy.SiteContext {
+                    source: way.source.clone(), site: way.route.site.clone(), provider: prov_name,
+                    ready_name: ready_label(way),
+                    domain: way.domain.clone(), mx_hosts: way.mx_hosts.clone(),
+                }, base_site))
+            } else { base_site }
+            if new_prov is .Some(_) {
+                e.scheduler.update_group_base(site, base_limits)
+            }
+            let site_limits = if way.mx_rollup && new_prov is .Some(_) && effective.limits == base_limits {
+                queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..base_limits }
+            } else { effective.limits }
+            e.scheduler.update_site_limits(site, site_limits)
+            e.routes.with_value_mut(i) { mut w =>
+                w.provider = new_prov
+                w.base_site = base_site
+                w.per_connection = effective.per_connection
+                w.tls = effective.tls
+                w.idle_timeout_ms = effective.idle_timeout_ms
+                w.suspended = effective.suspended
+            }
+        }
+    }
+    if active.queue {
+        for lane in mut e.lanes {
+            let cfg = policy.Policy.queue_config(policy.QueueContext {
+                domain: lane.domain.clone(), tenant: lane.tenant.clone(), campaign: lane.campaign.clone(),
+                sender: "", pool: lane.pool.clone(), source: lane.source.clone(),
+            }, policy.QueueConfig { retry: e.settings.retry, pool: lane.pool.clone() })
+            lane.policy_held = cfg.suspended
+        }
+    }
+    for i in 0..e.lanes.len() { refresh_hold(mut e, i.to_u32()) }
+}
 
 pub fn Engine.site_trace_info(e: Engine, site: u32) -> (str, str, str) {
     let .Some(way) = e.routes.get_view(site) else { return ("", "", "") }

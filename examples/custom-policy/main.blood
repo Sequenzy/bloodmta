@@ -6,6 +6,10 @@ namespace custom_mta
 priv struct RuntimeState {
     priv slowed: bool = false
     priv log_count: u64 = 0
+    priv reload_count: u64 = 0
+    priv last_reload_epoch: u64 = 0
+    priv header_value: str = "example"
+    priv policy_file: str = ""
 }
 
 /// Calls a local HTTP helper (`127.0.0.1:<port>`) and returns its HTTP status code, or 0 on I/O error.
@@ -26,8 +30,8 @@ priv fn local_http_status(port: u16, path: str) -> u16 needs { std.sys.Net } {
     (std.num.parse_u64(parts[1]) ?? 0).to_u16()
 }
 
-/// Example compiled policy exercising all 7 hook points.
-pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, helper_port: u16): policy.Policy needs { std.sys.Net } {
+/// Example compiled policy exercising all 8 hook points (including live `on_reload`).
+pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, helper_port: u16): policy.Policy needs { std.sys.Net, std.sys.Fs } {
     fn active() -> policy.Active {
         policy.Active {
             rcpt: true,
@@ -37,6 +41,7 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
             site: true,
             dkim: true,
             log: true,
+            reload: true,
             async_inbound: helper_port != 0,
         }
     }
@@ -95,10 +100,11 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
             .Some(p) => .Some(p)
             .None => .None
         }
+        let applied_val = std.sync.Shared.with_mutex(state, { s => s.header_value.clone() })
         .Accept {
             mutation: policy.MessageMutation {
                 headers: [
-                    .Add { name: "X-Policy-Applied", value: "example" },
+                    .Add { name: "X-Policy-Applied", value: applied_val },
                     .Replace { name: "X-Tag", value: "normalized" },
                 ],
                 meta,
@@ -159,6 +165,31 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
                 s.slowed = true
             }
         })
+    }
+
+    // Hook 8: live configuration reload notification (atomically swap dynamic policy snapshot).
+    fn on_reload(ctx: policy.ReloadContext) -> policy.ReloadDecision {
+        let path = std.sync.Shared.with_mutex(state, { s => s.policy_file.clone() })
+        if !path.is_empty() {
+            let raw = std.sys.Fs.read_text(path) catch {
+                _ => return .Reject { why: "cannot read custom policy file" }
+            }
+            let val = raw.trim()
+            if val.is_empty() || val.starts_with("INVALID") {
+                return .Reject { why: "invalid custom policy value" }
+            }
+            std.sync.Shared.with_mutex(state, { mut s =>
+                s.header_value = val
+                s.reload_count += 1
+                s.last_reload_epoch = ctx.epoch
+            })
+            return .Accept
+        }
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.reload_count += 1
+            s.last_reload_epoch = ctx.epoch
+        })
+        .Accept
     }
 }
 
@@ -227,7 +258,11 @@ priv fn serve(move config: server.Config, spool_dir: str, move engine_settings: 
     let code: u8 = 0
     s.run_ready(50, 0, { => std.sys.Stdio.eprintln("READY") }, { mut srv =>
         if stop_at == 0 {
-            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
+            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(sig) {
+                if sig == .Hup {
+                    let _ = srv.reload_config()
+                    return false
+                }
                 srv.stop()
                 stop_at = std.sys.Clock.now() / 1_000_000 + 5000
                 return srv.is_idle()
@@ -256,6 +291,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let admin_token = env_str("CUSTOM_ADMIN_TOKEN", "")
     let retained = env_str("CUSTOM_RETAINED", "") == "1"
     let shaping_path = env_str("CUSTOM_SHAPING", "")
+    let policy_file = env_str("CUSTOM_POLICY_FILE", "")
 
     let keys = Vec.new<ossl.NamedKey>()
     let signing = Vec.new<dkim.Setup>()
@@ -315,10 +351,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         pools,
     }
 
-    let state = std.sync.Shared.new_mutex(RuntimeState {})
+    let state = std.sync.Shared.new_mutex(RuntimeState { policy_file })
     defer std.sync.Shared.release_mutex(move state)
 
-    let watcher = std.sys.Signals.open([.Term, .Int]) catch { _ => return 1 }
+    let watcher = std.sys.Signals.open([.Term, .Int, .Hup]) catch { _ => return 1 }
     defer { let _ = try watcher.close() }
 
     let no_tls: Option<ossl.Identity> = .None

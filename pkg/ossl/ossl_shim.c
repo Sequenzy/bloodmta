@@ -27,6 +27,7 @@ typedef struct {
 } signer;
 
 typedef struct {
+    atomic_uint_fast64_t refs;
     EVP_PKEY *pkey;
 #ifdef RSA_FAST
     fast_key *fast; /* NULL when OpenSSL does the signing */
@@ -52,6 +53,7 @@ static int64_t keep_rsa(EVP_PKEY *key, uint64_t *out) {
     }
     rsa_key *held = calloc(1, sizeof(*held));
     if (!held) { EVP_PKEY_free(key); return FAILED; }
+    atomic_init(&held->refs, 1);
     held->pkey = key;
     for (unsigned i = 0; i < SIGNERS; ++i) atomic_init(&held->slots[i].busy, 0);
     *out = (uint64_t)(uintptr_t)held;
@@ -138,9 +140,16 @@ int64_t blodmta_rsa_load(const uint8_t *pem, size_t len, uint32_t is_private, ui
     return result;
 }
 
+void blodmta_rsa_retain(uint64_t key) {
+    rsa_key *held = (rsa_key *)(uintptr_t)key;
+    if (!held) return;
+    atomic_fetch_add_explicit(&held->refs, 1, memory_order_relaxed);
+}
+
 void blodmta_rsa_free(uint64_t key) {
     rsa_key *held = (rsa_key *)(uintptr_t)key;
     if (!held) return;
+    if (atomic_fetch_sub_explicit(&held->refs, 1, memory_order_acq_rel) != 1) return;
     for (unsigned i = 0; i < SIGNERS; ++i) {
         EVP_PKEY_CTX_free(held->slots[i].ctx);
 #ifdef RSA_FAST
