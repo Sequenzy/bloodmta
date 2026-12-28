@@ -30,6 +30,8 @@ expire_campaign = "expire-fast"
 """
 QUEUE = "pool:route@target.test"
 SELECTOR = {"campaign": "pool", "tenant": "route", "domain": "target.test"}
+# SuspendV1Request and BounceV1Request serialize all absent fields as null.
+KUMO_EXACT = {"campaign": None, "tenant": None, "domain": None, "queue_names": [QUEUE]}
 READY = "unspecified->smart-host@smtp_client"
 
 
@@ -180,6 +182,15 @@ def exercise():
                           {"domain": "target.test", "reason": "x", "queue_names": [QUEUE]},
                           {"domain": "target.test", "reason": "x", "queue_names": []},
                           {"tenant": None, "domain": "target.test", "reason": "x"},
+                          {**KUMO_EXACT, "reason": "x", "queue_names": []},
+                          {**KUMO_EXACT, "reason": "x", "queue_names": None},
+                          {**KUMO_EXACT, "reason": "x", "campaign": "pool"},
+                          {**KUMO_EXACT, "reason": "x", "duration": "1day 1ms"},
+                          {**KUMO_EXACT, "reason": "x", "duration": 0.0001},
+                          {**KUMO_EXACT, "reason": "x", "duration": 0},
+                          {**KUMO_EXACT, "reason": "x", "suppress_logging": True},
+                          {"campaign": None, "tenant": None, "domain": None, "reason": "all"},
+                          {"tenant": None, "domain": None, "queue_names": [QUEUE], "reason": "x"},
                           b'{"domain":"x.test","domain":"y.test","reason":"x"}'):
             admin("bounce", malformed, status=400)
             admin("suspend", malformed, status=400)
@@ -188,8 +199,9 @@ def exercise():
         other_body_limits()
         large_rules()
         submit("forbidden", campaign="expire-fast", status=422)
-        first = rule("suspend", **SELECTOR)
-        second = rule("suspend", queue_names=[QUEUE])
+        first = rule("suspend", 90.125, **SELECTOR)
+        second = rule("suspend", "1m 30s", **KUMO_EXACT)
+        assert admin("suspend")[1]["queue_names"] == [QUEUE]
         a = submit("held")
         # A null tenant or empty list must never widen an action to the entire domain.
         admin("rebind", {"domain": "target.test", "tenant": None, "data": {"campaign": "new"},
@@ -205,7 +217,7 @@ def exercise():
         assert f'scheduled_count{{queue="{QUEUE}"}} 1\n' in admin("/metrics")
         resume("suspend", first)
         assert len(admin("suspend")) == 1 and len(sink.mail) == 1
-        bounce = rule("bounce", **SELECTOR)
+        bounce = rule("bounce", **SELECTOR, routing_domain=None, suppress_logging=False)
         eventually(lambda: admin("bounce")[0]["total_bounced"] == 1)
         admin("inspect-message", id=a, status=404)
         assert submit("held", status=200) == a
@@ -215,7 +227,7 @@ def exercise():
         resume("bounce", bounce)
         resume("suspend", second)
         assert len(m.events("admin_bounce")) == 2
-        ready_id = rule("suspend-ready-q", "30 seconds", name=READY)
+        ready_id = rule("suspend-ready-q", "1m 30s 500ms", name=READY)
         submit("ready")
         eventually(lambda: f'ready_count{{service="smtp_client:{READY}"}} 1\n' in admin("/metrics"))
         ready = admin("inspect-ready-q", queue_name=READY)
@@ -241,8 +253,12 @@ def exercise():
         admin("inspect-message", id=removed, status=404)
         assert len(m.events("expired")) == 1
         moved = submit("move")
+        for flag in ("suppress_logging", "trigger_rebind_event"):
+            admin("rebind", {**SELECTOR, "data": {"campaign": "other"},
+                             "reason": "unsupported", flag: True}, status=400)
         assert admin("rebind", {**SELECTOR, "data": {"campaign": "staging"},
-                                "reason": "temporary label"}) == {"rebound": 1}
+                                "reason": "temporary label", "routing_domain": None, "always_flush": False,
+                                "trigger_rebind_event": False, "suppress_logging": False}) == {"rebound": 1}
         image = Path(m.dir, "spool", "admin-labels-v1")
         old_image = image.read_bytes()
         old_marker = image.with_suffix(".required").read_bytes()
@@ -267,8 +283,14 @@ def exercise():
         eventually(lambda: len(m.events("deferred")) > 0)
         rule("suspend", campaign="new")
         assert admin("inspect-message", id=moved)["message"]["meta"]["campaign"] == "new"
-        bounce = rule("bounce", queue_names=["new:next@target.test"])
+        exact = {**KUMO_EXACT, "queue_names": ["new:next@target.test"], "routing_domain": None,
+                 "suppress_logging": False, "reason": "test"}
+        reply = admin("bounce", exact)
+        bounce = reply["id"]
+        assert str(UUID(bounce)) == bounce and reply["bounced"] == {} and reply["total_bounced"] == 0
         eventually(lambda: admin("bounce")[0]["total_bounced"] == 1)
+        row, = admin("bounce")
+        assert row["queue_names"] == exact["queue_names"] and row["bounced"] == {"new:next@target.test": 1}
         resume("bounce", bounce)
         m.stop()
         m.log.close()

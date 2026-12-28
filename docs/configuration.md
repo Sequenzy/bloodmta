@@ -185,6 +185,17 @@ After login the account's exact domains govern `MAIL FROM`, even for clients on 
 List subdomains separately. Null senders are refused. This rule does not check the message's
 `From` header. The verified username becomes the queue tenant.
 
+## KumoMTA clients
+
+The optional [native Static route](kumo-native.md) accepts raw MIME on
+the existing loopback HTTP port. Set `kumo_static = true` and
+`journal_receipts = true` under `[api]` with one worker. Start with a
+fresh private spool when enabling the [journal](../API.md#inline-receipt-journal).
+Leave `kumo_static` unset to keep the route disabled. The same account
+shares quotas, suppression, keys and receipt storage across both POST routes.
+[Queue controls](queue-admin.md) and [monitoring](kumo-monitor.md) use a
+separate admin credential and work independently of this setting.
+
 ## Submission rates
 
 Set `message_rate = "100/min"` inside an individual `[[auth]]` or `[api]` section to

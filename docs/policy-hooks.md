@@ -59,7 +59,8 @@ static `smtp_suppressed_recipients`.
 ### 2. Message received (`on_message`)
 
 Runs on both SMTP (`DATA` / `BDAT`) and HTTP (`POST /v1/submissions`,
-`POST /v1/validate`), before DKIM signing and durable spooling.
+`POST /v1/validate`, and Static `POST /api/inject/v1`), before DKIM signing and
+durable spooling.
 
 - **Input:** `MessageContext { channel (.Smtp | .Http), sender, recipients, helo, client_ip, protocol, authenticated, auth_user, tenant, campaign, headers, size, eight_bit, utf8 }`
   with helpers `ctx.header(name)` and `ctx.headers_named(name)` (case-insensitive).

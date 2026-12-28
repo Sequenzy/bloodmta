@@ -1,0 +1,110 @@
+namespace server
+
+priv fn kumo_config() -> Config {
+    let c = pending_config(2, 0)
+    c.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 2,
+        journal_receipts: true, kumo_static: true, async_submissions: true, sign_on_delivery: true })
+    c
+}
+
+priv fn kumo_post(key: str) -> HttpRequest {
+    let content = "From: ann@example.org\r\nSubject: {{literal}}\r\n\r\nbody\r\nBcc: just body\r\n"
+    let raw = raw_message(content)
+    HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: key.clone(), prefer_async: true,
+        body: "{\"template_dialect\":\"Static\",\"deferred_spool\":false,\"deferred_generation\":true,${raw[1..raw.len()]}" }
+}
+
+test "Kumo Static accepts literal raw MIME and only empty optional maps" {
+    let body = kumo_post("a").body
+    let row = r#"{"email":"bob@Example.NET"}"#
+    let typed = r#"{"metadata":{},"email":"bob@Example.NET","substitutions":{},"name":null}"#
+    let fields = r#""substitutions":{},"trace_headers":{"received_header":false,"supplemental_header":false,"include_meta_names":[],"header_name":"X-KumoRef"},"#
+    let expanded = body.replace(row, typed)
+    let text = "{$fields${expanded[1..expanded.len()]}"
+    let parsed = kumo_request(text)?
+    assert parsed.deferred && parsed.recipients == ["bob@example.net"]
+    let m = kumo_message(move parsed, ["example.org"], 1000)?
+    assert m.body.to_str()?.contains("Subject: {{literal}}") && m.body.to_str()?.contains("Bcc: just body")
+    assert (try parse_submission(text, ["example.org"], 1000)) is .Err(_)
+    for bad in [text.replace("Static", "Jinja"), text.replace("\"metadata\":{}", "\"metadata\":{\"x\":1}"),
+        text.replace("\"deferred_spool\":false", "\"deferred_spool\":true"),
+        text.replace("\"received_header\":false", "\"received_header\":true"),
+        text.replace("\"supplemental_header\":false", "\"supplemental_header\":true"),
+        text.replace("\"name\":null", "\"name\":null,\"n\\u0061me\":null"),
+        text.replace("\"name\":null", "\"email\":\"bob@Example.NET\""),
+        text.replace("\"template_dialect\"", "\"template_dialect\":\"Static\",\"template_dialec\\u0074\""),
+        text.replace("\"name\":null", "\"queue_tenant\":\"x\""), "$text{}"] {
+        assert (try kumo_request(bad)) is .Err(_)
+    }
+}
+
+test "Kumo Static waits for native pending writes and never downgrades confirmation" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(kumo_config(), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let req = kumo_post("batch")
+        assert route_api(mut s, pending_post("previous"), 1000).status == 202
+        assert s.pending_api.len() == 1
+        let accepted = route_api(mut s, req, 1000)
+        assert accepted.status == 200 && accepted.body == kumo_accepted(0).body
+        assert s.pending_api.is_empty() && s.receipt_count == 2 && s.held() == 2
+        let saved = journal_lookup(s, req, "")
+        assert saved is .Some(r) && r.hash == fingerprint(req.body) && r.ids.len() == 1
+        assert route_api(mut s, req, 1000).body == accepted.body
+        assert route_api(mut s, pending_post("batch"), 1000).status == 409
+        assert route_api(mut s, kumo_post("other"), 1000).status == 503
+        assert s.held() == 2
+    }
+}
+
+test "Kumo Static reports no successful counters on uncertain writes and replays after crashes" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
+        let failed = false
+        let committed = false
+        let job = kumo_post("key")
+        job.body = job.body.replace("true", "false")
+        for at in 0..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(kumo_config(), "/q", mta.Settings { hostname: "mx.test" })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            let answer = route_api(mut s, job, 1000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if answer.status == 200 {
+                committed = true
+                assert answer.body == kumo_accepted(1).body && !s.disk_error && s.receipt_count == 1
+            } else {
+                failed = true
+                assert answer.status == 409 && answer.body == unknown().body
+                assert route_api(mut s, job, 1100).body == unknown().body
+            }
+            s.stop_now()
+            std.sim.Disk.crash(23 + at)
+            let (again, _) = Server.start(kumo_config(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer again.stop_now()
+            if answer.status == 200 { assert again.held() == 1 && again.receipt_count == 1 }
+            let replay = route_api(mut again, job, 2000)
+            if answer.status == 200 { assert replay.status == 200 && replay.body == answer.body }
+            assert again.held() <= 1
+        }
+        assert failed && committed
+    }
+}
+
+test "Kumo client unit body is limited to authenticated JSON admin GET" {
+    let suffix = " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer X\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnull"
+    let input = "GET /api/admin/suspend/v1$suffix"
+    let bytes: [u8] = input
+    let p = HttpParser {}
+    for i in 0..bytes.len { assert parse_next_http(mut p, bytes[0..i])? is .None }
+    assert parse_next_http(mut p, bytes)? is .Some(r) && r.body.is_empty()
+    assert http_result("GET /metrics$suffix") == 200 && http_result("GET /api/machine-info$suffix") == 200
+    assert http_result(input.replace("Authorization: Bearer X\r\n", "")) == 401
+    let encoded = suffix.replace("Content-Length:", "Content-Encoding: gzip\r\nContent-Length:")
+    assert http_result("GET /metrics$encoded") == 415
+    assert http_result("POST /api/inject/v1$encoded") == 415
+    for bad in [input.replace("null", "true"), input.replace("null", "NULL"), input.replace("null", "nullx"),
+        input.replace("application/json", "text/plain"), input.replace("Content-Type: application/json\r\n", ""),
+        "GET /v1/metrics$suffix", "GET /api/admin/events/v1/0$suffix"] {
+        assert http_result(bad) == 400
+    }
+}
