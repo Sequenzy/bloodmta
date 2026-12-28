@@ -1,0 +1,162 @@
+namespace server
+
+priv struct ReloadPolicyState {
+    priv reject: bool = false
+    priv reason: str = ""
+    priv seen_epochs: Vec<u64> = []
+    priv last_sources: Vec<str> = []
+    priv last_pools: Vec<str> = []
+}
+
+priv layer ReloadHookPolicy(state: std.sync.Shared<std.sync.Mutex<ReloadPolicyState>>): policy.Policy {
+    fn active() -> policy.Active { policy.Active { reload: true } }
+    fn on_rcpt(_ctx: policy.RcptContext) -> policy.RcptDecision { .Accept }
+    fn on_message(_ctx: policy.MessageContext) -> policy.MessageDecision { .Accept {} }
+    fn queue_config(_ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig { base.clone() }
+    fn select_source(_ctx: policy.SourceContext, default_source: str) -> str { default_source.clone() }
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig { base }
+    fn dkim_sign(_ctx: policy.DkimContext, _available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        default_setups.clone()
+    }
+    fn observe_log(_record: policy.LogRecord) {}
+    fn on_reload(ctx: policy.ReloadContext) -> policy.ReloadDecision {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if st.reject {
+                return policy.ReloadDecision.Reject { why: st.reason.clone() }
+            }
+            st.seen_epochs.push(ctx.epoch)
+            st.last_sources = ctx.sources.clone()
+            st.last_pools = ctx.pools.clone()
+            policy.ReloadDecision.Accept
+        })
+    }
+}
+
+priv fn reload_test_config() -> Config {
+    let api = ApiConfig {
+        port: 0,
+        login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org"] },
+        admin_token_sha256: .Some([2u8; 32]),
+        max_receipts: 100,
+        journal_receipts: true,
+    }
+    Config {
+        listen: [],
+        relay_from: ["127.0.0.1"],
+        hostname: "mx.example.org",
+        api: .Some(api),
+        sources: [Source { name: "src-a", ehlo: "a.out.example.org" }],
+        outbound_tls: .Off,
+    }
+}
+
+priv fn reload_post(body: str) -> HttpRequest {
+    HttpRequest { method: "POST", path: "/api/admin/reload/v1", authorized: true, body: body.clone() }
+}
+
+test "POST /api/admin/reload/v1 notifies compiled policy, enforces rollback, updates metrics and events" {
+    let pstate = std.sync.Shared.new_mutex(ReloadPolicyState {})
+    defer std.sync.Shared.release_mutex(move pstate)
+    let cap = std.sync.Shared.new_mutex(JournalCapture {})
+    defer std.sync.Shared.release_mutex(move cap)
+
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([1u8; 32]), NoLookups,
+        ShapingJournal(cap), ReloadHookPolicy(pstate),
+    } {
+        let engine_cfg = mta.Settings {
+            hostname: "mx.example.org",
+            pools: [mta.Pool { name: "primary", members: [mta.Member { source: "src-a", weight: 1 }] }],
+        }
+        let (s, _) = Server.start(reload_test_config(), "/q-reload", move engine_cfg)?
+        defer s.stop_now()
+
+        // Method check and invalid body rejection.
+        let get_ans = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/reload/v1", authorized: true }, 1000)
+        assert get_ans.status == 405
+        let bad_body = route_api(mut s, reload_post("{\"extra\":1}"), 1000)
+        assert bad_body.status == 400
+
+        // Successful reload notifies Policy.on_reload and advances epoch.
+        let ok = route_api(mut s, reload_post("{}"), 2000)
+        assert ok.status == 200 && ok.body.contains("\"epoch\":1") && ok.body.contains("\"policy_notified\":true")
+        flush_reload_events(mut s)
+
+        // Policy rejection returns 422, increments error counter, emits config_reload_failed, keeps epoch at 1.
+        std.sync.Shared.with_mutex(pstate, { mut st => st.reject = true; st.reason = "bad external rules" })
+        let rej = route_api(mut s, reload_post("{}"), 3000)
+        assert rej.status == 422 && rej.body.contains("\"code\":\"policy_rejected\"") && rej.body.contains("bad external rules")
+        flush_reload_events(mut s)
+
+        // Metrics reflect exact epoch, reload count, and error count.
+        let m = metrics_at(s, 3000)
+        assert m.body.contains("bloodmta_config_reload_epoch 1\n")
+        assert m.body.contains("bloodmta_config_reloads_total 1\n")
+        assert m.body.contains("bloodmta_config_reload_errors_total 1\n")
+        assert m.body.contains("bloodmta_config_last_reload_timestamp_seconds 2\n")
+
+        std.sync.Shared.with_mutex(pstate, { st =>
+            assert st.seen_epochs == [1u64]
+            assert st.last_sources == ["src-a"]
+            assert st.last_pools == ["primary"]
+        })
+        std.sync.Shared.with_mutex(cap, { c =>
+            assert c.lines.len() == 2
+            assert c.lines[0].contains("\"event\":\"config_reloaded\"") && c.lines[0].contains("\"epoch\":1")
+            assert c.lines[1].contains("\"event\":\"config_reload_failed\"") && c.lines[1].contains("\"code\":\"policy_rejected\"")
+        })
+    }
+}
+
+test "apply_worker_reload swaps sources, pools, suppressions, relay_from, and DKIM setups cleanly" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([1u8; 32]), NoLookups,
+        policy.Default,
+    } {
+        let engine_cfg = mta.Settings {
+            hostname: "mx.example.org",
+            pools: [mta.Pool { name: "primary", members: [mta.Member { source: "src-a", weight: 1 }] }],
+        }
+        let (s, _) = Server.start(reload_test_config(), "/q-reload-patch", move engine_cfg)?
+        defer s.stop_now()
+
+        let sp = ReloadServerPatch {
+            signing: [dkim.Setup { key: "s1._domainkey.example.org", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] }],
+            sources: [
+                Source { name: "src-a", ehlo: "a2.out.example.org" },
+                Source { name: "src-b", ehlo: "b.out.example.org" },
+            ],
+            relay_from: ["127.0.0.1", "192.0.2.0/24"],
+            smtp_suppressed_recipients: recipient_policy(["blocked@recipient.test"]),
+            api: .Some(ReloadApiPatch {
+                login: Login { username: "api", token_sha256: [1u8; 32], sender_domains: ["example.org", "extra.example.org"] },
+                admin_token_sha256: .Some([2u8; 32]),
+                suppressed_recipients: recipient_policy(["blocked@recipient.test"]),
+            }),
+            outbound_tls: .Off,
+        }
+        let ep = mta.ReloadPatch {
+            retry: queue.RetryPolicy {},
+            limits: queue.Limits { max_connections: 8 },
+            per_connection: 25,
+            providers: [],
+            pools: [
+                mta.Pool { name: "primary", members: [mta.Member { source: "src-b", weight: 1 }] },
+                mta.Pool { name: "backup", members: [mta.Member { source: "src-a", weight: 1 }], is_default: false },
+            ],
+            outbound_tls: .Off,
+        }
+        s.apply_worker_reload(move sp, move ep)
+
+        assert s.config.signing.len() == 1
+        assert s.config.sources.len() == 2 && s.config.sources[0].ehlo == "a2.out.example.org"
+        assert s.config.relay_from.len() == 2
+        assert s.engine.has_pool("primary") && s.engine.has_pool("backup")
+        assert s.config.smtp_suppressed_recipients is .Some(supp) && recipient_blocked(supp, "blocked@recipient.test")
+        assert s.config.api is .Some(a) && a.login.sender_domains.contains("extra.example.org")
+    }
+}

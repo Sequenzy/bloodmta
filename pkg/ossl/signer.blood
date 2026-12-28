@@ -12,6 +12,7 @@ priv struct Held {
     priv name: str
     priv raw: u64
     priv bits: u32
+    priv digest: [u8; 32] = [0u8; 32]
 }
 
 /// Loads every key, or none.
@@ -20,12 +21,18 @@ priv fn hold_all(keys: [NamedKey]) -> Vec<Held> needs { Native } fails { Error }
     for k in keys {
         let key = RsaKey.from_private_pem(k.pem) catch { e => { free_all(out); fail e } }
         let RsaKey { raw, bits } = move key
-        out.push(Held { name: k.name.clone(), raw, bits })
+        out.push(Held { name: k.name.clone(), raw, bits, digest: std.crypto.sha256(k.pem) })
     }
     out
 }
 
 priv fn free_all(keys: Vec<Held>) needs { Native } { for k in keys { Native.rsa_free(k.raw) } }
+
+priv fn free_map(keys: Map<str, Held>) needs { Native } {
+    for name in keys.keys_view() {
+        if keys.get_view(name) is .Some(h) { Native.rsa_free(h.raw) }
+    }
+}
 
 priv fn sign_held(keys: Vec<Held>, name: str, digest: [u8]) -> Vec<u8> needs { Native } fails { dkim.SignError } {
     for k in keys {
@@ -42,6 +49,156 @@ pub layer RsaSigner(move keys: Vec<NamedKey>): dkim.Signer needs { Native } fail
     defer free_all(held)
     fn algorithm(_key: str) -> dkim.Algorithm { .RsaSha256 }
     fn sign(key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } { sign_held(held, key, digest)? }
+}
+
+priv struct RingState {
+    priv keys: Map<str, Held>
+    priv epoch: u64 = 0
+}
+
+/// Pre-validated DKIM RSA keys ready for an atomic, infallible swap into a [[KeyRing]].
+/// Always consume via [[KeyRing.commit]] or [[StagedKeys.abort]] so native keys are freed.
+pub linear struct StagedKeys {
+    priv keys: Map<str, Held>
+}
+
+/// Releases all staged native key handles without modifying any active [[KeyRing]].
+pub fn StagedKeys.abort(move staged: StagedKeys) needs { Native } {
+    let StagedKeys { keys } = move staged
+    free_map(keys)
+}
+
+/// Shareable, atomic-refcounted RSA key store for zero-downtime live key reloads.
+///
+/// Signer tasks retain a native key handle under a brief map lookup and release the lock
+/// before running RSA math. Replacing keys decrements old refcounts outside the lock so
+/// in-flight signatures finish safely with zero use-after-free and zero memory leaks.
+pub struct KeyRing {
+    priv state: std.sync.Shared<std.sync.Mutex<RingState>>
+    priv refs: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Loads all initial keys or fails cleanly without leaking any native handle.
+pub fn KeyRing.new(keys: [NamedKey]) -> KeyRing needs { Native } fails { Error } {
+    let map = Map.new<str, Held>()
+    for k in keys {
+        let digest = std.crypto.sha256(k.pem)
+        if map.get_view(k.name) is .Some(existing) {
+            if existing.digest == digest { continue }
+            free_map(map)
+            fail .BadKey
+        }
+        let key = RsaKey.from_private_pem(k.pem) catch { e => { free_map(map); fail e } }
+        let RsaKey { raw, bits } = move key
+        map.insert(k.name.clone(), Held { name: k.name.clone(), raw, bits, digest })
+    }
+    KeyRing {
+        state: std.sync.Shared.new_mutex(RingState { keys: move map, epoch: 0 }),
+        refs: std.sync.Shared.new_atomic(1u64),
+    }
+}
+
+/// Shares another handle to the same underlying [[KeyRing]].
+/// Call [[KeyRing.release]] on every shared handle when shutting down.
+pub fn KeyRing.share(r: KeyRing) -> KeyRing {
+    r.refs.with({ c => let _ = c.fetch_add(1, .Relaxed) })
+    KeyRing { state: r.state.share(), refs: r.refs.share() }
+}
+
+/// Releases this handle; the final handle frees all remaining native keys.
+pub fn KeyRing.release(move r: KeyRing) needs { Native } {
+    let prev = r.refs.with({ c => c.fetch_sub(1, .AcqRel) })
+    if prev == 1 {
+        let old = std.sync.Shared.with_mutex(r.state, { mut st =>
+            std.mem.replace(mut st.keys, Map.new<str, Held>())
+        })
+        free_map(old)
+    }
+    let KeyRing { state, refs } = move r
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move refs)
+}
+
+/// Current committed reload epoch (starts at 0).
+pub fn KeyRing.epoch(r: KeyRing) -> u64 {
+    std.sync.Shared.with_mutex(r.state, { mut st => st.epoch })
+}
+
+/// Number of distinct loaded keys currently active.
+pub fn KeyRing.len(r: KeyRing) -> u64 {
+    std.sync.Shared.with_mutex(r.state, { mut st => st.keys.len() })
+}
+
+/// Phase 1: validates and loads all new/changed keys outside the lock, reusing
+/// already-loaded handles for identical `(name, sha256(pem))` pairs.
+/// On any error, frees all staged handles and leaves the active ring untouched.
+pub fn KeyRing.prepare(r: KeyRing, keys: [NamedKey]) -> StagedKeys needs { Native } fails { Error } {
+    let staged = Map.new<str, Held>()
+    let to_load = Vec.new<(str, Vec<u8>, [u8; 32])>()
+    let seen = Map.new<str, [u8; 32]>()
+    for k in keys {
+        let digest = std.crypto.sha256(k.pem)
+        if seen.get_view(k.name) is .Some(prev) {
+            if prev == digest { continue }
+            fail .BadKey
+        }
+        seen.insert(k.name.clone(), digest)
+        to_load.push((k.name.clone(), k.pem.clone(), digest))
+    }
+    // Retain unchanged keys under a brief lock; parse new/changed keys outside the lock.
+    let missing = Vec.new<(str, Vec<u8>, [u8; 32])>()
+    std.sync.Shared.with_mutex(r.state, { mut st =>
+        for item in move to_load {
+            let (name, pem, digest) = move item
+            if st.keys.get_view(name) is .Some(existing) && existing.digest == digest {
+                Native.rsa_retain(existing.raw)
+                staged.insert(name.clone(), Held { name, raw: existing.raw, bits: existing.bits, digest })
+            } else {
+                missing.push((name, pem, digest))
+            }
+        }
+    })
+    for item in move missing {
+        let (name, pem, digest) = move item
+        let key = RsaKey.from_private_pem(pem) catch { e => { free_map(staged); fail e } }
+        let RsaKey { raw, bits } = move key
+        staged.insert(name.clone(), Held { name, raw, bits, digest })
+    }
+    StagedKeys { keys: move staged }
+}
+
+/// Phase 2: atomically swaps in `staged` keys, bumps the epoch, and releases old handles
+/// outside the lock. Any in-flight signing calls holding an old key finish safely.
+pub fn KeyRing.commit(r: KeyRing, move staged: StagedKeys) -> u64 needs { Native } {
+    let StagedKeys { keys: fresh } = move staged
+    let (old, epoch) = std.sync.Shared.with_mutex(r.state, { mut st =>
+        let prev = std.mem.replace(mut st.keys, move fresh)
+        st.epoch += 1
+        (prev, st.epoch)
+    })
+    free_map(old)
+    epoch
+}
+
+/// Signs with RSA keys from a hot-swappable [[KeyRing]] across any number of tasks.
+pub layer LiveRsaSigner(ring: KeyRing): dkim.Signer needs { Native } {
+    fn algorithm(_key: str) -> dkim.Algorithm { .RsaSha256 }
+    fn sign(key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } {
+        let found: Option<(u64, u32)> = std.sync.Shared.with_mutex(ring.state, { mut st =>
+            match st.keys.get_view(key) {
+                .Some(h) => {
+                    Native.rsa_retain(h.raw)
+                    .Some((h.raw, h.bits))
+                }
+                .None => .None
+            }
+        })
+        let .Some((raw, bits)) = found else {
+            fail dkim.SignError.Key { why: "no key is called $key" }
+        }
+        defer Native.rsa_free(raw)
+        sign_raw(raw, bits, digest) catch { e => fail dkim.SignError.Key { why: "$e" } }
+    }
 }
 
 /// Verifies DKIM public keys and signatures using OpenSSL 3.

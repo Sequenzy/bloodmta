@@ -1,0 +1,623 @@
+/// Zero-downtime live configuration reload: 2-phase prepare/commit, atomic worker snapshots,
+/// HTTP admin endpoint (`POST /api/admin/reload/v1`), structured JSONL events, and Prometheus metrics.
+namespace server
+
+/// Hot-reloadable fields inside `[api]`. Structural/spool settings (`port`, `username`,
+/// `max_receipts`, journal modes, etc.) remain restart-only.
+pub struct ReloadApiPatch {
+    pub login: Login
+    pub admin_token_sha256: Option<[u8; 32]> = .None
+    pub suppressed_recipients: Option<RecipientPolicy> = .None
+}
+
+/// Hot-reloadable subset of [[Config]] applied atomically on live reload.
+pub struct ReloadServerPatch {
+    pub signing: Vec<dkim.Setup> = []
+    pub signing_policy: str = ""
+    pub sources: Vec<Source> = []
+    pub relay_from: Vec<str> = []
+    pub auth: Vec<Login> = []
+    pub smtp_suppressed_recipients: Option<RecipientPolicy> = .None
+    pub api: Option<ReloadApiPatch> = .None
+    pub inbound_auth: Vec<ListenerAuth> = []
+    pub report_receivers: Vec<ReportReceiver> = []
+    pub outbound_tls: OutboundTls = .Opportunistic
+    pub classifier: Option<reports.Classifier> = .None
+    pub verp: Option<reports.VerpConfig> = .None
+    pub tracking: Option<reports.TrackingConfig> = .None
+}
+
+/// Structured reload error returned with HTTP 422 (or 404 when reload is unconfigured)
+/// and emitted in `config_reload_failed` JSON-lines events.
+@derive(Eq, Show)
+pub struct ReloadError {
+    pub code: str
+    pub field: str
+    pub detail: str
+}
+
+/// Summary returned on successful live configuration reload.
+@derive(Eq, Show)
+pub struct ReloadSummary {
+    pub epoch: u64
+    pub reloads_total: u64
+    pub dkim_identities: u64
+    pub sources: u64
+    pub pools: u64
+    pub relay_from: u64
+    pub auth_accounts: u64
+    pub shaping_reloaded: bool
+    pub shaping_rules: u64
+    pub policy_notified: bool
+}
+
+/// Validated shaping + policy phase-1 state ready for infallible commit.
+pub struct StagedReload {
+    priv shaping: Option<shaping.RuleSet> = .None
+    priv policy_notified: bool = false
+}
+
+priv struct WorkerSnapshot {
+    priv version: u64 = 0
+    priv config: Config
+    priv prior_policies: Vec<str> = []
+}
+
+/// Atomic-versioned config snapshot shared with background signing, sealing, and HTTP workers.
+///
+/// Workers keep a local copy and execute a single atomic Acquire load per job, acquiring
+/// the mutex only when the version changes after a live reload.
+priv struct LiveConfig {
+    priv version: std.sync.Shared<std.sync.Atomic<u64>>
+    priv state: std.sync.Shared<std.sync.Mutex<WorkerSnapshot>>
+}
+
+priv fn new_live_config(move config: Config) -> LiveConfig {
+    LiveConfig {
+        version: std.sync.Shared.new_atomic(0u64),
+        state: std.sync.Shared.new_mutex(WorkerSnapshot { version: 0, config, prior_policies: [] }),
+    }
+}
+
+priv fn release_live_config_val(move c: LiveConfig) {
+    let LiveConfig { version, state } = move c
+    std.sync.Shared.release_atomic(move version)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn live_version(c: LiveConfig) -> u64 {
+    c.version.with({ v => v.load(.Acquire) })
+}
+
+priv fn live_load(c: LiveConfig) -> WorkerSnapshot {
+    std.sync.Shared.with_mutex(c.state, { mut st =>
+        WorkerSnapshot {
+            version: st.version,
+            config: st.config.clone(),
+            prior_policies: st.prior_policies.clone(),
+        }
+    })
+}
+
+priv fn live_publish(c: LiveConfig, move config: Config, move prior_policies: Vec<str>) {
+    let next = std.sync.Shared.with_mutex(c.state, { mut st =>
+        st.version = st.version.wrapping_add(1)
+        st.config = move config
+        st.prior_policies = move prior_policies
+        st.version
+    })
+    c.version.with({ v => v.store(next, .Release) })
+}
+
+priv fn ensure_live_config(mut s: Server) -> LiveConfig {
+    if s.live_config is .None {
+        let old = std.mem.replace(mut s.live_config, .Some(new_live_config(s.config.clone())))
+        release_live_config(move old)
+    }
+    let .Some(lc) = s.live_config else { assert false; return new_live_config(s.config.clone()) }
+    LiveConfig { version: lc.version.share(), state: lc.state.share() }
+}
+
+priv fn release_live_config(move lc: Option<LiveConfig>) {
+    match move lc {
+        .Some(c) => release_live_config_val(move c)
+        .None => {}
+    }
+}
+
+priv enum ReloadEvent {
+    Succeeded {
+        ms: u64
+        trigger: policy.ReloadTrigger
+        epoch: u64
+        dkim_identities: u64
+        sources: u64
+        pools: u64
+        shaping_reloaded: bool
+        policy_notified: bool
+    },
+    Failed {
+        ms: u64
+        trigger: policy.ReloadTrigger
+        epoch: u64
+        code: str
+        field: str
+        detail: str
+    },
+}
+
+priv fn trigger_label(t: policy.ReloadTrigger) -> str {
+    match t {
+        .AdminApi => "admin_api"
+        .Sighup => "sighup"
+    }
+}
+
+priv fn append_reload_event(mut out: std.bytes.Bytes, ev: ReloadEvent, worker: u64) {
+    match ev {
+        .Succeeded { ms, trigger, epoch, dkim_identities, sources, pools, shaping_reloaded, policy_notified } => {
+            out.push_str("{\"ms\":$ms")
+            field(mut out, "event", "config_reloaded")
+            field(mut out, "trigger", trigger_label(trigger))
+            out.push_str(",\"epoch\":$epoch,\"dkim_identities\":$dkim_identities,\"sources\":$sources,\"pools\":$pools,\"shaping_reloaded\":$shaping_reloaded,\"policy_notified\":$policy_notified")
+            if worker > 0 {
+                out.push_str(",\"worker\":")
+                out.push_u64(worker - 1)
+            }
+            out.push_str("}\n")
+        }
+        .Failed { ms, trigger, epoch, code, field: fld, detail } => {
+            out.push_str("{\"ms\":$ms")
+            field(mut out, "event", "config_reload_failed")
+            field(mut out, "trigger", trigger_label(trigger))
+            out.push_str(",\"epoch\":$epoch")
+            field(mut out, "code", code)
+            field(mut out, "field", fld)
+            field(mut out, "detail", detail)
+            if worker > 0 {
+                out.push_str(",\"worker\":")
+                out.push_u64(worker - 1)
+            }
+            out.push_str("}\n")
+        }
+    }
+}
+
+/// Drains buffered `config_reloaded` / `config_reload_failed` events into the JSON-lines event log.
+priv fn flush_reload_events(mut s: Server) needs { Journal } {
+    if s.reload_events.is_empty() { return }
+    let events = std.mem.replace(mut s.reload_events, Vec.new<ReloadEvent>())
+    let out = std.bytes.Bytes.with_capacity(events.len() * 192)
+    for ev in events {
+        append_reload_event(mut out, ev, s.config.worker)
+        if out.len() >= 32_768 {
+            if (try Journal.write(out.view_of())) is .Err(_) { s.event_log_failed = true }
+            out.clear()
+        }
+    }
+    if !out.is_empty() && (try Journal.write(out.view_of())) is .Err(_) { s.event_log_failed = true }
+}
+
+priv fn append_reload_metrics(mut out: std.bytes.Bytes, s: Server) {
+    out.push_str("# TYPE bloodmta_config_reload_epoch gauge\nbloodmta_config_reload_epoch ${s.reload_epoch}\n")
+    out.push_str("# TYPE bloodmta_config_reloads_total counter\nbloodmta_config_reloads_total ${s.reloads_total}\n")
+    out.push_str("# TYPE bloodmta_config_reload_errors_total counter\nbloodmta_config_reload_errors_total ${s.reload_errors_total}\n")
+    let ts_sec = s.last_reload_ms / 1000
+    out.push_str("# TYPE bloodmta_config_last_reload_timestamp_seconds gauge\nbloodmta_config_last_reload_timestamp_seconds $ts_sec\n")
+}
+
+priv const MAX_PRIOR_POLICIES: u64 = 64
+
+priv fn source_eq(a: Source, b: Source) -> bool {
+    a.name == b.name && a.ipv4 == b.ipv4 && a.ipv6 == b.ipv6 && a.ehlo == b.ehlo
+}
+
+priv fn find_changed_sources(old_sources: Vec<Source>, new_sources: Vec<Source>) -> std.Set<str> {
+    let changed = std.Set.new<str>()
+    for old in old_sources {
+        let matched = false
+        for fresh in new_sources {
+            if fresh.name == old.name {
+                matched = true
+                if !source_eq(old, fresh) { let _ = changed.insert(old.name.clone()) }
+                break
+            }
+        }
+        if !matched { let _ = changed.insert(old.name.clone()) }
+    }
+    changed
+}
+
+/// Reconciles per-login rate buckets while preserving accumulated credits for unchanged accounts.
+priv fn reconcile_quotas(mut quotas: Vec<Quota>, config: Config) {
+    let desired = login_quotas(config)
+    let next = Vec.with_capacity<Quota>(desired.len())
+    for target in move desired {
+        let updated = target
+        for old in quotas {
+            if old.username == updated.username {
+                let cap = updated.rate.count.to_u64() * updated.rate.per_ms.to_u64()
+                updated.credit = std.num.min(old.credit, cap)
+                updated.at_ms = old.at_ms
+                break
+            }
+        }
+        next.push(updated)
+    }
+    quotas = move next
+}
+
+/// Updates the shared multi-worker login quota table on SIGHUP reload.
+pub fn LoginBudget.update(mut b: LoginBudget, config: Config) {
+    reconcile_quotas(mut b.quotas, config)
+}
+
+/// Enables host-driven TOML + DKIM key reload handling for `POST /api/admin/reload/v1`.
+/// When enabled, `POST /api/admin/reload/v1` parks the HTTP client and signals
+/// [[Server.take_reload_request]] so the host loop runs full 2-phase reload synchronously.
+pub fn Server.enable_config_reload(mut s: Server) {
+    s.host_reload_enabled = true
+}
+
+/// Whether this server has any live reload handler active (host config reload,
+/// traffic shaping files, or a compiled policy subscribing to `on_reload`).
+pub fn Server.has_reload(s: Server) -> bool needs { policy.Policy } {
+    s.host_reload_enabled || s.shaping is .Some(_) || policy.Policy.active().reload
+}
+
+/// Returns `true` once when an admin HTTP client has requested `POST /api/admin/reload/v1`
+/// and is waiting for the host binary to perform 2-phase reload.
+pub fn Server.take_reload_request(mut s: Server) -> bool {
+    if !s.reload_requested { return false }
+    s.reload_requested = false
+    true
+}
+
+/// Atomically installs validated server and engine patches (used both by single-loop reload
+/// and by each worker in multi-worker mode after the coordinator commits `KeyRing`).
+pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch) needs { policy.Policy } {
+    let changed_sources = find_changed_sources(s.config.sources, sp.sources)
+
+    if !s.config.signing_policy.is_empty() && s.config.signing_policy != sp.signing_policy {
+        if !s.prior_policies.contains(s.config.signing_policy) {
+            if s.prior_policies.len() >= MAX_PRIOR_POLICIES {
+                let _ = try s.prior_policies.remove(0)
+            }
+            s.prior_policies.push(s.config.signing_policy.clone())
+        }
+    }
+
+    s.config.signing = move sp.signing
+    s.config.signing_policy = move sp.signing_policy
+    s.config.sources = move sp.sources
+    s.config.relay_from = move sp.relay_from
+    s.config.auth = move sp.auth
+    s.config.smtp_suppressed_recipients = move sp.smtp_suppressed_recipients
+    if sp.api is .Some(ap) {
+        if std.mem.replace(mut s.config.api, .None) is .Some(prev_api) {
+            let updated_api = prev_api
+            updated_api.login = move ap.login
+            updated_api.admin_token_sha256 = ap.admin_token_sha256
+            updated_api.suppressed_recipients = move ap.suppressed_recipients
+            s.config.api = .Some(move updated_api)
+        }
+    }
+    s.config.inbound_auth = move sp.inbound_auth
+    s.config.report_receivers = move sp.report_receivers
+    s.config.outbound_tls = sp.outbound_tls
+    s.config.classifier = move sp.classifier
+    s.config.verp = move sp.verp
+    s.config.tracking = move sp.tracking
+
+    reconcile_quotas(mut s.quotas, s.config)
+
+    // Update live inbound connections' relay permission and per-listener inbound auth mode.
+    for i in 0..s.inbound.len() {
+        if !s.inbound[i].link.live { continue }
+        s.inbound[i].may_relay = is_allowed(s.config.relay_from, s.inbound[i].ip)
+        if i < s.auth_slots.len() {
+            s.auth_slots[i].mode = listener_auth_mode(s.config, s.auth_slots[i].listener)
+        }
+    }
+
+    s.engine.apply_reload(move ep)
+
+    // Update live outbound connections' per-connection limits and gracefully drain connections
+    // bound to sources whose IP/EHLO changed or that were removed.
+    for i in 0..s.outbound.len() {
+        if !s.outbound[i].link.live { continue }
+        let site = s.outbound[i].site
+        if s.engine.site_per_connection(site) is .Some(most) {
+            s.outbound[i].most = most
+        }
+        if s.engine.site_idle_timeout_ms(site) is .Some(idle) {
+            s.outbound[i].idle_timeout_ms = idle
+        }
+        if !changed_sources.is_empty() && s.engine.site_source(site) is .Some(src_name) && changed_sources.contains(src_name) {
+            s.outbound[i].most = std.num.min(s.outbound[i].most, s.outbound[i].carried)
+        }
+    }
+
+    if s.live_config is .Some(lc) {
+        live_publish(lc, s.config.clone(), s.prior_policies.clone())
+    }
+}
+
+priv fn record_reload_failure(mut s: Server, trigger: policy.ReloadTrigger, at_ms: u64, err: ReloadError) {
+    s.reload_errors_total = s.reload_errors_total.saturating_add(1)
+    s.reload_events.push(.Failed {
+        ms: at_ms,
+        trigger,
+        epoch: s.reload_epoch,
+        code: err.code.clone(),
+        field: err.field.clone(),
+        detail: err.detail.clone(),
+    })
+}
+
+priv fn source_names(sources: Vec<Source>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(sources.len())
+    for src in sources { out.push(src.name.clone()) }
+    out
+}
+
+priv fn pool_names_of(pools: Vec<mta.Pool>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(pools.len())
+    for p in pools { out.push(p.name.clone()) }
+    out
+}
+
+priv fn reload_ok_answer(res: ReloadSummary) -> Answer {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"reloaded\",\"epoch\":${res.epoch},\"reloads_total\":${res.reloads_total},\"dkim_identities\":${res.dkim_identities},\"sources\":${res.sources},\"pools\":${res.pools},\"relay_from\":${res.relay_from},\"auth_accounts\":${res.auth_accounts},\"shaping_reloaded\":${res.shaping_reloaded},\"shaping_rules\":${res.shaping_rules},\"policy_notified\":${res.policy_notified}}")
+    admin_reply(mut out)
+}
+
+priv fn reload_err_answer(err: ReloadError) -> Answer {
+    if err.code == "reload_not_configured" {
+        return problem(404, "reload_not_configured", "config", false)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"code\":")
+    std.json.push_str(mut out, err.code)
+    field(mut out, "field", err.field)
+    out.push_str(",\"retryable\":false")
+    field(mut out, "detail", err.detail)
+    out.push_byte('}')
+    Answer { status: 422, body: out.to_str() ?? "{}" }
+}
+
+priv fn finish_parked_reload(mut s: Server, answer: Answer) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    let .Some(w) = std.mem.replace(mut s.reload_pending_client, .None) else { return }
+    let i = w.at
+    if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { return }
+    s.api_clients[i].working = false
+    s.api_clients[i].request = .None
+    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+    reply_api(mut s, i, answer)
+}
+
+/// Phase 1 (server side): validates shaping files and notifies `policy.Policy.on_reload`
+/// BEFORE the host commits staged DKIM keys or applies server/engine patches.
+pub fn Server.prepare_reload_commit(
+    mut s: Server,
+    trigger: policy.ReloadTrigger,
+    config_path: str,
+    sp: ReloadServerPatch,
+    ep: mta.ReloadPatch,
+    shaping_files: Vec<str>,
+) -> Result<StagedReload, ReloadError> needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    let at_ms = now_ms()
+    let staged_shaping: Option<shaping.RuleSet> = if s.shaping is .Some(sh) {
+        let rules = sh.prepare_reload(shaping_files, at_ms) catch {
+            shaping.Error { why } => return .Err(ReloadError { code: "shaping_reload_failed", field: "shaping_files", detail: why })
+        }
+        .Some(move rules)
+    } else { .None }
+
+    let has_policy = policy.Policy.active().reload
+    if has_policy {
+        let ctx = policy.ReloadContext {
+            epoch: s.reload_epoch.saturating_add(1),
+            trigger,
+            ms: at_ms,
+            config_path: config_path.clone(),
+            dkim_setups: sp.signing.clone(),
+            sources: source_names(sp.sources),
+            pools: pool_names_of(ep.pools),
+        }
+        if policy.Policy.on_reload(ctx) is .Reject { why } {
+            let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
+            return .Err(ReloadError { code: "policy_rejected", field: "policy", detail })
+        }
+    }
+    .Ok(StagedReload { shaping: move staged_shaping, policy_notified: has_policy })
+}
+
+/// Phase 2a (host commit): atomically commits shaping + server/engine patches, bumps metrics,
+/// emits `config_reloaded`, and sends HTTP 200 if triggered by `POST /api/admin/reload/v1`.
+pub fn Server.commit_host_reload(
+    mut s: Server,
+    trigger: policy.ReloadTrigger,
+    move sp: ReloadServerPatch,
+    move ep: mta.ReloadPatch,
+    move staged: StagedReload,
+) -> ReloadSummary needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
+    let at_ms = now_ms()
+    let StagedReload { shaping: staged_shaping, policy_notified } = move staged
+    let shaping_reloaded = false
+    let shaping_rules = 0u64
+    if move staged_shaping is .Some(rules) && s.shaping is .Some(sh) {
+        let res = sh.commit_reload(move rules, at_ms)
+        s.shaping_version = sh.version()
+        shaping_reloaded = true
+        shaping_rules = res.loaded_rules
+    }
+    s.apply_worker_reload(move sp, move ep)
+    s.reload_epoch = s.reload_epoch.saturating_add(1)
+    s.reloads_total = s.reloads_total.saturating_add(1)
+    s.last_reload_ms = at_ms
+    let summary = ReloadSummary {
+        epoch: s.reload_epoch,
+        reloads_total: s.reloads_total,
+        dkim_identities: s.config.signing.len(),
+        sources: s.config.sources.len(),
+        pools: s.engine.pool_names().len(),
+        relay_from: s.config.relay_from.len(),
+        auth_accounts: s.config.auth.len(),
+        shaping_reloaded,
+        shaping_rules,
+        policy_notified,
+    }
+    s.reload_events.push(.Succeeded {
+        ms: at_ms,
+        trigger,
+        epoch: summary.epoch,
+        dkim_identities: summary.dkim_identities,
+        sources: summary.sources,
+        pools: summary.pools,
+        shaping_reloaded: summary.shaping_reloaded,
+        policy_notified: summary.policy_notified,
+    })
+    flush_reload_events(mut s)
+    if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    if trigger == .AdminApi {
+        finish_parked_reload(mut s, reload_ok_answer(summary))
+    }
+    summary
+}
+
+/// Phase 2b (host rollback): records reload failure, emits `config_reload_failed`,
+/// and sends HTTP 422 if triggered by `POST /api/admin/reload/v1`.
+pub fn Server.abort_host_reload(
+    mut s: Server,
+    trigger: policy.ReloadTrigger,
+    err: ReloadError,
+) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } {
+    let at_ms = now_ms()
+    record_reload_failure(mut s, trigger, at_ms, err)
+    flush_reload_events(mut s)
+    if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    if trigger == .AdminApi {
+        finish_parked_reload(mut s, reload_err_answer(err))
+    }
+}
+
+/// Runs a shaping + `policy.Policy.on_reload` reload directly on `Server` (used by
+/// programmatic / external-policy binaries that do not use `app`'s TOML config reloader).
+pub fn Server.reload_config(mut s: Server) -> Result<ReloadSummary, ReloadError> needs { std.sys.Fs, std.sys.Clock, Journal, policy.Policy } {
+    let res = reload_in_process_at(mut s, .Sighup, now_ms())
+    flush_reload_events(mut s)
+    if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    res
+}
+
+priv fn reload_in_process_at(mut s: Server, trigger: policy.ReloadTrigger, at_ms: u64) -> Result<ReloadSummary, ReloadError> needs { std.sys.Fs, policy.Policy } {
+    let has_shaping = s.shaping is .Some(_)
+    let has_policy = policy.Policy.active().reload
+    if !has_shaping && !has_policy {
+        return .Err(ReloadError { code: "reload_not_configured", field: "config", detail: "live configuration reload is not configured" })
+    }
+    let staged_shaping: Option<shaping.RuleSet> = if s.shaping is .Some(sh) {
+        let rules = sh.prepare_reload([], at_ms) catch {
+            shaping.Error { why } => {
+                let err = ReloadError { code: "shaping_reload_failed", field: "shaping_files", detail: why }
+                record_reload_failure(mut s, trigger, at_ms, err)
+                return .Err(err)
+            }
+        }
+        .Some(move rules)
+    } else { .None }
+
+    if has_policy {
+        let ctx = policy.ReloadContext {
+            epoch: s.reload_epoch.saturating_add(1),
+            trigger,
+            ms: at_ms,
+            config_path: "",
+            dkim_setups: s.config.signing.clone(),
+            sources: source_names(s.config.sources),
+            pools: s.engine.pool_names(),
+        }
+        if policy.Policy.on_reload(ctx) is .Reject { why } {
+            let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
+            let err = ReloadError { code: "policy_rejected", field: "policy", detail }
+            record_reload_failure(mut s, trigger, at_ms, err)
+            return .Err(err)
+        }
+    }
+
+    let shaping_reloaded = false
+    let shaping_rules = 0u64
+    if move staged_shaping is .Some(rules) && s.shaping is .Some(sh) {
+        let res = sh.commit_reload(move rules, at_ms)
+        s.shaping_version = sh.version()
+        shaping_reloaded = true
+        shaping_rules = res.loaded_rules
+    }
+    s.refresh_site_policies()
+    s.reload_epoch = s.reload_epoch.saturating_add(1)
+    s.reloads_total = s.reloads_total.saturating_add(1)
+    s.last_reload_ms = at_ms
+
+    let summary = ReloadSummary {
+        epoch: s.reload_epoch,
+        reloads_total: s.reloads_total,
+        dkim_identities: s.config.signing.len(),
+        sources: s.config.sources.len(),
+        pools: s.engine.pool_names().len(),
+        relay_from: s.config.relay_from.len(),
+        auth_accounts: s.config.auth.len(),
+        shaping_reloaded,
+        shaping_rules,
+        policy_notified: has_policy,
+    }
+    s.reload_events.push(.Succeeded {
+        ms: at_ms,
+        trigger,
+        epoch: summary.epoch,
+        dkim_identities: summary.dkim_identities,
+        sources: summary.sources,
+        pools: summary.pools,
+        shaping_reloaded: summary.shaping_reloaded,
+        policy_notified: summary.policy_notified,
+    })
+    .Ok(summary)
+}
+
+/// Checks whether an admin HTTP request should be parked for host-level 2-phase reload.
+/// Returns `true` if parked (caller must NOT reply yet), `false` for normal routing.
+priv fn try_park_host_reload(mut s: Server, w: Waiting, request: HttpRequest) -> bool needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    if !s.host_reload_enabled || !request.authorized { return false }
+    let .Some(api) = s.config.api else { return false }
+    if api.admin_token_sha256 is .None { return false }
+    let mark = request.path.find("?") ?? request.path.len()
+    let path = request.path[0..mark]
+    if path != "/api/admin/reload/v1" { return false }
+    if !request.key.is_empty() || mark < request.path.len() || request.method != "POST" { return false }
+    let trimmed = request.body.trim()
+    if !trimmed.is_empty() && trimmed != "{}" { return false }
+    if s.reload_pending_client is .Some(_) {
+        s.api_clients[w.at].request = .None
+        s.api_clients[w.at].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+        reply_api(mut s, w.at, problem(503, "reload_in_progress", "config", true))
+        return true
+    }
+    s.api_clients[w.at].working = true
+    s.api_clients[w.at].request = .None
+    s.reload_pending_client = .Some(w)
+    s.reload_requested = true
+    true
+}
+
+priv fn config_reload_http(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, policy.Policy } {
+    if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+    let trimmed = request.body.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        return problem(400, "invalid_admin_request", "request", false)
+    }
+    match reload_in_process_at(mut s, .AdminApi, at_ms) {
+        .Ok(res) => reload_ok_answer(res)
+        .Err(err) => reload_err_answer(err)
+    }
+}

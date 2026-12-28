@@ -80,6 +80,28 @@ With `queue_labels = true` in `[api]`, a trusted client may include
 The server requires an exact customer profile match or returns HTTP 422.
 This assertion participates in the receipt digest.
 
+## External identity files and live reload
+
+In addition to inline `[[dkim]]` sections in the main configuration file, you
+may list up to 64 external TOML files in top-level `dkim_files`:
+
+```toml
+dkim_files = ["/etc/bloodmta/dkim-customers.toml"]
+```
+
+Each external file contains only `[[dkim]]` sections and is validated together
+with inline entries (including profile rules and conflicting-key checks).
+Private key files must be regular files up to 1 MiB without group-write or
+world-access permission bits (for example `0600` or `0640`).
+
+Trigger `POST /api/admin/reload/v1` or `SIGHUP` to add new signing domains,
+update external `dkim_files`, or rotate private keys on disk with zero downtime.
+BloodMTA pre-parses and validates every new/changed RSA key before swapping the
+atomic-refcounted key ring; unchanged keys reuse their existing OpenSSL handles
+and in-flight parallel signers finish safely on retained references. If any key
+or file fails validation, the reload returns HTTP `422` and keeps the previous
+key ring active.
+
 ## Boundaries
 
 - Existing entries without a `profile` retain their header policy and
