@@ -448,6 +448,19 @@ priv fn read_kumo_replay_counts(body: str) -> (u64, u64) fails { std.json.Bad, I
     (count, if deferred { 0 } else { count })
 }
 
+/// Counts logical header fields (non-continuation lines) up to the blank line.
+priv fn count_header_fields(head: [u8]) -> u64 {
+    let at = 0u64
+    let count = 0u64
+    while at < head.len {
+        let end = std.bytes.find_byte(head, at, head.len, '\r')
+        if end == at { break }
+        if head[at] != ' ' && head[at] != '\t' { count += 1 }
+        if end + 2 <= head.len { at = end + 2 } else { break }
+    }
+    count
+}
+
 /// Validates a rendered MIME message (headers, From, no Bcc/Resent-Bcc, line lengths <= 998).
 priv fn validate_rendered_mime(move body: std.bytes.Bytes, max_message: u64, forbid_bcc: bool) -> (std.bytes.Bytes, HeaderSummary) fails { InvalidSubmission } {
     let content = Content { text: move body }
@@ -549,36 +562,60 @@ priv fn prepare_template_intent(
                     hdr_probe = move cleaned
                 }
             }
-            // Build the complete generated-header probe (including Date, Message-ID,
-            // and tracking header) so DKIM identity rules and the 1,000-field limit
-            // are verified identically across Raw, SimpleText, and Structured formats.
+            // Add Date first so policy.dkim_sign observes the exact same pre-tracking,
+            // pre-generated-Message-ID headers as eager submission and delivery.
+            let dated_probe = if mail.count_fields(hdr_probe.view_of(), "date") == 0 {
+                let d = std.bytes.Bytes.with_capacity(hdr_probe.len() + 64)
+                d.push_str("Date: ")
+                mail.push_date(mut d, now)
+                d.push_str("\r\n")
+                d.push_bytes(hdr_probe.view_of())
+                move d
+            } else { move hdr_probe }
+            // Build the complete generated-header probe (including tracking and Message-ID)
+            // so DKIM identity rules and the 1,000-field verifier limit (including Received
+            // trace and DKIM-Signature fields) are verified identically across all formats.
             let gen = std.bytes.Bytes.new()
             if config.tracking is .Some(tcfg) {
                 gen.push_str("${tcfg.header_name}: probe\r\n")
             }
-            if mail.count_fields(hdr_probe.view_of(), "message-id") == 0 {
+            if mail.count_fields(dated_probe.view_of(), "message-id") == 0 {
                 mail.push_message_id(mut gen, now, "probe", config.hostname)
             }
-            if mail.count_fields(hdr_probe.view_of(), "date") == 0 {
-                gen.push_str("Date: ")
-                mail.push_date(mut gen, now)
-                gen.push_str("\r\n")
-            }
             let dkim_probe = if gen.is_empty() {
-                move hdr_probe
+                dated_probe.clone()
             } else {
-                let full = std.bytes.Bytes.with_capacity(gen.len() + hdr_probe.len())
+                let full = std.bytes.Bytes.with_capacity(gen.len() + dated_probe.len())
                 full.push_bytes(gen.view_of())
-                full.push_bytes(hdr_probe.view_of())
+                full.push_bytes(dated_probe.view_of())
                 move full
             }
             if !template.validate_mime_message(dkim_probe.view_of(), true) {
                 fail problem(422, "invalid_headers", "content", false)
             }
+            let sig_count = 0u64
             if !config.signing.is_empty() {
-                dkim.check_delivery_headers(dkim_probe.view_of(), job.sender, config.signing) catch {
-                    _ => fail problem(422, "invalid_headers", "content", false)
+                if policy.Policy.active().dkim {
+                    let chosen = choose_dkim_setups(config.signing, job.sender, [r.email.clone()], base_tenant, job.campaign, r.meta, dated_probe.view_of())
+                    sig_count = chosen.len()
+                    if !chosen.is_empty() {
+                        dkim.check_selected_delivery_headers(dkim_probe.view_of(), chosen) catch {
+                            _ => fail problem(422, "invalid_headers", "content", false)
+                        }
+                    }
+                } else {
+                    for setup in config.signing {
+                        if std.text.eq_ignore_ascii_case(setup.domain, sender_domain) { sig_count += 1 }
+                    }
+                    dkim.check_delivery_headers(dkim_probe.view_of(), job.sender, config.signing) catch {
+                        _ => fail problem(422, "invalid_headers", "content", false)
+                    }
                 }
+            }
+            // Reserve 1 field for the Received trace header plus 1 per DKIM-Signature so
+            // the final transmitted message stays within the 1,000-field DKIM verifier limit.
+            if count_header_fields(dkim_probe.view_of()) + 1 + sig_count > 1000 {
+                fail problem(422, "invalid_headers", "content", false)
             }
         }
         let shared = template.encode_deferred_shared(job.sender, config.hostname, job.dialect, job.content, job.global_subst.view_of()) catch {
@@ -703,6 +740,9 @@ priv fn prepare_template_intent(
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
             _ => fail problem(422, "invalid_headers", "content", false)
+        }
+        if count_header_fields(top.view_of()) + count_header_fields(msg_body.view_of()) + 1 > 1000 {
+            fail problem(422, "invalid_headers", "content", false)
         }
         total_fanout += msg_body.len() + top.len()
         if total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
@@ -952,6 +992,9 @@ priv fn finish_template_batch_intent(
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
             _ => fail problem(422, "invalid_headers", "content", false)
+        }
+        if count_header_fields(top.view_of()) + count_header_fields(msg_body.view_of()) + 1 > 1000 {
+            fail problem(422, "invalid_headers", "content", false)
         }
         total_fanout += msg_body.len() + top.len()
         if total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
