@@ -1,0 +1,268 @@
+/// Non-blocking background queue-transfer HTTP/HTTPS worker.
+/// Sends `BLODXFR1` frames to destination peers (`POST /api/xfer/inject/v1`), parses the
+/// durable confirmation response, and wakes the server loop to retire confirmed messages
+/// or restore unconfirmed ones. Never silently drops a message.
+namespace server
+
+pub struct XferWorkItem {
+    pub job_id: str
+    pub peer: cluster.PeerUrl
+    pub token: Vec<u8>
+    pub timeout_ms: u64
+    pub queue: u32
+    pub token_slot: u32
+    pub msg_id: u64
+    pub due: u32
+    pub recipient: str
+    pub meta: Vec<mail.Meta>
+    pub xfer_id: str
+    pub frame: std.bytes.Bytes
+}
+
+pub struct XferWorkResult {
+    pub job_id: str
+    pub queue: u32
+    pub token_slot: u32
+    pub msg_id: u64
+    pub due: u32
+    pub recipient: str
+    pub meta: Vec<mail.Meta>
+    pub xfer_id: str
+    pub confirmed: bool
+    pub remote_id: str = ""
+    pub status: u16 = 0
+    pub error: str = ""
+}
+
+pub linear struct XferHub {
+    pub work_rx: std.sync.Channel<XferWorkItem>
+    pub done_tx: std.sync.Sink<XferWorkResult>
+    pub server_wake: std.sys.Waker
+}
+
+pub fn XferHub.release(move hub: XferHub) {
+    let XferHub { work_rx, done_tx, server_wake } = move hub
+    std.sync.Channel.close(work_rx)
+    std.sync.Channel.release(move work_rx)
+    std.sync.Sink.release(move done_tx)
+    server_wake.release()
+}
+
+priv fn parse_xfer_ack(wire: [u8], expected_xfer_id: str) -> Option<str> {
+    let sep = 0u64
+    let found = false
+    let i = 0u64
+    while i + 3 < wire.len {
+        if wire[i] == '\r' && wire[i + 1] == '\n' && wire[i + 2] == '\r' && wire[i + 3] == '\n' {
+            sep = i + 4
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found || sep >= wire.len { return .None }
+    let body = std.text.from_utf8_slice(wire[sep..wire.len]) catch { _ => return .None }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if (try p.enter_object()) is .Err(_) { return .None }
+    let status_val = ""
+    let id_val = ""
+    let xfer_val = ""
+    loop {
+        let key_opt = p.next_field_key() catch { _ => return .None }
+        let .Some(raw_k) = key_opt else { break }
+        let k = std.json.key_str(raw_k) catch { _ => return .None }
+        if k == "status" {
+            status_val = p.read_str() catch { _ => return .None }
+        } else if k == "id" {
+            id_val = p.read_str() catch { _ => return .None }
+        } else if k == "xfer_id" {
+            xfer_val = p.read_str() catch { _ => return .None }
+        } else {
+            if (try p.skip_value()) is .Err(_) { return .None }
+        }
+    }
+    if !p.at_end() { return .None }
+    if status_val != "accepted" || xfer_val != expected_xfer_id || id_val.is_empty() { return .None }
+    for b in std.bytes.of_str(id_val) {
+        if b < '0' || b > '9' { return .None }
+    }
+    .Some(id_val)
+}
+
+priv fn exchange_xfer_http(mut conn: WebhookConn, request: [u8], deadline_ns: u64, now_s: u64, stop: std.sync.Atomic<bool>) -> (webhook.HttpResponse, std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        secure.Tls.seal(id, request, mut conn.wire) catch { e => fail net_err("TLS write failed: ${e.why}") }
+        write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)?
+        conn.wire.clear()
+    } else {
+        write_all_polled(conn.fd, request, deadline_ns, stop)?
+    }
+    let parser = webhook.ResponseParser.new()
+    let plain = std.bytes.Bytes.new()
+    let captured = std.bytes.Bytes.with_capacity(512)
+    loop {
+        conn.raw.clear()
+        let n = recv_some_polled(conn.fd, mut conn.raw, deadline_ns, stop)?
+        if n == 0 {
+            match parser.eof() {
+                .Done { response } => return (response, move captured)
+                .Error { why } => fail net_err(why)
+                .NeedMore => fail net_err("unexpected EOF from transfer peer")
+            }
+        }
+        let tls_eof = false
+        let chunk: [u8] = if conn.tls is .Some(id) {
+            plain.clear()
+            conn.wire.clear()
+            let more = secure.Tls.open(id, conn.raw.view_of(), mut plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+            if !conn.wire.is_empty() {
+                let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+                conn.wire.clear()
+            }
+            tls_eof = !more
+            plain.view_of()
+        } else {
+            conn.raw.view_of()
+        }
+        if !chunk.is_empty() {
+            if captured.len() < 4096 {
+                let keep = std.num.min(chunk.len, 4096 - captured.len())
+                captured.push_bytes(chunk[0..keep])
+            }
+            match parser.feed(chunk, now_s) {
+                .NeedMore => {}
+                .Done { response } => {
+                    let out = response
+                    if tls_eof { out.keep_alive = false }
+                    return (out, move captured)
+                }
+                .Error { why } => fail net_err(why)
+            }
+        }
+        if tls_eof {
+            match parser.eof() {
+                .Done { response } => {
+                    let out = response
+                    out.keep_alive = false
+                    return (out, move captured)
+                }
+                .Error { why } => fail net_err(why)
+                .NeedMore => fail net_err("TLS peer closed before transfer response completed")
+            }
+        }
+    }
+}
+
+priv fn send_xfer_once(
+    mut cached_peer: str,
+    mut conn: Option<WebhookConn>,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    item: XferWorkItem,
+    stop: std.sync.Atomic<bool>,
+) -> (bool, str, u16, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } {
+    let req = cluster.build_xfer_http_request(item.peer, item.token.view_of(), item.xfer_id, item.frame.view_of())
+    let deadline_ns = std.sys.Clock.now().saturating_add(item.timeout_ms.saturating_mul(1_000_000))
+    let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
+    let host_hdr = if item.peer.host.contains(":") { "[${item.peer.host}]:${item.peer.port.to_u64()}" } else { "${item.peer.host}:${item.peer.port.to_u64()}" }
+    let ep_url = webhook.EndpointUrl {
+        https: item.peer.https,
+        host: item.peer.host.clone(),
+        host_header: host_hdr,
+        port: item.peer.port,
+        target: "/api/xfer/inject/v1",
+        is_ip: item.peer.is_ip,
+        is_loopback: !item.peer.https,
+    }
+    if cached_peer != item.peer.normalized {
+        if std.mem.replace(mut conn, .None) is .Some(old) { close_conn(move old) }
+        cached_peer = item.peer.normalized.clone()
+    }
+    // Try cached keep-alive connection first, then reconnect once on stale socket.
+    let reused = conn is .Some(_)
+    if std.mem.replace(mut conn, .None) is .Some(c) {
+        let ex = try exchange_xfer_http(mut c, req.view_of(), deadline_ns, now_s, stop)
+        match ex {
+            .Ok((resp, raw_resp)) => {
+                if resp.keep_alive {
+                    if std.mem.replace(mut conn, .Some(move c)) is .Some(old) { close_conn(move old) }
+                } else { close_conn(move c) }
+                if resp.status == 200 {
+                    if parse_xfer_ack(raw_resp.view_of(), item.xfer_id) is .Some(rid) {
+                        return (true, rid, resp.status, "")
+                    }
+                    return (false, "", resp.status, "peer returned HTTP 200 without valid BloodMTA acceptance JSON")
+                }
+                return (false, "", resp.status, "peer returned HTTP ${resp.status.to_u64()}")
+            }
+            .Err(_) => {
+                close_conn(move c)
+            }
+        }
+    }
+    if stop.load(.Acquire) { return (false, "", 0, "shutting down") }
+    let fresh_dl = if reused { std.sys.Clock.now().saturating_add(item.timeout_ms.saturating_mul(1_000_000)) } else { deadline_ns }
+    let addrs = resolve_endpoint(mut cache, resolver, ep_url, now_s.to_u32(), fresh_dl, item.timeout_ms) catch {
+        e => return (false, "", 0, e.why)
+    }
+    let fresh = dial_webhook(addrs.view_of(), ep_url, false, fresh_dl, stop) catch {
+        e => return (false, "", 0, e.why)
+    }
+    match try exchange_xfer_http(mut fresh, req.view_of(), fresh_dl, now_s, stop) {
+        .Ok((resp, raw_resp)) => {
+            if resp.keep_alive {
+                if std.mem.replace(mut conn, .Some(move fresh)) is .Some(old) { close_conn(move old) }
+            } else { close_conn(move fresh) }
+            if resp.status == 200 {
+                if parse_xfer_ack(raw_resp.view_of(), item.xfer_id) is .Some(rid) {
+                    return (true, rid, resp.status, "")
+                }
+                return (false, "", resp.status, "peer returned HTTP 200 without valid BloodMTA acceptance JSON")
+            }
+            (false, "", resp.status, "peer returned HTTP ${resp.status.to_u64()}")
+        }
+        .Err(e) => {
+            close_conn(move fresh)
+            (false, "", 0, e.why)
+        }
+    }
+}
+
+/// Runs the background transfer worker until `stop` is set or `work_rx` closes.
+/// Must be provided its own task-local `secure.Tls` layer (`ossl.ClientTls(xfer_ca_pem)`).
+pub fn run_xfer_worker(hub: XferHub, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } {
+    let cache = dns.Cache.new(64) catch { _ => return }
+    let cached_peer = ""
+    let conn: Option<WebhookConn> = .None
+    defer { match move conn { .Some(c) => close_conn(move c), .None => {} } }
+
+    loop {
+        if stop.load(.Acquire) { break }
+        let item = match hub.work_rx.recv_timeout(100_000_000) {
+            .Ok(w) => move w
+            .Err(.Closed) => break
+            .Err(_) => continue
+        }
+        let (confirmed, remote_id, status, error) = send_xfer_once(
+            mut cached_peer, mut conn, mut cache, resolver, item, stop,
+        )
+        let res = XferWorkResult {
+            job_id: item.job_id,
+            queue: item.queue,
+            token_slot: item.token_slot,
+            msg_id: item.msg_id,
+            due: item.due,
+            recipient: item.recipient,
+            meta: item.meta,
+            xfer_id: item.xfer_id,
+            confirmed,
+            remote_id,
+            status,
+            error,
+        }
+        let _ = hub.done_tx.send(move res)
+        hub.server_wake.wake()
+    }
+}

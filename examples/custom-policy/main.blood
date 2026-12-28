@@ -26,18 +26,47 @@ priv fn local_http_status(port: u16, path: str) -> u16 needs { std.sys.Net } {
     (std.num.parse_u64(parts[1]) ?? 0).to_u16()
 }
 
+priv fn local_scan(port: u16, body: std.bytes.Bytes) -> u16 needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 })) catch { _ => return 0 }
+    defer std.sys.Net.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let length = body.len()
+    head.push_str("POST /scan HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: $length\r\n\r\n")
+    let sent = 0u64
+    while sent < head.len() {
+        let n = std.sys.Net.send_from(fd, head, sent) catch { _ => return 0 }
+        if n == 0 { return 0 }
+        sent += n
+    }
+    sent = 0
+    while sent < length {
+        let n = std.sys.Net.send_from(fd, body, sent) catch { _ => return 0 }
+        if n == 0 { return 0 }
+        sent += n
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 13 {
+        if (std.sys.Net.recv_upto(fd, mut buf, 1024) ?? 0) == 0 { return 0 }
+    }
+    if std.bytes.eq(buf.view_range(9, 13), b"200 ") { 200 } else { 0 }
+}
+
+@derive(Copy)
+priv struct Helper { priv port: u16, priv scan: bool }
+
 /// Example compiled policy exercising all 7 hook points.
-pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, helper_port: u16): policy.Policy needs { std.sys.Net } {
+pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, helper: Helper): policy.Policy needs { std.sys.Net } {
     fn active() -> policy.Active {
         policy.Active {
             rcpt: true,
-            message: true,
+            message: true, message_body: helper.scan,
             queue: true,
             source: true,
             site: true,
             dkim: true,
             log: true,
-            async_inbound: helper_port != 0,
+            async_inbound: helper.port != 0,
         }
     }
 
@@ -46,8 +75,8 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
         if ctx.recipient == "blocked@example.net" {
             return .Reject { code: 550, enhanced: "5.7.25", text: "Blocked by example policy" }
         }
-        if helper_port != 0 && ctx.recipient.starts_with("check-") {
-            let status = local_http_status(helper_port, "/rcpt?to=${ctx.recipient}")
+        if helper.port != 0 && ctx.recipient.starts_with("check-") {
+            let status = local_http_status(helper.port, "/rcpt?to=${ctx.recipient}")
             if status == 403 {
                 return .Reject { code: 550, enhanced: "5.7.1", text: "Rejected by policy helper" }
             }
@@ -60,8 +89,8 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
 
     // Hook 2: SMTP and HTTP message policy (headers, durable metadata, labels, pool, reject).
     fn on_message(ctx: policy.MessageContext) -> policy.MessageDecision {
-        if helper_port != 0 && ctx.header("x-check-slow") == .Some("yes") {
-            let status = local_http_status(helper_port, "/msg")
+        if helper.port != 0 && ctx.header("x-check-slow") == .Some("yes") {
+            let status = local_http_status(helper.port, "/msg")
             if status == 403 {
                 return .Reject { code: 554, enhanced: "5.7.1", text: "Message rejected by policy helper" }
             }
@@ -83,6 +112,19 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
         if ctx.header("x-trace-id") is .Some(trace) && !trace.is_empty() {
             meta.push(mail.Meta { key: "trace", value: trace })
         }
+        let route: Option<str> = .None
+        if helper.scan && ctx.header("x-scan") == .Some("yes") {
+            if ctx.raw.is_empty() || local_scan(helper.port, ctx.raw) != 200 {
+                return .Reject { code: 451, text: "Scanner unavailable" }
+            }
+            if ctx.channel == .Smtp {
+                let .Some(auth) = ctx.auth else { return .Reject { code: 451, text: "Missing authentication" } }
+                meta.push(mail.Meta { key: "authserv", value: auth.authserv_id.clone() })
+            } else if !ctx.meta.any({ item => item.key == "job" && item.value == "42" }) {
+                return .Reject { code: 550, text: "Missing job" }
+            }
+            route = .Some("scan.example.org")
+        }
         let tenant: Option<str> = match ctx.header("x-tenant") {
             .Some(t) => .Some(t)
             .None => .None
@@ -97,6 +139,7 @@ pub layer ExamplePolicy(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>, he
         }
         .Accept {
             mutation: policy.MessageMutation {
+                routing_domain: route,
                 headers: [
                     .Add { name: "X-Policy-Applied", value: "example" },
                     .Replace { name: "X-Tag", value: "normalized" },
@@ -215,7 +258,7 @@ priv fn export_mode(spool_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn serve(move config: server.Config, spool_dir: str, move engine_settings: mta.Settings, watcher: std.sys.SignalWatcher, move sh: Option<shaping.Handle>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
+priv fn serve(move config: server.Config, spool_dir: str, move engine_settings: mta.Settings, watcher: std.sys.SignalWatcher, move sh: Option<shaping.Handle>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
     let (s, _) = server.Server.start(move config, spool_dir, move engine_settings) catch {
         why => {
             if move sh is .Some(h) { h.release() }
@@ -223,9 +266,63 @@ priv fn serve(move config: server.Config, spool_dir: str, move engine_settings: 
         }
     }
     if move sh is .Some(h) { s.use_shaping(move h) }
+    let code = run_example(mut s, watcher)
+    let _ = s.finish() catch { _ => return 1 }
+    code
+}
+
+priv layer Offline: dns.Transport {
+    fn now_ms() -> u64 { 0 }
+    fn fresh_id() -> u16 { 1 }
+    fn exchange(_server: str, _query: [u8], _q: dns.Question, _tcp: bool, _ms: u32) -> std.bytes.Bytes fails { dns.TransportError } {
+        fail .Failed
+    }
+}
+
+priv fn check_inbound(jobs: std.sync.Channel<server.AuthRequest>, answers: std.sync.Shared<std.sync.Mutex<Vec<server.AuthDone>>>, wake: std.sys.Waker)
+    needs { std.sys.Random, dkim.Verifier, dns.Transport } {
+    let cache = dns.Cache.new(16) catch { _ => return }
+    let resolver = dns.ResolverConfig { servers: ["127.0.0.1"] }
+    let psl = mailauth.Psl.builtin()
+    while (try jobs.recv()) is .Ok(req) {
+        let answer = server.run_auth_request(mut cache, resolver, psl, move req)
+        std.sync.Shared.with_mutex(answers, { mut q => q.push(move answer) })
+        wake.wake()
+    }
+}
+
+priv fn run_example(mut s: server.Server, watcher: std.sys.SignalWatcher) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
+    let workers = s.delivery_workers() catch { _ => return 1 }
+    let .Some(pool) = move workers else { return run_loop(mut s, watcher, 0) }
+    defer pool.release()
+    let wake = s.waker() catch { _ => return 1 }
+    defer wake.release()
+    let jobs = std.sync.Channel.new<server.AuthRequest>(8)
+    let answers = std.sync.Shared.new_mutex<Vec<server.AuthDone>>([])
+    s.use_inbound_auth(jobs.sink(), answers, 8)
+    let stop = std.sync.Atomic.new(false)
+    let rc: u8 = 0
+    provide { Offline } {
+        scope {
+            let auth = fork { check_inbound(jobs, answers, wake) }
+            let delivery = fork { provide { secure.NoTls } { pool.run(dns.ResolverConfig { servers: [] }, stop) } }
+            rc = run_loop(mut s, watcher, 2)
+            stop.store(true, .Release)
+            pool.stop()
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move auth)
+            std.tasks.Task.join_ok(move delivery)
+        }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move answers)
+    rc
+}
+
+priv fn run_loop(mut s: server.Server, watcher: std.sys.SignalWatcher, reserved: u64) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
     let stop_at: u64 = 0
     let code: u8 = 0
-    s.run_ready(50, 0, { => std.sys.Stdio.eprintln("READY") }, { mut srv =>
+    s.run_ready(50, reserved, { => std.sys.Stdio.eprintln("READY") }, { mut srv =>
         if stop_at == 0 {
             if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
                 srv.stop()
@@ -235,7 +332,6 @@ priv fn serve(move config: server.Config, spool_dir: str, move engine_settings: 
             false
         } else { srv.is_idle() || std.sys.Clock.now() / 1_000_000 >= stop_at }
     }) catch { _ => { code = 1 } }
-    let _ = s.finish() catch { _ => return 1 }
     code
 }
 
@@ -307,6 +403,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
         outbound_tls: .Off,
         sources,
     }
+    let scan = !retained && helper_port != 0 && env_str("CUSTOM_SCAN", "") == "1"
+    if scan {
+        config.inbound_auth = [server.ListenerAuth { listener: 0, mode: .Check }]
+        let url = webhook.parse_url("http://127.0.0.1:$helper_port/forward") catch { _ => return 1 }
+        config.http_delivery = [server.HttpDelivery { domain: "scan.example.org", url, allow_loopback: true }]
+    }
     let engine_settings = mta.Settings {
         hostname: "mx.example.org",
         retry: queue.RetryPolicy { first: 2, longest: 4, max_age: 60 },
@@ -325,10 +427,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let sink_addr: dns.Address = .V4 { bits: 0x7F00_0001 }
     let exit_code: u8 = try {
         provide {
-            spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.NativeTls, ossl.Tls(move no_tls),
+            spool.Hardware, ossl.Native, ossl.DkimVerifier, ossl.RsaSigner(move keys), ossl.NativeTls, ossl.Tls(move no_tls),
             peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement,
             StdoutJournal, FixedLookup(sink_addr), std.tasks.PoolTasks,
-            ExamplePolicy(state, helper_port)
+            ExamplePolicy(state, Helper { port: helper_port, scan })
         } {
             if !shaping_path.is_empty() {
                 let sh = shaping.Handle.from_files([shaping_path]) catch {

@@ -93,6 +93,20 @@ pub fn Engine.unresolved(mut e: Engine) -> Option<(u32, str)> {
     .Some((id, lookup_domain(e.lanes[id.to_u64()])))
 }
 
+/// All sources bound to an HTTP destination share its connection limit.
+pub fn Engine.route_http(mut e: Engine, queue: u32, index: u64, domain: str, concurrency: u32) {
+    let name = "http:$domain"
+    let limits = queue.Limits { max_connections: concurrency }
+    let site = e.scheduler.bind(queue, "http\n$name", limits, std.u32.MAX)
+    let at = e.routes.put(site, Way {
+        http_delivery: .Some(index), route: dns.Route { site: name, hosts: [] },
+        source: "", per_connection: 1,
+    })
+    if at == e.route_sweep.keep.len() { e.route_sweep.keep.push(false) }
+    if at < e.route_sweep.sites { e.route_sweep.keep[at] = true }
+    refresh_hold(mut e, queue)
+}
+
 priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
     let limits = cfg.limits
     if limits.max_connections == 0 { limits.max_connections = 1 }
@@ -103,6 +117,7 @@ priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
         idle_timeout_ms: cfg.idle_timeout_ms,
         mx_rollup: cfg.mx_rollup,
         suspended: cfg.suspended,
+        shared_limits: cfg.shared_limits,
     }
 }
 
@@ -122,7 +137,7 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
     let pool = e.lanes[queue.to_u64()].pool.clone()
     let lane_domain = e.lanes[queue.to_u64()].domain.clone()
     let target_domain = lookup_domain(e.lanes[queue.to_u64()])
-    let until = now.saturating_add(e.settings.route_ttl)
+    let until = std.num.min(route.expires, now.saturating_add(e.settings.route_ttl))
     let per_connection = e.settings.per_connection
     let base_limits = e.settings.limits
     let provider = provider_for(e.settings.providers, target_domain, route.hosts)
@@ -143,24 +158,32 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
             domain: lane_domain.clone(), mx_hosts: mx_hosts.clone(),
         }, base_site))
     } else { base_site }
+    // A shared MX does not imply a shared policy. Keep provider-wide meters.
+    let scoped = !route.security.is_empty()
+    let binding = if scoped { "${route.site}\npolicy:$target_domain" } else { route.site.clone() }
     let stored_route = if effective.mx_rollup { route.clone() } else {
-        dns.Route { hosts: route.hosts.clone(), site: lane_domain.clone() }
+        dns.Route { site: lane_domain.clone(), ..route.clone() }
     }
     let site: u32 = if !effective.mx_rollup {
-        e.scheduler.bind(queue, "$source\n\ndomain:$lane_domain", effective.limits, until)
+        let key = if scoped { "$source\n\ndomain:$lane_domain\npolicy:$target_domain" } else { "$source\n\ndomain:$lane_domain" }
+        e.scheduler.bind(queue, key, effective.limits, until)
     } else if !provider_name.is_empty() {
         // The provider's name keeps this site apart from the same servers outside the provider.
         let own = if effective.limits == base_limits {
             queue.Limits { connect_rate: queue.Rate {}, message_rate: queue.Rate {}, ..base_limits }
         } else { effective.limits }
-        let id = e.scheduler.bind(queue, "$source\n$provider_name\n${route.site}", own, until)
+        let id = e.scheduler.bind(queue, "$source\n$provider_name\n$binding", own, until)
         e.scheduler.share(id, "$source\n$provider_name", base_limits)
         if effective.limits != base_limits { e.scheduler.update_site_limits(id, own) }
         id
-    } else { e.scheduler.bind(queue, "$source\n\n${route.site}", effective.limits, until) }
+    } else {
+        let id = e.scheduler.bind(queue, "$source\n\n$binding", effective.limits, until)
+        if scoped { e.scheduler.share(id, "$source\nmx:\n${route.site}", effective.limits) }
+        id
+    }
     let mx_rollup = effective.mx_rollup
     let shared_domains = false
-    let way_domain = if active_site || !mx_rollup { lane_domain.clone() } else { "" }
+    let way_domain = if active_site || !mx_rollup || e.throttle is .Some(_) { lane_domain.clone() } else { "" }
     if mx_rollup {
         if e.routes.get_view(site) is .Some(prev) {
             if prev.shared_domains || (!prev.domain.is_empty() && prev.domain != lane_domain) {
@@ -185,6 +208,8 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         route: move stored_route, source, pool, per_connection: effective.per_connection,
         tls: effective.tls, idle_timeout_ms: effective.idle_timeout_ms,
         mx_rollup, suspended: effective.suspended,
+        shared_limits: effective.shared_limits,
+        effective_limits: effective.limits,
         shared_domains,
         domain: way_domain,
         mx_hosts,
@@ -202,6 +227,7 @@ pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
     if !policy.Policy.active().site { return }
     let .Some(i) = e.routes.index_of_opt(site) else { return }
     let way = e.routes.values_view()[i]
+    if way.http_delivery is .Some(_) { return }
     let provider_name = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
     let cfg = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
         source: way.source.clone(), site: way.route.site.clone(), provider: provider_name,
@@ -217,6 +243,8 @@ pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
         w.tls = cfg.tls
         w.idle_timeout_ms = cfg.idle_timeout_ms
         w.suspended = cfg.suspended
+        w.shared_limits = cfg.shared_limits
+        w.effective_limits = cfg.limits
     }
 }
 
@@ -236,6 +264,16 @@ pub fn Engine.refresh_sites(mut e: Engine) needs { policy.Policy } {
                 sender: "", pool: lane.pool.clone(), source: lane.source.clone(),
             }, policy.QueueConfig { retry: e.settings.retry, pool: lane.pool.clone() })
             lane.policy_held = cfg.suspended
+            match cfg.shared_throttle {
+                .Some(st) => {
+                    lane.shared_throttle_key = st.key
+                    lane.shared_throttle_rate = st.message_rate
+                }
+                .None => {
+                    lane.shared_throttle_key = ""
+                    lane.shared_throttle_rate = queue.Rate {}
+                }
+            }
         }
     }
     for i in 0..e.lanes.len() { refresh_hold(mut e, i.to_u32()) }
@@ -289,7 +327,11 @@ priv fn tidy_routes(mut e: Engine, steps: u64) {
         if e.scheduler.connections(site) != 0 || e.scheduler.has_ready(site) { continue }
         // Replace the vector to release its backing allocation as well as
         // each host's name and addresses. Keep the scheduler and labels intact.
-        e.routes.with_value_mut(i) { mut way => way.route.hosts = [] }
+        e.routes.with_value_mut(i) { mut way =>
+            way.route.hosts = []
+            way.route.security = []
+            way.route.expanded = ""
+        }
     }
 }
 
@@ -310,11 +352,38 @@ pub fn Engine.unroutable(mut e: Engine, queue: u32, why: dns.NoRoute, now: u32) 
 /// [[Engine.connect_failed]], and later [[Engine.closed]].
 pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
     if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .None }
-    let site = e.scheduler.connect(now_ms)?
+    let site: u32 = match e.throttle {
+        .None => e.scheduler.connect(now_ms)?
+        .Some(th) => {
+            let routes = e.routes
+            let providers = e.settings.providers
+            e.scheduler.connect_gated(now_ms) { s_id =>
+                let .Some(way) = routes.get_view(s_id) else { return .None }
+                let pname = if way.provider is .Some(p) { providers[p].name.clone() } else { "" }
+                let ctx = cluster.ThrottleContext {
+                    source: way.source.clone(),
+                    site: way.route.site.clone(),
+                    provider: pname,
+                    domain: way.domain.clone(),
+                    site_rate: way.effective_limits.connect_rate,
+                    share_site: way.shared_limits,
+                }
+                match th.acquire(.Connect, ctx, now_ms) {
+                    .Allow => .None
+                    .Wait { until_ms } => .Some(until_ms)
+                }
+            }?
+        }
+    }
     let way = e.routes.lookup(site)?
     // A label-only entry cannot become ready without a new routed call.
-    assert !way.route.hosts.is_empty()
+    assert way.http_delivery is .Some(_) || !way.route.hosts.is_empty()
     .Some((site, way))
+}
+
+pub fn Engine.current_policy(e: Engine, site: u32, security: Vec<dns.TransportPolicy>) -> bool {
+    let .Some(way) = e.routes.get_view(site) else { return false }
+    way.route.security == security
 }
 
 pub fn Engine.connected(mut e: Engine, site: u32) { e.scheduler.connected(site) }
@@ -328,6 +397,10 @@ pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) ne
 }
 
 pub fn Engine.closed(mut e: Engine, site: u32) { e.scheduler.closed(site) }
+
+pub fn Engine.closed_and_park(mut e: Engine, site: u32, until_ms: u64) {
+    e.scheduler.closed_and_park(site, until_ms)
+}
 
 /// Only a successfully signed (and, for deferred templates, materialized) message can enter the SMTP client.
 pub struct Unsigned {
@@ -415,8 +488,10 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
         let parsed = mail.parse_headers(body.view_of())
         let headers = Vec.with_capacity<policy.Header>(parsed.len())
         for h in parsed { headers.push(policy.Header { name: h.name, value: h.value }) }
-        let decision = policy.Policy.on_message(policy.MessageContext {
+        let msg_ctx = policy.MessageContext {
             channel: .Http,
+            meta: eff_meta.clone(),
+            recipient_meta: if eff_meta.is_empty() { [] } else { [eff_meta.clone()] },
             sender: job.message.envelope.sender.clone(),
             recipients: [job.message.envelope.recipient.clone()],
             helo: "localhost",
@@ -430,7 +505,13 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
             size: body.len(),
             eight_bit: std.bytes.find_non_ascii(body.view_of(), 0, body.len()) < body.len(),
             utf8: true,
-        })
+        }
+        let decision = if policy.Policy.active().message_body {
+            msg_ctx.raw = std.mem.replace(mut body, std.bytes.Bytes.new())
+            let res = policy.Policy.on_message(msg_ctx)
+            body = move msg_ctx.raw
+            res
+        } else { policy.Policy.on_message(msg_ctx) }
         match move decision {
             .Reject { code, enhanced, text } => {
                 let clean_code = policy.sanitize_reply_code(code)
@@ -522,6 +603,7 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
             sender: job.message.envelope.sender.clone(),
             sender_domain: domain,
             recipients: [job.message.envelope.recipient.clone()],
+            recipient_meta: if eff_meta.is_empty() { [] } else { [eff_meta.clone()] },
             tenant: visible_tenant(job.message.envelope.tenant),
             campaign: job.message.envelope.campaign.clone(),
             meta: eff_meta.clone(),
@@ -578,7 +660,11 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
     job.message.bytes = move out
     job.message.body_from = 0
     job.message.message.size = job.message.bytes.len()
+    job.message.envelope.eight_bit = job.message.message.eight_bit
+    job.message.envelope.utf8 = job.message.message.utf8
+    job.message.envelope.meta = eff_meta
     job.message.envelope.deferred_trace_bytes = 0
+    job.message.envelope.deferred_max_message = 0
     .Ok(move job.message)
 }
 
@@ -604,6 +690,7 @@ pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: 
             tenant: visible_tenant(job.message.envelope.tenant),
             campaign: job.message.envelope.campaign.clone(),
             meta: job.message.envelope.meta.clone(),
+            recipient_meta: if job.message.envelope.meta.is_empty() { [] } else { [job.message.envelope.meta.clone()] },
             headers,
         }, signing.view_of(), matching)
         let track = build_tracking_bytes(job)
@@ -760,6 +847,49 @@ pub fn Engine.take(mut e: Engine, site: u32, now_ms: u64) -> Next needs { spool.
 pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: std.bytes.Bytes) -> Next needs { spool.Hardware, std.sys.Fs } {
     if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .Empty }
     loop {
+        if e.throttle is .Some(th) {
+            let start_queue: Option<u32> = .None
+            let min_wait = 0u64
+            let checked = 0u64
+            loop {
+                match e.scheduler.check_take(site, now_ms) {
+                    .Empty => return .Empty
+                    .Wait { until_ms } => return .Wait { until_ms }
+                    .Ready { queue } => {
+                        if start_queue is .Some(first) && queue == first {
+                            return .Wait { until_ms: if min_wait > 0 { min_wait } else { now_ms.saturating_add(25) } }
+                        }
+                        if start_queue is .None { start_queue = .Some(queue) }
+                        if e.routes.get_view(site) is .Some(way) {
+                            let pname = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
+                            let lane = if queue.to_u64() < e.lanes.len() { e.lanes[queue.to_u64()].clone() }
+                                else { Lane { source: way.source.clone(), domain: way.domain.clone() } }
+                            let ctx = cluster.ThrottleContext {
+                                source: way.source.clone(),
+                                site: way.route.site.clone(),
+                                provider: pname,
+                                domain: lane.domain,
+                                tenant: lane.tenant,
+                                campaign: lane.campaign,
+                                site_rate: way.effective_limits.message_rate,
+                                share_site: way.shared_limits,
+                                policy_key: lane.shared_throttle_key,
+                                policy_rate: lane.shared_throttle_rate,
+                            }
+                            if th.acquire(.Message, ctx, now_ms) is .Wait { until_ms } {
+                                min_wait = if min_wait == 0 { until_ms } else { std.num.min(min_wait, until_ms) }
+                                checked += 1
+                                if checked < 64 && e.scheduler.rotate_site_queue(site) {
+                                    continue
+                                }
+                                return .Wait { until_ms: min_wait }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
         match e.scheduler.take(site, now_ms) {
             .Empty => return .Empty
             .Wait { until_ms } => return .Wait { until_ms }
@@ -931,7 +1061,7 @@ priv fn classify_failure(e: Engine, code: u16, status: str, why: str) -> str {
 }
 
 priv fn with_category(move detail: DetailedEvent, category: str) -> DetailedEvent {
-    if !category.is_empty() {
+    if !category.is_empty() && !detail.meta.any({ f => f.key == "bounce_classification" }) {
         detail.meta.push(MetaField { key: "bounce_classification", value: category.clone() })
     }
     move detail
@@ -955,13 +1085,20 @@ priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -
         let base = policy.QueueConfig { retry: e.settings.retry, pool: envelope.pool.clone() }
         let cfg = policy.Policy.queue_config(policy.QueueContext {
             domain, tenant: visible_tenant(envelope.tenant), campaign: envelope.campaign.clone(),
-            sender: envelope.sender.clone(), pool: envelope.pool.clone(),
+            sender: envelope.sender.clone(), meta: envelope.meta.clone(), pool: envelope.pool.clone(),
         }, base)
         let r = cfg.retry
         if r.first == 0 { r.first = 1 }
         if r.longest < r.first { r.longest = r.first }
         r
     } else { e.settings.retry }
+    if envelope.expires_at > 0 {
+        if now >= envelope.expires_at { return .None }
+        let natural = envelope.received.to_u64() + retry.max_age.to_u64()
+        if envelope.expires_at.to_u64() < natural {
+            retry.max_age = envelope.expires_at.saturating_sub(envelope.received)
+        }
+    }
     retry.next(attempts, envelope.received, now, random)
 }
 
@@ -999,8 +1136,8 @@ priv fn event_only(e: Engine, ref: spool.Ref) -> bool {
     e.settings.event_journal_bytes != 0 && e.store.is_submission(ref)
 }
 
-/// HTTP with an event journal reports failures through the retained event. Avoid sending
-/// headers to the return path or making retirement wait for a separate DSN.
+/// HTTP submissions can opt into event-only failures at admission.
+/// A retained journal already provides that behavior for bound receipts.
 priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, expired: bool, now: u32) needs { policy.Policy } {
     if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
     let category = classify_failure(e, if expired { 0u16 } else { reply_code }, status, why)
@@ -1022,7 +1159,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
         if expired && attempted is .None { if (try e.store.info(ref)) is .Ok(i) { i.attempts } else { 0u16 } }
         else { attempts_after(e, ref) }
     } else { 0u16 }
-    if event_only(e, ref) {
+    if envelope.suppress_dsn || event_only(e, ref) {
         let detail: Option<DetailedEvent> = if e.settings.record_details {
             let d = detailed_for(e, if expired { "expired" } else { "bounced" }, ref.id, envelope, now,
                 src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0)

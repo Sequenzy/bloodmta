@@ -41,8 +41,8 @@ Save this UTF-8 request as `notice.json` in a private directory.
 {
   "template_dialect": "Static",
   "envelope_sender": "sender@example.org",
-  "recipients": [{"email":"reader@example.test"}],
-  "content": "From: Sender <sender@example.org>\r\nTo: reader@example.test\r\nSubject: Notice\r\n\r\nHello\r\n"
+  "recipients": [{"email":"reader@example.org","metadata":{"job":"notice-001","part":1}}],
+  "content": "From: Sender <sender@example.org>\r\nTo: reader@example.org\r\nSubject: Notice\r\n\r\nHello\r\n"
 }
 ```
 
@@ -104,12 +104,39 @@ HTTP 409 means a key conflict or uncertain outcome. Preserve the request
 and investigate before acting. Never change keys or transport to resolve
 uncertainty. Errors use the [native error schema](../openapi.yaml).
 
+If you handle bounces and expirations through JSONL or webhooks, set
+[`suppress_dsn = true`](configuration.md#http-failure-reporting) in `[api]`
+to avoid mailing an additional DSN for new HTTP submissions. The default
+is `false`. Retained event journals already provide event-only reporting.
+SMTP submissions are unaffected.
+
+## Recipient metadata
+
+The optional [KumoMTA recipient object](https://docs.kumomta.com/reference/http/kumod/schemas/Recipient/)
+field `metadata` accepts a flat JSON object. BloodMTA stores its entries directly
+in each recipient's envelope `meta`. Strings stay strings. Numbers keep their JSON
+spelling and booleans and null become `"true"`, `"false"` and `"null"`.
+Each map may have up to 32 unique keys of 1–128 UTF-8 bytes without ASCII controls.
+Values may occupy 1024 bytes each. The sum of key and value lengths plus four bytes
+per pair must fit in 8192 bytes. Duplicate keys, nested objects, arrays and overflows
+reject the whole submission with 422.
+
+[Policy](policy-hooks.md) may add or replace keys before signing. The same bounds
+apply after merging. Metadata survives retries, restart and compaction and appears
+in events and configured webhooks. Keep secrets and sensitive content out of it.
+
 ## Supported input
+
+Both `Authorization: Bearer …` and `Idempotency-Key` are required even on
+trusted loopback. Missing authentication gives 401 and a missing key gives
+400. A KumoMTA client must set these headers and request the Static dialect.
+There is no IP-based exemption or automatically generated key.
 
 - Send HTTP/1.1 with an explicit length, UTF-8 JSON, no content encoding
   and a key of 1–128 ASCII letters, digits, underscores or hyphens.
-  Headers fit in 8 KiB and the body in 1 MiB. The native message size,
-  32 MiB fan-out, sender policy, signing, receipt capacity, suppression
+  Headers fit in 8 KiB. The body defaults to 1 MiB and can be raised to
+  [40 MiB](configuration.md#large-http-submissions). The native message size,
+  32 MiB multi-recipient fan-out, sender policy, signing, receipt capacity, suppression
   and account quota checks apply to the entire batch.
 - Require the exact dialect `Static`. Expressions stay literal.
   Use an allowed envelope sender, distinct bare recipient addresses and
@@ -120,13 +147,13 @@ uncertainty. Errors use the [native error schema](../openapi.yaml).
   line. Bcc and Resent-Bcc are refused. Everyone sees the same message
   headers. BloodMTA normalizes line endings and can add its own headers.
 - Typed clients may send empty `substitutions` maps at either level,
-  recipient `metadata: {}` and `name: null`. Omit `trace_headers` or set
+  optional [recipient metadata](#recipient-metadata) and `name: null`. Omit `trace_headers` or set
   both `received_header` and `supplemental_header` to false. In that object
   only `header_name: "X-KumoRef"` and `include_meta_names: []` are optional.
   Omit `deferred_spool` or set it to false. Unknown and duplicate fields
   fail the request.
 
-The route does not run Lua, copy arbitrary metadata, generate templates
+The route does not run Lua, generate templates
 or return partial recipient successes. Use the [two-server comparison](kumo-compare.md)
 to check raw messages on loopback. Run `python3 -B tests/kumo_native.py .blood/bloodmta`
 to check authentication, admission, signing, receipt replay and recovery.

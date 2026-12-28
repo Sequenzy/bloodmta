@@ -69,6 +69,7 @@ priv fn valid_policy_label(label: str) -> bool {
 }
 
 priv struct AppliedMutation {
+    priv routing_domain: str
     priv meta: Vec<mail.Meta>
     priv tenant: Option<str>
     priv campaign: Option<str>
@@ -77,6 +78,10 @@ priv struct AppliedMutation {
 }
 
 priv fn apply_mutation(move body: std.bytes.Bytes, move m: policy.MessageMutation, max_message: u64) -> Result<(std.bytes.Bytes, AppliedMutation), smtp.Refusal> {
+    let routing_domain = match m.routing_domain { .Some(d) => dns.to_lower(d), .None => "" }
+    if !routing_domain.is_empty() && !dns.is_host_name(routing_domain) {
+        return .Err(smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid routing domain from policy" })
+    }
     if m.tenant is .Some(t) && !valid_policy_tenant(t) {
         return .Err(smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid tenant label from policy" })
     }
@@ -108,7 +113,7 @@ priv fn apply_mutation(move body: std.bytes.Bytes, move m: policy.MessageMutatio
         body = move edited
     }
     let pool = match m.pool { .Some(p) => p, .None => "" }
-    .Ok((move body, AppliedMutation { meta, tenant: m.tenant, campaign: m.campaign, pool, eight_bit_added }))
+    .Ok((move body, AppliedMutation { routing_domain, meta, tenant: m.tenant, campaign: m.campaign, pool, eight_bit_added }))
 }
 
 /// Evaluates Hook 6 (`dkim_sign`) when active, or runs the stock fast path otherwise.
@@ -116,20 +121,20 @@ priv fn prepare_with_dkim_policy(config: Config, tag: str, sender: str, recipien
     if !policy.Policy.active().dkim {
         return try mta.prepare(config.signing, config.hostname, tag, sender, body, now)
     }
-    let chosen = choose_dkim_setups(config.signing, sender, recipients, tenant, campaign, meta, body)
+    let chosen = choose_dkim_setups(config.signing, sender, recipients, tenant, campaign, meta, [], body)
     try mta.prepare_selected(chosen, config.hostname, tag, body, now)
 }
 
 /// Like [[prepare_with_dkim_policy]], also inserting any configured tracking header before DKIM signing.
-priv fn prepare_with_dkim_policy_tracking(config: Config, tag: str, sender: str, recipients: Vec<str>, single_rcpt: str, tenant: str, campaign: str, meta: Vec<mail.Meta>, body: [u8], now: u32) -> Result<(std.bytes.Bytes, str), mta.Rejection> needs { dkim.Signer, policy.Policy } {
+priv fn prepare_with_dkim_policy_tracking(config: Config, tag: str, sender: str, recipients: Vec<str>, recipient_meta: Vec<Vec<mail.Meta>>, single_rcpt: str, tenant: str, campaign: str, meta: Vec<mail.Meta>, body: [u8], now: u32) -> Result<(std.bytes.Bytes, str), mta.Rejection> needs { dkim.Signer, policy.Policy } {
     if !policy.Policy.active().dkim {
         return try mta.prepare_with_tracking(config.signing, config.hostname, tag, sender, single_rcpt, tenant, campaign, body, now, config.worker, config.tracking)
     }
-    let chosen = choose_dkim_setups(config.signing, sender, recipients, tenant, campaign, meta, body)
+    let chosen = choose_dkim_setups(config.signing, sender, recipients, tenant, campaign, meta, recipient_meta, body)
     try mta.prepare_selected_with_tracking(chosen, config.hostname, tag, sender, single_rcpt, tenant, campaign, body, now, config.worker, config.tracking)
 }
 
-priv fn choose_dkim_setups(available: Vec<dkim.Setup>, sender: str, recipients: Vec<str>, tenant: str, campaign: str, meta: Vec<mail.Meta>, body: [u8]) -> Vec<dkim.Setup> needs { policy.Policy } {
+priv fn choose_dkim_setups(available: Vec<dkim.Setup>, sender: str, recipients: Vec<str>, tenant: str, campaign: str, meta: Vec<mail.Meta>, recipient_meta: Vec<Vec<mail.Meta>>, body: [u8]) -> Vec<dkim.Setup> needs { policy.Policy } {
     let domain = dns.to_lower(smtp.domain_of(sender))
     let matching = Vec.new<dkim.Setup>()
     for setup in available {
@@ -140,6 +145,9 @@ priv fn choose_dkim_setups(available: Vec<dkim.Setup>, sender: str, recipients: 
         sender: sender.clone(),
         sender_domain: domain,
         recipients: recipients.clone(),
+        recipient_meta: if recipient_meta.is_empty() && recipients.len() == 1 && !meta.is_empty() {
+            [meta.clone()]
+        } else { recipient_meta.clone() },
         tenant: visible,
         campaign: campaign.clone(),
         meta: meta.clone(),
@@ -164,10 +172,10 @@ priv fn build_rcpt_context(client: Inbound, to: str) -> policy.RcptContext {
     }
 }
 
-priv fn build_smtp_message_context(client: Inbound, body: [u8]) -> policy.MessageContext {
+priv fn build_smtp_message_context(client: Inbound, body: [u8], auth: Option<mailauth.MessageAuth>) -> policy.MessageContext {
     let c = client.session
     policy.MessageContext {
-        channel: .Smtp,
+        channel: .Smtp, auth: auth.clone(),
         sender: c.sender().address,
         recipients: c.recipients().to_vec(),
         helo: c.helo_name(),
@@ -188,6 +196,8 @@ priv fn build_http_message_context(api: ApiConfig, message: Submission) -> polic
     let tenant = if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
     policy.MessageContext {
         channel: .Http,
+        meta: if message.recipient_meta.len() == 1 { message.recipient_meta[0].clone() } else { [] },
+        recipient_meta: message.recipient_meta.clone(),
         sender: message.sender.clone(),
         recipients: message.recipients.clone(),
         helo: "localhost",
@@ -202,6 +212,14 @@ priv fn build_http_message_context(api: ApiConfig, message: Submission) -> polic
         eight_bit: message.headers.eight_bit,
         utf8: true,
     }
+}
+
+priv fn inspect_message(mut body: std.bytes.Bytes, move ctx: policy.MessageContext) -> policy.MessageDecision needs { policy.Policy } {
+    if !policy.Policy.active().message_body { return policy.Policy.on_message(ctx) }
+    ctx.raw = std.mem.replace(mut body, std.bytes.Bytes.new())
+    let decision = policy.Policy.on_message(ctx)
+    body = move ctx.raw
+    decision
 }
 
 priv fn summarize_headers(body: [u8]) -> HeaderSummary {
@@ -221,6 +239,7 @@ priv fn apply_http_policy_decision(move message: Submission, move decision: poli
             let (body, applied) = apply_mutation(move message.body, move mutation, max_message) catch {
                 refusal => fail policy_http_rejection(refusal.code, refusal.enhanced, refusal.text)
             }
+            message.routing_domain = applied.routing_domain
             message.body = move body
             if had_headers {
                 message.headers = summarize_headers(message.body.view_of())
@@ -236,8 +255,13 @@ priv fn apply_http_policy_decision(move message: Submission, move decision: poli
 /// Evaluates Hook 2 (`on_message`) synchronously for SMTP when `async_inbound` is false.
 priv fn evaluate_smtp_message_sync(mut s: Server, w: Waiting, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     if !policy.Policy.active().message || s.inbound[w.at].policy_checked { return true }
-    let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body())
-    let decision = policy.Policy.on_message(ctx)
+    let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body(), s.inbound_auth_result(w.at))
+    let decision = if policy.Policy.active().message_body {
+        let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
+        let result = inspect_message(mut body, move ctx)
+        let _ = s.inbound[w.at].session.exchange_body(move body)
+        result
+    } else { policy.Policy.on_message(ctx) }
     match move decision {
         .Reject { code, enhanced, text } => {
             if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
@@ -273,6 +297,7 @@ priv fn evaluate_smtp_message_sync(mut s: Server, w: Waiting, now: u64) -> bool 
             s.inbound[w.at].policy_meta = applied.meta
             s.inbound[w.at].policy_tenant = applied.tenant
             s.inbound[w.at].policy_campaign = applied.campaign
+            s.inbound[w.at].policy_route = applied.routing_domain
             s.inbound[w.at].policy_pool = applied.pool
             s.inbound[w.at].policy_eight_bit = applied.eight_bit_added
             s.inbound[w.at].policy_checked = true
@@ -318,7 +343,8 @@ priv fn run_policy_job(move job: PolicyJob) -> PolicyDone needs { policy.Policy 
     match move job {
         .Rcpt { client, ctx } => .Rcpt { client, decision: policy.Policy.on_rcpt(ctx) }
         .SmtpMessage { client, ctx, body, orig_cap, max_message } => {
-            match policy.Policy.on_message(ctx) {
+            let decision = inspect_message(mut body, move ctx)
+            match move decision {
                 .Reject { code, enhanced, text } => .SmtpMessage {
                     client, body, orig_cap, outcome: .Err(policy_smtp_refusal(code, enhanced, text)),
                 }
@@ -331,7 +357,7 @@ priv fn run_policy_job(move job: PolicyJob) -> PolicyDone needs { policy.Policy 
             }
         }
         .HttpMessage { client, request, message, kumo_success, ctx, max_message } => {
-            let decision = policy.Policy.on_message(ctx)
+            let decision = inspect_message(mut message.body, move ctx)
             let outcome = try apply_http_policy_decision(move message, move decision, max_message)
             .HttpMessage { client, request, kumo_success, outcome }
         }
@@ -476,6 +502,7 @@ priv fn release_policy_done(mut s: Server, move answer: PolicyDone, now: u64) ne
                         s.inbound[client.at].policy_meta = applied.meta
                         s.inbound[client.at].policy_tenant = applied.tenant
                         s.inbound[client.at].policy_campaign = applied.campaign
+                        s.inbound[client.at].policy_route = applied.routing_domain
                         s.inbound[client.at].policy_pool = applied.pool
                         s.inbound[client.at].policy_eight_bit = applied.eight_bit_added
                         s.inbound[client.at].policy_checked = true
@@ -521,7 +548,7 @@ priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, n
                 pump_inbound(mut s, w.at, now)
                 continue
             }
-            let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body())
+            let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body(), s.inbound_auth_result(w.at))
             let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
             let bytes = body.cap()
             s.inbound[w.at].held_bytes -= bytes
@@ -636,6 +663,7 @@ priv fn drain_policy_done(mut s: Server, done: std.sync.Channel<PolicyDone>, now
                         s.inbound[w.at].policy_meta = applied.meta
                         s.inbound[w.at].policy_tenant = applied.tenant
                         s.inbound[w.at].policy_campaign = applied.campaign
+                        s.inbound[w.at].policy_route = applied.routing_domain
                         s.inbound[w.at].policy_pool = applied.pool
                         s.inbound[w.at].policy_eight_bit = applied.eight_bit_added
                         s.inbound[w.at].policy_checked = true
