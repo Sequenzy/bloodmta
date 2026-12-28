@@ -330,26 +330,55 @@ priv fn use_async_policy() -> bool needs { policy.Policy } {
     a.async_inbound && (a.rcpt || a.message)
 }
 
-priv fn policy_worker_width(reserved: u64) -> u64 needs { std.tasks.Tasks, policy.Policy } {
+priv fn policy_worker_width(reserved: u64, reserve_for_signers: bool) -> u64 needs { std.tasks.Tasks, policy.Policy } {
     if !use_async_policy() { return 0 }
-    std.num.clamp(std.tasks.Tasks.carrier_limit().saturating_sub(reserved + 2), 1, 8)
+    // Keep 2 carriers free for the socket loop and sync/disk writer.
+    let free = std.tasks.Tasks.carrier_limit().saturating_sub(reserved + 2)
+    if free == 0 { return 0 }
+    let share = if reserve_for_signers && free >= 2 { free / 2 } else { free }
+    std.num.clamp(share, 1, 8)
 }
 
-priv fn finish_policy_workers(mut s: Server, move wake: Option<std.sys.Waker>, move jobs: std.sync.Channel<PolicyJob>, move done: std.sync.Channel<PolicyDone>) {
+priv fn max_policy_in_flight(s: Server) -> u64 {
+    s.config.max_inbound.saturating_add(API_CONNECTIONS)
+}
+
+priv fn finish_policy_workers(mut s: Server, move wake: Option<std.sys.Waker>, move jobs: std.sync.Channel<PolicyJob>, move done: std.sync.Channel<PolicyDone>) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     s.async_policy = false
+    let now = now_ms()
     match move wake { .Some(w) => w.release(), .None => {} }
     for job in move std.sync.Channel.into_vec(move jobs) {
-        release_policy_job(mut s, move job)
+        release_policy_job(mut s, move job, now)
     }
     for answer in move std.sync.Channel.into_vec(move done) {
-        release_policy_done(mut s, move answer)
+        release_policy_done(mut s, move answer, now)
+    }
+    for w in move std.mem.replace(mut s.rcpt_pending, Vec.new<Waiting>()) {
+        if is_there(s, w) {
+            s.inbound[w.at].waiting = false
+            s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Policy check interrupted, try again later" })
+            pump_inbound(mut s, w.at, now)
+        }
+    }
+    for w in move std.mem.replace(mut s.msg_pending, Vec.new<Waiting>()) {
+        if is_there(s, w) { s.arrived.push(w) }
+    }
+    for w in move std.mem.replace(mut s.api_policy_pending, Vec.new<Waiting>()) {
+        if w.at < s.api_clients.len() && s.api_clients[w.at].link.live && s.api_clients[w.at].link.serial == w.serial {
+            s.api_clients[w.at].working = false
+            if s.api_clients[w.at].request is .Some(_) { s.api_ready.push(w) }
+        }
     }
 }
 
-priv fn release_policy_job(mut s: Server, move job: PolicyJob) {
+priv fn release_policy_job(mut s: Server, move job: PolicyJob, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     s.policy_in_flight = s.policy_in_flight.saturating_sub(1)
     match move job {
-        .Rcpt { client, .. } => if is_there(s, client) { s.inbound[client.at].waiting = false }
+        .Rcpt { client, .. } => if is_there(s, client) {
+            s.inbound[client.at].waiting = false
+            s.inbound[client.at].session.refuse(mut s.inbound[client.at].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Policy check interrupted, try again later" })
+            pump_inbound(mut s, client.at, now)
+        }
         .SmtpMessage { client, body, orig_cap, .. } => {
             s.inbound_bytes = s.inbound_bytes.saturating_sub(orig_cap)
             if is_there(s, client) {
@@ -357,34 +386,58 @@ priv fn release_policy_job(mut s: Server, move job: PolicyJob) {
                 s.inbound_bytes += cap
                 s.inbound[client.at].held_bytes += cap
                 let _ = s.inbound[client.at].session.exchange_body(move body)
-                s.inbound[client.at].waiting = false
+                s.arrived.push(client)
             }
         }
         .HttpMessage { client, .. } => {
             if client.at < s.api_clients.len() && s.api_clients[client.at].link.live && s.api_clients[client.at].link.serial == client.serial {
                 s.api_clients[client.at].working = false
+                if s.api_clients[client.at].request is .Some(_) { s.api_ready.push(client) }
             }
         }
     }
 }
 
-priv fn release_policy_done(mut s: Server, move answer: PolicyDone) {
+priv fn release_policy_done(mut s: Server, move answer: PolicyDone, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     s.policy_in_flight = s.policy_in_flight.saturating_sub(1)
     match move answer {
-        .Rcpt { client, .. } => if is_there(s, client) { s.inbound[client.at].waiting = false }
-        .SmtpMessage { client, body, orig_cap, .. } => {
+        .Rcpt { client, decision } => if is_there(s, client) {
+            s.inbound[client.at].waiting = false
+            match move decision {
+                .Accept => s.inbound[client.at].session.accept(mut s.inbound[client.at].link.out, "")
+                .Reject { code, enhanced, text } => s.inbound[client.at].session.refuse(mut s.inbound[client.at].link.out, policy_smtp_refusal(code, enhanced, text))
+            }
+            pump_inbound(mut s, client.at, now)
+        }
+        .SmtpMessage { client, body, orig_cap, outcome } => {
             s.inbound_bytes = s.inbound_bytes.saturating_sub(orig_cap)
             if is_there(s, client) {
-                let cap = body.cap()
-                s.inbound_bytes += cap
-                s.inbound[client.at].held_bytes += cap
-                let _ = s.inbound[client.at].session.exchange_body(move body)
-                s.inbound[client.at].waiting = false
+                match move outcome {
+                    .Err(refusal) => {
+                        s.inbound[client.at].waiting = false
+                        s.inbound[client.at].session.refuse(mut s.inbound[client.at].link.out, refusal)
+                        pump_inbound(mut s, client.at, now)
+                    }
+                    .Ok(applied) => {
+                        let cap = body.cap()
+                        s.inbound_bytes += cap
+                        s.inbound[client.at].held_bytes += cap
+                        let _ = s.inbound[client.at].session.exchange_body(move body)
+                        s.inbound[client.at].policy_meta = applied.meta
+                        s.inbound[client.at].policy_tenant = applied.tenant
+                        s.inbound[client.at].policy_campaign = applied.campaign
+                        s.inbound[client.at].policy_pool = applied.pool
+                        s.inbound[client.at].policy_eight_bit = applied.eight_bit_added
+                        s.inbound[client.at].policy_checked = true
+                        s.arrived.push(client)
+                    }
+                }
             }
         }
         .HttpMessage { client, .. } => {
             if client.at < s.api_clients.len() && s.api_clients[client.at].link.live && s.api_clients[client.at].link.serial == client.serial {
                 s.api_clients[client.at].working = false
+                if s.api_clients[client.at].request is .Some(_) { s.api_ready.push(client) }
             }
         }
     }
@@ -392,9 +445,16 @@ priv fn release_policy_done(mut s: Server, move answer: PolicyDone) {
 
 priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     if !s.async_policy { return }
+    let limit = max_policy_in_flight(s)
     if !s.rcpt_pending.is_empty() {
         for w in move std.mem.replace(mut s.rcpt_pending, Vec.new<Waiting>()) {
             if !is_there(s, w) { continue }
+            if s.policy_in_flight >= limit {
+                s.inbound[w.at].waiting = false
+                s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Policy worker busy, try again later" })
+                pump_inbound(mut s, w.at, now)
+                continue
+            }
             let to = s.inbound[w.at].pending_rcpt.clone()
             let ctx = build_rcpt_context(s.inbound[w.at], to)
             if jobs.try_send(.Rcpt { client: w, ctx }) is .Ok(_) {
@@ -409,6 +469,12 @@ priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, n
     if !s.msg_pending.is_empty() {
         for w in move std.mem.replace(mut s.msg_pending, Vec.new<Waiting>()) {
             if !is_there(s, w) { continue }
+            if s.policy_in_flight >= limit {
+                s.inbound[w.at].waiting = false
+                s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Policy worker busy, try again later" })
+                pump_inbound(mut s, w.at, now)
+                continue
+            }
             let ctx = build_smtp_message_context(s.inbound[w.at], s.inbound[w.at].session.body())
             let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
             let bytes = body.cap()
@@ -427,11 +493,25 @@ priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, n
         for w in move std.mem.replace(mut s.api_policy_pending, Vec.new<Waiting>()) {
             let i = w.at
             if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { continue }
-            let .Some(request) = std.mem.replace(mut s.api_clients[i].request, .None) else { continue }
-            let .Some(api) = s.config.api else { reply_api(mut s, i, problem(404, "not_found", "path", false)); continue }
+            let .Some(req) = s.api_clients[i].request else { s.api_clients[i].working = false; continue }
+            let request = req.clone()
+            let .Some(api) = s.config.api else {
+                s.api_clients[i].working = false
+                s.api_clients[i].request = .None
+                reply_api(mut s, i, problem(404, "not_found", "path", false))
+                continue
+            }
+            if s.policy_in_flight >= limit {
+                s.api_clients[i].working = false
+                s.api_clients[i].request = .None
+                s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                reply_api(mut s, i, problem(503, "policy_busy", "request", true))
+                continue
+            }
             let (message, kumo_success) = precheck_http_for_policy(s, api, request) catch {
                 answer => {
                     s.api_clients[i].working = false
+                    s.api_clients[i].request = .None
                     s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
                     reply_api(mut s, i, answer)
                     continue
@@ -442,6 +522,7 @@ priv fn dispatch_policy_jobs(mut s: Server, jobs: std.sync.Channel<PolicyJob>, n
                 s.policy_in_flight += 1
             } else {
                 s.api_clients[i].working = false
+                s.api_clients[i].request = .None
                 s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
                 reply_api(mut s, i, problem(503, "policy_busy", "request", true))
             }
@@ -466,10 +547,6 @@ priv fn drain_policy_done(mut s: Server, done: std.sync.Channel<PolicyDone>, now
             .SmtpMessage { client: w, body, orig_cap, outcome } => {
                 s.inbound_bytes = s.inbound_bytes.saturating_sub(orig_cap)
                 if !is_there(s, w) { continue }
-                let cap = body.cap()
-                s.inbound_bytes += cap
-                s.inbound[w.at].held_bytes += cap
-                let _ = s.inbound[w.at].session.exchange_body(move body)
                 match move outcome {
                     .Err(refusal) => {
                         s.inbound[w.at].waiting = false
@@ -477,6 +554,10 @@ priv fn drain_policy_done(mut s: Server, done: std.sync.Channel<PolicyDone>, now
                         pump_inbound(mut s, w.at, now)
                     }
                     .Ok(applied) => {
+                        let cap = body.cap()
+                        s.inbound_bytes += cap
+                        s.inbound[w.at].held_bytes += cap
+                        let _ = s.inbound[w.at].session.exchange_body(move body)
                         s.inbound[w.at].policy_meta = applied.meta
                         s.inbound[w.at].policy_tenant = applied.tenant
                         s.inbound[w.at].policy_campaign = applied.campaign
@@ -491,9 +572,14 @@ priv fn drain_policy_done(mut s: Server, done: std.sync.Channel<PolicyDone>, now
                 let i = w.at
                 if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { continue }
                 s.api_clients[i].working = false
-                let answer = match move outcome {
-                    .Err(err) => err
-                    .Ok((message, meta, pool, tenant_override)) => finish_http_after_policy(mut s, request, move message, kumo_success, meta, pool, tenant_override, now)
+                s.api_clients[i].request = .None
+                let answer = if s.stopping {
+                    problem(503, "shutting_down", "request", true)
+                } else {
+                    match move outcome {
+                        .Err(err) => err
+                        .Ok((message, meta, pool, tenant_override)) => finish_http_after_policy(mut s, request, move message, kumo_success, meta, pool, tenant_override, now)
+                    }
                 }
                 s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
                 reply_api(mut s, i, answer)

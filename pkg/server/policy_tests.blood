@@ -221,6 +221,11 @@ test "HTTP on_message mutates headers, attaches metadata and maps policy rejecti
         let ans = route_api(mut s, ok_req, 1_800_000_000_000)
         assert ans.status == 201 && s.held() == 1
 
+        // High #4 regression: policy tenant override stays scoped under the authenticated account,
+        // so GET /v1/submissions/<key>/queue succeeds with 200 instead of 409 queue_state_unknown.
+        let q_ans = route_api(mut s, HttpRequest { method: "GET", path: "/v1/submissions/k-ok/queue", authorized: true }, 1_800_000_000_000)
+        assert q_ans.status == 200 && q_ans.body.contains("\"state\":\"queued\"")
+
         let rej_perm = HttpRequest {
             method: "POST", path: "/v1/submissions", authorized: true, key: "k-perm",
             body: "{\"envelope_sender\":\"a@example.org\",\"recipients\":[{\"email\":\"u@example.net\"}],\"content\":\"From: a@example.org\\r\\nX-Reject: yes\\r\\n\\r\\nno\\r\\n\"}",
@@ -344,5 +349,112 @@ test "run_ready lowers with stateful async policy layer" {
     } {
         assert policy.Policy.active().async_inbound
         if false { run_once()? }
+    }
+}
+
+test "async policy enforces backpressure, preserves working HTTP request across stop, disables pipeline overlap, and drains on early exit" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, true)
+    } {
+        // High #5: pipelined provisional HTTP sync must not overlap while async policy is active.
+        {
+            let pipe_cfg = Config {
+                hostname: "mx.example.org", listen: [], relay_from: [],
+                signing: [dkim.Setup { key: "k1", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] }],
+                signing_policy: "a".repeat(64),
+                api: .Some(ApiConfig {
+                    port: 8001,
+                    login: Login { username: "api", token_sha256: [0u8; 32], sender_domains: ["example.org"] },
+                    max_receipts: 16, journal_receipts: true, sign_on_delivery: true, async_submissions: true, async_pipeline: true,
+                }),
+            }
+            let (ps, _) = Server.start(move pipe_cfg, "/q-pipe", mta.Settings { hostname: "mx.example.org" })?
+            defer ps.stop_now()
+            ps.async_policy = true
+            ps.async_seals = true
+            ps.pending_api.push("k-pend")
+            assert !can_overlap(ps)
+        }
+
+        let cfg = Config {
+            hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"], max_inbound: 4,
+            signing: [dkim.Setup { key: "k1", domain: "example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] }],
+            api: .Some(ApiConfig {
+                port: 8000,
+                login: Login { username: "api", token_sha256: [0u8; 32], sender_domains: ["example.org"] },
+                max_receipts: 16, journal_receipts: true,
+            }),
+        }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+        s.async_policy = true
+
+        // High #1: dispatch_policy_jobs keeps api_clients[i].request populated while working,
+        // and Server.stop() leaves the working client open for drain_policy_done to reply 503.
+        let (c_peer, c_sock) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c_peer)
+        assert (try std.sys.Net.set_nonblocking(c_peer, true)) is .Ok(_)
+        let req = HttpRequest {
+            method: "POST", path: "/v1/submissions", authorized: true, key: "k-async-1",
+            body: "{\"envelope_sender\":\"a@example.org\",\"recipients\":[{\"email\":\"u@example.net\"}],\"content\":\"From: a@example.org\\r\\n\\r\\nhi\\r\\n\"}",
+        }
+        s.serial += 1
+        let ser = s.serial
+        s.api_clients.push(ApiClient {
+            working: true,
+            link: new_link(std.os.into_raw(move c_sock), ser, 999_999),
+            input: std.bytes.Bytes.new(),
+            request: .Some(req.clone()),
+        })
+        let w = Waiting { at: 0, serial: ser }
+        s.api_policy_pending.push(w)
+        let fd_bp = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move fd_bp)
+        let jobs = std.sync.Channel.new<PolicyJob>(0)
+        errdefer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.new<PolicyDone>(0)
+        errdefer std.sync.Channel.release(move done)
+        dispatch_policy_jobs(mut s, jobs, 1000)
+        assert s.policy_in_flight == 1 && jobs.len() == 1
+        assert s.api_clients[0].working && s.api_clients[0].request is .Some(_)
+
+        // High #3: at max_policy_in_flight, new SMTP/HTTP jobs receive immediate backpressure.
+        std.sys.Net.send(fd_bp, b"EHLO client.example.org\r\nMAIL FROM:<a@example.org>\r\nRCPT TO:<ok@example.net>\r\n")?
+        s.turn(0)?
+        assert s.rcpt_pending.len() == 1
+        let saved_in_flight = s.policy_in_flight
+        s.policy_in_flight = max_policy_in_flight(s)
+        dispatch_policy_jobs(mut s, jobs, 1000)
+        assert jobs.len() == 1
+        assert read_replies(fd_bp)?.contains("451 4.3.0 Policy worker busy")
+        s.policy_in_flight = saved_in_flight
+
+        // Queue one more RCPT on fd_bp so Medium #9 can verify finish_policy_workers drains it cleanly.
+        std.sys.Net.send(fd_bp, b"RCPT TO:<drain@example.net>\r\n")?
+        s.turn(0)?
+        assert s.rcpt_pending.len() == 1
+
+        // High #1 shutdown: Server.stop() must NOT close working api_clients[0]; drain_policy_done replies 503.
+        s.stop()
+        assert s.api_clients[0].link.live && s.api_clients[0].working
+        let .Ok(job) = jobs.try_recv() else { std.sync.Channel.release(move jobs); std.sync.Channel.release(move done); assert false; return }
+        let .HttpMessage { client, request, kumo_success, message, .. } = move job else { std.sync.Channel.release(move jobs); std.sync.Channel.release(move done); assert false; return }
+        assert done.try_send(.HttpMessage { client, request, kumo_success, outcome: .Ok((move message, [], "", .None)) }) is .Ok(_)
+        drain_policy_done(mut s, done, 1000)
+        assert s.policy_in_flight == 0 && !s.api_clients[0].working && s.api_clients[0].request is .None
+        assert s.held() == 0
+        assert read_replies(c_peer)?.contains("503 Service Unavailable")
+
+        // Medium #9: finish_policy_workers drains pending queues & channels without stranding sessions.
+        let wake: Option<std.sys.Waker> = .None
+        finish_policy_workers(mut s, move wake, move jobs, move done)
+        assert !s.async_policy && s.rcpt_pending.is_empty() && s.msg_pending.is_empty() && s.api_policy_pending.is_empty()
+        let drain_reply = read_replies(fd_bp) catch { _ => "" }
+        assert drain_reply.contains("451 4.3.0 Policy check interrupted")
     }
 }
