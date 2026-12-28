@@ -108,3 +108,111 @@ test "Kumo client unit body is limited to authenticated JSON admin GET" {
         assert http_result(bad) == 400
     }
 }
+
+test "grouped Static and native writes share a barrier and leave durable replays intact on error" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), std.tasks.Tasks.Deterministic, policy.Default } {
+        let failed = false
+        let committed = false
+        let cfg = kumo_config()
+        cfg.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 16,
+            journal_receipts: true, kumo_static: true, async_submissions: true, sign_on_delivery: true })
+        let job = kumo_post("fresh")
+        job.body = job.body.replace("true", "false")
+        for at in 0..24u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(cfg.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+            let prior = route_api(mut s, kumo_post("old"), 1000)
+            assert prior.status == 200 && prior.body == kumo_accepted(0).body
+            ready_post(mut s, job.clone())
+            ready_post(mut s, kumo_post("old"))
+            ready_post(mut s, HttpRequest { body: "{}", ..kumo_post("bad") })
+            ready_post(mut s, submit_request("native"))
+            ready_post(mut s, kumo_post("deferred"))
+            ready_post(mut s, submit_request("fresh"))
+            let count = submission_count(s, 1000)
+            assert count == 5
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            let answers = submit_group(mut s, count, 1000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert answers.len() == 5 && s.pending_api.is_empty()
+            assert answers[1].status == 200 && answers[1].body == prior.body
+            assert answers[2].status == 422
+            if s.disk_error {
+                failed = true
+                for i in [0u64, 3u64, 4u64] {
+                    assert answers[i].status == 409 && answers[i].body == unknown().body
+                }
+            } else {
+                committed = true
+                assert answers[0].status == 200 && answers[0].body == kumo_accepted(1).body
+                assert answers[3].status == 201 && s.receipt_count == 4 && s.held() == 4
+                assert answers[4].status == 200 && answers[4].body == kumo_accepted(0).body
+            }
+            s.api_clients.clear()
+            s.stop_now()
+            std.sim.Disk.crash(90 + at)
+            let (again, _) = Server.start(cfg.clone(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer again.stop_now()
+            assert journal_lookup(again, kumo_post("old"), "") is .Some(_)
+            assert journal_lookup(again, kumo_post("bad"), "") is .None
+            if answers[0].status == 200 {
+                assert again.held() == 4 && again.receipt_count == 4
+                assert journal_lookup(again, job, "") is .Some(r) && r.hash == fingerprint(job.body)
+                assert route_api(mut again, submit_request("native"), 2000).body == answers[3].body
+                assert route_api(mut again, job, 2000).body == answers[0].body
+                assert route_api(mut again, kumo_post("deferred"), 2000).body == answers[4].body
+                assert again.held() == 4
+            }
+        }
+        assert failed && committed
+    }
+}
+
+test "a failed Static tail sync preserves the committed fanout prefix" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
+        let failed = false
+        for at in 1..32u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let (s, _) = Server.start(kumo_config(), "/q", mta.Settings { hostname: "mx.test" })?
+            // The two requests fit in 1 MiB. Each shared body counts 100 times
+            // toward the 32 MiB logical fanout limit, forcing a real split.
+            let line = "x".repeat(900)
+            let lines = "$line\r\n".repeat(192)
+            let raw = request("ann@example.org", recipients_json(100), std.json.encode("From: ann@example.org\r\n\r\n$lines"))
+            let body = "{\"template_dialect\":\"Static\",${raw[1..raw.len()]}"
+            assert body.len() * 2 < HTTP_BODY_LIMIT
+            let prefix = HttpRequest { body, ..kumo_post("prefix") }
+            let tail = HttpRequest { key: "tail", ..prefix.clone() }
+            let first = try prepare_request(mut s, prefix, 1000)
+            let last = try prepare_request(mut s, tail, 1000)
+            let (answers, pending) = stage_journal_tail(mut s, [move first, move last], 1000)
+            assert pending == [1] && s.receipt_count == 1
+            assert journal_lookup(s, prefix, "") is .Some(r) && r.ids.len() == 100
+            assert journal_lookup(s, tail, "") is .None
+
+            // Write the tail before enabling the fault so the next I/O is sync.
+            assert (try s.engine.write_pending(1)) is .Ok(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            resolve_journal(mut answers, pending, commit_journal(mut s, 1000))
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if !s.disk_error {
+                assert answers[1].status == 200 && s.receipt_count == 2
+                s.stop_now()
+                continue
+            }
+            failed = true
+            assert s.receipt_error && s.receipt_count == 1
+            assert answers[0].status == 200 && answers[0].body == kumo_accepted(100).body
+            assert answers[1].status == 409 && answers[1].body == unknown().body
+            s.stop_now()
+            std.sim.Disk.crash(57)
+            let (again, _) = Server.start(kumo_config(), "/q", mta.Settings { hostname: "mx.test" })?
+            defer again.stop_now()
+            assert journal_lookup(again, prefix, "") is .Some(saved) && saved.ids.len() == 100 && saved.hash == fingerprint(prefix.body)
+            assert route_api(mut again, prefix, 2000).body == answers[0].body
+            assert again.receipt_count == 1 && again.held() == 100
+            break
+        }
+        assert failed
+    }
+}
