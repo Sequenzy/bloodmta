@@ -98,7 +98,7 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Lua policy scripting
 - [x] [Automatic shaping from provider responses](docs/traffic-shaping.md) (KumoMTA-compatible TOML rules, linear-time regex triggers, automatic slowdown/suspension and TTL recovery, live reload, admin inspection and metrics)
 - [ ] Shared throttles (Redis), moving queues between nodes
-- [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
+- [ ] [MTA-STS, TLS-RPT daily export and DANE with a validating resolver](docs/transport-security.md) (implemented on the feature branch, pending main review)
 - [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
 - [ ] ARC (Authenticated Received Chain)
 - [ ] HAProxy PROXY protocol and SOCKS5 egress
