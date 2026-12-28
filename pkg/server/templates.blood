@@ -85,27 +85,34 @@ priv fn read_subst_map(mut p: std.json.Pull, field: str) -> Vec<template.Entry> 
     }
 }
 
-priv fn read_recipient_meta(mut p: std.json.Pull) -> Vec<mail.Meta> fails { std.json.Bad, InvalidSubmission } {
+priv fn read_recipient_meta(mut p: std.json.Pull, json: str) -> Vec<mail.Meta> fails { std.json.Bad, InvalidSubmission } {
+    let bad = invalid("recipients", "invalid_metadata")
     if p.peek_kind()? != .Object { fail invalid("recipients", "invalid_schema") }
     p.enter_object()?
     let raw_meta = Vec.new<mail.Meta>()
     let seen = std.Set.new<str>()
     while p.next_field_key()? is .Some(raw) {
-        if raw_meta.len() >= mail.MAX_META_ENTRIES { fail invalid("recipients", "invalid_schema") }
+        if raw_meta.len() >= mail.MAX_META_ENTRIES { fail bad }
         let key = std.json.key_str(raw)?
         if key == "tracking_id" || key == "bounce_classification" { fail invalid("recipients", "invalid_schema") }
-        if !seen.insert(key.clone()) { fail invalid("recipients", "invalid_schema") }
-        if p.peek_kind()? != .Str { fail invalid("recipients", "invalid_schema") }
-        let value = p.read_str()?
+        if key.len() > mail.MAX_META_KEY || !seen.insert(key.clone()) { fail bad }
+        let kind = p.peek_kind()?
+        if kind == .Object || kind == .Array { fail bad }
+        let value = if kind == .Str { p.read_str()? } else {
+            let at = p.offset()
+            p.skip_value()?
+            json[at..p.offset()].trim().clone()
+        }
+        if value.len() > 1024 { fail bad }
         raw_meta.push(mail.Meta { key, value })
     }
     if raw_meta.is_empty() { return [] }
     mail.normalize_meta(raw_meta.view_of()) catch {
-        mail.BadEnvelope {} => fail invalid("recipients", "invalid_schema")
+        mail.BadEnvelope {} => fail bad
     }
 }
 
-priv fn read_template_recipients(mut p: std.json.Pull, kumo: bool) -> Vec<TemplateRecipient> fails { std.json.Bad, InvalidSubmission } {
+priv fn read_template_recipients(mut p: std.json.Pull, json: str, kumo: bool) -> Vec<TemplateRecipient> fails { std.json.Bad, InvalidSubmission } {
     if p.peek_kind()? != .Array { fail invalid("recipients", "invalid_schema") }
     p.enter_array()?
     let rows = Vec.new<TemplateRecipient>()
@@ -125,7 +132,7 @@ priv fn read_template_recipients(mut p: std.json.Pull, kumo: bool) -> Vec<Templa
             if key == "email" { email = mailbox(mut p, "recipients")? }
             else if key == "name" { name = read_opt_name(mut p, "recipients")? }
             else if key == "substitutions" { substitutions = read_subst_map(mut p, "recipients")? }
-            else if kumo && key == "metadata" { meta = read_recipient_meta(mut p)? }
+            else if kumo && key == "metadata" { meta = read_recipient_meta(mut p, json)? }
             else { fail invalid("recipients", "invalid_schema") }
         }
         if email.is_empty() { fail invalid("recipients", "invalid_schema") }
@@ -285,7 +292,7 @@ priv fn read_template_job(json: str, kumo: bool, labels: bool) -> TemplateJob fa
         if key == "envelope_sender" {
             sender = mailbox(mut p, "envelope_sender")?
         } else if key == "recipients" {
-            recipients = read_template_recipients(mut p, kumo)?
+            recipients = read_template_recipients(mut p, json, kumo)?
         } else if key == "content" {
             content = .Some(read_template_content(mut p, kumo)?)
         } else if key == "template_dialect" {
@@ -596,7 +603,8 @@ priv fn prepare_template_intent(
             let sig_count = 0u64
             if !config.signing.is_empty() {
                 if policy.Policy.active().dkim {
-                    let chosen = choose_dkim_setups(config.signing, job.sender, [r.email.clone()], base_tenant, job.campaign, r.meta, dated_probe.view_of())
+                    let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
+                    let chosen = choose_dkim_setups(config.signing, job.sender, [r.email.clone()], base_tenant, job.campaign, r.meta, rmeta, dated_probe.view_of())
                     sig_count = chosen.len()
                     if !chosen.is_empty() {
                         dkim.check_selected_delivery_headers(dkim_probe.view_of(), chosen) catch {
@@ -623,6 +631,7 @@ priv fn prepare_template_intent(
         }
         let def_recips = Vec.with_capacity<mta.DeferredRecipient>(count)
         let est_bytes = shared.len()
+        let suppress_dsn = api.suppress_dsn && api.event_journal_bytes == 0
         for r in job.recipients {
             let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
             let pref = template.encode_deferred_recipient(rspec) catch {
@@ -633,6 +642,7 @@ priv fn prepare_template_intent(
             def_recips.push(mta.DeferredRecipient {
                 recipient: r.email.clone(),
                 payload_prefix: move pref,
+                suppress_dsn,
                 tenant: base_tenant.clone(),
                 campaign: job.campaign.clone(),
                 meta: r.meta.clone(),
@@ -688,25 +698,30 @@ priv fn prepare_template_intent(
         let eff_tenant = base_tenant.clone()
         let eff_campaign = job.campaign.clone()
         let eff_pool = ""
+        let eff_route = ""
         let eff_meta = r.meta.clone()
         let eight_bit = headers.eight_bit
         let have_date = headers.have_date
         if policy_msg {
+            let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
             let sub = Submission {
                 sender: job.sender.clone(),
                 recipients: [r.email.clone()],
+                recipient_meta: move rmeta,
                 tenant: job.tenant.clone(),
                 campaign: eff_campaign.clone(),
                 signing_domain: job.signing_domain.clone(),
                 body: move msg_body,
                 headers,
             }
-            let decision = policy.Policy.on_message(build_http_message_context(api, sub))
+            let ctx = build_http_message_context(api, sub)
+            let decision = inspect_message(mut sub.body, move ctx)
             let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move sub, move decision, limit)?
             msg_body = move updated.body
             eight_bit = updated.headers.eight_bit
             have_date = updated.headers.have_date
             eff_campaign = move updated.campaign
+            eff_route = move updated.routing_domain
             eff_pool = move ppool
             if !pmeta.is_empty() {
                 for m in move pmeta { eff_meta.push(move m) }
@@ -735,8 +750,9 @@ priv fn prepare_template_intent(
                 msg_body = move cleaned
             }
         }
+        let dkim_rmeta: Vec<Vec<mail.Meta>> = if eff_meta.is_empty() { [] } else { [eff_meta.clone()] }
         let (top, tracking_id) = prepare_with_dkim_policy_tracking(
-            config, "$round.api.$i", job.sender, [r.email.clone()], r.email,
+            config, "$round.api.$i", job.sender, [r.email.clone()], dkim_rmeta, r.email,
             eff_tenant, eff_campaign, eff_meta, msg_body.view_of(), now,
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
@@ -751,9 +767,11 @@ priv fn prepare_template_intent(
             recipient: r.email.clone(),
             eight_bit,
             utf8: true,
+            suppress_dsn: api.suppress_dsn && api.event_journal_bytes == 0,
             tenant: eff_tenant,
             campaign: eff_campaign,
             pool: eff_pool,
+            routing_domain: eff_route,
             meta: eff_meta,
             tracking_id,
             top: move top,
@@ -853,9 +871,11 @@ priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, body: str
         if headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
         cumulative_bytes += msg_body.len()
         if cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
         let sub = Submission {
             sender: job.sender.clone(),
             recipients: [r.email.clone()],
+            recipient_meta: move rmeta,
             tenant: job.tenant.clone(),
             campaign: job.campaign.clone(),
             signing_domain: job.signing_domain.clone(),
@@ -886,7 +906,7 @@ priv fn evaluate_template_batch_policy(move batch: EagerTemplateBatch, max_messa
     let cumulative_bytes = 0u64
     for item in move batch.items {
         let .Some(ctx) = move item.ctx else { fail problem(422, "policy_rejected", "message", false) }
-        let decision = policy.Policy.on_message(ctx)
+        let decision = inspect_message(mut item.submission.body, move ctx)
         let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move item.submission, move decision, max_message)?
         cumulative_bytes += updated.body.len()
         if cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
@@ -987,8 +1007,9 @@ priv fn finish_template_batch_intent(
                 else { "${api.login.username}/$t" }
             .None => batch.base_tenant.clone()
         }
+        let dkim_rmeta: Vec<Vec<mail.Meta>> = if item.meta.is_empty() { [] } else { [item.meta.clone()] }
         let (top, tracking_id) = prepare_with_dkim_policy_tracking(
-            config, "$round.api.$idx", batch.sender, [item.recipient.clone()], item.recipient,
+            config, "$round.api.$idx", batch.sender, [item.recipient.clone()], dkim_rmeta, item.recipient,
             eff_tenant, item.submission.campaign, item.meta, msg_body.view_of(), now,
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
@@ -1003,9 +1024,11 @@ priv fn finish_template_batch_intent(
             recipient: item.recipient,
             eight_bit,
             utf8: true,
+            suppress_dsn: api.suppress_dsn && api.event_journal_bytes == 0,
             tenant: eff_tenant,
             campaign: move item.submission.campaign,
             pool: move item.pool,
+            routing_domain: move item.submission.routing_domain,
             meta: move item.meta,
             tracking_id,
             top: move top,

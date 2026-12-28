@@ -140,7 +140,9 @@ the identical bytes with the same key. The CLI exposes this as `retry_after_seco
 
 By default each HTTP/1.1 connection serves one request. Supply Host, Content-Length and
 `Content-Type: application/json` for POST. Headers may occupy 8 KiB and the UTF-8 request
-body 1 MiB. The server rejects duplicate framing headers, transfer encodings, Expect and
+body 1 MiB by default. See [large HTTP submissions](docs/configuration.md#large-http-submissions)
+for `api.max_request_bytes` (up to 40 MiB) and retryable 503 `inbound_busy`.
+The server rejects duplicate framing headers, transfer encodings, Expect and
 bytes following a complete request in the same buffer. It allows up to 16 connections and
 sets a ten-second deadline starting at accept. Excess connections can close without a reply.
 
@@ -156,8 +158,9 @@ section with exactly one nonempty From field and a blank line before the body. A
 with `subject` and `text` produces UTF-8 plain text addressed to undisclosed recipients.
 Each line may occupy up to 998 bytes. LF becomes CRLF. Bare CR, NUL, malformed headers,
 unknown properties and repeated JSON keys fail validation. A missing Date and Message-ID
-are added before signing. Normalized message bytes including Date, multiplied by the number
-of recipients, must fit in 32 MiB. Queue records have separate space for trace, signatures
+are added before signing. Raw MIME headers must fit in 1 MiB. For two or more
+recipients, normalized message bytes including Date multiplied by recipient count
+must fit in 32 MiB. A single recipient uses the configured message limit. Queue records have separate space for trace, signatures
 and envelope metadata.
 
 With `templates = true` in `[api]`, `/v1/submissions`, `/v1/validate`, and
@@ -176,6 +179,13 @@ to the request. The client keeps the metadata. `queue_signing_domain`
 asserts an exact customer signing domain. It cannot select another signer.
 These four fields are rejected when labels are off. They all participate
 in the receipt hash.
+
+Only the native Static route accepts [`recipients[].metadata`](docs/kumo-native.md#recipient-metadata).
+Its bearer token and idempotency key are mandatory on loopback. Each recipient's
+durable `meta` accompanies delivery events and [HTTP queue deliveries](docs/configuration.md#http-queue-delivery).
+
+For event-only bounce and expiry reporting without a retained journal, see
+[`api.suppress_dsn`](docs/configuration.md#http-failure-reporting).
 
 ## Submission and recovery
 
@@ -677,8 +687,9 @@ returns 503 `queue_unavailable`. Only retry the read if `retryable` is true.
 `GET /v1/health` returns JSON with `live` and `ready`. Readiness is false on detected spool
 damage at startup, the last failed commit or receipt write, exhausted receipt capacity,
 a full retained journal or a detected failure writing the event log. It describes local state only.
-`GET /v1/metrics` returns Prometheus text gauges for held messages, SMTP connections by
-direction, SMTP input buffer bytes and their limit, and receipt count. Neither endpoint
+`GET /v1/metrics` returns Prometheus text gauges for held messages, connections by
+direction (including active HTTP deliveries), SMTP input bytes plus HTTP upload
+reservations and their shared limit, and receipt count. Neither endpoint
 includes message content or credentials. The metric prefix retains its original spelling.
 
 | Gauge | Meaning |
