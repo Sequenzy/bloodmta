@@ -840,6 +840,210 @@ def test_slow_endpoint_does_not_slow_mail():
     print(f"ok   40 messages accepted and delivered in {elapsed:.2f}s despite 10s-stalled webhook endpoint")
 
 
+def test_journal_batch_bytes_split_filter_and_rebind():
+    root = Path(WORK, "journal-split-filter")
+    root.mkdir()
+    secret = secrets.token_hex(32)
+    rx_small = WebhookCollector(secret.encode())
+    rx_filt = WebhookCollector(secret.encode())
+    smtp_sink = Receiver(free_port())
+    try:
+        api_port = free_port()
+        smtp_port = free_port()
+        spool = root / "spool"
+        api_block = (
+            f'[api]\nport = {api_port}\nusername = "demo"\ntoken_sha256 = "{DIGEST}"\n'
+            f'admin_token_sha256 = "{ADMIN_HASH}"\nqueue_labels = true\n'
+            f'sender_domains = ["example.org"]\nevent_journal_bytes = 2097152\n'
+        )
+        extra, _, _ = delivery_policy(api_block, reserved=False)
+        cfg = root / "split.toml"
+        cfg.write_text(
+            f'hostname = "mx.example.org"\nlisten = ["127.0.0.1:{smtp_port}"]\n'
+            f'relay_from = []\nspool = "{spool}"\n'
+            f'smart_host = "127.0.0.1"\nremote_port = {smtp_sink.server_address[1]}\n'
+            + extra
+            + f'\n[[webhook]]\nname = "small_bytes"\nurl = "http://127.0.0.1:{rx_small.port}/small"\n'
+            f'secret_env = "WH_SECRET"\nbatch_size = 100\nbatch_bytes = 4096\nbatch_timeout_ms = 60\n'
+            f'[[webhook]]\nname = "filtered_only"\nurl = "http://127.0.0.1:{rx_filt.port}/filt"\n'
+            f'secret_env = "WH_SECRET"\nevents = ["admin_bounce", "admin_rebind"]\nbatch_size = 10\nbatch_timeout_ms = 60\n'
+        )
+        def submit_http(key, rcpt, tenant="acme"):
+            payload = json.dumps({
+                "envelope_sender": "a@example.org",
+                "recipients": [{"email": rcpt}],
+                "queue_tenant": tenant,
+                "content": f"From: a@example.org\r\nSubject: {key}\r\n\r\nhello {key}\r\n",
+            }).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/v1/submissions",
+                data=payload,
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "Idempotency-Key": key},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                assert resp.status == 201
+
+        def post_admin(path, body):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}{path}",
+                data=json.dumps(body).encode(),
+                headers={"Authorization": f"Bearer {ADMIN}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode())
+
+        with run_mta(cfg, env={"WH_SECRET": secret}):
+            # Suspend one domain to exercise admin_rebind and admin_bounce in retained journal mode.
+            post_admin("/api/admin/suspend/v1", {"domain": "held.example", "reason": "hold", "duration": "60s"})
+            submit_http("rebind-1", "r1@held.example", tenant="t1")
+            submit_http("abounce-1", "b1@held.example", tenant="t2")
+            post_admin("/api/admin/rebind/v1", {"domain": "held.example", "tenant": "t1", "data": {"tenant": "t1_new"}, "reason": "relabel"})
+            post_admin("/api/admin/bounce/v1", {"domain": "held.example", "tenant": "t2", "reason": "operator cancelled", "duration": "60s"})
+            # Submit 24 delivered messages so batch_bytes=4096 splits across multiple batches & Receipt records.
+            for i in range(24):
+                submit_http(f"msg-{i}", f"user{i}@recipient.example")
+            smtp_sink.wait_for(24)
+
+            # 24*2 (accepted+delivered) + 2 (accepted held) + 1 (admin_bounce) = 51 journal events + 1 admin_rebind = 52 total.
+            evs_small = rx_small.wait_events(lambda e: len(e) >= 52, timeout=15.0)
+            assert len(evs_small) == 52, len(evs_small)
+            # Every batch to small_bytes must obey batch_bytes=4096 (NOT clamped up to 128 KiB!).
+            assert len(rx_small.requests) >= 5, len(rx_small.requests)
+            for req in rx_small.requests:
+                assert len(req["raw"]) <= 4096, f"batch exceeded batch_bytes=4096: {len(req['raw'])}"
+            # Non-admin journal events must have strictly consecutive seq 1..51 (no skipped ordinals).
+            j_seqs = sorted(e["seq"] for e in evs_small if e["type"] != "admin_rebind")
+            assert j_seqs == list(range(1, 52)), j_seqs
+            # admin_bounce in journal mode must have response == None (matching WAL mode).
+            ab_ev = next(e for e in evs_small if e["type"] == "admin_bounce")
+            assert ab_ev["response"] is None, ab_ev
+
+            # Filtered endpoint must receive admin_bounce + admin_rebind and catch up quickly to backlog 0.
+            f_evs = rx_filt.wait_events(lambda e: {"admin_bounce", "admin_rebind"} <= {x["type"] for x in e}, timeout=10.0)
+            assert {x["type"] for x in f_evs} == {"admin_bounce", "admin_rebind"}
+
+            # Verify exact cursor parity with `/api/admin/events/v1/` on BOTH endpoints!
+            cur = 0
+            while True:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{api_port}/api/admin/events/v1/{cur}",
+                    headers={"Authorization": f"Bearer {ADMIN}"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    page = json.loads(resp.read().decode())
+                cur = page["next"]
+                if not page["more"]:
+                    break
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                p_small = json.loads((spool / "webhooks" / "consumers" / "small_bytes.json").read_text())
+                p_filt = json.loads((spool / "webhooks" / "consumers" / "filtered_only.json").read_text())
+                if p_small["acknowledged_cursor"] == cur and p_filt["acknowledged_cursor"] == cur:
+                    break
+                time.sleep(0.05)
+            assert p_small["acknowledged_cursor"] == cur, (p_small, cur)
+            assert p_filt["acknowledged_cursor"] == cur, (p_filt, cur)
+            m = fetch_metrics(api_port)
+            assert parse_metric(m, "blodmta_webhook_backlog_events", endpoint="filtered_only") == 0, m
+    finally:
+        rx_small.close()
+        rx_filt.close()
+        smtp_sink.shutdown()
+    print("ok   journal batch_bytes=4096 split + exact cursor parity + filtered catch-up + admin_rebind/admin_bounce")
+
+
+def test_https_until_close_and_tls_close_notify():
+    root = Path(WORK, "https-until-close")
+    root.mkdir()
+    secret = secrets.token_hex(32)
+    key, cert = make_cert("127.0.0.1", "IP:127.0.0.1")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key))
+    received = []
+    done = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+
+    def serve_loop():
+        srv.settimeout(0.2)
+        while not done.is_set():
+            try:
+                raw_sock, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with ctx.wrap_socket(raw_sock, server_side=True) as tls_sock:
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = tls_sock.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    head, _, rest = data.partition(b"\r\n\r\n")
+                    cl = 0
+                    for line in head.decode("ascii", "replace").split("\r\n")[1:]:
+                        if line.lower().startswith("content-length:"):
+                            cl = int(line.split(":", 1)[1].strip())
+                    while len(rest) < cl:
+                        chunk = tls_sock.recv(4096)
+                        if not chunk:
+                            break
+                        rest += chunk
+                    received.append(json.loads(rest[:cl].decode()))
+                    # Close-delimited HTTP/1.1 response (no Content-Length) + immediate TLS close_notify!
+                    tls_sock.sendall(b"HTTP/1.1 200 OK\r\n\r\nok")
+                    try:
+                        tls_sock.unwrap()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+    t = threading.Thread(target=serve_loop, daemon=True)
+    t.start()
+    smtp_sink = Receiver(free_port())
+    try:
+        smtp_port = free_port()
+        spool = root / "spool"
+        cfg = root / "until_close.toml"
+        cfg.write_text(
+            f'hostname = "mx.example.org"\nlisten = ["127.0.0.1:{smtp_port}"]\n'
+            f'relay_from = ["127.0.0.1"]\nspool = "{spool}"\n'
+            f'smart_host = "127.0.0.1"\nremote_port = {smtp_sink.server_address[1]}\n'
+            f'[[webhook]]\nname = "until_close"\nurl = "https://127.0.0.1:{port}/hook"\n'
+            f'secret_env = "WH_SECRET"\nca_file = "{cert}"\nbatch_size = 2\nbatch_timeout_ms = 50\ntimeout_ms = 8000\n'
+        )
+        with run_mta(cfg, env={"WH_SECRET": secret}):
+            t0 = time.monotonic()
+            send_smtp(smtp_port, "a@example.org", ["uc@recipient.example"])
+            smtp_sink.wait_for(1)
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                pos_path = spool / "webhooks" / "consumers" / "until_close.json"
+                if pos_path.is_file() and json.loads(pos_path.read_text())["acknowledged_event_seq"] >= 2:
+                    break
+                time.sleep(0.05)
+            elapsed = time.monotonic() - t0
+            pos = json.loads((spool / "webhooks" / "consumers" / "until_close.json").read_text())
+            assert pos["acknowledged_event_seq"] == 2 and elapsed < 4.0, (pos, elapsed)
+            assert sum(len(b["events"]) for b in received) == 2
+    finally:
+        done.set()
+        srv.close()
+        t.join(timeout=2)
+        smtp_sink.shutdown()
+    print(f"ok   HTTPS UntilClose response + TLS close_notify completed in {elapsed:.2f}s without timeout")
+
+
 if __name__ == "__main__":
     try:
         os.umask(0o077)
@@ -851,5 +1055,7 @@ if __name__ == "__main__":
         test_sigkill_journal_and_outage_durability(reserved=True)
         test_wal_sigkill_durability()
         test_slow_endpoint_does_not_slow_mail()
+        test_journal_batch_bytes_split_filter_and_rebind()
+        test_https_until_close_and_tls_close_notify()
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
