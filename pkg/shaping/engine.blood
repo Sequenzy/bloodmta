@@ -1,0 +1,939 @@
+/// Runtime traffic shaping engine: rule matching, sliding-window thresholds,
+/// bounded dynamic overrides and suspensions, automatic expiry, metrics, and audit events.
+namespace shaping
+
+pub const DEFAULT_MAX_TRIGGER_ENTRIES: u64 = 4096
+pub const DEFAULT_MAX_ACTIVE_OVERRIDES: u64 = 2048
+pub const DEFAULT_MAX_ACTIVE_SUSPENSIONS: u64 = 2048
+pub const DEFAULT_MAX_PENDING_EVENTS: u64 = 256
+pub const DEFAULT_MAX_RULES_PER_OBSERVE: u64 = 128
+
+/// Memory and work caps for the runtime shaping engine.
+@derive(Copy, Eq, Show)
+pub struct EngineLimits {
+    pub max_trigger_entries: u64 = DEFAULT_MAX_TRIGGER_ENTRIES
+    pub max_active_overrides: u64 = DEFAULT_MAX_ACTIVE_OVERRIDES
+    pub max_active_suspensions: u64 = DEFAULT_MAX_ACTIVE_SUSPENSIONS
+    pub max_pending_events: u64 = DEFAULT_MAX_PENDING_EVENTS
+    pub max_rules_per_observe: u64 = DEFAULT_MAX_RULES_PER_OBSERVE
+}
+
+/// Structured operational audit event emitted on activation, expiration, or reload.
+@derive(Eq, Show)
+pub enum Event {
+    Activated {
+        ms: u64
+        rule_scope: str
+        action: str
+        target: str
+        setting: str
+        value: str
+        duration_ms: u64
+        expires_ms: u64
+        reason: str
+    },
+    Expired {
+        ms: u64
+        rule_scope: str
+        action: str
+        target: str
+        setting: str
+        reason: str
+    },
+    Reloaded {
+        ms: u64
+        files: u64
+        rules: u64
+        reloads: u64
+    },
+    ReloadFailed {
+        ms: u64
+        error: str
+    },
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(',')
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+/// Formats one [[Event]] as a newline-terminated JSON record.
+pub fn append_shaping_event(mut out: std.bytes.Bytes, ev: Event) {
+    match ev {
+        .Activated { ms, rule_scope, action, target, setting, value, duration_ms, expires_ms, reason } => {
+            out.push_str("{\"ms\":$ms")
+            push_field(mut out, "event", "shaping_activated")
+            push_field(mut out, "rule_scope", rule_scope)
+            push_field(mut out, "action", action)
+            push_field(mut out, "target", target)
+            if !setting.is_empty() {
+                push_field(mut out, "setting", setting)
+                push_field(mut out, "value", value)
+            }
+            out.push_str(",\"duration_ms\":$duration_ms,\"expires_ms\":$expires_ms")
+            if !reason.is_empty() { push_field(mut out, "reason", reason) }
+            out.push_str("}\n")
+        }
+        .Expired { ms, rule_scope, action, target, setting, reason } => {
+            out.push_str("{\"ms\":$ms")
+            push_field(mut out, "event", "shaping_expired")
+            push_field(mut out, "rule_scope", rule_scope)
+            push_field(mut out, "action", action)
+            push_field(mut out, "target", target)
+            if !setting.is_empty() { push_field(mut out, "setting", setting) }
+            if !reason.is_empty() { push_field(mut out, "reason", reason) }
+            out.push_str("}\n")
+        }
+        .Reloaded { ms, files, rules, reloads } => {
+            out.push_str("{\"ms\":$ms")
+            push_field(mut out, "event", "shaping_reloaded")
+            out.push_str(",\"files\":$files,\"rules\":$rules,\"reloads\":$reloads}\n")
+        }
+        .ReloadFailed { ms, error } => {
+            out.push_str("{\"ms\":$ms")
+            push_field(mut out, "event", "shaping_reload_failed")
+            push_field(mut out, "error", error)
+            out.push_str("}\n")
+        }
+    }
+}
+
+/// An active dynamic `SetConfig` override on a `(source, site)` or `(source, domain)` scope.
+@derive(Eq, Show)
+pub struct ActiveOverride {
+    pub scope_kind: str
+    pub source: str
+    pub target: str
+    pub rule_id: u32
+    pub rule_scope: str
+    pub override: ConfigOverride
+    pub activated_ms: u64
+    pub expires_ms: u64
+    pub reason: str
+}
+
+/// Scope of an active dynamic suspension.
+@derive(Eq, Show)
+pub enum SuspendScope {
+    Site { source: str, site: str },
+    Domain { source: str, domain: str },
+    Tenant { tenant: str, domain: str },
+    Campaign { tenant: str, campaign: str, domain: str },
+}
+
+pub fn SuspendScope.kind_name(s: SuspendScope) -> str {
+    match s {
+        .Site { .. } => "suspend"
+        .Domain { .. } => "suspend"
+        .Tenant { .. } => "suspend_tenant"
+        .Campaign { .. } => "suspend_campaign"
+    }
+}
+
+pub fn SuspendScope.target_label(s: SuspendScope) -> str {
+    match s {
+        .Site { source, site } => if source.is_empty() { "unspecified->$site" } else { "$source->$site" }
+        .Domain { source, domain } => if source.is_empty() { "unspecified->$domain" } else { "$source->$domain" }
+        .Tenant { tenant, domain } => "$tenant@$domain"
+        .Campaign { tenant, campaign, domain } => "$campaign:$tenant@$domain"
+    }
+}
+
+/// An active dynamic suspension triggered by an automation rule.
+@derive(Eq, Show)
+pub struct ActiveSuspension {
+    pub scope: SuspendScope
+    pub rule_id: u32
+    pub rule_scope: str
+    pub activated_ms: u64
+    pub expires_ms: u64
+    pub reason: str
+}
+
+/// Point-in-time Prometheus metrics snapshot for the shaping engine.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub loaded_rules: u64 = 0
+    pub rule_hits_total: u64 = 0
+    pub active_overrides: u64 = 0
+    pub active_suspensions: u64 = 0
+    pub trigger_entries: u64 = 0
+    pub reloads_total: u64 = 0
+    pub reload_errors_total: u64 = 0
+    pub evictions_total: u64 = 0
+}
+
+/// Full administrative inspection snapshot (`GET /api/admin/shaping/v1`).
+pub struct Snapshot {
+    pub files: Vec<str>
+    pub metrics: Metrics
+    pub active_overrides: Vec<ActiveOverride>
+    pub active_suspensions: Vec<ActiveSuspension>
+}
+
+priv const WINDOW_BUCKETS: u64 = 16
+
+/// Fixed 16-bucket sliding window counter for threshold triggers.
+priv struct TriggerEntry {
+    priv buckets: [u32; 16] = [0u32; 16]
+    priv last_bucket: u64 = 0
+    priv total: u32 = 0
+    priv last_seen_ms: u64 = 0
+    priv window_ms: u64 = 0
+    priv stamp: u64 = 0
+}
+
+priv struct TriggerTurn {
+    priv key: str
+    priv stamp: u64
+}
+
+pub struct Engine {
+    priv rules: RuleSet
+    priv limits: EngineLimits
+    priv scratch: Scratch = Scratch.new()
+    priv triggers: std.SecureMap<str, TriggerEntry>
+    priv trigger_order: std.VecDeque<TriggerTurn> = std.VecDeque.new()
+    priv trigger_stamp: u64 = 0
+    /// Keyed by `"site\n<source>\n<site>"` or `"domain\n<source>\n<domain>"`.
+    priv overrides: std.SecureMap<str, Vec<ActiveOverride>>
+    priv override_count: u64 = 0
+    /// Keyed by canonical suspension key.
+    priv suspensions: std.SecureMap<str, ActiveSuspension>
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+    priv rule_hits_total: u64 = 0
+    priv reloads_total: u64 = 0
+    priv reload_errors_total: u64 = 0
+    priv evictions_total: u64 = 0
+    priv clock_ms: u64 = 0
+}
+
+pub fn Engine.new(move rules: RuleSet) -> Engine needs { std.sys.Random } fails { std.sys.IoError } {
+    Engine.with_limits(move rules, EngineLimits {})?
+}
+
+pub fn Engine.with_limits(move rules: RuleSet, limits: EngineLimits) -> Engine needs { std.sys.Random } fails { std.sys.IoError } {
+    Engine {
+        rules,
+        limits: EngineLimits {
+            max_trigger_entries: std.num.max(limits.max_trigger_entries, 1),
+            max_active_overrides: std.num.max(limits.max_active_overrides, 1),
+            max_active_suspensions: std.num.max(limits.max_active_suspensions, 1),
+            max_pending_events: std.num.max(limits.max_pending_events, 1),
+            max_rules_per_observe: std.num.max(limits.max_rules_per_observe, 1),
+        },
+        triggers: std.SecureMap.new()?,
+        overrides: std.SecureMap.new()?,
+        suspensions: std.SecureMap.new()?,
+    }
+}
+
+pub fn Engine.has_delivery_rules(e: Engine) -> bool { e.rules.has_delivery_rules }
+
+/// Extracts the site name from a BloodMTA ready label (`"<source>-><site>@smtp_client"`), or returns `ready` as-is.
+pub fn extract_site_name(ready: str) -> str {
+    let s = ready
+    if (try s.find("->")) is .Ok(pos) {
+        s = s[pos + 2..s.len()]
+    }
+    (s.strip_suffix("@smtp_client") ?? s).clone()
+}
+
+priv fn domain_within(host: str, suffix: str) -> bool {
+    host == suffix || (host.len() > suffix.len() && host.ends_with(suffix) && host.byte(host.len() - suffix.len() - 1) == '.')
+}
+
+priv fn provider_matches(sec: SectionRules, provider: str, domain: str, site: str, mx_hosts: [str]) -> bool {
+    if !provider.is_empty() && dns.to_lower(provider) == sec.key { return true }
+    for m in sec.matches {
+        match m {
+            .Domain { domain: want } => if !domain.is_empty() && domain == want { return true }
+            .DomainSuffix { suffix } => if !domain.is_empty() && domain_within(domain, suffix) { return true }
+            .MxDomain { domain: want } => {
+                if !site.is_empty() && site == want { return true }
+                for h in mx_hosts { if h == want { return true } }
+            }
+            .MxSuffix { suffix } => {
+                if !site.is_empty() && domain_within(site, suffix) { return true }
+                for h in mx_hosts { if domain_within(h, suffix) { return true } }
+            }
+        }
+    }
+    false
+}
+
+priv fn site_scope_key(source: str, site: str) -> str { "site\n$source\n$site" }
+priv fn domain_scope_key(source: str, domain: str) -> str { "domain\n$source\n$domain" }
+
+priv fn suspend_key(scope: SuspendScope) -> str {
+    match scope {
+        .Site { source, site } => "site\n$source\n$site"
+        .Domain { source, domain } => "domain\n$source\n$domain"
+        .Tenant { tenant, domain } => "tenant\n$tenant\n$domain"
+        .Campaign { tenant, campaign, domain } => "campaign\n$tenant\n$campaign\n$domain"
+    }
+}
+
+priv fn push_event(mut e: Engine, move ev: Event) {
+    if e.events.len() >= e.limits.max_pending_events {
+        let _ = e.events.pop_front()
+    }
+    e.events.push_back(move ev)
+}
+
+priv fn apply_patch(cfg: policy.SiteConfig, p: SitePatch) -> policy.SiteConfig {
+    let limits = cfg.limits
+    if p.connection_limit is .Some(n) { limits.max_connections = n }
+    if p.max_connection_rate is .Some(r) { limits.connect_rate = r }
+    if p.max_message_rate is .Some(r) { limits.message_rate = r }
+    if p.backoff_ms is .Some(b) {
+        limits.backoff_ms = b
+        limits.longest_backoff_ms = std.num.max(limits.longest_backoff_ms, b)
+    }
+    policy.SiteConfig {
+        limits,
+        per_connection: p.max_deliveries_per_connection ?? cfg.per_connection,
+        tls: p.enable_tls ?? cfg.tls,
+        idle_timeout_ms: p.idle_timeout_ms ?? cfg.idle_timeout_ms,
+        mx_rollup: p.mx_rollup ?? cfg.mx_rollup,
+        suspended: cfg.suspended,
+    }
+}
+
+priv fn apply_section_static(cfg: policy.SiteConfig, sec: SectionRules, source: str) -> policy.SiteConfig {
+    let out = apply_patch(cfg, sec.patch)
+    if !source.is_empty() && sec.sources.get_view(source) is .Some(sp) {
+        out = apply_patch(out, sp)
+    }
+    out
+}
+
+/// Returns true if rate `a` is strictly slower (more restrictive) than rate `b`.
+priv fn rate_is_slower(a: queue.Rate, b: queue.Rate) -> bool {
+    if a.count == 0 { return false }
+    if b.count == 0 { return true }
+    // Compare a.per_ms / a.count > b.per_ms / b.count using cross-multiplication in u64.
+    a.per_ms.to_u64() * b.count.to_u64() > b.per_ms.to_u64() * a.count.to_u64()
+}
+
+priv fn apply_dynamic_list(mut cfg: policy.SiteConfig, list: [ActiveOverride], now_ms: u64, mut has_conn: bool, mut best_conn: u32, mut has_per: bool, mut best_per: u32, mut has_cr: bool, mut best_cr: queue.Rate, mut has_mr: bool, mut best_mr: queue.Rate, mut has_idle: bool, mut best_idle: u32, mut best_tls_ms: u64, mut best_tls: Option<policy.TlsMode>) {
+    for ov in list {
+        if ov.expires_ms <= now_ms { continue }
+        match ov.override {
+            .ConnectionLimit { value } => {
+                if !has_conn || value < best_conn { best_conn = value; has_conn = true }
+            }
+            .MaxDeliveriesPerConnection { value } => {
+                if !has_per || value < best_per { best_per = value; has_per = true }
+            }
+            .MaxConnectionRate { value } => {
+                if !has_cr || rate_is_slower(value, best_cr) { best_cr = value; has_cr = true }
+            }
+            .MaxMessageRate { value } => {
+                if !has_mr || rate_is_slower(value, best_mr) { best_mr = value; has_mr = true }
+            }
+            .IdleTimeoutMs { value } => {
+                if !has_idle || value < best_idle { best_idle = value; has_idle = true }
+            }
+            .EnableTls { value } => {
+                if best_tls is .None || ov.activated_ms >= best_tls_ms {
+                    best_tls_ms = ov.activated_ms
+                    best_tls = .Some(value)
+                }
+            }
+        }
+    }
+    if has_conn { cfg.limits.max_connections = best_conn }
+    if has_per { cfg.per_connection = best_per }
+    if has_cr { cfg.limits.connect_rate = best_cr }
+    if has_mr { cfg.limits.message_rate = best_mr }
+    if has_idle { cfg.idle_timeout_ms = best_idle }
+    if best_tls is .Some(t) { cfg.tls = t }
+}
+
+/// Applies static shaping rules and active dynamic overrides/suspensions to `base`.
+pub fn Engine.apply_site_config(mut e: Engine, ctx: policy.SiteContext, base: policy.SiteConfig, now_ms: u64) -> policy.SiteConfig {
+    e.clock_ms = std.num.max(e.clock_ms, now_ms)
+    let domain = dns.to_lower(ctx.domain)
+    let site = dns.to_lower(ctx.site)
+    let cfg = apply_section_static(base, e.rules.default_section, ctx.source)
+
+    // Matching provider rules (ordered).
+    for sec in e.rules.providers.values_view() {
+        if provider_matches(sec, ctx.provider, domain, site, ctx.mx_hosts.view_of()) {
+            cfg = apply_section_static(cfg, sec, ctx.source)
+        }
+    }
+    // Site-named section (e.g. ["smart-host"]) if distinct from domain.
+    if !site.is_empty() && site != domain {
+        if e.rules.domains.get_view(site) is .Some(sec) {
+            cfg = apply_section_static(cfg, sec, ctx.source)
+        }
+    }
+    // Exact domain section (highest static precedence).
+    if !domain.is_empty() {
+        if e.rules.domains.get_view(domain) is .Some(sec) {
+            cfg = apply_section_static(cfg, sec, ctx.source)
+        }
+    }
+
+    // Active dynamic overrides (strongest/most-restrictive wins across all active rules).
+    let has_conn = false
+    let best_conn = 0u32
+    let has_per = false
+    let best_per = 0u32
+    let has_cr = false
+    let best_cr = queue.Rate {}
+    let has_mr = false
+    let best_mr = queue.Rate {}
+    let has_idle = false
+    let best_idle = 0u32
+    let best_tls_ms = 0u64
+    let best_tls: Option<policy.TlsMode> = .None
+
+    if !site.is_empty() {
+        let sk = site_scope_key(ctx.source, site)
+        if e.overrides.get_view(sk) is .Some(list) {
+            apply_dynamic_list(mut cfg, list.view_of(), e.clock_ms, mut has_conn, mut best_conn, mut has_per, mut best_per, mut has_cr, mut best_cr, mut has_mr, mut best_mr, mut has_idle, mut best_idle, mut best_tls_ms, mut best_tls)
+        }
+        if e.suspensions.get_view(sk) is .Some(susp) && susp.expires_ms > e.clock_ms {
+            cfg.suspended = true
+        }
+    }
+    if !domain.is_empty() {
+        let dk = domain_scope_key(ctx.source, domain)
+        if e.overrides.get_view(dk) is .Some(list) {
+            apply_dynamic_list(mut cfg, list.view_of(), e.clock_ms, mut has_conn, mut best_conn, mut has_per, mut best_per, mut has_cr, mut best_cr, mut has_mr, mut best_mr, mut has_idle, mut best_idle, mut best_tls_ms, mut best_tls)
+        }
+        if e.suspensions.get_view(dk) is .Some(susp) && susp.expires_ms > e.clock_ms {
+            cfg.suspended = true
+        }
+    }
+    cfg
+}
+
+/// Applies active dynamic tenant/campaign suspensions to `base`.
+pub fn Engine.apply_queue_config(mut e: Engine, ctx: policy.QueueContext, base: policy.QueueConfig, now_ms: u64) -> policy.QueueConfig {
+    e.clock_ms = std.num.max(e.clock_ms, now_ms)
+    let out = base.clone()
+    if out.suspended || e.suspensions.is_empty() || ctx.tenant.is_empty() { return out }
+    let domain = dns.to_lower(ctx.domain)
+    let tk = suspend_key(.Tenant { tenant: ctx.tenant.clone(), domain: domain.clone() })
+    if e.suspensions.get_view(tk) is .Some(susp) && susp.expires_ms > e.clock_ms {
+        out.suspended = true
+        return out
+    }
+    if !ctx.campaign.is_empty() {
+        let ck = suspend_key(.Campaign { tenant: ctx.tenant.clone(), campaign: ctx.campaign.clone(), domain })
+        if e.suspensions.get_view(ck) is .Some(susp) && susp.expires_ms > e.clock_ms {
+            out.suspended = true
+        }
+    }
+    out
+}
+
+priv fn rule_matches_record(mut scratch: Scratch, rule: AutomationRule, record: policy.LogRecord) -> bool {
+    if !rule.match_internal && record.reply_code == 0 { return false }
+    let kind_ok = match record.kind {
+        .Deferred => rule.extra_checks.match_deferred
+        .Bounced => rule.extra_checks.match_bounced
+        .Delivered => rule.extra_checks.match_delivered
+        _ => false
+    }
+    if !kind_ok { return false }
+    if !rule.extra_checks.reply_codes.is_empty() && !rule.extra_checks.reply_codes.contains(record.reply_code) {
+        return false
+    }
+    if !rule.extra_checks.sources.is_empty() && !rule.extra_checks.sources.contains(record.source) {
+        return false
+    }
+    if !rule.extra_checks.tenants.is_empty() && !rule.extra_checks.tenants.contains(record.tenant) {
+        return false
+    }
+    if !rule.extra_checks.campaigns.is_empty() && !rule.extra_checks.campaigns.contains(record.campaign) {
+        return false
+    }
+    for pat in rule.patterns {
+        if pat.is_match_with(record.text, mut scratch) { return true }
+    }
+    false
+}
+
+priv fn record_trigger_hit(mut e: Engine, key: str, count: u32, window_ms: u64, now_ms: u64) -> bool {
+    let bucket_ms = std.num.max(window_ms / WINDOW_BUCKETS, 1)
+    let now_bucket = now_ms / bucket_ms
+    let entry = e.triggers.get_cloned(key) ?? TriggerEntry { last_bucket: now_bucket, window_ms }
+    if entry.window_ms != window_ms {
+        entry = TriggerEntry { last_bucket: now_bucket, window_ms }
+    } else if now_bucket > entry.last_bucket {
+        let gap = now_bucket - entry.last_bucket
+        if gap >= WINDOW_BUCKETS {
+            entry.buckets = [0u32; 16]
+            entry.total = 0
+        } else {
+            for step in 1..(gap + 1) {
+                let slot = (entry.last_bucket + step) % WINDOW_BUCKETS
+                entry.total = entry.total.saturating_sub(entry.buckets[slot])
+                entry.buckets[slot] = 0
+            }
+        }
+        entry.last_bucket = now_bucket
+    }
+    let idx = now_bucket % WINDOW_BUCKETS
+    entry.buckets[idx] = entry.buckets[idx].saturating_add(1)
+    entry.total = entry.total.saturating_add(1)
+    entry.last_seen_ms = now_ms
+    let fired = entry.total >= count
+    if fired {
+        // Reset the sliding window upon firing so another `count` events are needed to fire again.
+        entry.buckets = [0u32; 16]
+        entry.total = 0
+    }
+    e.trigger_stamp += 1
+    entry.stamp = e.trigger_stamp
+    let existed = e.triggers.contains(key)
+    if !existed && e.triggers.len() >= e.limits.max_trigger_entries {
+        evict_trigger(mut e, now_ms)
+    }
+    e.trigger_order.push_back(TriggerTurn { key: key.clone(), stamp: entry.stamp })
+    e.triggers.insert(key.clone(), entry)
+    if e.trigger_order.len() > 2 * e.limits.max_trigger_entries {
+        compact_trigger_order(mut e)
+    }
+    fired
+}
+
+priv fn evict_trigger(mut e: Engine, now_ms: u64) {
+    while e.triggers.len() >= e.limits.max_trigger_entries {
+        let .Some(turn) = e.trigger_order.pop_front() else { return }
+        if e.triggers.get_view(turn.key) is .Some(ent) && ent.stamp == turn.stamp {
+            let expired = now_ms.saturating_sub(ent.last_seen_ms) >= ent.window_ms
+            let _ = e.triggers.remove(turn.key)
+            if !expired { e.evictions_total += 1 }
+            return
+        }
+    }
+}
+
+priv fn compact_trigger_order(mut e: Engine) {
+    let n = e.trigger_order.len()
+    for _ in 0..n {
+        let .Some(turn) = e.trigger_order.pop_front() else { return }
+        if e.triggers.get_view(turn.key) is .Some(ent) && ent.stamp == turn.stamp {
+            e.trigger_order.push_back(move turn)
+        }
+    }
+}
+
+priv fn safe_reason(rule: AutomationRule, reply: str) -> str {
+    if !rule.name.is_empty() { return rule.name.clone() }
+    let out = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(reply)
+    let limit = std.num.min(raw.len(), 160)
+    for i in 0..limit {
+        let c = raw[i]
+        out.push_byte(if c >= 32 && c < 127 { c } else { ' ' })
+    }
+    (out.into_str() ?? "matched shaping rule").trim().clone()
+}
+
+priv fn evict_one_override(mut e: Engine, now_ms: u64) {
+    let _ = e.expire(now_ms)
+    if e.override_count < e.limits.max_active_overrides { return }
+    let best_key = ""
+    let best_idx = 0u64
+    let best_exp = std.u64.MAX
+    for k in e.overrides.keys_view() {
+        let .Some(list) = e.overrides.get_view(k) else { continue }
+        for i in 0..list.len() {
+            if list[i].expires_ms < best_exp {
+                best_exp = list[i].expires_ms
+                best_key = k.clone()
+                best_idx = i
+            }
+        }
+    }
+    if best_key.is_empty() { return }
+    if e.overrides.get_cloned(best_key) is .Some(list) {
+        if best_idx < list.len() {
+            let last = list.len() - 1
+            list.swap(best_idx, last)
+            list.truncate(last)
+            e.override_count = e.override_count.saturating_sub(1)
+            e.evictions_total += 1
+            if list.is_empty() { let _ = e.overrides.remove(best_key) }
+            else { e.overrides.insert(best_key, list) }
+        }
+    }
+}
+
+priv fn evict_one_suspension(mut e: Engine, now_ms: u64) {
+    let _ = e.expire(now_ms)
+    if e.suspensions.len() < e.limits.max_active_suspensions { return }
+    let best_key = ""
+    let best_exp = std.u64.MAX
+    for k in e.suspensions.keys_view() {
+        let .Some(s) = e.suspensions.get_view(k) else { continue }
+        if s.expires_ms < best_exp {
+            best_exp = s.expires_ms
+            best_key = k.clone()
+        }
+    }
+    if !best_key.is_empty() {
+        let _ = e.suspensions.remove(best_key)
+        e.evictions_total += 1
+    }
+}
+
+priv struct OverrideTarget {
+    priv scope_kind: str
+    priv source: str
+    priv target: str
+    priv key: str
+    priv reason: str
+}
+
+priv fn activate_override(mut e: Engine, rule: AutomationRule, ov: ConfigOverride, info: OverrideTarget, now_ms: u64) {
+    let expires_ms = now_ms.saturating_add(rule.duration_ms)
+    let setting = ov.setting_name()
+    let list = e.overrides.get_cloned(info.key) ?? Vec.new<ActiveOverride>()
+    let updated = for i in 0..list.len() {
+        if list[i].rule_id == rule.id && list[i].override.setting_name() == setting {
+            list[i].override = ov
+            list[i].activated_ms = now_ms
+            list[i].expires_ms = std.num.max(list[i].expires_ms, expires_ms)
+            list[i].reason = info.reason.clone()
+            break true
+        }
+    } else { false }
+    if !updated {
+        if e.override_count >= e.limits.max_active_overrides {
+            evict_one_override(mut e, now_ms)
+            list = e.overrides.get_cloned(info.key) ?? Vec.new<ActiveOverride>()
+        }
+        list.push(ActiveOverride {
+            scope_kind: info.scope_kind.clone(),
+            source: info.source.clone(),
+            target: info.target.clone(),
+            rule_id: rule.id,
+            rule_scope: rule.scope_label.clone(),
+            override: ov,
+            activated_ms: now_ms,
+            expires_ms,
+            reason: info.reason.clone(),
+        })
+        e.override_count += 1
+    }
+    e.overrides.insert(info.key.clone(), move list)
+    let target_label = if info.source.is_empty() { "unspecified->${info.target}" } else { "${info.source}->${info.target}" }
+    push_event(mut e, .Activated {
+        ms: now_ms,
+        rule_scope: rule.scope_label.clone(),
+        action: "set_config",
+        target: target_label,
+        setting,
+        value: ov.value_text(),
+        duration_ms: rule.duration_ms,
+        expires_ms,
+        reason: info.reason.clone(),
+    })
+}
+
+priv fn activate_suspension(mut e: Engine, rule: AutomationRule, scope: SuspendScope, reason: str, now_ms: u64) {
+    let key = suspend_key(scope)
+    let expires_ms = now_ms.saturating_add(rule.duration_ms)
+    if e.suspensions.get_cloned(key) is .Some(existing) {
+        let next_exp = std.num.max(existing.expires_ms, expires_ms)
+        e.suspensions.insert(key, ActiveSuspension {
+            scope: scope.clone(),
+            rule_id: rule.id,
+            rule_scope: rule.scope_label.clone(),
+            activated_ms: now_ms,
+            expires_ms: next_exp,
+            reason: reason.clone(),
+        })
+    } else {
+        if e.suspensions.len() >= e.limits.max_active_suspensions {
+            evict_one_suspension(mut e, now_ms)
+        }
+        e.suspensions.insert(key, ActiveSuspension {
+            scope: scope.clone(),
+            rule_id: rule.id,
+            rule_scope: rule.scope_label.clone(),
+            activated_ms: now_ms,
+            expires_ms,
+            reason: reason.clone(),
+        })
+    }
+    push_event(mut e, .Activated {
+        ms: now_ms,
+        rule_scope: rule.scope_label.clone(),
+        action: scope.kind_name(),
+        target: scope.target_label(),
+        setting: "",
+        value: "",
+        duration_ms: rule.duration_ms,
+        expires_ms,
+        reason: reason.clone(),
+    })
+}
+
+priv fn evaluate_rules(mut e: Engine, rules: [AutomationRule], record: policy.LogRecord, domain: str, site: str, mut checked: u64, mut changed: bool) {
+    let now_ms = std.num.max(e.clock_ms, record.ms)
+    for rule in rules {
+        if checked >= e.limits.max_rules_per_observe { return }
+        checked += 1
+        if !rule_matches_record(mut e.scratch, rule, record) { continue }
+        e.rule_hits_total += 1
+        let use_site = rule.was_rollup && !site.is_empty()
+        let scope_target = if use_site { site } else { domain }
+        let trigger_target = if rule.actions.len() == 1 && rule.actions[0] == .SuspendTenant {
+            "tenant:${record.tenant}@$domain"
+        } else if rule.actions.len() == 1 && rule.actions[0] == .SuspendCampaign {
+            "campaign:${record.campaign}:${record.tenant}@$domain"
+        } else {
+            "${record.source}->$scope_target"
+        }
+        let fired = match rule.trigger {
+            .Immediate => true
+            .Threshold { count, window_ms } => record_trigger_hit(mut e, "${rule.id}\n$trigger_target", count, window_ms, now_ms)
+        }
+        if !fired { continue }
+        let reason = safe_reason(rule, record.text)
+        for act in rule.actions {
+            match act {
+                .SetConfig { override } => {
+                    if scope_target.is_empty() { continue }
+                    let scope_kind = if use_site { "site" } else { "domain" }
+                    let key = if use_site { site_scope_key(record.source, scope_target) } else { domain_scope_key(record.source, scope_target) }
+                    activate_override(mut e, rule, override, OverrideTarget {
+                        scope_kind, source: record.source.clone(), target: scope_target.clone(), key, reason: reason.clone(),
+                    }, now_ms)
+                    changed = true
+                }
+                .Suspend => {
+                    if scope_target.is_empty() { continue }
+                    let scope: SuspendScope = if use_site {
+                        .Site { source: record.source.clone(), site: scope_target.clone() }
+                    } else {
+                        .Domain { source: record.source.clone(), domain: scope_target.clone() }
+                    }
+                    activate_suspension(mut e, rule, scope, reason, now_ms)
+                    changed = true
+                }
+                .SuspendTenant => {
+                    // KumoMTA semantics: no-op when message has no tenant.
+                    if record.tenant.is_empty() || domain.is_empty() { continue }
+                    activate_suspension(mut e, rule, .Tenant { tenant: record.tenant.clone(), domain: domain.clone() }, reason, now_ms)
+                    changed = true
+                }
+                .SuspendCampaign => {
+                    // KumoMTA semantics: no-op without tenant; falls back to SuspendTenant without campaign.
+                    if record.tenant.is_empty() || domain.is_empty() { continue }
+                    let scope: SuspendScope = if record.campaign.is_empty() {
+                        .Tenant { tenant: record.tenant.clone(), domain: domain.clone() }
+                    } else {
+                        .Campaign { tenant: record.tenant.clone(), campaign: record.campaign.clone(), domain: domain.clone() }
+                    }
+                    activate_suspension(mut e, rule, scope, reason, now_ms)
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates shaping automation rules against one observed delivery/deferral/bounce log record.
+/// Returns `true` if any dynamic override or suspension was activated or extended.
+pub fn Engine.observe(mut e: Engine, record: policy.LogRecord) -> bool {
+    let relevant = match record.kind {
+        .Deferred | .Bounced => true
+        .Delivered => e.rules.has_delivery_rules
+        _ => false
+    }
+    if !relevant || e.rules.total_rules == 0 { return false }
+    e.clock_ms = std.num.max(e.clock_ms, record.ms)
+    let domain = if !record.domain.is_empty() {
+        dns.to_lower(record.domain)
+    } else if !record.recipient.is_empty() {
+        dns.to_lower(smtp.domain_of(record.recipient))
+    } else { "" }
+    let site = dns.to_lower(extract_site_name(record.site))
+    let checked = 0u64
+    let changed = false
+
+    // Collect applicable rule slices without cloning rules out of RuleSet.
+    let def_rules = e.rules.default_section.automation.clone()
+    if !def_rules.is_empty() {
+        evaluate_rules(mut e, def_rules.view_of(), record, domain, site, mut checked, mut changed)
+    }
+    let matched_providers = Vec.new<Vec<AutomationRule>>()
+    for sec in e.rules.providers.values_view() {
+        if !sec.automation.is_empty() && provider_matches(sec, record.provider, domain, site, record.mx_hosts.view_of()) {
+            matched_providers.push(sec.automation.clone())
+        }
+    }
+    for rules in matched_providers {
+        evaluate_rules(mut e, rules.view_of(), record, domain, site, mut checked, mut changed)
+    }
+    if !site.is_empty() && site != domain {
+        if e.rules.domains.get_view(site) is .Some(sec) && !sec.automation.is_empty() {
+            let srules = sec.automation.clone()
+            evaluate_rules(mut e, srules.view_of(), record, domain, site, mut checked, mut changed)
+        }
+    }
+    if !domain.is_empty() {
+        if e.rules.domains.get_view(domain) is .Some(sec) && !sec.automation.is_empty() {
+            let drules = sec.automation.clone()
+            evaluate_rules(mut e, drules.view_of(), record, domain, site, mut checked, mut changed)
+        }
+    }
+    changed
+}
+
+/// Removes expired dynamic overrides, suspensions, and stale trigger windows.
+/// Returns `true` if any active override or suspension expired.
+pub fn Engine.expire(mut e: Engine, now_ms: u64) -> bool {
+    e.clock_ms = std.num.max(e.clock_ms, now_ms)
+    let changed = false
+
+    if e.override_count > 0 {
+        let keys = Vec.with_capacity<str>(e.overrides.len())
+        for k in e.overrides.keys_view() { keys.push(k.clone()) }
+        for k in keys {
+            let .Some(list) = e.overrides.get_cloned(k) else { continue }
+            let kept = Vec.new<ActiveOverride>()
+            let dropped = false
+            for ov in move list {
+                if ov.expires_ms <= e.clock_ms {
+                    dropped = true
+                    changed = true
+                    e.override_count = e.override_count.saturating_sub(1)
+                    let target_label = if ov.source.is_empty() { "unspecified->${ov.target}" } else { "${ov.source}->${ov.target}" }
+                    push_event(mut e, .Expired {
+                        ms: e.clock_ms,
+                        rule_scope: ov.rule_scope,
+                        action: "set_config",
+                        target: target_label,
+                        setting: ov.override.setting_name(),
+                        reason: ov.reason,
+                    })
+                } else {
+                    kept.push(move ov)
+                }
+            }
+            if dropped {
+                if kept.is_empty() { let _ = e.overrides.remove(k) }
+                else { e.overrides.insert(k.clone(), move kept) }
+            }
+        }
+    }
+
+    if !e.suspensions.is_empty() {
+        let dead = Vec.new<str>()
+        for k in e.suspensions.keys_view() {
+            if e.suspensions.get_view(k) is .Some(s) && s.expires_ms <= e.clock_ms {
+                dead.push(k.clone())
+            }
+        }
+        for k in dead {
+            if e.suspensions.remove(k) is .Some(s) {
+                changed = true
+                push_event(mut e, .Expired {
+                    ms: e.clock_ms,
+                    rule_scope: s.rule_scope,
+                    action: s.scope.kind_name(),
+                    target: s.scope.target_label(),
+                    setting: "",
+                    reason: s.reason,
+                })
+            }
+        }
+    }
+
+    // Bounded sweep of stale trigger entries (up to 64 per call).
+    for _ in 0..64 {
+        let .Some(front) = e.trigger_order.front() else { break }
+        if e.triggers.get_view(front.key) is .Some(ent) {
+            if ent.stamp != front.stamp {
+                let _ = e.trigger_order.pop_front()
+                continue
+            }
+            if e.clock_ms.saturating_sub(ent.last_seen_ms) >= ent.window_ms {
+                let .Some(turn) = e.trigger_order.pop_front() else { break }
+                let _ = e.triggers.remove(turn.key)
+                continue
+            }
+            break
+        } else {
+            let _ = e.trigger_order.pop_front()
+        }
+    }
+    changed
+}
+
+/// Earliest expiry timestamp across active overrides and suspensions, if any.
+pub fn Engine.next_expiry_ms(e: Engine) -> Option<u64> {
+    let earliest = std.u64.MAX
+    for list in e.overrides.values_view() {
+        for ov in list { earliest = std.num.min(earliest, ov.expires_ms) }
+    }
+    for s in e.suspensions.values_view() {
+        earliest = std.num.min(earliest, s.expires_ms)
+    }
+    if earliest == std.u64.MAX { .None } else { .Some(earliest) }
+}
+
+/// Drains buffered activation/expiry/reload audit events.
+pub fn Engine.take_events(mut e: Engine) -> Vec<Event> {
+    let out = Vec.with_capacity<Event>(e.events.len())
+    while e.events.pop_front() is .Some(ev) { out.push(move ev) }
+    out
+}
+
+/// Atomically installs a newly validated [[RuleSet]] during live reload.
+/// Existing active overrides and suspensions remain in place until their TTL expires.
+pub fn Engine.swap_rules(mut e: Engine, move rules: RuleSet, now_ms: u64) {
+    e.clock_ms = std.num.max(e.clock_ms, now_ms)
+    let file_count = rules.files.len()
+    let rule_count = rules.total_rules
+    e.rules = move rules
+    e.reloads_total += 1
+    // Clear stale trigger windows since rule IDs may have shifted across reload.
+    e.triggers.clear()
+    e.trigger_order.clear()
+    push_event(mut e, .Reloaded { ms: e.clock_ms, files: file_count, rules: rule_count, reloads: e.reloads_total })
+}
+
+pub fn Engine.record_reload_error(mut e: Engine, error: str, now_ms: u64) {
+    e.clock_ms = std.num.max(e.clock_ms, now_ms)
+    e.reload_errors_total += 1
+    push_event(mut e, .ReloadFailed { ms: e.clock_ms, error: error.clone() })
+}
+
+pub fn Engine.metrics(mut e: Engine, now_ms: u64) -> Metrics {
+    let _ = e.expire(now_ms)
+    Metrics {
+        loaded_rules: e.rules.total_rules,
+        rule_hits_total: e.rule_hits_total,
+        active_overrides: e.override_count,
+        active_suspensions: e.suspensions.len(),
+        trigger_entries: e.triggers.len(),
+        reloads_total: e.reloads_total,
+        reload_errors_total: e.reload_errors_total,
+        evictions_total: e.evictions_total,
+    }
+}
+
+pub fn Engine.snapshot(mut e: Engine, now_ms: u64) -> Snapshot {
+    let m = e.metrics(now_ms)
+    let ovs = Vec.with_capacity<ActiveOverride>(e.override_count)
+    for list in e.overrides.values_view() {
+        for ov in list { ovs.push(ov.clone()) }
+    }
+    let susps = Vec.with_capacity<ActiveSuspension>(e.suspensions.len())
+    for s in e.suspensions.values_view() { susps.push(s.clone()) }
+    Snapshot { files: e.rules.files.clone(), metrics: m, active_overrides: move ovs, active_suspensions: move susps }
+}

@@ -1,0 +1,692 @@
+/// KumoMTA-compatible TOML traffic shaping configuration loader, validator and merger.
+namespace shaping
+
+pub const MAX_SHAPING_FILES: u64 = 32
+pub const MAX_SHAPING_FILE_BYTES: u64 = 4_194_304
+pub const MAX_SHAPING_SECTIONS: u64 = 4096
+pub const MAX_SHAPING_RULES: u64 = 2048
+pub const MAX_PATTERNS_PER_RULE: u64 = 32
+pub const MAX_ACTIONS_PER_RULE: u64 = 8
+pub const MIN_DURATION_MS: u64 = 100
+pub const MAX_DURATION_MS: u64 = 86_400_000
+
+@derive(Eq, Show)
+pub struct Error {
+    pub why: str
+}
+
+/// One in-memory TOML document with a display name (for tests and loaders).
+pub struct NamedToml {
+    pub name: str
+    pub content: str
+}
+
+/// Optional overrides for static per-site/domain shaping settings.
+@derive(Copy, Eq, Show)
+pub struct SitePatch {
+    pub mx_rollup: Option<bool> = .None
+    pub connection_limit: Option<u32> = .None
+    pub max_connection_rate: Option<queue.Rate> = .None
+    pub max_message_rate: Option<queue.Rate> = .None
+    pub max_deliveries_per_connection: Option<u32> = .None
+    pub enable_tls: Option<policy.TlsMode> = .None
+    pub idle_timeout_ms: Option<u32> = .None
+    pub backoff_ms: Option<u32> = .None
+}
+
+priv fn opt_or<T>(move over: Option<T>, move base: Option<T>) -> Option<T> {
+    if over is .Some(_) { move over } else { move base }
+}
+
+pub fn SitePatch.merge(base: SitePatch, over: SitePatch) -> SitePatch {
+    SitePatch {
+        mx_rollup: opt_or(over.mx_rollup, base.mx_rollup),
+        connection_limit: opt_or(over.connection_limit, base.connection_limit),
+        max_connection_rate: opt_or(over.max_connection_rate, base.max_connection_rate),
+        max_message_rate: opt_or(over.max_message_rate, base.max_message_rate),
+        max_deliveries_per_connection: opt_or(over.max_deliveries_per_connection, base.max_deliveries_per_connection),
+        enable_tls: opt_or(over.enable_tls, base.enable_tls),
+        idle_timeout_ms: opt_or(over.idle_timeout_ms, base.idle_timeout_ms),
+        backoff_ms: opt_or(over.backoff_ms, base.backoff_ms),
+    }
+}
+
+/// Match predicate for `[provider."<name>"]` blocks.
+@derive(Eq, Show)
+pub enum ProviderMatch {
+    MxSuffix { suffix: str },
+    MxDomain { domain: str },
+    DomainSuffix { suffix: str },
+    Domain { domain: str },
+}
+
+/// When an automation rule fires after matching a reply.
+@derive(Copy, Eq, Show)
+pub enum Trigger {
+    Immediate,
+    Threshold { count: u32, window_ms: u64 },
+}
+
+/// A single dynamic `SetConfig` parameter override.
+@derive(Copy, Eq, Show)
+pub enum ConfigOverride {
+    ConnectionLimit { value: u32 },
+    MaxConnectionRate { value: queue.Rate },
+    MaxMessageRate { value: queue.Rate },
+    MaxDeliveriesPerConnection { value: u32 },
+    EnableTls { value: policy.TlsMode },
+    IdleTimeoutMs { value: u32 },
+}
+
+pub fn ConfigOverride.setting_name(ov: ConfigOverride) -> str {
+    match ov {
+        .ConnectionLimit { .. } => "connection_limit"
+        .MaxConnectionRate { .. } => "max_connection_rate"
+        .MaxMessageRate { .. } => "max_message_rate"
+        .MaxDeliveriesPerConnection { .. } => "max_deliveries_per_connection"
+        .EnableTls { .. } => "enable_tls"
+        .IdleTimeoutMs { .. } => "idle_timeout"
+    }
+}
+
+pub fn ConfigOverride.value_text(ov: ConfigOverride) -> str {
+    match ov {
+        .ConnectionLimit { value } => "${value.to_u64()}"
+        .MaxConnectionRate { value } => format_rate(value)
+        .MaxMessageRate { value } => format_rate(value)
+        .MaxDeliveriesPerConnection { value } => "${value.to_u64()}"
+        .EnableTls { value } => format_tls_mode(value)
+        .IdleTimeoutMs { value } => "${value.to_u64()}ms"
+    }
+}
+
+/// Automation action triggered by a matching SMTP reply.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Suspend,
+    SuspendTenant,
+    SuspendCampaign,
+    SetConfig { override: ConfigOverride },
+}
+
+/// Optional extra constraints on an automation rule (`extra_checks`).
+@derive(Eq, Show)
+pub struct ExtraChecks {
+    pub reply_codes: Vec<u16> = []
+    pub match_deferred: bool = true
+    pub match_bounced: bool = true
+    pub match_delivered: bool = false
+    pub sources: Vec<str> = []
+    pub tenants: Vec<str> = []
+    pub campaigns: Vec<str> = []
+}
+
+/// One compiled `[[<section>.automation]]` rule.
+pub struct AutomationRule {
+    pub id: u32
+    pub scope_label: str
+    pub name: str
+    pub patterns: Vec<Regex>
+    pub trigger: Trigger
+    pub actions: Vec<Action>
+    pub duration_ms: u64
+    pub was_rollup: bool
+    pub match_internal: bool
+    pub extra_checks: ExtraChecks
+}
+
+/// Merged shaping configuration for one section (`default`, domain, or provider).
+pub struct SectionRules {
+    pub key: str
+    pub matches: Vec<ProviderMatch> = []
+    pub patch: SitePatch = SitePatch {}
+    pub sources: Map<str, SitePatch> = Map.new<str, SitePatch>()
+    pub automation: Vec<AutomationRule> = []
+}
+
+/// Complete validated and merged shaping rule set ready for runtime evaluation.
+pub struct RuleSet {
+    pub files: Vec<str> = []
+    pub default_section: SectionRules = SectionRules { key: "default" }
+    pub providers: Map<str, SectionRules> = Map.new<str, SectionRules>()
+    pub domains: Map<str, SectionRules> = Map.new<str, SectionRules>()
+    pub total_rules: u64 = 0
+    pub has_delivery_rules: bool = false
+}
+
+priv fn serr(why: str) -> Error { Error { why: why.clone() } }
+
+pub fn format_tls_mode(mode: policy.TlsMode) -> str {
+    match mode {
+        .Off => "Disabled"
+        .Opportunistic => "Opportunistic"
+        .Required => "Required"
+        .Verified => "Verified"
+    }
+}
+
+pub fn format_rate(r: queue.Rate) -> str {
+    if r.count == 0 { return "unlimited" }
+    if r.per_ms == 1000 { return "${r.count.to_u64()}/s" }
+    if r.per_ms == 60_000 { return "${r.count.to_u64()}/min" }
+    if r.per_ms == 3_600_000 { return "${r.count.to_u64()}/h" }
+    if r.per_ms == 86_400_000 { return "${r.count.to_u64()}/day" }
+    if r.per_ms % 1000 == 0 { return "${r.count.to_u64()}/${(r.per_ms / 1000).to_u64()}s" }
+    "${r.count.to_u64()}/${r.per_ms.to_u64()}ms"
+}
+
+/// Parses a KumoMTA humantime duration string (e.g. `"500ms"`, `"30s"`, `"2 hours"`, `"1m 30s"`).
+pub fn parse_duration_ms(raw: str, where_at: str) -> u64 fails { Error } {
+    let s = raw.trim()
+    if s.is_empty() { fail serr("$where_at: duration must not be empty") }
+    let ms = 0u64
+    let previous = std.u64.MAX
+    let at = 0u64
+    while at < s.len() {
+        while at < s.len() && s.byte(at) == ' ' { at += 1 }
+        if at >= s.len() { break }
+        let start = at
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+        let count = if at > start { std.num.parse_u64(s[start..at]) ?? 0 } else { 0 }
+        if count == 0 { fail serr("$where_at: invalid duration \"$raw\"") }
+        while at < s.len() && s.byte(at) == ' ' { at += 1 }
+        let unit_start = at
+        while at < s.len() && ((s.byte(at) >= 'a' && s.byte(at) <= 'z') || (s.byte(at) >= 'A' && s.byte(at) <= 'Z')) {
+            at += 1
+        }
+        let unit = dns.to_lower(s[unit_start..at])
+        let scale: u64 = match unit {
+            "ms" | "msec" | "millisecond" | "milliseconds" => 1u64
+            "s" | "sec" | "secs" | "second" | "seconds" => 1000u64
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000u64
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000u64
+            "d" | "day" | "days" => 86_400_000u64
+            _ => fail serr("$where_at: unsupported duration unit \"$unit\" in \"$raw\"")
+        }
+        if scale >= previous { fail serr("$where_at: duration units in \"$raw\" must be strictly descending without repeats") }
+        if count > (MAX_DURATION_MS - ms) / scale { fail serr("$where_at: duration \"$raw\" exceeds 24 hours") }
+        ms += count * scale
+        previous = scale
+    }
+    if ms < MIN_DURATION_MS || ms > MAX_DURATION_MS {
+        fail serr("$where_at: duration \"$raw\" must be between 100ms and 24h")
+    }
+    ms
+}
+
+/// Parses a KumoMTA rate string (`"10/s"`, `"100/min"`, `"500/hr"`, `"1000/day"`, `"5/10s"`, `"10/2m"`).
+pub fn parse_rate(raw: str, where_at: str) -> queue.Rate fails { Error } {
+    let s = raw.trim()
+    let parts = s.split("/")
+    if parts.len() != 2 { fail serr("$where_at: rate \"$raw\" must be \"<count>/<period>\", e.g. \"100/min\"") }
+    let count = std.num.parse_u64(parts[0].trim()) ?? 0
+    if count == 0 || count > 1_000_000_000 {
+        fail serr("$where_at: rate count in \"$raw\" must be from 1 to 1000000000")
+    }
+    let period = parts[1].trim()
+    if period.is_empty() { fail serr("$where_at: missing rate period in \"$raw\"") }
+    let per_ms: u64 = if period.byte(0) >= '0' && period.byte(0) <= '9' {
+        parse_duration_ms(period, where_at)?
+    } else {
+        match dns.to_lower(period) {
+            "s" | "sec" | "second" | "seconds" => 1000u64
+            "m" | "min" | "minute" | "minutes" => 60_000u64
+            "h" | "hr" | "hour" | "hours" => 3_600_000u64
+            "d" | "day" | "days" => 86_400_000u64
+            _ => fail serr("$where_at: unsupported rate period \"$period\" in \"$raw\"")
+        }
+    }
+    if per_ms < MIN_DURATION_MS || per_ms > MAX_DURATION_MS {
+        fail serr("$where_at: rate period in \"$raw\" must be between 100ms and 24h")
+    }
+    queue.Rate { count: count.to_u32(), per_ms: per_ms.to_u32() }
+}
+
+pub fn parse_tls_mode(raw: str, where_at: str) -> policy.TlsMode fails { Error } {
+    match dns.to_lower(raw.trim()) {
+        "disabled" | "off" => .Off
+        "opportunistic" | "opportunisticinsecure" => .Opportunistic
+        "required" | "requiredinsecure" => .Required
+        "verified" => .Verified
+        _ => fail serr("$where_at: unsupported enable_tls value \"$raw\" (expected Disabled, Opportunistic, OpportunisticInsecure, Required, RequiredInsecure, or Verified)")
+    }
+}
+
+priv fn only_keys(table: toml.Value, where_at: str, known: [str]) fails { Error } {
+    let .Table(entries) = table else { fail serr("$where_at must be a TOML table") }
+    for e in entries {
+        let ok = for k in known { if e.key == k { break true } } else { false }
+        if !ok { fail serr("$where_at: unsupported setting \"${e.key}\"") }
+    }
+}
+
+priv fn opt_int(t: toml.Value, key: str, where_at: str, lo: u64, hi: u64) -> Option<u64> fails { Error } {
+    let .Some(val) = t.get(key) else { return .None }
+    let .Int(n) = val else { fail serr("$where_at.$key must be an integer") }
+    if n < 0 || n.to_u64() < lo || n.to_u64() > hi {
+        fail serr("$where_at.$key must be from $lo to $hi")
+    }
+    .Some(n.to_u64())
+}
+
+priv fn opt_str(t: toml.Value, key: str, where_at: str) -> Option<str> fails { Error } {
+    let .Some(val) = t.get(key) else { return .None }
+    let .Str(s) = val else { fail serr("$where_at.$key must be a string") }
+    .Some(s.clone())
+}
+
+priv fn opt_bool(t: toml.Value, key: str, where_at: str) -> Option<bool> fails { Error } {
+    let .Some(val) = t.get(key) else { return .None }
+    let .Bool(b) = val else { fail serr("$where_at.$key must be true or false") }
+    .Some(b)
+}
+
+priv fn str_or_list(val: toml.Value, where_at: str, max_items: u64) -> Vec<str> fails { Error } {
+    match val {
+        .Str(s) => [s.clone()]
+        .Array(items) => {
+            if items.is_empty() { fail serr("$where_at must not be an empty list") }
+            if items.len() > max_items { fail serr("$where_at exceeds maximum of $max_items entries") }
+            let out = Vec.with_capacity<str>(items.len())
+            for item in items {
+                let .Str(s) = item else { fail serr("$where_at entries must be strings") }
+                out.push(s.clone())
+            }
+            out
+        }
+        _ => fail serr("$where_at must be a string or a list of strings")
+    }
+}
+
+priv fn parse_site_patch(t: toml.Value, where_at: str, allow_rollup: bool) -> SitePatch fails { Error } {
+    let p = SitePatch {}
+    if allow_rollup { p.mx_rollup = opt_bool(t, "mx_rollup", where_at)? }
+    if opt_int(t, "connection_limit", where_at, 1, 10_000)? is .Some(n) { p.connection_limit = .Some(n.to_u32()) }
+    if opt_str(t, "max_connection_rate", where_at)? is .Some(r) { p.max_connection_rate = .Some(parse_rate(r, "$where_at.max_connection_rate")?) }
+    if opt_str(t, "max_message_rate", where_at)? is .Some(r) { p.max_message_rate = .Some(parse_rate(r, "$where_at.max_message_rate")?) }
+    if opt_int(t, "max_deliveries_per_connection", where_at, 1, 1_000_000)? is .Some(n) {
+        p.max_deliveries_per_connection = .Some(n.to_u32())
+    }
+    if opt_str(t, "enable_tls", where_at)? is .Some(mode) { p.enable_tls = .Some(parse_tls_mode(mode, "$where_at.enable_tls")?) }
+    if opt_str(t, "idle_timeout", where_at)? is .Some(dur) {
+        let ms = parse_duration_ms(dur, "$where_at.idle_timeout")?
+        if ms > 600_000 { fail serr("$where_at.idle_timeout must be at most 600s") }
+        p.idle_timeout_ms = .Some(ms.to_u32())
+    }
+    if opt_int(t, "backoff_seconds", where_at, 1, 86_400)? is .Some(sec) {
+        p.backoff_ms = .Some(sec.to_u32() * 1000)
+    }
+    p
+}
+
+priv fn parse_trigger(t: toml.Value, where_at: str) -> Trigger fails { Error } {
+    let .Some(val) = t.get("trigger") else { return .Immediate }
+    match val {
+        .Str(s) => {
+            if s == "Immediate" { return .Immediate }
+            fail serr("$where_at.trigger: unsupported trigger \"$s\" (expected \"Immediate\" or { Threshold = ... })")
+        }
+        .Table(_) => {
+            only_keys(val, "$where_at.trigger", ["Threshold"])?
+            let .Some(th) = val.get("Threshold") else { fail serr("$where_at.trigger must contain `Threshold`") }
+            match th {
+                .Array(items) => {
+                    if items.len() != 2 {
+                        fail serr("$where_at.trigger.Threshold list must be [count, \"duration\"]")
+                    }
+                    let .Int(n) = items[0] else { fail serr("$where_at.trigger.Threshold[0] must be an integer count") }
+                    if n < 1 || n > 1_000_000 { fail serr("$where_at.trigger.Threshold[0] must be from 1 to 1000000") }
+                    let .Str(dur) = items[1] else { fail serr("$where_at.trigger.Threshold[1] must be a duration string") }
+                    let window_ms = parse_duration_ms(dur, "$where_at.trigger.Threshold")?
+                    .Threshold { count: n.to_u32(), window_ms }
+                }
+                .Str(rate_text) => {
+                    let r = parse_rate(rate_text, "$where_at.trigger.Threshold")?
+                    .Threshold { count: r.count, window_ms: r.per_ms.to_u64() }
+                }
+                _ => fail serr("$where_at.trigger.Threshold must be [count, \"duration\"] or \"count/period\"")
+            }
+        }
+        _ => fail serr("$where_at.trigger must be \"Immediate\" or { Threshold = ... }")
+    }
+}
+
+priv fn parse_int_or_str(val: toml.Value, where_at: str, lo: u64, hi: u64) -> u64 fails { Error } {
+    let n: u64 = match val {
+        .Int(v) => {
+            if v < 0 { fail serr("$where_at must be from $lo to $hi") }
+            v.to_u64()
+        }
+        .Str(s) => std.num.parse_u64(s.trim()) ?? { fail serr("$where_at must be an integer from $lo to $hi") }
+        _ => fail serr("$where_at must be an integer from $lo to $hi")
+    }
+    if n < lo || n > hi { fail serr("$where_at must be from $lo to $hi") }
+    n
+}
+
+priv fn parse_one_action(val: toml.Value, where_at: str) -> Action fails { Error } {
+    match val {
+        .Str(s) => match s {
+            "Suspend" => .Suspend
+            "SuspendTenant" => .SuspendTenant
+            "SuspendCampaign" => .SuspendCampaign
+            "Bounce" | "BounceTenant" | "BounceCampaign" =>
+                fail serr("$where_at: action \"$s\" is not supported (BloodMTA shaping never automatically bounces queued mail)")
+            _ => fail serr("$where_at: unsupported action \"$s\" (expected Suspend, SuspendTenant, SuspendCampaign, or SetConfig)")
+        }
+        .Table(_) => {
+            only_keys(val, where_at, ["SetConfig"])?
+            let .Some(sc) = val.get("SetConfig") else { fail serr("$where_at: action table must contain `SetConfig`") }
+            only_keys(sc, "$where_at.SetConfig", ["name", "value"])?
+            let name = opt_str(sc, "name", "$where_at.SetConfig")? ?? { fail serr("$where_at.SetConfig.name is required") }
+            let .Some(v) = sc.get("value") else { fail serr("$where_at.SetConfig.value is required") }
+            let ov: ConfigOverride = match name {
+                "connection_limit" => .ConnectionLimit { value: parse_int_or_str(v, "$where_at.SetConfig.value", 1, 10_000)?.to_u32() }
+                "max_deliveries_per_connection" => .MaxDeliveriesPerConnection { value: parse_int_or_str(v, "$where_at.SetConfig.value", 1, 1_000_000)?.to_u32() }
+                "max_connection_rate" => {
+                    let .Str(r) = v else { fail serr("$where_at.SetConfig.value for max_connection_rate must be a rate string") }
+                    .MaxConnectionRate { value: parse_rate(r, "$where_at.SetConfig.value")? }
+                }
+                "max_message_rate" => {
+                    let .Str(r) = v else { fail serr("$where_at.SetConfig.value for max_message_rate must be a rate string") }
+                    .MaxMessageRate { value: parse_rate(r, "$where_at.SetConfig.value")? }
+                }
+                "enable_tls" => {
+                    let .Str(mode) = v else { fail serr("$where_at.SetConfig.value for enable_tls must be a string") }
+                    .EnableTls { value: parse_tls_mode(mode, "$where_at.SetConfig.value")? }
+                }
+                "idle_timeout" => {
+                    let .Str(dur) = v else { fail serr("$where_at.SetConfig.value for idle_timeout must be a duration string") }
+                    let ms = parse_duration_ms(dur, "$where_at.SetConfig.value")?
+                    if ms > 600_000 { fail serr("$where_at.SetConfig.value for idle_timeout must be at most 600s") }
+                    .IdleTimeoutMs { value: ms.to_u32() }
+                }
+                _ => fail serr("$where_at.SetConfig: unsupported setting name \"$name\"")
+            }
+            .SetConfig { override: ov }
+        }
+        _ => fail serr("$where_at must be an action string, a SetConfig table, or a list of actions")
+    }
+}
+
+priv fn parse_actions(t: toml.Value, where_at: str) -> Vec<Action> fails { Error } {
+    let .Some(val) = t.get("action") else { fail serr("$where_at.action is required") }
+    match val {
+        .Array(items) => {
+            if items.is_empty() { fail serr("$where_at.action list must not be empty") }
+            if items.len() > MAX_ACTIONS_PER_RULE { fail serr("$where_at.action exceeds maximum of $MAX_ACTIONS_PER_RULE actions") }
+            let out = Vec.with_capacity<Action>(items.len())
+            for i in 0..items.len() {
+                out.push(parse_one_action(items[i], "$where_at.action[$i]")?)
+            }
+            out
+        }
+        _ => [parse_one_action(val, "$where_at.action")?]
+    }
+}
+
+priv fn parse_extra_checks(t: toml.Value, where_at: str) -> ExtraChecks fails { Error } {
+    let checks = ExtraChecks {}
+    if opt_str(t, "source", where_at)? is .Some(src) {
+        if src.is_empty() { fail serr("$where_at.source must not be empty") }
+        checks.sources.push(src)
+    }
+    let .Some(ec) = t.get("extra_checks") else { return checks }
+    only_keys(ec, "$where_at.extra_checks", ["reply_codes", "reply_code", "events", "sources", "source", "tenants", "tenant", "campaigns", "campaign"])?
+    let code_val: Option<toml.Value> = match (ec.get("reply_codes"), ec.get("reply_code")) {
+        (.Some(_), .Some(_)) => fail serr("$where_at.extra_checks: specify either reply_code or reply_codes, not both")
+        (.Some(v), .None) => .Some(v)
+        (.None, .Some(v)) => .Some(v)
+        (.None, .None) => .None
+    }
+    if code_val is .Some(v) {
+        let items: Vec<toml.Value> = match v {
+            .Array(arr) => arr
+            _ => [v]
+        }
+        if items.is_empty() || items.len() > 32 { fail serr("$where_at.extra_checks.reply_codes must contain 1 to 32 codes") }
+        for item in items {
+            let .Int(code) = item else { fail serr("$where_at.extra_checks.reply_codes must contain integer SMTP codes") }
+            if code < 200 || code > 599 { fail serr("$where_at.extra_checks.reply_codes must be in 200..=599") }
+            checks.reply_codes.push(code.to_u16())
+        }
+    }
+    if ec.get("events") is .Some(ev_val) {
+        let names = str_or_list(ev_val, "$where_at.extra_checks.events", 8)?
+        checks.match_deferred = false
+        checks.match_bounced = false
+        checks.match_delivered = false
+        for name in names {
+            match dns.to_lower(name) {
+                "deferred" | "transientfailure" => checks.match_deferred = true
+                "bounced" | "bounce" => checks.match_bounced = true
+                "delivered" | "delivery" => checks.match_delivered = true
+                _ => fail serr("$where_at.extra_checks.events: unsupported event kind \"$name\"")
+            }
+        }
+    }
+    if ec.get("sources") is .Some(v) {
+        for s in str_or_list(v, "$where_at.extra_checks.sources", 32)? { checks.sources.push(s.clone()) }
+    }
+    if ec.get("source") is .Some(v) {
+        for s in str_or_list(v, "$where_at.extra_checks.source", 32)? { checks.sources.push(s.clone()) }
+    }
+    if ec.get("tenants") is .Some(v) {
+        for s in str_or_list(v, "$where_at.extra_checks.tenants", 32)? { checks.tenants.push(s.clone()) }
+    }
+    if ec.get("tenant") is .Some(v) {
+        for s in str_or_list(v, "$where_at.extra_checks.tenant", 32)? { checks.tenants.push(s.clone()) }
+    }
+    if ec.get("campaigns") is .Some(v) {
+        for s in str_or_list(v, "$where_at.extra_checks.campaigns", 32)? { checks.campaigns.push(s.clone()) }
+    }
+    if ec.get("campaign") is .Some(v) {
+        for s in str_or_list(v, "$where_at.extra_checks.campaign", 32)? { checks.campaigns.push(s.clone()) }
+    }
+    checks
+}
+
+priv fn parse_automation_rule(t: toml.Value, scope_label: str, default_rollup: bool, next_id: u32, where_at: str) -> AutomationRule fails { Error } {
+    only_keys(t, where_at, ["regex", "trigger", "action", "duration", "was_rollup", "match_internal", "extra_checks", "source", "name", "reason"])?
+    let .Some(rx_val) = t.get("regex") else { fail serr("$where_at.regex is required") }
+    let raw_patterns = str_or_list(rx_val, "$where_at.regex", MAX_PATTERNS_PER_RULE)?
+    let patterns = Vec.with_capacity<Regex>(raw_patterns.len())
+    for pat in raw_patterns {
+        let compiled = Regex.compile(pat) catch { RegexError { why } => fail serr("$where_at.regex: $why") }
+        patterns.push(move compiled)
+    }
+    let trigger = parse_trigger(t, where_at)?
+    let actions = parse_actions(t, where_at)?
+    let dur_str = opt_str(t, "duration", where_at)? ?? { fail serr("$where_at.duration is required") }
+    let duration_ms = parse_duration_ms(dur_str, "$where_at.duration")?
+    let was_rollup = opt_bool(t, "was_rollup", where_at)? ?? default_rollup
+    let match_internal = opt_bool(t, "match_internal", where_at)? ?? false
+    let extra_checks = parse_extra_checks(t, where_at)?
+    let name = opt_str(t, "name", where_at)? ?? (opt_str(t, "reason", where_at)? ?? "")
+    if name.len() > 256 { fail serr("$where_at.name/reason must be at most 256 bytes") }
+    AutomationRule { id: next_id, scope_label: scope_label.clone(), name, patterns, trigger, actions, duration_ms, was_rollup, match_internal, extra_checks }
+}
+
+priv fn normalize_suffix(raw: str, where_at: str) -> str fails { Error } {
+    let trimmed = dns.to_lower(raw.trim().strip_prefix(".") ?? raw.trim())
+    if !dns.is_host_name(trimmed) { fail serr("$where_at: \"$raw\" is not a valid domain or suffix") }
+    trimmed
+}
+
+priv fn parse_provider_matches(t: toml.Value, where_at: str) -> Vec<ProviderMatch> fails { Error } {
+    let out = Vec.new<ProviderMatch>()
+    if t.get("match") is .Some(mval) {
+        let .Array(items) = mval else { fail serr("$where_at.match must be a list of matcher tables") }
+        if items.len() > 64 { fail serr("$where_at.match exceeds 64 matchers") }
+        for i in 0..items.len() {
+            let item = items[i]
+            let .Table(entries) = item else { fail serr("$where_at.match[$i] must be a table such as { MXSuffix = \".example.net\" }") }
+            if entries.len() != 1 { fail serr("$where_at.match[$i] must have exactly one matcher key") }
+            let k = entries[0].key
+            let .Str(v) = entries[0].value else { fail serr("$where_at.match[$i].$k must be a string") }
+            let clean = normalize_suffix(v, "$where_at.match[$i].$k")?
+            match k {
+                "MXSuffix" => out.push(.MxSuffix { suffix: clean })
+                "MXDomain" => out.push(.MxDomain { domain: clean })
+                "DomainSuffix" => out.push(.DomainSuffix { suffix: clean })
+                "Domain" => out.push(.Domain { domain: clean })
+                _ => fail serr("$where_at.match[$i]: unsupported matcher \"$k\" (expected MXSuffix, MXDomain, DomainSuffix, or Domain)")
+            }
+        }
+    }
+    if t.get("mx") is .Some(v) {
+        for item in str_or_list(v, "$where_at.mx", 64)? {
+            out.push(.MxSuffix { suffix: normalize_suffix(item, "$where_at.mx")? })
+        }
+    }
+    if t.get("domains") is .Some(v) {
+        for item in str_or_list(v, "$where_at.domains", 64)? {
+            out.push(.Domain { domain: normalize_suffix(item, "$where_at.domains")? })
+        }
+    }
+    out
+}
+
+priv fn merge_section(mut dst: SectionRules, table: toml.Value, scope_label: str, is_provider: bool, file_name: str, mut next_id: u32, mut total_rules: u64) fails { Error } {
+    let where_at = "$file_name [$scope_label]"
+    if is_provider {
+        only_keys(table, where_at, ["replace_base", "mx_rollup", "connection_limit", "max_connection_rate", "max_message_rate", "max_deliveries_per_connection", "enable_tls", "idle_timeout", "backoff_seconds", "sources", "automation", "match", "mx", "domains"])?
+    } else {
+        only_keys(table, where_at, ["replace_base", "mx_rollup", "connection_limit", "max_connection_rate", "max_message_rate", "max_deliveries_per_connection", "enable_tls", "idle_timeout", "backoff_seconds", "sources", "automation"])?
+    }
+    let replace = opt_bool(table, "replace_base", where_at)? ?? false
+    if replace {
+        total_rules = total_rules.saturating_sub(dst.automation.len())
+        dst.patch = SitePatch {}
+        dst.sources = Map.new<str, SitePatch>()
+        dst.automation = []
+        dst.matches = []
+    }
+    if is_provider {
+        let added = parse_provider_matches(table, where_at)?
+        for m in move added { dst.matches.push(move m) }
+    }
+    let patch = parse_site_patch(table, where_at, true)?
+    dst.patch = SitePatch.merge(dst.patch, patch)
+    if table.get("sources") is .Some(srcs_val) {
+        let .Table(entries) = srcs_val else { fail serr("$where_at.sources must be a table mapping source name to settings") }
+        for e in entries {
+            let src_name = e.key
+            if src_name.is_empty() || src_name.len() > 128 { fail serr("$where_at.sources.\"$src_name\": invalid source name") }
+            let src_where = "$where_at.sources.\"$src_name\""
+            only_keys(e.value, src_where, ["connection_limit", "max_connection_rate", "max_message_rate", "max_deliveries_per_connection", "enable_tls", "idle_timeout", "backoff_seconds"])?
+            let sp = parse_site_patch(e.value, src_where, false)?
+            if dst.sources.index_of_opt(src_name) is .Some(idx) {
+                dst.sources.with_value_mut(idx) { mut prev => prev = SitePatch.merge(prev, sp) }
+            } else {
+                dst.sources.insert(src_name.clone(), sp)
+            }
+        }
+    }
+    let default_rollup = dst.patch.mx_rollup ?? true
+    if table.get("automation") is .Some(auto_val) {
+        let .Array(items) = auto_val else { fail serr("$where_at.automation must be an array of tables ([[...automation]])") }
+        for i in 0..items.len() {
+            if total_rules >= MAX_SHAPING_RULES {
+                fail serr("$where_at: total automation rules exceed limit ($MAX_SHAPING_RULES)")
+            }
+            let rule = parse_automation_rule(items[i], scope_label, default_rollup, next_id, "$where_at.automation[$i]")?
+            next_id += 1
+            total_rules += 1
+            dst.automation.push(move rule)
+        }
+    }
+}
+
+priv fn valid_section_domain(name: str) -> bool {
+    name == "smart-host" || dns.is_host_name(name)
+}
+
+/// Parses and merges ordered in-memory TOML shaping documents (later files override/extend earlier ones).
+pub fn parse_and_merge(inputs: Vec<NamedToml>) -> RuleSet fails { Error } {
+    if inputs.len() > MAX_SHAPING_FILES {
+        fail serr("too many shaping files (${inputs.len()}, max $MAX_SHAPING_FILES)")
+    }
+    let set = RuleSet {}
+    let next_id: u32 = 1
+    let total_rules: u64 = 0
+    for input in inputs {
+        if input.content.len() > MAX_SHAPING_FILE_BYTES {
+            fail serr("${input.name}: file exceeds maximum size ($MAX_SHAPING_FILE_BYTES bytes)")
+        }
+        let doc = toml.parse(input.content) catch { e => fail serr("${input.name}: line ${e.line}: ${e.msg}") }
+        let .Table(entries) = doc else { fail serr("${input.name}: root must be a TOML table") }
+        set.files.push(input.name.clone())
+        for entry in entries {
+            let key = entry.key
+            if key == "default" {
+                merge_section(mut set.default_section, entry.value, "default", false, input.name, mut next_id, mut total_rules)?
+            } else if key == "provider" {
+                let .Table(provs) = entry.value else { fail serr("${input.name}: [provider] must contain named provider tables, e.g. [provider.google]") }
+                for pe in provs {
+                    let pname = dns.to_lower(pe.key)
+                    if !dns.is_host_name(pname) { fail serr("${input.name}: invalid provider name \"${pe.key}\"") }
+                    if set.providers.index_of_opt(pname) is .Some(idx) {
+                        let sec = set.providers.values_view()[idx].clone()
+                        merge_section(mut sec, pe.value, "provider:$pname", true, input.name, mut next_id, mut total_rules)?
+                        set.providers.insert(pname, move sec)
+                    } else {
+                        if set.domains.len() + set.providers.len() >= MAX_SHAPING_SECTIONS {
+                            fail serr("${input.name}: shaping sections exceed maximum ($MAX_SHAPING_SECTIONS)")
+                        }
+                        let sec = SectionRules { key: pname.clone() }
+                        merge_section(mut sec, pe.value, "provider:$pname", true, input.name, mut next_id, mut total_rules)?
+                        set.providers.insert(pname, move sec)
+                    }
+                }
+            } else {
+                let dname = dns.to_lower(key)
+                if !valid_section_domain(dname) {
+                    fail serr("${input.name}: invalid domain section \"$key\"")
+                }
+                if set.domains.index_of_opt(dname) is .Some(idx) {
+                    let sec = set.domains.values_view()[idx].clone()
+                    merge_section(mut sec, entry.value, dname, false, input.name, mut next_id, mut total_rules)?
+                    set.domains.insert(dname, move sec)
+                } else {
+                    if set.domains.len() + set.providers.len() >= MAX_SHAPING_SECTIONS {
+                        fail serr("${input.name}: shaping sections exceed maximum ($MAX_SHAPING_SECTIONS)")
+                    }
+                    let sec = SectionRules { key: dname.clone() }
+                    merge_section(mut sec, entry.value, dname, false, input.name, mut next_id, mut total_rules)?
+                    set.domains.insert(dname, move sec)
+                }
+            }
+        }
+    }
+    set.total_rules = total_rules
+    set.has_delivery_rules = any_delivery_rule(set)
+    set
+}
+
+priv fn any_delivery_rule(set: RuleSet) -> bool {
+    for r in set.default_section.automation { if r.extra_checks.match_delivered { return true } }
+    for sec in set.providers.values_view() {
+        for r in sec.automation { if r.extra_checks.match_delivered { return true } }
+    }
+    for sec in set.domains.values_view() {
+        for r in sec.automation { if r.extra_checks.match_delivered { return true } }
+    }
+    false
+}
+
+/// Reads, validates, and merges one or more TOML shaping files from disk in order.
+pub fn load_files(paths: Vec<str>) -> RuleSet needs { std.sys.Fs } fails { Error } {
+    if paths.len() > MAX_SHAPING_FILES {
+        fail serr("too many shaping files (${paths.len()}, max $MAX_SHAPING_FILES)")
+    }
+    let inputs = Vec.with_capacity<NamedToml>(paths.len())
+    for path in paths {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SHAPING_FILE_BYTES) catch {
+            std.sys.IoError { kind, .. } => fail serr("cannot read shaping file \"$path\": ${kind.message()}")
+        }
+        let text = raw.to_str() catch { _ => fail serr("shaping file \"$path\" is not valid UTF-8") }
+        inputs.push(NamedToml { name: path.clone(), content: move text })
+    }
+    parse_and_merge(inputs)?
+}
