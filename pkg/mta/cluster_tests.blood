@@ -278,3 +278,114 @@ test "shared throttle gates engine take and connect" {
         }?
     }
 }
+
+test "rolled-up site rotates past tenant-throttled queue without head-of-line blocking" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        let now: u32 = 1_700_000_000
+        let settings = Settings {
+            hostname: "node1.example.org",
+            limits: queue.Limits { max_connections: 4 },
+        }
+        let url = cluster.parse_redis_url("redis://127.0.0.1:6379")?
+        let th = cluster.ThrottleHandle.new(cluster.RedisConfig {
+            url,
+            url_raw: "redis://127.0.0.1:6379",
+            shared_site_limits: false,
+            rules: [
+                cluster.ThrottleRule {
+                    name: "cap-a",
+                    scope: .Tenant,
+                    tenant: "tenant-a",
+                    message_rate: queue.Rate { count: 1, per_ms: 1000 },
+                    lease_batch: 1,
+                },
+            ],
+        })?
+        defer th.release()
+        th.set_health(true, false, 1, false)
+
+        run_eng("/hol-q", move settings, 77, now, now + 1) { mut eng =>
+            try {
+                eng.use_throttle(th.share())
+                let _ = eng.accept_with_ids(Incoming {
+                    sender: "s@example.org",
+                    recipients: ["a@example.net"],
+                    eight_bit: false,
+                    helo: "c.example.org",
+                    client_ip: "192.0.2.1",
+                    protocol: "ESMTP",
+                    tenant: "tenant-a",
+                }, b"", b"From: s@example.org\r\nSubject: A\r\n\r\nA\r\n", now) catch { _ => fail spool.Error.Corrupt }
+                let _ = eng.accept_with_ids(Incoming {
+                    sender: "s@example.org",
+                    recipients: ["b@example.net"],
+                    eight_bit: false,
+                    helo: "c.example.org",
+                    client_ip: "192.0.2.1",
+                    protocol: "ESMTP",
+                    tenant: "tenant-b",
+                }, b"", b"From: s@example.org\r\nSubject: B\r\n\r\nB\r\n", now) catch { _ => fail spool.Error.Corrupt }
+                eng.commit(now)?
+
+                let t_ms = now.to_u64() * 1000
+                eng.advance(now)
+                let route = dns.Route {
+                    hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }],
+                    site: "mx.example.net",
+                }
+                while eng.unresolved() is .Some((q, _)) {
+                    eng.routed(q, route.clone(), now)
+                }
+                let .Some((site, _)) = eng.connect(t_ms) else { assert false; return .Ok(()) }
+                eng.connected(site)
+
+                // tenant-a has no tokens yet (Wait), so take must rotate and deliver tenant-b!
+                match eng.take(site, t_ms) {
+                    .Send { message } => {
+                        assert message.envelope.recipient == "b@example.net"
+                        eng.delivered(message, smtp.Reply { code: 250, enhanced: "", lines: ["OK"] })
+                    }
+                    _ => assert false
+                }
+                eng.closed(site)
+            }
+        }?
+    }
+}
+
+test "transferred routing_domain survives restart even with queue_admin disabled" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        let now: u32 = 1_700_000_000
+        let settings = Settings { hostname: "dst-noadmin.example.org", queue_admin: false }
+        let msg = cluster.XferMessage {
+            meta: cluster.XferMeta {
+                xfer_id: "src-noadmin-1",
+                source_node: "src",
+                sender: "s@example.org",
+                recipient: "u@example.net",
+                received: now,
+                due: now,
+                attempts: 2,
+                tenant: "non admin!label",
+                pool: "nonexistent-pool",
+                routing_domain: "relay.example.net",
+            },
+            body: std.bytes.Bytes.from_vec(std.bytes.of_str("From: s@example.org\r\nSubject: RD\r\n\r\nHi\r\n")),
+        }
+        run_eng("/noadmin-dst", settings, 81, now, now) { mut eng =>
+            try {
+                let _ = eng.accept_transferred(msg, now) catch { _ => fail spool.Error.Corrupt }
+                eng.commit(now)?
+            }
+        }?
+        // Re-open with queue_admin disabled AND verify boot succeeds + routing_domain is resolved!
+        let settings2 = Settings { hostname: "dst-noadmin.example.org", queue_admin: false }
+        run_eng("/noadmin-dst", settings2, 82, now + 1, now + 1) { mut eng =>
+            assert eng.held() == 1
+            eng.advance(now + 1)
+            let .Some((_, domain)) = eng.unresolved() else { assert false; return .Ok(()) }
+            assert domain == "relay.example.net"
+            .Ok(())
+        }?
+    }
+}

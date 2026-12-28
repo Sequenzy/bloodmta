@@ -61,12 +61,12 @@ pub fn Engine.load_for_xfer(mut e: Engine, item: queue.Scheduled) -> Option<Xfer
     let info = (try e.store.info(ref)).ok()?
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => return .None }
     let Loaded { envelope, bytes, body_from } = move got
-    let routing_domain = ""
+    let routing_domain = envelope.routing_domain.clone()
     if e.admin.labels.len() > 0 && e.admin.labels.get_view(ref.id) is .Some(ov) {
         envelope.campaign = ov.campaign.clone()
         envelope.tenant = ov.tenant.clone()
         if !ov.egress_pool.is_empty() { envelope.pool = ov.egress_pool.clone() }
-        routing_domain = ov.routing_domain.clone()
+        if !ov.routing_domain.is_empty() { routing_domain = ov.routing_domain.clone() }
     }
     if routing_domain.is_empty() && item.queue.to_u64() < e.lanes.len() {
         routing_domain = e.lanes[item.queue.to_u64()].routing_domain.clone()
@@ -129,6 +129,13 @@ pub fn Engine.restore_transferred(mut e: Engine, queue: u32, token: u32, id: u64
     }
 }
 
+/// Returns a withdrawn `queue.Scheduled` item back to the source scheduler before dispatch.
+pub fn Engine.restore_withdrawn(mut e: Engine, item: queue.Scheduled) {
+    if e.store.by_token(item.token) is .Some(_) {
+        e.scheduler.add(item.queue, item.token, item.due)
+    }
+}
+
 /// Retires a transferred message from the source spool AFTER durable destination confirmation.
 /// Commits (`fsync`) immediately so a subsequent crash does not replay the retired message.
 pub fn Engine.finish_transferred(
@@ -155,13 +162,24 @@ pub fn Engine.finish_transferred(
         reason: reason.clone(),
         meta: meta.clone(),
     }
+    // If the spool batch is full, commit first before staging the retirement verdict.
     if e.settings.event_journal_bytes != 0 {
-        stage_verdict(mut e, ref, event.clone(), now)?
+        let staged = try stage_verdict(mut e, ref, event.clone(), now)
+        if staged is .Err(.BatchFull) {
+            if !e.store.syncing() { e.commit(now)? }
+            stage_verdict(mut e, ref, event.clone(), now)?
+        } else {
+            staged?
+        }
     } else {
-        e.store.finish(ref)?
+        let finished = try e.store.finish(ref)
+        if finished is .Err(.BatchFull) {
+            if !e.store.syncing() { e.commit(now)? }
+            e.store.finish(ref)?
+        } else {
+            finished?
+        }
     }
-    if !e.recent.is_empty() { let _ = forget(mut e, ref) }
-    e.events.push(move event)
     if e.settings.record_details {
         let domain = dns.to_lower(smtp.domain_of(recipient))
         let qname = if e.settings.queue_admin && queue.to_u64() < e.admin.names.len() {
@@ -182,18 +200,25 @@ pub fn Engine.finish_transferred(
     if !e.store.syncing() {
         e.commit(now)?
     }
+    // Only emit the live event and update caches AFTER commit succeeds.
+    if !e.recent.is_empty() { let _ = forget(mut e, ref) }
+    e.events.push(move event)
     if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
     true
 }
 
 /// Stages a transferred message received from a peer node on the destination spool,
 /// preserving durable `meta`, `pool`, `received`, `expires_at`, `due`, `attempts`, and
-/// optional `routing_domain`. Caller MUST call [[Engine.commit]] before acknowledging `200 OK`.
+/// optional `routing_domain` atomically in the spool record.
+/// Caller MUST call [[Engine.commit]] before acknowledging `200 OK`.
 pub fn Engine.accept_transferred(mut e: Engine, msg: cluster.XferMessage, now: u32) -> u64 needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Rejection } {
     if e.settings.event_journal_bytes != 0 && (e.pipeline_failed() || !e.event_budget_available()) {
         fail .Busy
     }
     let xm = msg.meta
+    if !xm.routing_domain.is_empty() && (!dns.is_host_name(xm.routing_domain) || xm.routing_domain != dns.to_lower(xm.routing_domain)) {
+        fail .BadEnvelope
+    }
     let mail_meta = cluster.to_mail_meta(xm.meta.view_of()) catch { _ => fail Rejection.BadEnvelope }
     let body = msg.body.view_of()
     let (hops, _) = mail.count_and_end(body, "received")
@@ -209,6 +234,7 @@ pub fn Engine.accept_transferred(mut e: Engine, msg: cluster.XferMessage, now: u
         pool: xm.pool.clone(),
         meta: mail_meta.clone(),
         expires_at: xm.expires_at,
+        routing_domain: xm.routing_domain.clone(),
     }
     let head = env.encode() catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
     if head.len() + body.len > e.settings.max_stored { fail .TooLarge }
@@ -218,22 +244,6 @@ pub fn Engine.accept_transferred(mut e: Engine, msg: cluster.XferMessage, now: u
         _ => fail Rejection.Busy
     }
     let lane = lane_of(e.settings, env, ref.id)
-    if !xm.routing_domain.is_empty() {
-        lane.routing_domain = xm.routing_domain.clone()
-        if e.settings.queue_admin && e.admin.labels.len() < MAX_LABELS {
-            let labels = Labels {
-                id: ref.id,
-                campaign: xm.campaign.clone(),
-                tenant: visible_tenant(xm.tenant),
-                egress_pool: xm.pool.clone(),
-                routing_domain: xm.routing_domain.clone(),
-            }
-            let updated = e.admin.labels.clone()
-            updated.insert(ref.id, labels)
-            save_labels(mut e.admin, updated) catch { _ => fail Rejection.Busy }
-            e.admin.labels = move updated
-        }
-    }
     let detail: Option<DetailedEvent> = if e.settings.record_details {
         .Some(detailed_for(e, "accepted", ref.id, env, now, "", "", xm.source_node, "", 0, "", "", "transferred", xm.attempts, due))
     } else { .None }

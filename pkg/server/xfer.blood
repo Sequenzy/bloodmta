@@ -90,8 +90,12 @@ priv fn handle_xfer_inject(mut s: Server, request: HttpRequest, at_ms: u64) -> A
     if cfg.xfer_token_sha256 is .None { return problem(404, "not_found", "path", false) }
     if s.stopping { return problem(503, "shutting_down", "request", true) }
     if s.xfer_draining { return problem(503, "node_draining", "request", true) }
-    if s.damaged || s.disk_error || s.engine.pipeline_failed() || event_status(s) != .Ready {
+    if s.damaged || s.disk_error || s.receipt_error || s.engine.pipeline_failed() || event_status(s) != .Ready {
         return problem(503, "spool_unavailable", "request", true)
+    }
+    let journal_rcpts = s.config.api is .Some(a) && a.journal_receipts
+    if !s.pending_api.is_empty() && !commit_journal(mut s, at_ms) {
+        return problem(503, "commit_failed", "spool", true)
     }
 
     let decoded = try {
@@ -127,9 +131,14 @@ priv fn handle_xfer_inject(mut s: Server, request: HttpRequest, at_ms: u64) -> A
     }
 
     // Core durability promise: fsync on destination BEFORE answering 200 OK!
-    s.last_commit_ms = at_ms
-    if (try s.engine.commit(now_s)) is .Err(_) {
-        s.disk_error = true
+    let committed = if journal_rcpts {
+        commit_journal(mut s, at_ms)
+    } else {
+        s.last_commit_ms = at_ms
+        if (try s.engine.commit(now_s)) is .Ok(_) { true }
+        else { s.disk_error = true; false }
+    }
+    if !committed {
         return problem(503, "commit_failed", "spool", true)
     }
     if std.mem.replace(mut s.xfer_dedup, .None) is .Some(dedup) {
@@ -247,7 +256,7 @@ priv fn prune_xfer_jobs(mut jobs: Vec<XferJob>) {
 }
 
 priv fn recompute_draining(mut s: Server) {
-    s.xfer_draining = s.xfer_jobs.any({ j => j.stop_intake && (j.status == .Running || j.status == .Completed) })
+    s.xfer_draining = s.xfer_jobs.any({ j => j.stop_intake && j.status != .Cancelled })
 }
 
 priv fn admin_xfer_post(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer {
@@ -343,7 +352,7 @@ priv fn admin_xfer_cancel(mut s: Server, request: HttpRequest, at_ms: u64) -> An
     }
     for i in 0..s.xfer_jobs.len() {
         if s.xfer_jobs[i].id != id { continue }
-        if s.xfer_jobs[i].status == .Running || (s.xfer_jobs[i].status == .Completed && s.xfer_jobs[i].stop_intake) {
+        if s.xfer_jobs[i].status == .Running || s.xfer_jobs[i].stop_intake {
             if s.xfer_jobs[i].status == .Running {
                 s.xfer_jobs[i].status = .Cancelled
                 s.xfer_metrics.jobs_cancelled_total += 1
@@ -421,11 +430,17 @@ priv fn pump_xfer(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, d
                 }
             }
             if res.confirmed {
-                // Destination durably committed the message! Retire on source now.
+                // Destination durably committed the message! Flush any provisional API journal
+                // barrier first so pending_api / receipt_count stay in lockstep, then retire.
+                if !s.pending_api.is_empty() { let _ = commit_journal(mut s, now) }
                 let finished = s.engine.finish_transferred(
                     res.queue, res.token_slot, res.msg_id, res.recipient,
                     res.meta, target_str, res.remote_id, res.xfer_id, reason_str, now_s,
-                ) catch { _ => { s.disk_error = true; false } }
+                ) catch { _ => {
+                    s.disk_error = true
+                    if s.config.api is .Some(a) && a.journal_receipts { s.receipt_error = true }
+                    false
+                } }
                 if finished {
                     s.xfer_metrics.sent_total += 1
                     if job_idx is .Some(idx) {
@@ -489,7 +504,8 @@ priv fn pump_xfer(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, d
             }
             continue
         }
-        for sched in withdrawn {
+        for w_idx in 0..withdrawn.len() {
+            let sched = withdrawn[w_idx]
             let loaded_opt = s.engine.load_for_xfer(sched)
             let .Some(loaded) = move loaded_opt else {
                 // Message unreadable/quarantined or gone.
@@ -507,8 +523,16 @@ priv fn pump_xfer(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, d
                     }
                     .Err(_) => {
                         s.engine.restore_transferred(loaded.queue, loaded.token, loaded.id, loaded.due)
+                        s.xfer_metrics.failed_total += 1
                         s.xfer_jobs[i].failed += 1
+                        s.xfer_jobs[i].consecutive_errors += 1
                         s.xfer_jobs[i].last_error = "DKIM signing failed before transfer"
+                        s.xfer_jobs[i].updated_ms = now
+                        if s.xfer_jobs[i].consecutive_errors >= 3 {
+                            s.xfer_jobs[i].status = .Failed
+                            for rem in (w_idx + 1)..withdrawn.len() { s.engine.restore_withdrawn(withdrawn[rem]) }
+                            break
+                        }
                         continue
                     }
                 }
@@ -534,9 +558,14 @@ priv fn pump_xfer(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, d
             let frame = cluster.encode_xfer_binary(xmeta, body_bytes.view_range(body_from, body_bytes.len())) catch {
                 cluster.BadXfer { why, .. } => {
                     s.engine.restore_transferred(loaded.queue, loaded.token, loaded.id, loaded.due)
+                    s.xfer_metrics.failed_total += 1
                     s.xfer_jobs[i].failed += 1
+                    s.xfer_jobs[i].consecutive_errors += 1
                     s.xfer_jobs[i].last_error = why
-                    continue
+                    s.xfer_jobs[i].updated_ms = now
+                    s.xfer_jobs[i].status = .Failed
+                    for rem in (w_idx + 1)..withdrawn.len() { s.engine.restore_withdrawn(withdrawn[rem]) }
+                    break
                 }
             }
             let work = XferWorkItem {
@@ -559,8 +588,19 @@ priv fn pump_xfer(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, d
                     s.xfer_jobs[i].in_flight += 1
                     s.xfer_jobs[i].updated_ms = now
                 }
-                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                .Err(.Full { item }) => {
                     s.engine.restore_transferred(item.queue, item.token_slot, item.msg_id, item.due)
+                    for rem in (w_idx + 1)..withdrawn.len() { s.engine.restore_withdrawn(withdrawn[rem]) }
+                    break
+                }
+                .Err(.Closed { item }) => {
+                    s.engine.restore_transferred(item.queue, item.token_slot, item.msg_id, item.due)
+                    for rem in (w_idx + 1)..withdrawn.len() { s.engine.restore_withdrawn(withdrawn[rem]) }
+                    s.xfer_metrics.failed_total += 1
+                    s.xfer_jobs[i].failed += 1
+                    s.xfer_jobs[i].status = .Failed
+                    s.xfer_jobs[i].last_error = "transfer worker unavailable"
+                    s.xfer_jobs[i].updated_ms = now
                     break
                 }
             }
