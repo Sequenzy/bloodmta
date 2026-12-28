@@ -34,6 +34,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
             }
         }
     }
+    if s.authenticating > 0 { drain_inbound_auth(mut s, now) }
     if s.config.worker == 0 && !s.config.reuse_relay { resume_paused(mut s, now) }
     prepare(mut s, now)?
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
@@ -62,25 +63,38 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         }
     }
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
-    if now >= s.next_tidy_ms && s.waiting.is_empty() {
+    sync_webhook_acks(mut s)
+    let urgent_tidy = now >= s.next_trim_ms && s.waiting.is_empty() && !s.engine.event_budget_available() &&
+        s.engine.event_reclaimable_bytes(seconds(now)) > 0
+    if (now >= s.next_tidy_ms || urgent_tidy) && s.waiting.is_empty() {
         // A busy stream can refill the journal on every turn. Leave the
         // engine free to compact even if a fresh pending reply just went out.
         if !s.pending_api.is_empty() { let _ = commit_journal(mut s, now) }
         if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
         s.next_tidy_ms = now + 10_000
-        s.engine.tidy(seconds(now)) catch { why =>
+        if urgent_tidy { s.next_trim_ms = now + 100 }
+        let before_floor = s.engine.event_floor().reclaimed_through
+        let failed = false
+        s.engine.tidy(seconds(now)) catch { why => {
+            failed = true
             write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker, mut s.event_log_failed)
+        } }
+        if urgent_tidy && (failed || s.engine.event_floor().reclaimed_through == before_floor) {
+            s.next_trim_ms = s.next_tidy_ms
         }
+        reclaim_webhook_wal(mut s)
     } else if now >= s.next_trim_ms && (s.config.worker != 0 || s.config.api is .Some(api) && api.journal_receipts) {
         // At high throughput several gigabytes can pass through the spool
         // between full cleanups. Retire at most one file per short interval.
         s.next_trim_ms = now + 100
-        s.engine.trim() catch { why => {
+        s.engine.trim(seconds(now)) catch { why => {
             s.next_trim_ms = s.next_tidy_ms
             write_events([.DiskTrouble { why: "releasing segment: $why" }], now, s.config.worker, mut s.event_log_failed)
         } }
     }
     if !s.async_seals { sign_inline(mut s, now) }
+    publish_webhooks(mut s)
+    sync_webhook_acks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
 }
 
@@ -95,7 +109,7 @@ priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
         let left = s.pending_by.saturating_sub(std.sys.Clock.now() / 1_000_000)
         wake = std.num.min(wake, now.saturating_add(left))
     } else if s.engine.has_pending() { wake = std.num.min(wake, s.last_commit_ms + LINGER_MS) }
-    if s.looking > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
+    if s.looking > 0 || s.authenticating > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
     for p in s.paused {
         if !is_paused(s, p) { continue }
         if can_resume(s, p, now) { return 0 }
@@ -141,6 +155,7 @@ priv fn parallel_width(s: Server) -> u64 needs { std.tasks.Tasks } {
     if s.config.worker != 0 || s.api_active { return 1 }
     let free = std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved).saturating_sub(1)
     let busy = std.num.min(s.signers, s.preparing) + s.sealing
+    if s.pair_pending { busy += 1 }
     let cpu = std.tasks.Tasks.width().saturating_sub(busy)
     std.num.max(1, std.num.min(cpu, free))
 }
@@ -271,6 +286,7 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
     if s.waiting.is_empty() && (!s.engine.has_pending() || now < s.last_commit_ms + LINGER_MS) { return }
     s.last_commit_ms = now
     let (safe, poll_error) = commit_while_busy(mut s, now)
+    if safe { publish_webhooks(mut s) }
     settle_batch(mut s, now, safe, move poll_error)?
 }
 
@@ -360,7 +376,7 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
     }
 }
 
-pub fn Server.is_idle(s: Server) -> bool { let (a, b) = s.connections(); a + b == 0 && s.preparing == 0 && s.sealing == 0 && !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending() }
+pub fn Server.is_idle(s: Server) -> bool { let (a, b) = s.connections(); a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending() }
 
 priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
     for raw in s.listeners {
@@ -375,11 +391,23 @@ priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } fails { spool.Error } {
     close_sockets(mut s)
     let now = now_ms()
-    // The first commit makes bounces safe, the second one ends the messages they are about.
-    let saved = try { s.engine.commit(seconds(now))?; s.engine.commit(seconds(now))? }
+    // The first commit makes bounces safe, the second ends the messages they are about,
+    // and any further commits drain remaining closing dependencies before publishing webhooks.
+    let saved = try {
+        s.engine.commit(seconds(now))?
+        s.engine.commit(seconds(now))?
+        while s.engine.has_pending() && s.engine.staged_bytes() > 0 {
+            s.engine.commit(seconds(now))?
+        }
+    }
     let left = s.engine.held()
+    // `e.detailed` only holds already-committed events, so publish even if a later commit failed.
+    publish_webhooks(mut s)
+    sync_webhook_acks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
-    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.close(seconds(now))?
@@ -390,7 +418,9 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.abandon()
@@ -405,16 +435,22 @@ priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.T
     let _ = try std.sys.Poll.close(mut s.poller)
 }
 
-/// A saturated signing queue can leave the loop sleeping while a single
-/// worker drains it. Borrow at most one waiting job between socket polls,
-/// only after a gap in commits. A persistent HTTP client needs time to
-/// return with its next POST before the loop starts a blocking signature.
+/// Borrow at most one waiting job between socket polls, only after a gap
+/// in commits. A persistent HTTP client needs time to return with its next
+/// POST before the loop starts a blocking signature.
 priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer } {
-    if crew.lanes.len() != 1 || s.sealing <= 1 || now < s.last_commit_ms + 3 || s.stopping { return }
+    let width = crew.lanes.len()
+    if s.sealing <= width || now < s.last_commit_ms + 3 || s.stopping { return }
     let .Some(api) = s.config.api else { return }
     if !api.delivery_cpus.is_empty() || api.async_submissions || !s.api_ready.is_empty() ||
         !s.arrived.is_empty() || !s.waiting.is_empty() ||
         s.engine.has_pending() && now >= s.last_commit_ms + LINGER_MS { return }
+    // With several workers, only help drain a sustained dual-key
+    // backlog. Leave short bursts and lone split jobs to the workers.
+    // Avoid starting another pair of signatures just before a commit.
+    if width > 1 && (s.config.signing.len() != 2 || s.pair_pending ||
+        s.sealing < width * 2 || crew.backlog.len() < width ||
+        s.engine.has_pending() && now + 2 >= s.last_commit_ms + LINGER_MS) { return }
     if crew.backlog.try_recv() is .Ok(job) {
         let answer = seal_work(move job, s.config.signing, s.config.signing_policy)
         finish_seal(mut s, move answer, now, true)

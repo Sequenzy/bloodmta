@@ -25,7 +25,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Append-only segment log, checksummed records
 - [x] Group commit: one fsync covers many messages, `250 OK` only after it
 - [x] Crash recovery: torn tails truncated, corruption reported and never delivered
-- [x] Segment reclaim for ordinary layouts. [Retained layouts](docs/event-atomicity.md) keep every segment.
+- [x] Segment reclaim for ordinary layouts and consumer-acknowledged cleanup/compaction for retained `v10`/`v11` layouts. Legacy `v8`/`v9` spools keep every segment.
 - [x] Compact in-memory index (target: 32 bytes per queued message)
 - [x] Disk-full handling: refuse new mail with 452, keep delivering
 
@@ -75,7 +75,8 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
-- [ ] Remote webhook delivery, downstream reconciliation and automatic event retention
+- [x] [Remote webhook delivery](docs/webhooks.md) with HTTPS verification, HMAC signing, batching, durable per-endpoint positions and retries
+- [ ] Downstream reconciliation and automatic event retention
 - [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce, label changes, log suppression and KumoMTA compatibility
 - [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
 - [x] [Routing changes and live trace](docs/queue-admin.md#rebind-routing-changes-and-expire)
@@ -96,7 +97,8 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Automatic shaping from provider responses
 - [ ] Shared throttles (Redis), moving queues between nodes
 - [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
-- [ ] SPF, DKIM and DMARC checks on inbound mail, ARC
+- [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
+- [ ] ARC (Authenticated Received Chain)
 - [ ] HAProxy PROXY protocol and SOCKS5 egress
 - [ ] Log sinks: Kafka, AMQP, NATS
 - [ ] Secrets from Vault

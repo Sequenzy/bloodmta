@@ -8,6 +8,8 @@ priv struct HttpJob {
     priv known: Option<Receipt>
     priv counted: u64
     priv events: EventStatus
+    priv quotas: Vec<Quota>
+    priv ticks: u64
     priv round: u64
     priv now: u32
 }
@@ -17,9 +19,9 @@ priv struct HttpResult { priv client: Waiting, priv result: Result<Intent, Answe
 priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        // Only an unmetered journal account can reach this pool. Its
-        // receipt lookup already happened on the loop, under the spool lock.
-        let result = try prepare_submit(config, "", job.counted, [], job.request, job.known, job.events, job.round, job.now, 0)
+        // The loop reserves worst-case quota for the whole working prefix.
+        // This snapshot is only for preparation. Actual debits stay on the loop.
+        let result = try prepare_submit(config, "", job.counted, job.quotas, job.request, job.known, job.events, job.round, job.now, job.ticks)
         if done.try_send(HttpResult { client: job.client, result: move result }) is .Err(_) { return }
         if wake is .Some(signal) { signal.wake() }
     }
@@ -52,9 +54,10 @@ priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.s
 
 /// Extend only a prefix of independent requests. An observation, duplicate
 /// key, quota, or capacity barrier waits until all earlier work resolves.
-priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) fails { std.sys.IoError } {
+priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
     let count = submission_count(s, now)
     let events = event_status(s)
+    let ticks = if s.quotas.is_empty() { 0u64 } else { std.sys.Clock.now() / 1_000_000 }
     for i in 0..count {
         let w = s.api_ready[i]
         if s.api_clients[w.at].working { continue }
@@ -62,7 +65,7 @@ priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) fai
         s.rounds = s.rounds.wrapping_add(1)
         let job = HttpJob {
             client: w, request: req.clone(), known: journal_lookup(s, req, ""), counted: s.receipt_count,
-            events, round: s.rounds, now: seconds(now),
+            events, quotas: s.quotas.clone(), ticks, round: s.rounds, now: seconds(now),
         }
         if jobs.try_send(move job) is .Err(_) { fail std.sys.io(.Invalid, "submission worker") }
         s.api_clients[w.at].working = true
@@ -78,19 +81,23 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
             s.api_clients[w.at].prepared = .Some(move result)
         }
     }
+    // Only the contiguous prepared prefix may spend quota. An unmetered
+    // account can still commit jobs that completed out of order.
+    let ordered = !s.quotas.is_empty()
     let group = 0u64
     let ready = 0u64
     for w in s.api_ready {
         let c = s.api_clients[w.at]
         if !c.working || c.link.serial != w.serial { break }
         group += 1
-        if c.prepared is .Some(_) { ready += 1 }
+        if c.prepared is .Some(_) && (!ordered || ready + 1 == group) { ready += 1 }
     }
     s.api_active = group > 0
     if ready < std.num.min(6, group) || ready == 0 { return }
     let clients = Vec.with_capacity<Waiting>(ready)
     let items = Vec.with_capacity<Result<Intent, Answer>>(ready)
     for w in s.api_ready {
+        if clients.len() == ready { break }
         if s.api_clients[w.at].link.serial == w.serial && s.api_clients[w.at].working {
             if std.mem.replace(mut s.api_clients[w.at].prepared, .None) is .Some(value) {
                 clients.push(w)
@@ -102,13 +109,12 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
     // reads still see their keys, request byte charges and receipt reservations.
     let (answers, pending) = stage_journal_tail(mut s, move items, now)
     let problem: Option<std.sys.IoError> = .None
-    if pending is .Some(first) {
+    if !pending.is_empty() {
         let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len())
         problem = move error
-        if !safe {
-            for i in first..answers.len() { if answers[i].status == 201 { answers[i] = unknown() } }
-        }
+        resolve_journal(mut answers, pending, safe)
     }
+    publish_webhooks(mut s)
     let until = now_ms() + API_TIMEOUT_MS
     for i in 0..clients.len() {
         let w = clients[i]
