@@ -106,6 +106,49 @@ int32_t bloodmta_unpin(void) {
     bound = 0;
     return 1;
 }
+
+/* On hybrid CPUs where the fastest physical cores form a majority (>= 3), fill
+ * `out` (if non-NULL) with all allowed logical CPUs at the top capacity and
+ * return the fast physical core count. Otherwise return 0. */
+static int32_t fast_cpu_set(const cpu_set_t *allowed, cpu_set_t *out) {
+    int32_t capacity[CPU_SETSIZE] = {0};
+    int32_t fastest = 0, fast = 0, total = 0;
+    for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, allowed)) continue;
+        int32_t cap = bloodmta_capacity(cpu);
+        int32_t group = bloodmta_siblings(cpu);
+        if (cap <= 0 || group < 0 || group >= CPU_SETSIZE) return 0;
+        if (capacity[group] && capacity[group] != cap) return 0;
+        if (cap > fastest) {
+            fastest = cap;
+            fast = 0;
+            if (out) CPU_ZERO(out);
+        }
+        /* Count a physical core only once, but allow every permitted sibling. */
+        if (cap == fastest && out) CPU_SET(cpu, out);
+        if (!capacity[group]) {
+            capacity[group] = cap;
+            ++total;
+            if (cap == fastest) ++fast;
+        }
+    }
+    return fast >= 3 && fast < total && fast > total - fast ? fast : 0;
+}
+
+int32_t bloodmta_fast_cores(void) {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed)) return 0;
+    return fast_cpu_set(&allowed, NULL);
+}
+
+int32_t bloodmta_pin_fast(void) {
+    cpu_set_t mask;
+    if (bound || sched_getaffinity(0, sizeof(previous), &previous)) return 0;
+    if (fast_cpu_set(&previous, &mask) == 0) return 0;
+    if (sched_setaffinity(0, sizeof(mask), &mask)) return 0;
+    bound = 1;
+    return 1;
+}
 #else
 int32_t bloodmta_unlimited(void) { return 0; }
 int32_t bloodmta_claim(void) { return 0; }
@@ -115,6 +158,8 @@ int32_t bloodmta_cluster(uint32_t cpu) { (void)cpu; return -1; }
 int32_t bloodmta_allowed(uint32_t cpu) { (void)cpu; return 0; }
 int32_t bloodmta_pin(uint32_t cpu) { (void)cpu; return 0; }
 int32_t bloodmta_unpin(void) { return 0; }
+int32_t bloodmta_fast_cores(void) { return 0; }
+int32_t bloodmta_pin_fast(void) { return 0; }
 #endif
 
 void bloodmta_relax(void) {

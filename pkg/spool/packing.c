@@ -104,6 +104,53 @@ static int decode_lines(const uint8_t *src, size_t lines, uint8_t *out) {
     }
     return endings || _mm256_movemask_epi8(bad);
 }
+
+/* Each 128-bit lane encodes four 3-byte triples into four Base64 quads.
+ * `shuf` arranges each triple (a,b,c) as [b,a,c,b] so two 16-bit multiplies
+ * extract all four 6-bit indices, then a 16-byte lookup adds ASCII offsets. */
+__attribute__((target("avx2")))
+static inline void encode24(__m256i in, __m256i shuf, uint8_t *out) {
+    const __m256i v = _mm256_shuffle_epi8(in, shuf);
+    const __m256i t0 = _mm256_and_si256(v, _mm256_set1_epi32(0x0FC0FC00));
+    const __m256i t1 = _mm256_mulhi_epu16(t0, _mm256_set1_epi32(0x04000040));
+    const __m256i t2 = _mm256_and_si256(v, _mm256_set1_epi32(0x003F03F0));
+    const __m256i t3 = _mm256_mullo_epi16(t2, _mm256_set1_epi32(0x01000010));
+    const __m256i idx = _mm256_or_si256(t1, t3);
+    const __m256i less = _mm256_cmpgt_epi8(_mm256_set1_epi8(26), idx);
+    const __m256i key = _mm256_or_si256(
+        _mm256_subs_epu8(idx, _mm256_set1_epi8(51)),
+        _mm256_and_si256(less, _mm256_set1_epi8(13)));
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0));
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_add_epi8(idx, _mm256_shuffle_epi8(lut, key)));
+}
+
+/* Three 24-byte blocks cover each 57-byte line without reading past src+57
+ * or writing past out+76. The third block overlaps bytes 33..47 identically. */
+__attribute__((target("avx2")))
+static void encode_lines(const uint8_t *src, size_t lines, uint8_t *out) {
+    const __m256i shuf0 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10));
+    const __m256i shuf4 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14));
+    for (size_t i = 0; i < lines; ++i, src += 57, out += 78) {
+        const __m256i a = _mm256_set_m128i(
+            _mm_loadu_si128((const __m128i *)(src + 12)),
+            _mm_loadu_si128((const __m128i *)src));
+        const __m256i b = _mm256_set_m128i(
+            _mm_loadu_si128((const __m128i *)(src + 36)),
+            _mm_loadu_si128((const __m128i *)(src + 24)));
+        const __m256i c = _mm256_set_m128i(
+            _mm_loadu_si128((const __m128i *)(src + 41)),
+            _mm_loadu_si128((const __m128i *)(src + 29)));
+        encode24(a, shuf0, out);
+        encode24(b, shuf0, out + 32);
+        encode24(c, shuf4, out + 44);
+        out[76] = '\r';
+        out[77] = '\n';
+    }
+}
 #endif
 
 #ifdef PACK_NEON
@@ -220,6 +267,13 @@ int64_t blodmta_unpack(const uint8_t *src, size_t n, uint8_t *out, size_t cap) {
     if (wire > INT64_MAX || wire > cap) return -1;
 #ifdef PACK_NEON
     uint8x16x4_t table = vld1q_u8_x4(alphabet);
+#elif defined(PACK_AVX2)
+    if (lines && __builtin_cpu_supports("avx2")) {
+        encode_lines(src, lines, out);
+        src += lines * 57;
+        out += lines * 78;
+        lines = 0;
+    }
 #endif
     for (size_t i = 0; i < lines; ++i, src += 57, out += 78) {
 #ifdef PACK_NEON

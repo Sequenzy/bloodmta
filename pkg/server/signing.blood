@@ -26,8 +26,33 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
         // The channel is unbounded, with at most max_inbound jobs charged
         // across both channels. The receiver stays open until workers join.
         if done.send(Prepared { client, top, body }) is .Err(_) { return }
-        if done.len() >= threshold.load(.Acquire) && wake is .Some(signal) { signal.wake() }
+        let need = threshold.load(.SeqCst)
+        if need != 0 && wake is .Some(signal) && done.len() >= need {
+            let (_, claimed) = threshold.compare_exchange(need, 0, .AcqRel, .Relaxed)
+            if claimed { signal.wake() }
+        }
     }
+}
+
+priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement } {
+    let pinned = false
+    if fast_only {
+        // Wait until every signer has its carrier before narrowing any mask,
+        // so newly spawned carriers never inherit a narrowed affinity mask.
+        let _ = ready.wait()
+        pinned = Placement.pin_fast()
+        let _ = ready.wait()
+    }
+    sign_forever(jobs, done, signing, host, stopping, threshold, wake)
+    if pinned && !Placement.unpin() { failed.store(true, .Release) }
+}
+
+priv fn hybrid_signer_plan(config: Config, budget: u64) -> (u64, bool) needs { Placement } {
+    // On hybrid CPUs, an RSA signature or socket loop costs more CPU time on a slow core.
+    // Let Linux schedule the SMTP loop and workers across the fast cores.
+    // HTTP has its own delivery placement, including when it signs inline.
+    let fast: u64 = if config.api is .None { Placement.fast_cores() } else { 0 }
+    if fast >= 3 { (std.num.min(budget, fast), true) } else { (budget, false) }
 }
 
 /// Run turns until the caller requests a stop. Reserve a hardware
@@ -51,27 +76,29 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
     let http: u64 = if !late && s.config.api is .Some(api) && api.journal_receipts && api.login.message_rate.count == 0 &&
         s.quotas.is_empty() && s.config.relay_from.is_empty() && s.config.auth.is_empty() { std.num.min(budget, API_CONNECTIONS) } else { 0 }
     let armed = std.sync.Atomic.new(false)
+    let sign_threshold = std.sync.Atomic.new(0u64)
     let to_sign = new_crew(sealers)
     defer release_crew(move to_sign)
     let warmer = new_warmer(spare)
     defer release_warmer(move warmer)
     let extra: u64 = if spare is .Some(_) { 1 } else { 0 }
-    let signer_budget = budget - http - sealers
+    let (signer_budget, fast_only) = hybrid_signer_plan(s.config, budget - http - sealers)
     let available = std.tasks.Tasks.carrier_limit().saturating_sub(reserved + http + sealers + extra + signer_budget)
     let ahead = use_prefill(s, sealers, available)
     let reserved_total = reserved + http + sealers + extra + if ahead { 1u64 } else { 0u64 }
     with_sealers(mut s, sealers, cpus, warmer, to_sign, armed, ahead, { mut outer, sealed, disk_wake, prefill =>
         try with_http(mut outer, http, { mut current, submits, results, wake =>
-            try with_signers(mut current, signer_budget, reserved_total, { mut server, jobs, done, threshold =>
+            try with_signers(mut current, signer_budget, reserved_total, fast_only, sign_threshold, { mut server, jobs, done =>
                 let burst = Burst {}
                 started()
                 loop {
-                    let wait = signing_wait(server, done, threshold, longest_ms)
+                    let wait = signing_wait(server, done, sign_threshold, longest_ms)
                     if server.async_seals && server.sealing > 0 { wait = seal_wait(sealed, armed, wait) }
                     if server.api_active { wait = if results.len() > 0 { 0 } else { std.num.min(wait, 8) } }
                     let before = server.receipt_count
                     let result = try turn_body(mut server, wait, { mut state, now =>
                         try {
+                            disarm_sign(sign_threshold)
                             if state.async_seals {
                                 armed.store(false, .Release)
                                 while sealed.try_recv() is .Ok(answer) { finish_seal(mut state, move answer, now, true) }
@@ -114,39 +141,33 @@ priv fn signing_wait(s: Server, done: std.sync.Channel<Prepared>, threshold: std
     if s.preparing == 0 { return longest }
     let left = s.sign_by.saturating_sub(std.sys.Clock.now() / 1_000_000)
     let want = if left == 0 { 1u64 } else { std.num.min(64, s.preparing) }
-    threshold.store(want, .Release)
+    if done.len() >= want { return 0 }
+    threshold.store(want, .SeqCst)
     // Recheck after arming so a completion just before the store
     // cannot cost a whole polling interval.
-    if done.len() >= want { 0 } else { std.num.min(longest, if left == 0 { 8 } else { left }) }
+    if done.len() >= want { threshold.store(0, .Release); return 0 }
+    std.num.min(longest, if left == 0 { 8 } else { left })
+}
+
+priv fn disarm_sign(threshold: std.sync.Atomic<u64>) {
+    if threshold.load(.Relaxed) != 0 { threshold.store(0, .Release) }
 }
 
 priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock } {
     if s.signers == 0 { store_arrived(mut s, now) } else { sign_arrivals(mut s, jobs, done, now) }
 }
 
-/// The owner allocates the process-wide carrier budget across loops. All
-/// signing jobs stay charged to the submitting loop, including during sync.
-@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>, std.sync.Atomic<u64>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks } fails { std.sys.IoError } {
-    let width: u64 = if s.config.signing.is_empty() { 0 } else { std.num.min(budget, s.config.max_inbound) }
-    let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
-    s.reserved = reserved + width
-    s.signers = width
-    let threshold = std.sync.Atomic.new(1u64)
-    let signing = s.config.signing.clone()
-    let host = s.config.hostname.clone()
-    let jobs = std.sync.Channel.new<Work>(0)
-    let done = std.sync.Channel.new<Prepared>(0)
-    let stopping = std.sync.Atomic.new(false)
-    let result: Result<(), std.sys.IoError> = .Ok(())
-    scope {
-        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..width { workers.push_linear(fork { sign_forever(jobs, done, signing, host, stopping, threshold, wake) }) }
-        result = run(mut s, jobs, done, threshold)
-        // On a forced stop, queued jobs have not been staged or acknowledged.
-        stopping.store(true, .Release)
-        std.sync.Channel.close(jobs)
-        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+priv fn wait_fast_loop(ready: std.sync.Barrier, fast_only: bool, width: u64) -> bool needs { Placement } {
+    if !fast_only { return false }
+    if width > 0 {
+        let _ = ready.wait()
+        let _ = ready.wait()
     }
+    Placement.pin_fast()
+}
+
+priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move jobs: std.sync.Channel<Work>, move done: std.sync.Channel<Prepared>, failed: bool, result: Result<(), std.sys.IoError>) fails { std.sys.IoError } {
+    let outcome: Result<(), std.sys.IoError> = if failed && result is .Ok(_) { .Err(std.sys.io(.Invalid, "restore CPU affinity")) } else { result }
     s.reserved = 0
     s.signers = 0
     match move wake { .Some(w) => w.release(), .None => {} }
@@ -160,7 +181,36 @@ priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.
         let Prepared { client, body, .. } = move answer
         if restore_body(mut s, client, move body) { s.arrived.push(client) }
     }
-    result?
+    outcome?
+}
+
+/// The owner allocates the process-wide carrier budget across loops. All
+/// signing jobs stay charged to the submitting loop, including during sync.
+@inline priv fn with_signers(mut s: Server, budget: u64, reserved: u64, fast_only: bool, threshold: std.sync.Atomic<u64>, run: |mut Server, std.sync.Channel<Work>, std.sync.Channel<Prepared>| -> Result<(), std.sys.IoError>) needs { spool.Hardware, dkim.Signer, std.tasks.Tasks, Placement } fails { std.sys.IoError } {
+    let width: u64 = if s.config.signing.is_empty() { 0 } else { std.num.min(budget, s.config.max_inbound) }
+    let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
+    s.reserved = reserved + width
+    s.signers = width
+    let signing = s.config.signing.clone()
+    let host = s.config.hostname.clone()
+    let jobs = std.sync.Channel.new<Work>(0)
+    let done = std.sync.Channel.new<Prepared>(0)
+    let stopping = std.sync.Atomic.new(false)
+    let failed = std.sync.Atomic.new(false)
+    let ready = std.sync.Barrier.new(width + 1)
+    let result: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, signing, host, stopping, threshold, wake, fast_only, ready, failed) }) }
+        let bound = wait_fast_loop(ready, fast_only, width)
+        result = run(mut s, jobs, done)
+        if bound && !Placement.unpin() { failed.store(true, .Release) }
+        // On a forced stop, queued jobs have not been staged or acknowledged.
+        stopping.store(true, .Release)
+        std.sync.Channel.close(jobs)
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    finish_signers(mut s, move wake, move jobs, move done, failed.load(.Acquire), result)?
 }
 
 priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dkim.Signer } {

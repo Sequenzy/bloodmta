@@ -7,6 +7,8 @@ priv layer RejectedPlacement(reject: u32): Placement {
     fn allowed(cpu: u32) -> bool { true }
     fn pin(cpu: u32) -> bool { cpu != reject }
     fn unpin() -> bool { reject != 3 }
+    fn fast_cores() -> u64 { 0 }
+    fn pin_fast() -> bool { false }
     fn cores() -> Vec<Core> { machine([[485, 0], [1024, 1], [1024, 1], [1024, 1]]) }
 }
 
@@ -117,13 +119,18 @@ test "a quota below the core count prevents placement only on equal cores" {
     assert !is_shared([], 1)
 }
 
-priv layer UniformPlacement(reject: u32): Placement {
+priv layer UniformPlacement(reject: u32, capacity: i32): Placement {
     fn unlimited() -> bool { reject != 98 }
     fn relax() {}
     fn allowed(cpu: u32) -> bool { true }
     fn pin(cpu: u32) -> bool { cpu != reject }
     fn unpin() -> bool { true }
-    fn cores() -> Vec<Core> { machine([[1024, 0], [1024, 0], [1024, 1], [1024, 1]]) }
+    fn fast_cores() -> u64 { 0 }
+    fn pin_fast() -> bool { false }
+    fn cores() -> Vec<Core> {
+        if capacity <= 0 { return machine([[capacity, -1], [capacity, -1], [capacity, -1], [capacity, -1]]) }
+        machine([[capacity, 0], [capacity, 0], [capacity, 1], [capacity, 1]])
+    }
 }
 
 test "a spare core stays inside the mask, near the loop and within the carrier budget" {
@@ -144,14 +151,20 @@ test "a rejected spare CPU is optional and its worker joins before restart" {
         let config = delivery_config()
         let .Some(api) = config.api else { assert false; return }
         config.api = .Some(ApiConfig { auto_placement: true, ..api.clone() })
-        provide { UniformPlacement(98) } {
+        // A four-vCPU guest with no CPU capacity information still gets
+        // a loop and all three signers, with no background spin worker.
+        provide { UniformPlacement(99, -1) } {
+            let (cpus, spare) = delivery_layout(config, 0)
+            assert cpus == [0, 3, 1, 2] && spare is .None
+        }
+        provide { UniformPlacement(98, 1024) } {
             let (cpus, spare) = delivery_layout(config, 0)
             assert cpus.len() == 4 && spare is .None
         }
         let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
         defer s.stop_now()
         for reject in [3u32, 99] {
-            provide { UniformPlacement(reject) } {
+            provide { UniformPlacement(reject, 1024) } {
                 let (cpus, spare) = delivery_layout(s.config, 0)
                 assert cpus == [2, 0, 1] && spare == .Some(3)
                 expect_warm_start(mut s)
@@ -167,7 +180,7 @@ priv fn expect_warm_start(mut s: Server) needs { spool.Hardware, std.sys.Fs, std
 }
 
 test "only strict automatic single-key placement can warm an equal core" {
-    provide { std.tasks.PoolTasks, UniformPlacement(99) } {
+    provide { std.tasks.PoolTasks, UniformPlacement(99, 1024) } {
         if signing_budget(0) < 3 { return }
         let config = delivery_config()
         let .Some(api) = config.api else { assert false; return }
@@ -182,5 +195,108 @@ test "only strict automatic single-key placement can warm an equal core" {
         config.signing.push(dkim.Setup { key: "key", domain: "EXAMPLE.org", selector: "t", headers: dkim.default_headers(), oversign: ["from"] })
         let (cpus, spare) = delivery_layout(config, 0)
         assert cpus.len() == 4 && spare is .None
+    }
+}
+
+priv struct HybridOptions {
+    priv fast: u64
+    priv allow_pin: bool
+    priv allow_unpin: bool
+    priv attempts: std.sync.Shared<std.sync.Atomic<u64>>
+    priv unpinned: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv layer HybridSignerPlacement(options: HybridOptions): Placement {
+    fn unlimited() -> bool { true }
+    fn relax() {}
+    fn allowed(_cpu: u32) -> bool { true }
+    fn pin(_cpu: u32) -> bool { false }
+    fn unpin() -> bool {
+        options.unpinned.with({ count => let _ = count.fetch_add(1, .AcqRel) })
+        options.allow_unpin
+    }
+    fn fast_cores() -> u64 { options.fast }
+    fn pin_fast() -> bool {
+        options.attempts.with({ count => let _ = count.fetch_add(1, .AcqRel) })
+        options.allow_pin
+    }
+    fn cores() -> Vec<Core> { [] }
+}
+
+priv fn expect_hybrid_signers(mut s: Server, expected: u64, success: bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal } {
+    let seen_signers: u64 = 0
+    let result = try s.run_ready(0, 0, { => }, { mut state => seen_signers = state.signers; true })
+    assert seen_signers == expected
+    assert (result is .Ok(_)) == success
+    assert s.signers == 0 && s.reserved == 0
+}
+
+test "hybrid SMTP signing pins workers to fast cores and restores affinity" {
+    let key = [7u8; 32]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+              std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+              std.tasks.PoolTasks, CaptureJournal, NoPendingLookups, dkim.Ed25519Signer(key) } {
+        let budget = signing_budget(0)
+        if budget == 0 { return }
+        // A failed automatic placement is optional. Every successful bind
+        // must be restored. Equal cores and inline HTTP never request a bind.
+        for (fast, allow_pin, allow_unpin, http, signed) in [
+                (3u64, true, true, false, true), (3, true, false, false, true),
+                (3, false, false, false, true), (0, true, false, false, true),
+                (3, true, false, true, true), (3, true, true, false, false),
+                (3, true, false, false, false)] {
+            let active = fast == 3 && !http
+            let expected = if !signed { 0u64 } else { std.num.min(budget, if active { 3u64 } else { 16u64 }) }
+            let requested: u64 = if active { expected + 1 } else { 0 }
+            let restored: u64 = if allow_pin { requested } else { 0 }
+            let attempts = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move attempts)
+            let unpinned = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move unpinned)
+            let config = signing_config(16)
+            if !signed { config.signing.clear() }
+            if http { config.api = .Some(ApiConfig { port: 8000, login: quota_login("agent", 0, 60_000), max_receipts: 4 }) }
+            let (s, _) = Server.start(move config, "/q", mta.Settings { hostname: "mx.test" })?
+            defer s.stop_now()
+            let options = HybridOptions { fast, allow_pin, allow_unpin, attempts: attempts.share(), unpinned: unpinned.share() }
+            provide { HybridSignerPlacement(options) } {
+                expect_hybrid_signers(mut s, expected, restored == 0 || allow_unpin)
+            }
+            let HybridOptions { attempts: p, unpinned: u, .. } = move options
+            std.sync.Shared.release_atomic(move p)
+            std.sync.Shared.release_atomic(move u)
+            assert attempts.with({ c => c.load(.Acquire) }) == requested
+            assert unpinned.with({ c => c.load(.Acquire) }) == restored
+        }
+    }
+}
+
+test "SMTP signers wake the poller at most once per armed threshold" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let (s, _) = Server.start(signing_config(4), "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let signal = s.waker()?
+        defer signal.release()
+        let threshold = std.sync.Atomic.new(0u64)
+        for armed in [false, true] {
+            let jobs = std.sync.Channel.new<Work>(0)
+            defer std.sync.Channel.release(move jobs)
+            let done = std.sync.Channel.new<Prepared>(0)
+            defer std.sync.Channel.release(move done)
+            for i in 0u64..3 {
+                let w = Waiting { at: i, serial: 1 }
+                let work = Work { client: w, worker: 0, round: 1, now: 1000, sender: "a@x.test", body: std.bytes.Bytes.from_vec(std.bytes.of_str("From: a@x.test\r\n\r\nbody\r\n")) }
+                assert jobs.try_send(move work) is .Ok(_)
+            }
+            std.sync.Channel.close(jobs)
+            let before = signal.signal_count()
+            threshold.store(if armed { 1u64 } else { 0u64 }, .SeqCst)
+            let wake: Option<std.sys.Waker> = .Some(signal.share())
+            sign_forever(jobs, done, s.config.signing, s.config.hostname, std.sync.Atomic.new(false), threshold, wake)
+            match move wake { .Some(w) => w.release(), .None => {} }
+            assert done.len() == 3
+            assert signal.signal_count() - before == if armed { 1 } else { 0 }
+            assert threshold.load(.Acquire) == 0
+        }
     }
 }

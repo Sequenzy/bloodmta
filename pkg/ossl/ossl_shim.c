@@ -17,18 +17,18 @@
 /* Retain a small, bounded set of exclusively claimed signing contexts per key.
  * Allocate expensive provider state only on demand. No state survives key
  * teardown, and pooled contexts can never be shared by simultaneous calls. */
-enum { SIGNERS = 8 };
+enum { SIGNERS = 32 };
 typedef struct {
     atomic_bool busy;
     EVP_PKEY_CTX *ctx;
-#ifdef RSA_LANES
+#ifdef RSA_FAST
     fast_state *fast;
 #endif
 } signer;
 
 typedef struct {
     EVP_PKEY *pkey;
-#ifdef RSA_LANES
+#ifdef RSA_FAST
     fast_key *fast; /* NULL when OpenSSL does the signing */
 #endif
     signer slots[SIGNERS];
@@ -68,19 +68,24 @@ static EVP_PKEY_CTX *context(EVP_PKEY *key, int signing) {
     return NULL;
 }
 
-#ifdef RSA_LANES
+#ifdef RSA_FAST
 static uint64_t now_ns(void) {
     struct timespec t;
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
 /* Which code is faster depends on the processor, so time both, a few milliseconds in all.
- * The quickest of several turns ignores most interruptions. */
+ * Skipping the cold first turn, alternating order, and counting paired per-turn wins with
+ * thread CPU time ignores frequency steps and OS scheduling noise. */
 static void choose_signer(rsa_key *held) {
-    enum { TURNS = 4 };
+    enum { TURNS = 6 };
     uint8_t digest[32] = { 0 }, a[256], b[256];
-    uint64_t ours = UINT64_MAX, theirs = UINT64_MAX;
+    int wins = 0;
     held->fast = fast_key_new(held->pkey);
     if (!held->fast) return;
     EVP_PKEY_CTX *ctx = context(held->pkey, 1);
@@ -88,17 +93,28 @@ static void choose_signer(rsa_key *held) {
     int ok = ctx && state;
     for (int i = 0; ok && i < TURNS; ++i) {
         size_t len = sizeof(b);
+        uint64_t t0, t1, dt_ours, dt_theirs;
         digest[0] = (uint8_t)i;
-        uint64_t start = now_ns();
-        ok = fast_sign(held->fast, state, digest, a);
-        uint64_t middle = now_ns();
-        ok = ok && EVP_PKEY_sign(ctx, b, &len, digest, sizeof(digest)) == 1 && len == sizeof(b) && memcmp(a, b, len) == 0;
-        uint64_t end = now_ns();
-        if (middle - start < ours) ours = middle - start;
-        if (end - middle < theirs) theirs = end - middle;
+        if ((i & 1) == 0) {
+            t0 = now_ns();
+            ok = fast_sign(held->fast, state, digest, a);
+            t1 = now_ns();
+            dt_ours = t1 - t0;
+            ok = ok && EVP_PKEY_sign(ctx, b, &len, digest, sizeof(digest)) == 1 && len == sizeof(b);
+            dt_theirs = now_ns() - t1;
+        } else {
+            t0 = now_ns();
+            ok = EVP_PKEY_sign(ctx, b, &len, digest, sizeof(digest)) == 1 && len == sizeof(b);
+            t1 = now_ns();
+            dt_theirs = t1 - t0;
+            ok = ok && fast_sign(held->fast, state, digest, a);
+            dt_ours = now_ns() - t1;
+        }
+        ok = ok && memcmp(a, b, sizeof(b)) == 0;
+        if (i > 0 && dt_ours < dt_theirs) ++wins;
     }
     EVP_PKEY_CTX_free(ctx);
-    if (ok && ours < theirs) { held->slots[0].fast = state; return; }
+    if (ok && wins > (TURNS - 1) / 2) { held->slots[0].fast = state; return; }
     fast_state_free(state);
     fast_key_free(held->fast);
     held->fast = NULL;
@@ -115,7 +131,7 @@ int64_t blodmta_rsa_load(const uint8_t *pem, size_t len, uint32_t is_private, ui
                                : PEM_read_bio_PUBKEY(bio, NULL, no_password, NULL);
     BIO_free(bio);
     int64_t result = keep_rsa(key, out);
-#ifdef RSA_LANES
+#ifdef RSA_FAST
     if (result > 0 && is_private) choose_signer((rsa_key *)(uintptr_t)*out);
 #endif
     ERR_clear_error();
@@ -127,11 +143,11 @@ void blodmta_rsa_free(uint64_t key) {
     if (!held) return;
     for (unsigned i = 0; i < SIGNERS; ++i) {
         EVP_PKEY_CTX_free(held->slots[i].ctx);
-#ifdef RSA_LANES
+#ifdef RSA_FAST
         fast_state_free(held->slots[i].fast);
 #endif
     }
-#ifdef RSA_LANES
+#ifdef RSA_FAST
     fast_key_free(held->fast);
 #endif
     EVP_PKEY_free(held->pkey);
@@ -165,7 +181,7 @@ int64_t blodmta_rsa_sign(uint64_t key, const uint8_t *digest, size_t digest_len,
         slot = s;
         break;
     }
-#ifdef RSA_LANES
+#ifdef RSA_FAST
     if (slot && held->fast && cap >= 256) {
         if (!slot->fast) slot->fast = fast_state_new(held->fast);
         if (slot->fast && fast_sign(held->fast, slot->fast, digest, out)) {
