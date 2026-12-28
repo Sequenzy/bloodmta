@@ -51,8 +51,24 @@ static const char TEST_KEY[] =
 
 static uint64_t g_server_ctx = 0;
 static uint64_t g_client_ctx = 0;
+static int g_atexit_registered = 0;
+
+static void cleanup_contexts(void) {
+    if (g_server_ctx) {
+        blodmta_tls_context_free(g_server_ctx);
+        g_server_ctx = 0;
+    }
+    if (g_client_ctx) {
+        blodmta_tls_context_free(g_client_ctx);
+        g_client_ctx = 0;
+    }
+}
 
 static void ensure_contexts(void) {
+    if (!g_atexit_registered) {
+        atexit(cleanup_contexts);
+        g_atexit_registered = 1;
+    }
     if (!g_server_ctx) {
         if (blodmta_tls_server((const uint8_t *)TEST_CERT, sizeof(TEST_CERT) - 1,
                                (const uint8_t *)TEST_KEY, sizeof(TEST_KEY) - 1,

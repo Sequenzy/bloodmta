@@ -37,12 +37,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     if (mode == 0) {
         /* DER SPKI key + signature into RSA verifier (exercises d2i_PUBKEY,
-         * bit-length checks, exponent validation, and thread-local key cache). */
-        size_t split = (len > 0) ? ((size_t)data[0] * 17u + len / 2u) % (len + 1u) : 0;
+         * bit-length checks, exponent validation, and thread-local key cache).
+         * Use a 2-byte big-endian length prefix so mutations to the signature
+         * never shift the DER key boundary. */
+        if (len < 2) return 0;
+        size_t der_len = ((size_t)p[0] << 8) | (size_t)p[1];
+        p += 2;
+        len -= 2;
+        if (der_len > len) der_len = len;
         const uint8_t *der = p;
-        size_t der_len = split;
-        const uint8_t *sig = p + split;
-        size_t sig_len = len - split;
+        const uint8_t *sig = p + der_len;
+        size_t sig_len = len - der_len;
         (void)blodmta_rsa_verify_der(der, der_len, digest, sizeof(digest), sig, sig_len);
         /* Repeat once to hit the thread-local verification cache path on valid DER keys. */
         (void)blodmta_rsa_verify_der(der, der_len, digest, sizeof(digest), sig, sig_len);

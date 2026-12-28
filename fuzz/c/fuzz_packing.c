@@ -68,16 +68,27 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (r_nat != r_sca) abort();
     if (r_nat > 0 && memcmp(out_nat, out_sca, (size_t)r_nat) != 0) abort();
 
-    /* If pack accepted, unpack MUST reproduce the exact original wire bytes. */
+    /* If pack accepted, re-verify with exact-sized allocation (zero ASan slop) and
+     * undersized capacity checks, then confirm unpack reproduces exact original bytes. */
     if (r_nat >= 0) {
-        size_t wcap = size + 16;
-        uint8_t *wire_nat = malloc(wcap);
-        uint8_t *wire_sca = malloc(wcap);
+        if (r_nat > 0) {
+            uint8_t *exact = malloc((size_t)r_nat);
+            if (exact) {
+                int64_t ex = blodmta_pack_native(data, size, exact, (size_t)r_nat);
+                if (ex != r_nat || memcmp(exact, out_sca, (size_t)r_nat) != 0) abort();
+                if (blodmta_pack_native(data, size, exact, (size_t)r_nat - 1) != -1) abort();
+                if (blodmta_pack_native(data, size, exact, 0) != -1) abort();
+                free(exact);
+            }
+        }
+        uint8_t *wire_nat = malloc(size > 0 ? size : 1);
+        uint8_t *wire_sca = malloc(size > 0 ? size : 1);
         if (wire_nat && wire_sca) {
-            int64_t wn = blodmta_unpack_native(out_nat, (size_t)r_nat, wire_nat, wcap);
-            int64_t ws = blodmta_unpack_scalar(out_sca, (size_t)r_sca, wire_sca, wcap);
+            int64_t wn = blodmta_unpack_native(out_nat, (size_t)r_nat, wire_nat, size);
+            int64_t ws = blodmta_unpack_scalar(out_sca, (size_t)r_sca, wire_sca, size);
             if (wn != (int64_t)size || ws != (int64_t)size) abort();
-            if (memcmp(wire_nat, data, size) != 0 || memcmp(wire_sca, data, size) != 0) abort();
+            if (size > 0 && (memcmp(wire_nat, data, size) != 0 || memcmp(wire_sca, data, size) != 0)) abort();
+            if (size > 0 && blodmta_unpack_native(out_nat, (size_t)r_nat, wire_nat, size - 1) != -1) abort();
         }
         free(wire_nat);
         free(wire_sca);

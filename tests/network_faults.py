@@ -8,8 +8,8 @@ Tests degraded network conditions on both inbound and outbound loopback paths:
      mid-HTTP, and mid-response (including ambiguous reset after DATA '.' before 250).
   2. Half-open stalls & slow byte-by-byte peers (both inbound and outbound) while
      verifying healthy traffic is never wedged.
-  3. Partial TLS records & abrupt TLS close without close_notify (inbound & outbound
-     STARTTLS, including required TLS recovery).
+  3. Partial TLS records (fragmented ciphertext via MemoryBIO) & abrupt TLS close
+     without close_notify (inbound & outbound STARTTLS, including required TLS recovery).
   4. DNS UDP timeouts, truncated UDP (TC=1) responses, TCP fallback failures (RST,
      truncated length prefix, slow TCP, malformed compression loops/garbage), and recovery.
   5. Temporary network partitions with recovery across SMTP (250), HTTP (/v1/submissions 201),
@@ -34,12 +34,18 @@ def free_port():
         return s.getsockname()[1]
 
 
-def tcp_reset(sock):
-    """Send an immediate kernel TCP RST instead of a graceful FIN."""
-    with contextlib.suppress(OSError):
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-    with contextlib.suppress(OSError):
-        sock.close()
+def tcp_reset(sock, *wrappers):
+    """Close any makefile wrappers first (dropping _io_refs to 0), then send an
+    immediate kernel TCP RST via SO_LINGER=(1, 0) without TLS close_notify."""
+    for w in wrappers:
+        if w is not None:
+            with contextlib.suppress(OSError):
+                w.close()
+    if sock is not None:
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with contextlib.suppress(OSError):
+            sock.close()
 
 
 def send_slow(sock, data, chunk=1, delay=0.001):
@@ -92,7 +98,7 @@ def sha256_hex(data):
 
 
 class Mta:
-    def __init__(self, name, remote_port, extra="", top="", dns=None, api=False, workers=0, env=None):
+    def __init__(self, name, remote_port, extra="", limits="", top="", dns=None, api=False, workers=0, env=None):
         self.name = name
         self.port = free_port()
         self.api_port = free_port() if api else 0
@@ -127,17 +133,20 @@ class Mta:
                 f'spool = "{self.dir}/spool"\n'
                 f'remote_port = {remote_port}\n'
                 f'{worker_cfg}{top}{route_cfg}'
-                f'[limits]\nbackoff_seconds = 1\n'
+                f'[limits]\nbackoff_seconds = 1\n{limits}'
                 f'[retry]\nfirst_seconds = 1\nlongest_seconds = 2\n'
                 f'{api_cfg}{extra}'
             )
         self.env = {**os.environ, **(env or {})}
         self.process = None
         self.log = None
+        self.run_log_offset = 0
         self.start()
 
     def start(self):
-        self.log = open(os.path.join(self.dir, "log"), "ab")
+        log_path = os.path.join(self.dir, "log")
+        self.run_log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+        self.log = open(log_path, "ab")
         self.process = subprocess.Popen([BIN, "serve", self.config], stdout=self.log, stderr=self.log, env=self.env)
         PROCS.append(self.process)
         for _ in range(500):
@@ -154,6 +163,11 @@ class Mta:
     def text(self):
         with open(os.path.join(self.dir, "log"), errors="replace") as f:
             return f.read()
+
+    def last_run_text(self):
+        with open(os.path.join(self.dir, "log"), "rb") as f:
+            f.seek(self.run_log_offset)
+            return f.read().decode("utf-8", errors="replace")
 
     def events(self, kind):
         out = []
@@ -208,6 +222,83 @@ class Mta:
         return status, body
 
 
+class BioTlsConn:
+    """Server-side MemoryBIO TLS wrapper that fragments outgoing TLS ciphertext
+    into tiny TCP chunks (exercising partial TLS records on the wire)."""
+    def __init__(self, raw_sock, tls_ctx, chunk=7):
+        self.raw_sock = raw_sock
+        self.chunk = chunk
+        self.in_bio = ssl.MemoryBIO()
+        self.out_bio = ssl.MemoryBIO()
+        self.ssl_obj = tls_ctx.wrap_bio(self.in_bio, self.out_bio, server_side=True)
+        self.buf = bytearray()
+        while True:
+            try:
+                self.ssl_obj.do_handshake()
+                self._flush()
+                break
+            except ssl.SSLWantReadError:
+                self._flush()
+                data = self.raw_sock.recv(4096)
+                if not data:
+                    raise OSError("EOF during TLS handshake")
+                self.in_bio.write(data)
+
+    def _flush(self):
+        wire = self.out_bio.read()
+        if wire:
+            send_slow(self.raw_sock, wire, chunk=self.chunk, delay=0.0002)
+
+    def version(self):
+        return self.ssl_obj.version()
+
+    def sendall(self, data):
+        self.ssl_obj.write(data)
+        self._flush()
+
+    def _fill(self):
+        while True:
+            try:
+                chunk = self.ssl_obj.read(4096)
+                if not chunk:
+                    return False
+                self.buf.extend(chunk)
+                return True
+            except ssl.SSLWantReadError:
+                self._flush()
+                wire = self.raw_sock.recv(4096)
+                if not wire:
+                    return False
+                self.in_bio.write(wire)
+
+    def readline(self):
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self.buf[:nl + 1])
+                del self.buf[:nl + 1]
+                return line
+            if not self._fill():
+                rem = bytes(self.buf)
+                self.buf.clear()
+                return rem
+
+    def read(self, n):
+        while len(self.buf) < n:
+            if not self._fill():
+                break
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def reset_close(self):
+        tcp_reset(self.raw_sock)
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.raw_sock.close()
+
+
 class FaultReceiver(socketserver.ThreadingTCPServer):
     """Loopback SMTP receiver with scripted fault injection on outbound delivery.
 
@@ -222,10 +313,10 @@ class FaultReceiver(socketserver.ThreadingTCPServer):
       - "rst_bdat_mid": advertise CHUNKING, read part of BDAT chunk, then TCP RST
       - "rst_after_dot": receive full DATA including '.', KEEP message, then TCP RST before 250!
       - "slow_1byte": deliver every SMTP reply 1 byte at a time
-      - "tls_partial": wrap TLS and send handshake + replies in tiny fragmented writes
+      - "tls_partial": wrap TLS via MemoryBIO and fragment ciphertext records into 7-byte TCP chunks
       - "tls_rst_handshake": send 220 to STARTTLS, feed partial TLS bytes, then raw TCP RST (no close_notify)
-      - "tls_rst_mid_data": complete TLS, read part of DATA, then raw TCP RST without close_notify
-      - "tls_rst_after_dot": complete TLS, receive full DATA, KEEP it, then raw TCP RST without close_notify
+      - "tls_rst_mid_data": complete TLS, read part of DATA, then kernel TCP RST without close_notify
+      - "tls_rst_after_dot": complete TLS, receive full DATA, KEEP it, then kernel TCP RST without close_notify
       - "stall": accept connection and never write anything (half-open stall)
     """
     allow_reuse_address = True
@@ -235,7 +326,8 @@ class FaultReceiver(socketserver.ThreadingTCPServer):
         self.faults = list(faults or [])
         self.tls_ctx = tls_ctx
         self.offers_chunking = offers_chunking
-        self.mail = []  # list of (sender, rcpt, raw_body, tls_ver)
+        self.mail = []         # all received copies (including unacknowledged rst_after_dot copies)
+        self.acked_rcpts = set()  # recipients that received a completed 250 OK reply
         self.faults_fired = []
         self.lock = threading.Lock()
         self.stalled_socks = []
@@ -260,17 +352,17 @@ class FaultReceiver(socketserver.ThreadingTCPServer):
             self.stalled_socks.clear()
 
     def wait_for_unique_rcpts(self, expected_rcpts, timeout=25):
+        """Wait until EVERY expected recipient has been delivered AND acknowledged with 250 OK."""
         end = time.time() + timeout
         want = set(expected_rcpts)
         while time.time() < end:
             with self.lock:
-                got = {rcpt for _, rcpt, _, _ in self.mail}
-                if want.issubset(got):
+                if want.issubset(self.acked_rcpts):
                     return list(self.mail)
             time.sleep(0.03)
         with self.lock:
-            got = {rcpt for _, rcpt, _, _ in self.mail}
-        raise AssertionError(f"timed out waiting for {len(want)} recipients; missing {sorted(want - got)[:10]}")
+            got = set(self.acked_rcpts)
+        raise AssertionError(f"timed out waiting for {len(want)} acked recipients; missing {sorted(want - got)[:10]}")
 
     def close(self):
         self.release_stalls()
@@ -285,20 +377,10 @@ class FaultHandler(socketserver.BaseRequestHandler):
         raw_sock = self.request
         raw_sock.settimeout(15)
         conn = raw_sock
+        bio_conn = None
         secured = None
         slow = (fault == "slow_1byte")
         tls_partial = (fault == "tls_partial")
-
-        def write_bytes(data):
-            if slow:
-                send_slow(conn, data, chunk=1, delay=0.001)
-            elif tls_partial:
-                send_slow(conn, data, chunk=3, delay=0.0005)
-            else:
-                conn.sendall(data)
-
-        def say(line):
-            write_bytes(line.encode() + b"\r\n")
 
         if fault == "rst_accept":
             tcp_reset(raw_sock)
@@ -317,11 +399,37 @@ class FaultHandler(socketserver.BaseRequestHandler):
             return
 
         rfile = conn.makefile("rb")
+
+        def reset_now():
+            nonlocal rfile
+            if bio_conn is not None:
+                bio_conn.reset_close()
+            else:
+                tcp_reset(conn, rfile)
+                rfile = None
+
+        def write_bytes(data):
+            if bio_conn is not None:
+                bio_conn.sendall(data)
+            elif slow:
+                send_slow(conn, data, chunk=1, delay=0.001)
+            else:
+                conn.sendall(data)
+
+        def say(line):
+            write_bytes(line.encode() + b"\r\n")
+
+        def read_line():
+            return bio_conn.readline() if bio_conn is not None else rfile.readline()
+
+        def read_exact(n):
+            return bio_conn.read(n) if bio_conn is not None else rfile.read(n)
+
         try:
             say("220 receiver.example.net ESMTP")
-            sender, rcpts = "", []
+            sender, rcpts, bdat_parts = "", [], []
             while True:
-                line = rfile.readline()
+                line = read_line()
                 if not line:
                     return
                 text = line.rstrip(b"\r\n").decode("latin1")
@@ -329,8 +437,8 @@ class FaultHandler(socketserver.BaseRequestHandler):
                 if verb == "EHLO" or verb == "HELO":
                     if fault == "rst_ehlo":
                         with contextlib.suppress(OSError):
-                            conn.sendall(b"250-receiver.example.net\r\n")
-                        tcp_reset(raw_sock)
+                            write_bytes(b"250-receiver.example.net\r\n")
+                        reset_now()
                         return
                     caps = [b"250-receiver.example.net\r\n"]
                     if srv.tls_ctx and not secured:
@@ -342,24 +450,30 @@ class FaultHandler(socketserver.BaseRequestHandler):
                 elif verb == "STARTTLS":
                     say("220 Ready for TLS")
                     if fault == "tls_rst_handshake":
-                        # Read partial ClientHello, send partial bogus ServerHello record header, then raw RST!
                         with contextlib.suppress(OSError):
                             raw_sock.recv(16)
                             raw_sock.sendall(b"\x16\x03\x03\x00\x20\x02\x00")
-                        tcp_reset(raw_sock)
+                        reset_now()
                         return
                     try:
-                        conn = srv.tls_ctx.wrap_socket(raw_sock, server_side=True)
-                        secured = conn.version()
-                        rfile = conn.makefile("rb")
+                        if rfile is not None:
+                            rfile.close()
+                            rfile = None
+                        if tls_partial:
+                            bio_conn = BioTlsConn(raw_sock, srv.tls_ctx, chunk=7)
+                            secured = bio_conn.version()
+                        else:
+                            conn = srv.tls_ctx.wrap_socket(raw_sock, server_side=True)
+                            secured = conn.version()
+                            rfile = conn.makefile("rb")
                     except (ssl.SSLError, OSError):
                         return
                 elif verb == "MAIL":
                     m = re.search(r"<(.*?)>", text)
                     sender = m.group(1) if m else ""
-                    rcpts = []
+                    rcpts, bdat_parts = [], []
                     if fault == "rst_mail":
-                        tcp_reset(raw_sock)
+                        reset_now()
                         return
                     say("250 2.1.0 ok")
                 elif verb == "RCPT":
@@ -367,7 +481,7 @@ class FaultHandler(socketserver.BaseRequestHandler):
                     if m:
                         rcpts.append(m.group(1))
                     if fault == "rst_rcpt":
-                        tcp_reset(raw_sock)
+                        reset_now()
                         return
                     say("250 2.1.5 ok")
                 elif verb == "BDAT":
@@ -376,17 +490,22 @@ class FaultHandler(socketserver.BaseRequestHandler):
                     is_last = len(parts) > 2 and parts[2].upper() == "LAST"
                     if fault == "rst_bdat_mid":
                         if size > 2:
-                            rfile.read(min(size // 2, 16))
-                        tcp_reset(raw_sock)
+                            read_exact(min(size // 2, 16))
+                        reset_now()
                         return
-                    chunk = rfile.read(size)
+                    chunk = read_exact(size)
                     if len(chunk) < size:
                         return
+                    bdat_parts.append(chunk)
                     if is_last:
+                        full = b"".join(bdat_parts)
+                        bdat_parts = []
                         with srv.lock:
                             for to in rcpts:
-                                srv.mail.append((sender, to, chunk, secured))
+                                srv.mail.append((sender, to, full, secured))
                         say("250 2.0.0 BDAT kept")
+                        with srv.lock:
+                            srv.acked_rcpts.update(rcpts)
                     else:
                         say("250 2.0.0 chunk ok")
                 elif verb == "DATA":
@@ -395,13 +514,12 @@ class FaultHandler(socketserver.BaseRequestHandler):
                         continue
                     say("354 go")
                     if fault in ("rst_data_mid", "tls_rst_mid_data"):
-                        # Read one header line and abruptly RST raw TCP socket (no TLS close_notify!).
-                        rfile.readline()
-                        tcp_reset(raw_sock)
+                        read_line()
+                        reset_now()
                         return
                     body_parts = []
                     while True:
-                        part = rfile.readline()
+                        part = read_line()
                         if not part:
                             return
                         if part == b".\r\n":
@@ -412,12 +530,14 @@ class FaultHandler(socketserver.BaseRequestHandler):
                         for to in rcpts:
                             srv.mail.append((sender, to, body, secured))
                     if fault in ("rst_after_dot", "tls_rst_after_dot"):
-                        # Ambiguous fault: message was kept, then raw TCP RST drops the 250!
-                        tcp_reset(raw_sock)
+                        # Ambiguous fault: message was kept, then kernel TCP RST drops the 250!
+                        reset_now()
                         return
                     say("250 2.0.0 kept")
+                    with srv.lock:
+                        srv.acked_rcpts.update(rcpts)
                 elif verb == "RSET":
-                    sender, rcpts = "", []
+                    sender, rcpts, bdat_parts = "", [], []
                     say("250 ok")
                 elif verb == "QUIT":
                     say("221 bye")
@@ -427,13 +547,17 @@ class FaultHandler(socketserver.BaseRequestHandler):
         except (OSError, ssl.SSLError):
             pass
         finally:
-            with contextlib.suppress(OSError):
-                rfile.close()
-            if conn is not raw_sock:
+            if rfile is not None:
                 with contextlib.suppress(OSError):
-                    conn.close()
-            with contextlib.suppress(OSError):
-                raw_sock.close()
+                    rfile.close()
+            if bio_conn is not None:
+                bio_conn.close()
+            else:
+                if conn is not raw_sock:
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                with contextlib.suppress(OSError):
+                    raw_sock.close()
 
 
 class FaultDns:
@@ -532,7 +656,6 @@ class FaultDns:
                 self.udp.sendto(query[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question + b"\xc0\x0c\xff", peer)
                 continue
             if action == "loop":
-                # Self-referential compression pointer loop
                 base = query[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question
                 ptr = 0xC000 | len(base)
                 self.udp.sendto(base + ptr.to_bytes(2, "big") + b"\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01", peer)
@@ -543,7 +666,6 @@ class FaultDns:
             if action == "tc":
                 self.udp.sendto(self.build_reply(query, name, kind, question, truncated=True), peer)
                 continue
-            # Also send a forged wrong-ID packet before the real answer to exercise ID filtering
             real = self.build_reply(query, name, kind, question)
             forged_id = ((query[0] ^ 0xFF) << 8) | query[1]
             self.udp.sendto(forged_id.to_bytes(2, "big") + real[2:], peer)
@@ -565,6 +687,8 @@ class FaultDns:
         try:
             action = self.pop_tcp_fault()
             if action == "rst":
+                with self.lock:
+                    self.log.append(("tcp", "", "", "rst"))
                 tcp_reset(c)
                 return
             hdr = c.recv(2, socket.MSG_WAITALL)
@@ -618,11 +742,10 @@ class FaultDns:
 # =============================================================================
 def test_inbound_tcp_resets_and_no_spool_leak():
     out_port = free_port()
-    m = Mta("in-rst", out_port, api=True)
-    expected = {}  # rcpt -> sha256(user_payload)
+    m = Mta("in-rst", out_port, api=True, limits='connections = 1\nconnect_rate = "2/s"\n')
+    expected = {}
     aborted_rcpts = set()
 
-    # 1. Inject abrupt TCP RSTs at every inbound SMTP phase (never getting 250).
     aborted_payloads = [
         ("ehlo", b"EHLO res"),
         ("mail", b"EHLO c.example.org\r\nMAIL FROM:<ann@ex"),
@@ -640,7 +763,6 @@ def test_inbound_tcp_resets_and_no_spool_leak():
             tcp_reset(s)
     aborted_rcpts |= {"abort-rcpt@example.net", "abort-hdr@example.net", "abort-body@example.net", "abort-bdat@example.net"}
 
-    # 2. Abrupt TCP RST mid-HTTP POST on /v1/submissions and /api/inject/v1.
     for path, key in [("/v1/submissions", "abort-http-1"), ("/api/inject/v1", "abort-static-1")]:
         partial_http = (
             f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{m.api_port}\r\n"
@@ -654,7 +776,6 @@ def test_inbound_tcp_resets_and_no_spool_leak():
             time.sleep(0.02)
             tcp_reset(s)
 
-    # 3. Interleave clean acknowledged SMTP (250), HTTP (/v1/submissions -> 201), and Static (/api/inject/v1 -> 200).
     for i in range(6):
         rcpt = f"ok-smtp-{i}@example.net"
         body = make_message(f"smtp-{i}")
@@ -684,12 +805,13 @@ def test_inbound_tcp_resets_and_no_spool_leak():
         assert status == 200, (status, resp)
         expected[rcpt] = sha256_hex(body)
 
-    # 4. Restart BloodMTA before starting receiver: verify spool holds EXACTLY len(expected) messages (no partial leaks!).
+    # Restart BloodMTA before starting receiver: verify the restart's OWN log reports
+    # EXACTLY len(expected) messages in the spool (zero partial spool leaks!).
     m.stop()
     r = FaultReceiver(out_port)
     try:
         m.start()
-        assert f"{len(expected)} messages in the spool" in m.text(), m.text()[-800:]
+        assert f"{len(expected)} messages in the spool" in m.last_run_text(), m.last_run_text()[-800:]
         got = r.wait_for_unique_rcpts(expected.keys())
         time.sleep(0.3)
         seen = {}
@@ -717,7 +839,7 @@ def test_outbound_tcp_resets_mid_protocol_and_ambiguous_data():
         "rst_after_dot",  # remote keeps mail, then RST drops 250 -> must retry without loss or corruption!
     ]
     r = FaultReceiver(free_port(), faults=faults)
-    m = Mta("out-rst", r.server_address[1])
+    m = Mta("out-rst", r.server_address[1], limits='connections = 2\n')
     try:
         expected = {}
         for i in range(8):
@@ -726,21 +848,23 @@ def test_outbound_tcp_resets_mid_protocol_and_ambiguous_data():
             m.send_smtp("ann@example.org", rcpt, body)
             expected[rcpt] = sha256_hex(body)
 
-        got = r.wait_for_unique_rcpts(expected.keys(), timeout=30)
+        # Waits until ALL 8 recipients are genuinely acknowledged with 250 OK (including
+        # the retry of whichever message hit rst_after_dot!).
+        got = r.wait_for_unique_rcpts(expected.keys(), timeout=35)
         time.sleep(0.3)
         assert len(r.faults_fired) == len(faults), f"expected all {len(faults)} faults to fire, got {r.faults_fired}"
         assert "rst_after_dot" in r.faults_fired
-        # Verify byte-for-byte integrity on EVERY delivered copy (including duplicates from rst_after_dot).
+        assert len(got) >= len(expected) + 1, "expected at least one duplicate copy from rst_after_dot retry"
         seen = {}
         for _, rcpt, raw_body, _ in got:
             digest = sha256_hex(extract_user_payload(raw_body))
             assert digest == expected[rcpt], f"corrupted mail for {rcpt}"
             seen[rcpt] = digest
         assert seen == expected
-        # Restart check: queue must be completely empty (0 stuck messages).
+        # Restart check against this restart's OWN log slice: queue must be completely empty.
         m.stop()
         m.start()
-        assert "0 messages in the spool" in m.text(), m.text()[-500:]
+        assert "0 messages in the spool" in m.last_run_text(), m.last_run_text()[-500:]
         m.stop()
     finally:
         r.close()
@@ -750,7 +874,6 @@ def test_outbound_tcp_resets_mid_protocol_and_ambiguous_data():
 # Test 3: Slow byte-by-byte peers & half-open stalls (no worker wedging)
 # =============================================================================
 def test_slow_byte_by_byte_peers_and_half_open_stalls():
-    # Two MX targets: MX1 stalls half-open, MX2 is slow 1-byte-at-a-time then normal.
     port = free_port()
     stall_rx = FaultReceiver(port, faults=["stall", "stall", "stall"], host="127.0.0.2")
     slow_rx = FaultReceiver(port, faults=["slow_1byte", "slow_1byte"], host="127.0.0.3")
@@ -763,7 +886,6 @@ def test_slow_byte_by_byte_peers_and_half_open_stalls():
     m = Mta("slow-stall", port, dns=dns.port)
     stalled_in = []
     try:
-        # 1. Open 6 half-open inbound SMTP clients that hang mid-command and mid-DATA.
         for i in range(6):
             s = socket.create_connection(("127.0.0.1", m.port), timeout=5)
             s.recv(512)
@@ -773,11 +895,9 @@ def test_slow_byte_by_byte_peers_and_half_open_stalls():
                 s.sendall(b"EHLO hang")
             stalled_in.append(s)
 
-        # 2. Also send one message to the half-open stalling outbound MX1 so an outbound slot is stalled.
         m.send_smtp("ann@example.org", "u@stalled.example.net", make_message("stalled-out"))
         time.sleep(0.2)
 
-        # 3. Inbound slow byte-by-byte DATA and BDAT messages to the slow 1-byte outbound receiver!
         expected = {}
         for idx, use_bdat in enumerate((False, True)):
             rcpt = f"slow-{idx}@slow.example.net"
@@ -806,13 +926,12 @@ def test_slow_byte_by_byte_peers_and_half_open_stalls():
                     assert f.readline().startswith(b"250")
                 s.sendall(b"QUIT\r\n")
                 f.readline()
+                f.close()
 
-        # Healthy mail must arrive promptly despite stalled inbound and stalled outbound MX1!
         got = slow_rx.wait_for_unique_rcpts(expected.keys(), timeout=20)
         for _, rcpt, raw_body, _ in got:
             assert sha256_hex(extract_user_payload(raw_body)) == expected[rcpt]
 
-        # Close all stalled inbound clients and release stalled MX1 before clean shutdown.
         for s in stalled_in:
             tcp_reset(s)
         stalled_in.clear()
@@ -834,21 +953,22 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
     in_cert, in_key = make_cert("mx.example.org")
     out_ctx = make_tls_server_ctx("receiver.example.net")
     out_faults = [
-        "tls_rst_handshake",  # partial TLS handshake bytes + raw TCP RST (no close_notify)
-        "tls_rst_mid_data",   # encrypted DATA cut off by raw TCP RST (no close_notify)
-        "tls_rst_after_dot",  # encrypted DATA kept, then raw TCP RST before 250 (no close_notify)
-        "tls_partial",        # fragmented TLS handshake + replies
+        "tls_rst_handshake",  # partial TLS handshake bytes + kernel TCP RST (no close_notify)
+        "tls_rst_mid_data",   # encrypted DATA cut off by kernel TCP RST on SSLSocket (no close_notify)
+        "tls_rst_after_dot",  # encrypted DATA kept, then kernel TCP RST before 250 (no close_notify)
+        "tls_partial",        # MemoryBIO fragmented TLS ciphertext records (7-byte TCP chunks)
     ]
     r = FaultReceiver(free_port(), faults=out_faults, tls_ctx=out_ctx)
     m = Mta(
         "tls-faults", r.server_address[1],
+        limits='connections = 2\n',
         top='outbound_tls = "required"\n',
         extra=f'[tls]\ncert_file = "{in_cert}"\nkey_file = "{in_key}"\n',
     )
     trust = ssl.create_default_context(cafile=in_cert)
     trust.check_hostname = False
     try:
-        # 1. Inbound STARTTLS: abrupt TCP RST without close_notify mid-handshake & mid-encrypted DATA.
+        # 1a. Inbound STARTTLS: abrupt TCP RST mid-ClientHello (close makefile wrapper before RST!).
         with socket.create_connection(("127.0.0.1", m.port), timeout=5) as s:
             f = s.makefile("rb")
             assert f.readline().startswith(b"220")
@@ -857,35 +977,35 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
                 pass
             s.sendall(b"STARTTLS\r\n")
             assert f.readline().startswith(b"220")
-            # Send partial TLS ClientHello record header (5 bytes) and abruptly RST!
             s.sendall(b"\x16\x03\x01\x00\x40\x01\x00")
             time.sleep(0.02)
-            tcp_reset(s)
+            tcp_reset(s, f)
 
-        with socket.create_connection(("127.0.0.1", m.port), timeout=5) as raw:
-            f = raw.makefile("rb")
-            assert f.readline().startswith(b"220")
-            raw.sendall(b"EHLO tls-mid.example.org\r\n")
-            while f.readline()[3:4] == b"-":
-                pass
-            raw.sendall(b"STARTTLS\r\n")
-            assert f.readline().startswith(b"220")
-            f.close()
-            tls_sock = trust.wrap_socket(raw, server_hostname="mx.example.org")
-            tf = tls_sock.makefile("rb")
-            tls_sock.sendall(b"EHLO tls-mid.example.org\r\n")
-            while tf.readline()[3:4] == b"-":
-                pass
-            tls_sock.sendall(b"MAIL FROM:<ann@example.org>\r\nRCPT TO:<abort-tls@example.net>\r\nDATA\r\n")
-            assert tf.readline().startswith(b"250")
-            assert tf.readline().startswith(b"250")
-            assert tf.readline().startswith(b"354")
-            tls_sock.sendall(b"From: ann@example.org\r\nSubject: truncated-tls\r\n\r\nno terminator")
-            time.sleep(0.02)
-            # Raw RST on underlying socket without TLS close_notify!
-            tcp_reset(raw)
+        # 1b. Inbound STARTTLS: abrupt kernel TCP RST on active SSLSocket mid-encrypted DATA (no close_notify).
+        raw = socket.create_connection(("127.0.0.1", m.port), timeout=5)
+        f = raw.makefile("rb")
+        assert f.readline().startswith(b"220")
+        raw.sendall(b"EHLO tls-mid.example.org\r\n")
+        while f.readline()[3:4] == b"-":
+            pass
+        raw.sendall(b"STARTTLS\r\n")
+        assert f.readline().startswith(b"220")
+        f.close()
+        tls_sock = trust.wrap_socket(raw, server_hostname="mx.example.org")
+        tf = tls_sock.makefile("rb")
+        tls_sock.sendall(b"EHLO tls-mid.example.org\r\n")
+        while tf.readline()[3:4] == b"-":
+            pass
+        tls_sock.sendall(b"MAIL FROM:<ann@example.org>\r\nRCPT TO:<abort-tls@example.net>\r\nDATA\r\n")
+        assert tf.readline().startswith(b"250")
+        assert tf.readline().startswith(b"250")
+        assert tf.readline().startswith(b"354")
+        tls_sock.sendall(b"From: ann@example.org\r\nSubject: truncated-tls\r\n\r\nno terminator")
+        time.sleep(0.02)
+        # Close makefile wrapper first, then RST the active SSLSocket (no TLS close_notify!).
+        tcp_reset(tls_sock, tf)
 
-        # 2. Inbound STARTTLS with tiny partial TLS writes (using memory BIO so ciphertext is sent 5 bytes at a time!).
+        # 2. Inbound STARTTLS with tiny partial TLS ciphertext records via MemoryBIO (5-byte TCP chunks!).
         expected = {}
         rcpt_frag = "tls-frag@example.net"
         body_frag = make_message("tls-frag", size_lines=10)
@@ -893,22 +1013,21 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
 
         in_bio, out_bio = ssl.MemoryBIO(), ssl.MemoryBIO()
         ssl_obj = trust.wrap_bio(in_bio, out_bio, server_hostname="mx.example.org")
-        with socket.create_connection(("127.0.0.1", m.port), timeout=10) as raw:
-            f = raw.makefile("rb")
-            assert f.readline().startswith(b"220")
-            raw.sendall(b"EHLO bio.example.org\r\n")
-            while f.readline()[3:4] == b"-":
+        with socket.create_connection(("127.0.0.1", m.port), timeout=10) as raw2:
+            f2 = raw2.makefile("rb")
+            assert f2.readline().startswith(b"220")
+            raw2.sendall(b"EHLO bio.example.org\r\n")
+            while f2.readline()[3:4] == b"-":
                 pass
-            raw.sendall(b"STARTTLS\r\n")
-            assert f.readline().startswith(b"220")
-            f.close()
+            raw2.sendall(b"STARTTLS\r\n")
+            assert f2.readline().startswith(b"220")
+            f2.close()
 
             def bio_flush_fragmented(chunk=5):
                 data = out_bio.read()
                 if data:
-                    send_slow(raw, data, chunk=chunk, delay=0.0002)
+                    send_slow(raw2, data, chunk=chunk, delay=0.0002)
 
-            # Fragmented TLS handshake
             while True:
                 try:
                     ssl_obj.do_handshake()
@@ -916,7 +1035,7 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
                     break
                 except ssl.SSLWantReadError:
                     bio_flush_fragmented(7)
-                    in_bio.write(raw.recv(4096))
+                    in_bio.write(raw2.recv(4096))
 
             def bio_send(plain):
                 ssl_obj.write(plain)
@@ -928,7 +1047,7 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
                     try:
                         buf += ssl_obj.read(4096)
                     except ssl.SSLWantReadError:
-                        chunk = raw.recv(4096)
+                        chunk = raw2.recv(4096)
                         assert chunk, f"EOF waiting for {needle!r}, got {buf!r}"
                         in_bio.write(chunk)
                 return buf
@@ -941,10 +1060,10 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
             bio_send(stuffed)
             ack = bio_recv_until(b"250 2.0.0 Queued")
             assert b"250 2.0.0 Queued" in ack
-            # Abrupt close without close_notify AFTER 250 OK: message is already durably accepted!
-            tcp_reset(raw)
+            # Abrupt RST without close_notify AFTER 250 OK: message is already durably accepted!
+            tcp_reset(raw2)
 
-        # 3. Send 3 more messages over standard STARTTLS so all 4 outbound TLS faults fire & recover under required TLS.
+        # 3. Send 3 more messages over standard STARTTLS so all 4 outbound TLS faults fire & recover.
         for i in range(3):
             rcpt = f"tls-out-{i}@example.net"
             body = make_message(f"tls-out-{i}", size_lines=8)
@@ -953,9 +1072,10 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
                 c.starttls(context=trust)
                 c.sendmail("ann@example.org", [rcpt], body)
 
-        got = r.wait_for_unique_rcpts(expected.keys(), timeout=30)
+        got = r.wait_for_unique_rcpts(expected.keys(), timeout=35)
         time.sleep(0.3)
         assert len(r.faults_fired) == len(out_faults), f"expected all TLS faults to fire: {r.faults_fired}"
+        assert len(got) >= len(expected) + 1, "expected tls_rst_after_dot retry copy"
         seen = {}
         for _, rcpt, raw_body, tls_ver in got:
             assert rcpt != "abort-tls@example.net", "aborted TLS transaction leaked!"
@@ -964,6 +1084,9 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
             assert digest == expected[rcpt]
             seen[rcpt] = digest
         assert seen == expected
+        m.stop()
+        m.start()
+        assert "0 messages in the spool" in m.last_run_text(), m.last_run_text()[-500:]
         m.stop()
     finally:
         r.close()
@@ -983,11 +1106,9 @@ def test_dns_faults_truncation_tcp_fallback_malformed_and_recovery():
         ("mx.tcpok.example.net", "A"): ["127.0.0.1"],
         ("mx.tcpok.example.net", "AAAA"): [],
     })
-    # Scripted UDP & TCP DNS faults before recovery:
-    # - UDP drop (timeout), malformed compression loop, garbage, SERVFAIL,
-    # - TC=1 truncated UDP -> TCP RST, TCP truncated length prefix, TCP garbage,
-    # - TC=1 truncated UDP -> slow 1-byte TCP success!
-    dns.udp_faults = ["drop", "loop", "garbage", "servfail", "tc", "tc", "tc"]
+    # Phase 1: UDP drop, compression loop, garbage, SERVFAIL, then 4x TC=1 hitting
+    # TCP RST, truncated length prefix, TCP garbage, and slow 1-byte TCP success!
+    dns.udp_faults = ["drop", "loop", "garbage", "servfail", "tc", "tc", "tc", "tc"]
     dns.tcp_faults = ["rst", "trunc_len", "garbage", "slow"]
 
     m = Mta("dns-faults", r.server_address[1], dns=dns.port)
@@ -999,11 +1120,10 @@ def test_dns_faults_truncation_tcp_fallback_malformed_and_recovery():
             m.send_smtp("ann@example.org", rcpt, body)
             expected[rcpt] = sha256_hex(body)
 
-        # Wait until DNS faults have been exercised and recovery delivers all 4 messages.
         got = r.wait_for_unique_rcpts(expected.keys(), timeout=35)
         time.sleep(0.3)
 
-        # Also test TC=1 -> slow 1-byte TCP fallback explicitly on a fresh domain.
+        # Phase 2: Explicit TC=1 -> slow 1-byte TCP fallback on a fresh domain.
         with dns.lock:
             dns.udp_faults = ["tc"]
             dns.tcp_faults = ["slow"]
@@ -1019,11 +1139,12 @@ def test_dns_faults_truncation_tcp_fallback_malformed_and_recovery():
             assert digest == expected[rcpt]
             seen[rcpt] = digest
         assert seen == expected
-        # Crucially: ZERO false bounces on transient/malformed DNS faults!
         assert not m.events("bounced"), f"DNS faults caused false bounce: {m.events('bounced')}"
         with dns.lock:
+            assert any(proto == "tcp" and act == "rst" for proto, _, _, act in dns.log), dns.log
+            assert any(proto == "tcp" and act == "trunc_len" for proto, _, _, act in dns.log), dns.log
+            assert any(proto == "tcp" and act == "garbage" for proto, _, _, act in dns.log), dns.log
             assert any(proto == "tcp" and act == "slow" for proto, _, _, act in dns.log), dns.log
-            assert any(act in ("rst", "trunc_len", "garbage") for _, _, _, act in dns.log), dns.log
         m.stop()
     finally:
         r.close()
@@ -1034,17 +1155,16 @@ def test_dns_faults_truncation_tcp_fallback_malformed_and_recovery():
 # Test 6: Temporary network partition, multi-worker recovery, FD & RSS baseline
 # =============================================================================
 def test_temporary_partition_workers_fd_and_memory_baseline():
-    # Part A: Single-worker HTTP journal + SMTP under full outbound partition + inbound RST storm,
-    # verifying 250 / 201 / 200 delivery + FD & RSS return to baseline.
+    # Part A: Single-worker HTTP journal + SMTP under full outbound partition + inbound RST storm.
+    # Bound connections/connect_rate so slow CI disks cannot trigger 10x parallel backoff doublings.
     out_port = free_port()
-    m = Mta("partition-api", out_port, api=True)
+    m = Mta("partition-api", out_port, api=True, limits='connections = 1\nconnect_rate = "2/s"\n')
     time.sleep(0.2)
     base_fds = m.fd_count()
     base_rss = m.rss_mb()
 
     expected = {}
     aborted = set()
-    # Partition is ACTIVE: nothing is listening on out_port (ECONNREFUSED).
     for i in range(15):
         rcpt = f"part-smtp-{i}@example.net"
         body = make_message(f"psmtp-{i}")
@@ -1072,7 +1192,6 @@ def test_temporary_partition_workers_fd_and_memory_baseline():
         assert st == 200
         expected[rcpt] = sha256_hex(body)
 
-    # Storm of 25 aborted inbound TCP connections (some with multi-KB partial DATA bodies).
     for i in range(25):
         aborted.add(f"storm-{i}@example.net")
         with socket.create_connection(("127.0.0.1", m.port), timeout=5) as s:
@@ -1085,10 +1204,9 @@ def test_temporary_partition_workers_fd_and_memory_baseline():
             )
             tcp_reset(s)
 
-    # Heal partition: bring receiver online with 2 brief post-heal RSTs, then healthy.
     r = FaultReceiver(out_port, faults=["rst_accept", "rst_ehlo"])
     try:
-        got = r.wait_for_unique_rcpts(expected.keys(), timeout=30)
+        got = r.wait_for_unique_rcpts(expected.keys(), timeout=35)
         time.sleep(0.5)
         seen = {}
         for _, rcpt, raw_body, _ in got:
@@ -1098,7 +1216,6 @@ def test_temporary_partition_workers_fd_and_memory_baseline():
             seen[rcpt] = digest
         assert seen == expected
 
-        # Wait briefly for idle outbound sockets to close and check FD + RSS return near baseline.
         end = time.time() + 5
         while time.time() < end and m.fd_count() > base_fds + 4:
             time.sleep(0.05)
@@ -1111,8 +1228,11 @@ def test_temporary_partition_workers_fd_and_memory_baseline():
         r.close()
 
     # Part B: Multi-worker relay (`workers = 2`) under partition + outbound resets + recovery.
+    # Multi-worker mode disallows rate limits (`connect_rate`/`message_rate`) and requires
+    # `connections >= workers`; `connections = 2` caps each worker to 1 outbound slot so a
+    # short partition cannot multiply exponential backoff via parallel connection failures.
     w_port = free_port()
-    mw = Mta("partition-workers", w_port, workers=2, env={"BLOOD_THREADS": "4"})
+    mw = Mta("partition-workers", w_port, workers=2, limits='connections = 2\n', env={"BLOOD_THREADS": "4"})
     time.sleep(0.2)
     w_base_fds = mw.fd_count()
     w_expected = {}
@@ -1123,7 +1243,7 @@ def test_temporary_partition_workers_fd_and_memory_baseline():
         w_expected[rcpt] = sha256_hex(body)
     rw = FaultReceiver(w_port, faults=["rst_accept", "rst_data_mid", "rst_after_dot"])
     try:
-        got = rw.wait_for_unique_rcpts(w_expected.keys(), timeout=30)
+        got = rw.wait_for_unique_rcpts(w_expected.keys(), timeout=35)
         time.sleep(0.5)
         seen = {}
         for _, rcpt, raw_body, _ in got:
