@@ -16,6 +16,8 @@ priv struct HttpRequest {
     priv ws_key: str = ""
     priv key: str = ""
     priv body: str = ""
+    priv binary: bool = false
+    priv raw_body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Only fixed codes leave this parser. Raw input can contain credentials.
@@ -26,6 +28,7 @@ priv struct HttpHead {
     priv request: HttpRequest
     priv host: bool = false
     priv json: bool = false
+    priv binary: bool = false
     priv has_content_type: bool = false
     priv has_auth: bool = false
     priv connection: bool = false
@@ -69,12 +72,18 @@ priv fn http_body_start(input: [u8], mut checked: u64) -> Option<u64> fails { Ht
 /// Pass the entire buffer after each append. Scan new bytes only, parse the
 /// headers once, and check the number of body bytes before decoding UTF-8.
 priv fn parse_verified_http(mut p: HttpParser, input: [u8], verify: |str, [u8]| -> bool) -> Option<HttpRequest> fails { HttpError } {
+    parse_verified_http_limit(mut p, input, HTTP_BODY_LIMIT, verify)?
+}
+
+priv fn parse_verified_http_limit(mut p: HttpParser, input: [u8], xfer_limit: u64, verify: |str, [u8]| -> bool) -> Option<HttpRequest> fails { HttpError } {
     if input.len < p.checked { fail bad_http() }
     if p.start == 0 {
         let .Some(start) = http_body_start(input, mut p.checked)? else { return .None }
-        let head = http_head(input[0..start], verify)?
+        let head = http_head(input[0..start], xfer_limit, verify)?
         let path = head.request.path
-        let limit = if head.request.method == "POST" &&
+        let limit = if head.request.method == "POST" && path == "/api/xfer/inject/v1" {
+            xfer_limit
+        } else if head.request.method == "POST" &&
             (path == "/api/inject/v1" || path == "/v1/submissions" || path == "/v1/validate") {
             p.submission_limit
         } else { HTTP_BODY_LIMIT }
@@ -93,25 +102,32 @@ priv fn parse_verified_http(mut p: HttpParser, input: [u8], verify: |str, [u8]| 
         if !std.bytes.eq(input[p.start..input.len], b"null") { fail bad_http() }
         return .Some(move request)
     }
+    if request.binary {
+        let raw = std.bytes.Bytes.with_capacity(input.len - p.start)
+        raw.push_bytes(input[p.start..input.len])
+        request.raw_body = move raw
+        return .Some(move request)
+    }
     request.body = std.text.from_utf8_slice(input[p.start..input.len]) catch { _ => fail HttpError { status: 400, code: "invalid_utf8" } }
     .Some(request)
 }
 
-priv fn http_head(input: [u8], verify: |str, [u8]| -> bool) -> HttpHead fails { HttpError } {
+priv fn http_head(input: [u8], xfer_limit: u64, verify: |str, [u8]| -> bool) -> HttpHead fails { HttpError } {
     let start = input.len
     let first = std.bytes.find_byte(input, 0, start, '\r')
     let head = HttpHead { request: http_request_line(input[0..first])? }
     let at = first + 2
     while at < start - 2 {
         let end = std.bytes.find_byte(input, at, start, '\r')
-        http_field(mut head, input[at..end], verify)?
+        http_field(mut head, input[at..end], xfer_limit, verify)?
         at = end + 2
     }
     if !head.host { fail bad_http() }
     if head.request.method != "GET" {
         if head.length is .None { fail HttpError { status: 411, code: "length_required" } }
-        if !head.json { fail HttpError { status: 415, code: "unsupported_media_type" } }
+        if !head.json && !head.binary { fail HttpError { status: 415, code: "unsupported_media_type" } }
     }
+    head.request.binary = head.binary
     if head.request.method == "GET" && (head.length ?? 0) != 0 {
         if !is_admin_path(head.request.path) || head.request.path.starts_with("/api/admin/events/") ||
             !head.json || head.length != .Some(4) { fail bad_http() }
@@ -170,7 +186,7 @@ priv fn has_token(value: [u8], want: str) -> bool {
     false
 }
 
-priv fn http_field(mut head: HttpHead, line: [u8], verify: |str, [u8]| -> bool) fails { HttpError } {
+priv fn http_field(mut head: HttpHead, line: [u8], xfer_limit: u64, verify: |str, [u8]| -> bool) fails { HttpError } {
     let colon = std.bytes.find_byte(line, 0, line.len, ':')
     if colon == 0 || colon == line.len { fail bad_http() }
     let name = line[0..colon]
@@ -183,17 +199,20 @@ priv fn http_field(mut head: HttpHead, line: [u8], verify: |str, [u8]| -> bool) 
         head.host = true
     } else if http_is(name, "content-length") {
         if head.length is .Some(_) || value.len == 0 { fail bad_http() }
+        let hard_cap = if head.request.path == "/api/xfer/inject/v1" {
+            std.num.max(MAX_REQUEST_BYTES, xfer_limit)
+        } else { MAX_REQUEST_BYTES }
         let length: u64 = 0
         for c in value {
             if c < '0' || c > '9' { fail bad_http() }
             length = length * 10 + (c - '0').to_u64()
-            if length > MAX_REQUEST_BYTES { fail HttpError { status: 413, code: "body_too_large" } }
+            if length > hard_cap { fail HttpError { status: 413, code: "body_too_large" } }
         }
         head.length = .Some(length)
     } else if http_is(name, "transfer-encoding") || http_is(name, "trailer") {
         fail bad_http()
     } else if http_is(name, "content-encoding") &&
-        (head.request.path == "/api/inject/v1" || is_admin_path(head.request.path)) {
+        (head.request.path == "/api/inject/v1" || head.request.path == "/api/xfer/inject/v1" || is_admin_path(head.request.path)) {
         fail HttpError { status: 415, code: "unsupported_media_type" }
     } else if http_is(name, "expect") {
         fail HttpError { status: 417, code: "expectation_failed" }
@@ -201,7 +220,8 @@ priv fn http_field(mut head: HttpHead, line: [u8], verify: |str, [u8]| -> bool) 
         if head.has_content_type { fail bad_http() }
         head.has_content_type = true
         head.json = http_json(value)
-        if head.request.method != "GET" && !head.json {
+        head.binary = head.request.path == "/api/xfer/inject/v1" && http_is(value, "application/octet-stream")
+        if head.request.method != "GET" && !head.json && !head.binary {
             fail HttpError { status: 415, code: "unsupported_media_type" }
         }
     } else if http_is(name, "prefer") {
@@ -235,7 +255,12 @@ priv fn http_field(mut head: HttpHead, line: [u8], verify: |str, [u8]| -> bool) 
     } else if http_is(name, "idempotency-key") {
         if !head.request.key.is_empty() { fail bad_http() }
         head.request.key = std.text.from_utf8_slice(value) catch { _ => fail bad_http() }
-        if !valid_key(head.request.key) { fail bad_http() }
+        let ok = if head.request.path == "/api/xfer/inject/v1" {
+            cluster.valid_xfer_id(head.request.key)
+        } else {
+            valid_key(head.request.key)
+        }
+        if !ok { fail bad_http() }
     }
 }
 

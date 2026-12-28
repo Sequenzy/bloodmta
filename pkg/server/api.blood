@@ -68,7 +68,9 @@ priv struct ApiClient {
     priv reserved: u64 = 0
     priv working: bool = false
     priv prepared: Option<Result<Intent, Answer>> = .None
+    priv sending: bool = false
     priv reuse: bool = false
+    priv xfer_only: bool = false
     priv link: Link
     priv input: std.bytes.Bytes
     priv parser: HttpParser = HttpParser {}
@@ -93,6 +95,14 @@ priv fn problem(status: i32, code: str, field_name: str, retryable: bool) -> Ans
 }
 
 priv fn accept_api(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    accept_http_listener(mut s, index, false)
+}
+
+priv fn accept_xfer(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    accept_http_listener(mut s, index, true)
+}
+
+priv fn accept_http_listener(mut s: Server, index: u64, xfer_tls: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if index >= s.listeners.len() || s.stopping { return }
     for _ in 0..API_CONNECTIONS {
         let raw: i32 = -1
@@ -108,7 +118,15 @@ priv fn accept_api(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll,
         while i < s.api_clients.len() && s.api_clients[i].link.live { i += 1 }
         if i >= API_CONNECTIONS { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
         s.serial = s.serial.wrapping_add(1)
-        let client = ApiClient { link: new_link(raw, s.serial, now_ms() + API_TIMEOUT_MS), input: std.bytes.Bytes.with_capacity(READ_SIZE) }
+        let client = ApiClient {
+            xfer_only: xfer_tls,
+            link: new_link(raw, s.serial, now_ms() + API_TIMEOUT_MS),
+            input: std.bytes.Bytes.with_capacity(READ_SIZE),
+        }
+        if xfer_tls && !secure_link(mut client.link, false, "", false) {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            continue
+        }
         if i == s.api_clients.len() { s.api_clients.push(client) } else { s.api_clients[i] = client }
         if (try std.sys.Poll.register(mut s.poller, raw, token(API, i, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
             close_api(mut s, i)
@@ -136,6 +154,8 @@ priv fn close_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secu
     release_upload(mut s, i)
     clear_input(mut s.api_clients[i])
     s.api_clients[i].request = .None
+    s.api_clients[i].sending = false
+    s.api_clients[i].reuse = false
     close_link(mut s.api_clients[i].link, mut s.poller)
 }
 
@@ -143,6 +163,7 @@ priv fn flush_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secu
     if !flush_link(mut s.api_clients[i].link, mut s.poller, API, i) { close_api(mut s, i); return }
     if !is_flushed(s.api_clients[i].link) { return }
     if !s.api_clients[i].reuse || s.stopping { close_api(mut s, i); return }
+    s.api_clients[i].sending = false
     s.api_clients[i].reuse = false
     s.api_clients[i].link.closing = false
     if s.api_clients[i].input.cap() < READ_SIZE { s.api_clients[i].input = std.bytes.Bytes.with_capacity(READ_SIZE) }
@@ -176,11 +197,22 @@ priv fn reply_api(mut s: Server, i: u64, answer: Answer) needs { std.sys.Net, st
     out.push_str("Content-Type: $media\r\nContent-Length: $size\r\n\r\n")
     out.push_str(answer.body)
     s.api_clients[i].link.out = move out
-    s.api_clients[i].link.closing = true
+    s.api_clients[i].sending = true
+    s.api_clients[i].link.closing = !s.api_clients[i].reuse || s.stopping
     flush_api(mut s, i)
 }
 
-priv fn read_api(mut c: ApiClient) -> Got needs { std.sys.Net } {
+priv fn read_api(mut c: ApiClient, mut buf: std.bytes.Bytes, mut raw: std.bytes.Bytes) -> Got needs { std.sys.Net, secure.Tls } {
+    if c.link.tls is .Some(_) {
+        let got = read_link(mut c.link, mut buf, mut raw)
+        if !buf.is_empty() {
+            c.input.push_bytes(buf.view_of())
+            let wipe = buf.slice_mut(0, buf.len())
+            std.mem.volatile_zero(mut wipe)
+            buf.clear()
+        }
+        return got
+    }
     // Do not reallocate a partially read bearer token. Once the header is
     // complete it is wiped before a later body read may grow the allocation.
     // Read a common attachment and its header together. http_body_start
@@ -190,11 +222,19 @@ priv fn read_api(mut c: ApiClient) -> Got needs { std.sys.Net } {
     receive_upto(c.link, mut c.input, limit)
 }
 
-priv fn parse_api_input(mut c: ApiClient, config: Option<ApiConfig>) -> Option<HttpRequest> fails { HttpError } {
-    let .Some(api) = config else { fail HttpError { status: 401, code: "unauthorized" } }
+priv fn parse_api_input(mut c: ApiClient, config: Option<ApiConfig>, cluster_cfg: Option<cluster.ClusterConfig>, max_message: u64) -> Option<HttpRequest> fails { HttpError } {
+    let xfer_limit = if cluster_cfg is .Some(_) {
+        std.num.max(HTTP_BODY_LIMIT, (max_message / 3).saturating_mul(4).saturating_add(131_072))
+    } else { HTTP_BODY_LIMIT }
     let first = c.parser.start == 0
-    if first { c.parser.submission_limit = api.max_request_bytes }
-    let request = parse_verified_http(mut c.parser, c.input.view_of(), { path, bytes =>
+    if first { c.parser.submission_limit = if config is .Some(a) { a.max_request_bytes } else { HTTP_BODY_LIMIT } }
+    let xfer_only = c.xfer_only
+    let request = parse_verified_http_limit(mut c.parser, c.input.view_of(), xfer_limit, { path, bytes =>
+        if path == "/api/xfer/inject/v1" {
+            return cluster_cfg is .Some(cc) && cc.xfer_token_sha256 is .Some(digest) && verify_token(digest, bytes)
+        }
+        if xfer_only { return false }
+        let .Some(api) = config else { return false }
         if is_admin_path(path) {
             api.admin_token_sha256 is .Some(digest) && verify_token(digest, bytes)
         } else { verify_token(api.login.token_sha256, bytes) }
@@ -207,9 +247,17 @@ priv fn parse_api_input(mut c: ApiClient, config: Option<ApiConfig>) -> Option<H
 }
 
 priv fn api_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
-    if s.api_clients[i].link.closing {
-        if ev.error || ev.hangup { close_api(mut s, i) } else if ev.writable { flush_api(mut s, i) }
+    if s.api_clients[i].sending || s.api_clients[i].link.closing {
+        if ev.error || ev.hangup { close_api(mut s, i) }
+        else if ev.writable { flush_api(mut s, i) }
+        else if ev.readable && s.api_clients[i].link.reading {
+            s.api_clients[i].link.reading = false
+            let _ = try std.sys.Poll.modify(mut s.poller, s.api_clients[i].link.fd, token(API, i, s.api_clients[i].link.serial), std.sys.Interest.of(.Writable))
+        }
         return
+    }
+    if ev.writable && s.api_clients[i].link.tls is .Some(_) {
+        if !flush_link(mut s.api_clients[i].link, mut s.poller, API, i) { close_api(mut s, i); return }
     }
     if (ev.error || ev.hangup) && !ev.readable { close_api(mut s, i); return }
     if !ev.readable || s.api_clients[i].request is .Some(_) || s.api_clients[i].working { return }
@@ -220,12 +268,21 @@ priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, se
     // A header and the body may have arrived in separate writes. Drain
     // at most one more ready chunk before returning to the other sockets.
     let request = loop (again: bool = true) {
-        match read_api(mut s.api_clients[i]) {
-            .Bytes => {}
-            .Nothing => return
+        match read_api(mut s.api_clients[i], mut s.buf, mut s.raw) {
+            .Bytes | .Secured => {
+                if s.api_clients[i].link.tls is .Some(_) {
+                    if !flush_link(mut s.api_clients[i].link, mut s.poller, API, i) { close_api(mut s, i); return }
+                }
+            }
+            .Nothing => {
+                if s.api_clients[i].link.tls is .Some(_) {
+                    if !flush_link(mut s.api_clients[i].link, mut s.poller, API, i) { close_api(mut s, i) }
+                }
+                return
+            }
             _ => { close_api(mut s, i); return }
         }
-        let parsed = parse_api_input(mut s.api_clients[i], s.config.api) catch {
+        let parsed = parse_api_input(mut s.api_clients[i], s.config.api, s.config.cluster, s.config.max_message) catch {
             error => { clear_input(mut s.api_clients[i]); reply_api(mut s, i, problem(error.status, error.code, "request", false)); return }
         }
         // The fixed first read is already bounded by API_CONNECTIONS. Reserve
@@ -251,7 +308,8 @@ priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, se
         if !again || s.api_clients[i].parser.start == 0 { return }
         continue(false)
     }
-    s.api_clients[i].reuse = s.config.api is .Some(api) && api.keep_alive && request is .Some(r) && !r.close
+    let keep_alive = (s.api_clients[i].xfer_only || (s.config.api is .Some(api) && api.keep_alive))
+    s.api_clients[i].reuse = keep_alive && request is .Some(r) && !r.close
     // Header secrets have already been wiped once headers completed.
     // Retain a bounded buffer only for a persistent connection.
     if s.api_clients[i].reuse && s.api_clients[i].input.cap() == READ_SIZE {
@@ -283,6 +341,7 @@ priv fn run_api(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std
     if !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { return }
     if now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i); return }
     if async_msg && s.api_clients[i].request is .Some(req) && req.authorized && req.method == "POST" &&
+        (!s.xfer_draining || req.path == "/v1/validate") &&
         (req.path == "/v1/submissions" || req.path == "/v1/validate" ||
             (req.path == "/api/inject/v1" && s.config.api is .Some(a) && a.kumo_static && a.journal_receipts)) &&
         (s.pending_api.is_empty() || !s.pending_api.contains(req.key)) {
