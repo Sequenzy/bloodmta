@@ -13,8 +13,13 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   ipv4 = "192.0.2.10"         # and `ipv6`
     #   ehlo = "a.out.example.org"  # `hostname` if left out
     #   [[pool]]
+    #   name = "primary"             # optional name for inspection and rebind (`egress_pool`)
     #   sources = { a = 1, b = 3 }
     #   sender_domains = ["news.example.org"]  # without it, the pool is for everybody else
+    #   [[pool]]
+    #   name = "backup"
+    #   sources = { b = 1 }
+    #   default = false              # named standby pool, used only when mail is rebound to it
     # Google, Microsoft, Yahoo and Apple have careful limits of their own, for each source. Change
     # them, or add other providers. [limits] is for each set of mail servers outside of these.
     #   [limits]

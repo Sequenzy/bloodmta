@@ -338,7 +338,7 @@ def parse_admin_metrics():
         if line.startswith("# TYPE "):
             _, _, current, kind = line.split()
             assert current not in result
-            assert kind == ("counter" if current.startswith("total_messages_") else "gauge")
+            assert kind == ("counter" if current.startswith("total_") else "gauge")
             result[current] = {}
             continue
         name, _, value, count = re.fullmatch(r'(\w+)(?:\{(\w+)="([^"]*)"\})? (\d+)', line).groups()

@@ -33,6 +33,8 @@ repository or external mail account is required.
   can use a second idle worker for two RSA signatures on one message.
   See [sustained delivery results](bench/mta/results/sustained/README.md)
   for the effects of quota checks and signing time on throughput.
+  The [v5 delivery measurements](bench/mta/results/delivery-cpu/README.md)
+  compare CPU time per message and throughput at fixed CPU budgets.
 - [Delivery limits](docs/configuration.md) bound outbound connections,
   message buffers and outstanding MX lookups. A fixed relay with
   `outbound_tls = "verified"` now requires `smart_host_name`.

@@ -7,6 +7,7 @@ pub struct Selection {
     pub campaign: str = ""
     pub tenant: str = ""
     pub domain: str = ""
+    @std.Json(omit_empty) pub routing_domain: str = ""
     pub queue_names: Vec<str> = []
     pub name: str = ""
 }
@@ -20,6 +21,7 @@ pub struct Rule {
     pub selector: Selection
     pub reason: str
     pub expires_ms: u64
+    pub suppress_logging: bool = false
     pub bounced: Map<str, u64> = Map.new<str, u64>()
     pub total: u64 = 0
     pub failed: bool = false
@@ -50,7 +52,9 @@ priv struct QueueName {
     priv campaign: str
     priv tenant: str
     priv domain: str
+    priv routing_domain: str = ""
     priv name: str
+    priv last_changed_ms: u64 = 0
 }
 
 priv fn visible_name(campaign: str, tenant: str, domain: str) -> str {
@@ -64,12 +68,24 @@ priv fn visible_tenant(tenant: str) -> str {
     tenant.clone()
 }
 
+priv fn touch_queue(mut e: Engine, id: u32, ms: u64) {
+    if !e.settings.queue_admin || id.to_u64() >= e.admin.names.len() { return }
+    let at = std.num.max(ms, e.admin.clock_ms)
+    if at > e.admin.names[id.to_u64()].last_changed_ms {
+        e.admin.names[id.to_u64()].last_changed_ms = at
+    }
+}
+
 priv fn register_queue(mut e: Engine, name: str, id: u32) {
     let parts = name.split("\n")
     let tenant = visible_tenant(parts[1])
-    let domain = e.lanes[id.to_u64()].domain.clone()
-    let label = visible_name(parts[0], tenant, domain)
-    e.admin.names.push(QueueName { campaign: parts[0].clone(), tenant, domain, name: label })
+    let lane = e.lanes[id.to_u64()]
+    let domain = lane.domain.clone()
+    let routing_domain = lane.routing_domain.clone()
+    let base = visible_name(parts[0], tenant, domain)
+    let label = if routing_domain.is_empty() { base } else { "$base!$routing_domain" }
+    let stamp = std.num.max(e.admin.clock_ms, e.now.to_u64() * 1000)
+    e.admin.names.push(QueueName { campaign: parts[0].clone(), tenant, domain, routing_domain, name: label, last_changed_ms: stamp })
     if !e.admin.rules.is_empty() { refresh_hold(mut e, id) }
 }
 
@@ -87,7 +103,7 @@ priv fn ready_label(way: Way) -> str {
 }
 
 priv fn specific(sel: Selection) -> bool {
-    let labels = !sel.tenant.is_empty() || !sel.campaign.is_empty() || !sel.domain.is_empty()
+    let labels = !sel.tenant.is_empty() || !sel.campaign.is_empty() || !sel.domain.is_empty() || !sel.routing_domain.is_empty()
     sel.name.is_empty() && (labels != !sel.queue_names.is_empty())
 }
 
@@ -95,7 +111,8 @@ priv fn matches(q: QueueName, sel: Selection) -> bool {
     if !sel.queue_names.is_empty() { return sel.queue_names.contains(q.name) }
     (sel.tenant.is_empty() || q.tenant == sel.tenant) &&
         (sel.campaign.is_empty() || q.campaign == sel.campaign) &&
-        (sel.domain.is_empty() || q.domain == sel.domain)
+        (sel.domain.is_empty() || q.domain == sel.domain) &&
+        (sel.routing_domain.is_empty() || q.routing_domain == sel.routing_domain)
 }
 
 priv fn refresh_hold(mut e: Engine, id: u32) {
@@ -222,6 +239,49 @@ pub struct QueueInfo {
     pub held: bool
     pub site: u32
     pub connections: u32
+    pub last_changed_ms: u64 = 0
+}
+
+pub struct ReadyDetail {
+    pub egress_pool: str
+    pub site_name: str
+    pub limits: queue.Limits
+    pub group_limits: Option<queue.Limits>
+    pub per_connection: u32
+    pub dial_limits: queue.DialLimits
+    pub mx_hosts: Vec<str>
+}
+
+/// Snapshot effective limits, MX hosts and dial throttle state for a ready queue.
+pub fn Engine.admin_ready_detail(e: Engine, name: str, ms: u64) -> Option<ReadyDetail> {
+    if !e.settings.queue_admin { return .None }
+    let found = false
+    let detail = ReadyDetail {
+        egress_pool: "", site_name: "", limits: queue.Limits {}, group_limits: .None,
+        per_connection: e.settings.per_connection, dial_limits: queue.DialLimits {}, mx_hosts: [],
+    }
+    for site in e.routes.keys_view() {
+        let .Some(way) = e.routes.get_view(site) else { continue }
+        if ready_label(way) != name { continue }
+        let dl = e.scheduler.dial_limits(site, ms)
+        if dl.connections is .Some(at) {
+            detail.dial_limits.connections = .Some(std.num.min(at, detail.dial_limits.connections ?? at))
+        }
+        if dl.rate is .Some(at) {
+            detail.dial_limits.rate = .Some(std.num.min(at, detail.dial_limits.rate ?? at))
+        }
+        if !found {
+            found = true
+            let (lim, group) = e.scheduler.site_limits(site)
+            detail.egress_pool = way.pool.clone()
+            detail.site_name = way.route.site.clone()
+            detail.limits = lim
+            detail.group_limits = group
+            detail.per_connection = way.per_connection
+            for h in way.route.hosts { detail.mx_hosts.push(h.name.clone()) }
+        }
+    }
+    if found { .Some(detail) } else { .None }
 }
 
 /// Inspect occupied dial budgets without walking message tokens or building
@@ -246,7 +306,7 @@ pub fn Engine.visit_counts(e: Engine, include_empty: bool, visit: |QueueInfo| ->
         let site = e.scheduler.bound_site(i.to_u32())
         let row = QueueInfo { name: e.admin.names[i].name.clone(), ready_name: ready_name(e, i.to_u32()),
             count: delayed + ready, delayed, ready, held: e.scheduler.is_held(i.to_u32()),
-            site, connections: e.scheduler.connections(site) }
+            site, connections: e.scheduler.connections(site), last_changed_ms: e.admin.names[i].last_changed_ms }
         if !visit(row) { break }
     }
 }
@@ -267,6 +327,8 @@ pub struct Inspection {
     pub received: u32 = 0
     pub campaign: str
     pub tenant: str
+    pub egress_pool: str = ""
+    pub routing_domain: str = ""
 }
 
 priv fn inspect_envelope(e: Engine, r: spool.Ref) -> Inspection needs { std.sys.Fs } fails { spool.Error } {
@@ -275,12 +337,16 @@ priv fn inspect_envelope(e: Engine, r: spool.Ref) -> Inspection needs { std.sys.
     let bytes = std.bytes.Bytes.new()
     e.store.load_envelope(r, mut bytes)?
     let m = mail.Envelope.decode(bytes.view_of()) catch { mail.BadEnvelope {} => fail spool.Error.Corrupt }
+    let egress_pool = ""
+    let routing_domain = ""
     if e.admin.labels.get_view(r.id) is .Some(override) {
         m.campaign = override.campaign.clone()
         m.tenant = override.tenant.clone()
+        egress_pool = override.egress_pool.clone()
+        routing_domain = override.routing_domain.clone()
     }
     Inspection { id: r.id, sender: m.sender, recipient: m.recipient, attempts: info.attempts,
-        due: info.due, received: m.received, tenant: visible_tenant(m.tenant), campaign: m.campaign }
+        due: info.due, received: m.received, tenant: visible_tenant(m.tenant), campaign: m.campaign, egress_pool, routing_domain }
 }
 
 pub fn Engine.admin_lookup(e: Engine, id: u64) -> Option<Inspection> needs { std.sys.Fs } fails { spool.Error } {
@@ -319,7 +385,7 @@ priv fn restore(mut e: Engine, items: Vec<queue.Scheduled>) {
 /// Keep each sweep bounded. On a stage failure only return still-live
 /// tokens. The store holds any unfinished sync for retry. A failed operation
 /// is ambiguous and can never be reported as a successful cancellation.
-priv fn terminate(mut e: Engine, sel: Selection, reason: str, sweeping: str, now: u32) -> Vec<str> needs { std.sys.Fs, spool.Hardware } fails { spool.Error } {
+priv fn terminate(mut e: Engine, sel: Selection, reason: str, sweeping: str, suppress_logging: bool, now: u32) -> Vec<str> needs { std.sys.Fs, spool.Hardware } fails { spool.Error } {
     if e.admin.rule_fault || e.settings.event_journal_bytes != 0 && e.pipeline_failed() { fail .Corrupt }
     if e.has_pending() { fail .BatchFull }
     let mask = selection(e, sel)
@@ -374,18 +440,23 @@ priv fn terminate(mut e: Engine, sel: Selection, reason: str, sweeping: str, now
             restore(mut e, items)
             fail why
         } }
-        e.admin.ending.push(events[i].clone())
-        if e.settings.record_details && i < details.len() { e.admin.ending_detailed.push(details[i].clone()) }
+        if !suppress_logging || expired {
+            e.admin.ending.push(events[i].clone())
+            if e.settings.record_details && i < details.len() { e.admin.ending_detailed.push(details[i].clone()) }
+        }
         if !e.recent.is_empty() { let _ = forget(mut e, r) }
     }
-    if !items.is_empty() { e.commit(now)? }
+    if !items.is_empty() {
+        e.commit(now)?
+        for item in items { touch_queue(mut e, item.queue, now.to_u64() * 1000) }
+    }
     e.admin.rule_fault = false
     names
 }
 
 pub fn Engine.admin_finish(mut e: Engine, sel: Selection, reason: str, now: u32) -> u64 needs { std.sys.Fs, spool.Hardware } fails { spool.Error } {
     if !e.settings.queue_admin || !specific(sel) { fail .BadOption }
-    terminate(mut e, sel, reason, "", now)?.len()
+    terminate(mut e, sel, reason, "", false, now)?.len()
 }
 
 pub fn Engine.admin_tick(mut e: Engine, ms: u64) needs { std.sys.Fs, spool.Hardware } fails { spool.Error } {
@@ -397,7 +468,8 @@ pub fn Engine.admin_tick(mut e: Engine, ms: u64) needs { std.sys.Fs, spool.Hardw
         let sel = e.admin.rules[i].selector.clone()
         let reason = e.admin.rules[i].reason.clone()
         let id = e.admin.rules[i].id.clone()
-        let names = terminate(mut e, sel, reason, id, (ms / 1000).to_u32()) catch {
+        let suppress = e.admin.rules[i].suppress_logging
+        let names = terminate(mut e, sel, reason, id, suppress, (ms / 1000).to_u32()) catch {
             why => { e.admin.rules[i].failed = true; fail why }
         }
         for name in names { add_bounce(mut e.admin.rules[i], name, 1) }
