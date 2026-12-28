@@ -82,6 +82,97 @@ class Driver(unittest.TestCase):
             harness.assert_not_called()
 
 
+class Sustained(unittest.TestCase):
+    def options(self, extra):
+        return delivery.parse_args("--root spool --output result --baseline before --candidate after".split()
+                                   + extra.split())
+
+    def test_long_runs_are_separate_and_check_the_server_limits(self):
+        args = self.options("--mode sustained --messages 32768 --clients 8 --clients 16 --rate-per-second 100000")
+        self.assertEqual((args.clients, args.warmup, args.rate_per_second), ([8, 16], 4096, 100000))
+        self.assertFalse(args.wait_delivery)
+        self.assertTrue(self.options("--mode sustained --wait-delivery --sign-on-submit").wait_delivery)
+        self.assertEqual(self.options("--mode sustained --messages 24").warmup, 8)
+        self.assertEqual(self.options("--rate-per-second 1000000000").rate_per_second, 1_000_000_000)
+        for extra in ("--messages 32769", "--messages 23", "--warmup 7", "--warmup 125",
+                      "--clients 0", "--clients 17", "--clients 1 --clients 1",
+                      "--case text:1", "--case html:2", "--mode mixed", "--rate-per-second 0",
+                      "--rate-per-second 1000000001", "--candidate-delivery-cpus 1,1",
+                      "--baseline-delivery-cpus 1,1024"):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.options("--mode sustained " + extra)
+        for extra in ("--messages 1025", "--clients 16", "--warmup 1", "--baseline-parallel-dkim", "--sign-on-submit",
+                      "--baseline-delivery-cpus 2,3", "--candidate-delivery-cpus 2,3", "--wait-delivery"):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.options(extra)
+
+    def test_submit_time_signing_keeps_journal_receipts_without_retained_events(self):
+        opts = "--mode sustained --sign-on-submit --rate-per-second 100000"
+        self.assertTrue(self.options(opts).sign_on_submit)
+        for other in ("--parallel-dkim", "--baseline-parallel-dkim", "--delivery-cpus 1,2",
+                      "--baseline-delivery-cpus 1,2", "--candidate-delivery-cpus 1,2"):
+            with self.subTest(other=other), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.options(opts + " " + other)
+        base = ('[api]\njournal_receipts = true\nkeep_alive = true\nsign_on_delivery = true\n'
+                'message_rate = "100000/s"\n[[dkim]]\n[[dkim]]\n')
+        for early in (False, True):
+            settings = tomllib.loads(delivery.groups.journal_config(base, 2, 384 << 20, early))["api"]
+            self.assertTrue(settings["journal_receipts"] and settings["keep_alive"])
+            self.assertEqual(settings["message_rate"], "100000/s")
+            self.assertEqual(settings["sign_on_delivery"], not early)
+            self.assertEqual(settings.get("reserved_journal"), None if early else True)
+            self.assertEqual(settings.get("prefill_journal"), None if early else True)
+            self.assertEqual(settings.get("event_journal_bytes"), None if early else 384 << 20)
+        with self.assertRaisesRegex(ValueError, "unexpected template"):
+            delivery.groups.journal_config(base.replace("journal_receipts = true", ""), 2, 0, True)
+
+    def test_stdout_requires_one_complete_ordered_event_pair_per_receipt(self):
+        fixture = SimpleNamespace(FROM="alice", payload=lambda _, to, mail: mail)
+        receipts = [dict(state="queued", request_sha256=hashlib.sha256(b"body").hexdigest(), message_ids=["3"])]
+        accepted = b'{"event":"accepted","from":"alice","to":"bob","id":"3"}\n'
+        delivered = b'{"event":"delivered","to":"bob","id":"3"}\n'
+        good = accepted + delivered
+
+        def verify(raw):
+            return delivery.groups.verify_stdout(fixture, raw, [("bob", b"body")], receipts)
+
+        self.assertEqual(verify(good), dict(observed_accepted=1, observed_delivered=1,
+                                            stdout_sha256=hashlib.sha256(good).hexdigest()))
+        for raw in (b"", good[:-1], accepted, delivered + accepted, good + delivered,
+                    good.replace(b"alice", b"bob"), good.replace(b'"3"', b'"4"'), good.replace(b"bob", b"chris")):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                verify(raw)
+
+    def test_complete_pairs_sorted_by_confirmation_and_clipped_at_both_ends(self):
+        # Completion times by original request are 6, 1, 3, 5, 2, 4.
+        # The steady window starts at 1 and counts completions 2 through 5.
+        row = delivery.sustained_window([0] * 6, [2, 1, 3, 2, 2, 4], [6, 1, 2, 5, 1, 3], 1, 0, 7)
+        self.assertEqual((row["warmup_seconds"], row["steady_seconds"], row["steady_confirmed"]), (1, 4, 1))
+        self.assertEqual(row["steady_latency"]["confirmed_p50_us"], 3500000)
+        self.assertEqual(row["steady_latency"]["confirmed_p99_us"], 5000000)
+        self.assertEqual((row["submit_seconds"], row["drain_seconds"], row["steady_post_overlap"]), (4, 3, 3))
+        self.assertEqual(row["samples"], [dict(count=1, seconds=1, confirmed=1)] * 4)
+
+    def test_slices_partition_an_uneven_backlog_and_expose_post_overlap(self):
+        arrivals = [n * n for n in range(1, 28)]
+        for accepted, overlap in (([1] * 27, 0), (arrivals, 24 ** 2 - 3 ** 2)):
+            row = delivery.sustained_window([0] * 27, accepted, arrivals, 3, 0, 27 ** 2)
+            self.assertEqual(row["steady_post_overlap"], overlap)
+            self.assertEqual(sum(r["count"] for r in row["samples"]), 21)
+            self.assertEqual(sum(r["seconds"] for r in row["samples"]), row["steady_seconds"])
+            self.assertEqual(len(row["samples"]), 8)
+            self.assertEqual(row["steady_confirmed"], 21 / (24 ** 2 - 3 ** 2))
+            self.assertEqual(row["steady_latency"]["count"], 21)
+            self.assertGreater(row["samples"][0]["confirmed"], row["samples"][-1]["confirmed"])
+
+    def test_invalid_windows_fail_before_publishing_a_rate(self):
+        samples = [1, 2, 3, 4]
+        for warmup, stamps, elapsed in ((0, samples, 4), (2, samples, 4), (1, samples, 3),
+                                         (1, [1, 1, 3, 4], 4), (1, samples[:-1], 4)):
+            with self.subTest(stamps=stamps, warmup=warmup), self.assertRaises(ValueError):
+                delivery.sustained_window([0] * 4, stamps, stamps, warmup, 0, elapsed)
+
+
 class SplitCounts(unittest.TestCase):
     def test_exact_gauges_in_either_order_including_zero(self):
         data = (b"# TYPE blodmta_parallel_dkim_backoffs gauge\nblodmta_parallel_dkim_backoffs 1\n"
@@ -107,6 +198,58 @@ class SplitCounts(unittest.TestCase):
 
 
 class Pairs(unittest.IsolatedAsyncioTestCase):
+    async def test_v5_recovered_receipts_must_match_exactly_across_batches(self):
+        receipts = [dict(state="queued", request_sha256=hashlib.sha256(str(i).encode()).hexdigest(),
+                         message_ids=[str(i + 1)]) for i in range(129)]
+        responses = list(receipts)
+        sizes = []
+        health = (200, b'{"live":true,"ready":true}')
+        metrics = (200, b"blodmta_queued_messages 0\nblodmta_receipts 129\n")
+
+        @asynccontextmanager
+        async def session(headers):
+            self.assertEqual(headers["Authorization"], "Bearer test")
+
+            @asynccontextmanager
+            async def post(url, **kwargs):
+                self.assertEqual(url, "http://127.0.0.1:42/v1/receipts/lookup")
+                self.assertFalse(kwargs["allow_redirects"])
+                keys = kwargs["json"]
+                sizes.append(len(keys))
+                rows = [dict(key=k, receipt=responses[int(k.removeprefix("send-"))]) for k in keys]
+                yield SimpleNamespace(status=200, read=AsyncMock(return_value=json.dumps(dict(receipts=rows))))
+
+            @asynccontextmanager
+            async def get(url, **kwargs):
+                self.assertFalse(kwargs["allow_redirects"])
+                status, raw = {"http://127.0.0.1:42/v1/health": health,
+                               "http://127.0.0.1:42/v1/metrics": metrics}[url]
+                yield SimpleNamespace(status=status, read=AsyncMock(return_value=raw))
+
+            yield SimpleNamespace(post=post, get=get)
+
+        bench = SimpleNamespace(HOST="127.0.0.1", Session=session)
+        await delivery.groups.check_receipts(bench, 42, "test", receipts)
+        self.assertEqual(sizes, [128, 1])
+        good_health, good_metrics = health, metrics
+        for health in [(503, good_health[1]), (200, b'{"live":true,"ready":false}')]:
+            with self.assertRaisesRegex(ValueError, "unready"):
+                await delivery.groups.check_receipts(bench, 42, "test", receipts)
+        health = good_health
+        for metrics in [(503, good_metrics[1]), (200, b""), (200, good_metrics[1] * 2),
+                        (200, good_metrics[1].replace(b" 0", b" 1")),
+                        (200, good_metrics[1].replace(b"129", b"128"))]:
+            with self.assertRaisesRegex(ValueError, "metrics unavailable|recovered queue"):
+                await delivery.groups.check_receipts(bench, 42, "test", receipts)
+        metrics = good_metrics
+        self.assertEqual(sizes, [128, 1])
+        responses[-1] = dict(receipts[-1], message_ids=["812"])
+        with self.assertRaisesRegex(ValueError, "changed receipt"):
+            await delivery.groups.check_receipts(bench, 42, "test", receipts)
+        responses[-1] = dict(receipts[-1], message_ids=["1"])
+        with self.assertRaisesRegex(ValueError, "duplicate message ID"):
+            await delivery.groups.check_receipts(bench, 42, "test", receipts)
+
     async def test_candidate_only_option_survives_order_reversal(self):
         args = delivery.parse_args(["--baseline", __file__, "--candidate", __file__, "--parallel-dkim",
                                     "--root", "unused", "--output", "unused", "--rounds", "2",
@@ -145,15 +288,66 @@ class Pairs(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["complete"])
         self.assertEqual([r["bin"] for r in report["trials"]], ["baseline", "candidate", "candidate", "baseline"])
 
+    async def test_sustained_pairs_preserve_role_placement_and_meter_both_sides(self):
+        args = delivery.parse_args(["--baseline", __file__, "--candidate", __file__,
+                                    "--root", "unused", "--output", "unused", "--rounds", "2",
+                                    "--mode", "sustained", "--messages", "96", "--clients", "8",
+                                    "--clients", "16", "--warmup", "16", "--baseline-parallel-dkim",
+                                    "--delivery-cpus", "1,3", "--candidate-delivery-cpus", "3,2,1",
+                                    "--rate-per-second", "100000", "--wait-delivery"])
+        args.root = MagicMock()
+        args.output = MagicMock()
+        compare = SimpleNamespace(__file__=__file__, now=Mock(return_value="time"), save=Mock())
+        load = SimpleNamespace(__file__=__file__, signing_key=Mock(side_effect=[1, 2]))
+        original = Mock()
+        bench = SimpleNamespace(__file__=__file__, compare=compare, load=load, configure=original,
+                                inputs=lambda _: {"baseline": "same", "candidate": "same"},
+                                message=lambda profile, i: (profile, i))
+        invocations = []
+
+        async def trial(bench, binary, root, expected, keys, clients, route, *, journal_bytes):
+            work = MagicMock()
+            config = work / "config.toml"
+            config.read_text.return_value = "[api]\nsign_on_delivery = true\n"
+            bench.configure(work)
+            settings = tomllib.loads(config.write_text.call_args.args[0])["api"]
+            enabled = settings.get("parallel_dkim", False)
+            self.assertEqual(settings["message_rate"], "100000/s")
+            self.assertEqual(settings["delivery_cpus"], [1, 3] if enabled else [3, 2, 1])
+            self.assertEqual(delivery.groups.measure.keywords["parallel"], enabled)
+            self.assertEqual(delivery.groups.measure.keywords["warmup"], 16)
+            self.assertTrue(delivery.groups.measure.keywords["wait_delivery"])
+            self.assertEqual((keys, route, journal_bytes), ([1, 2], "native", 384 << 20))
+            self.assertEqual(len(expected), 96)
+            invocations.append((clients, enabled, expected[0]))
+            return dict(confirmed=1, steady_confirmed=1, pinned_cpus=settings["delivery_cpus"])
+
+        with patch.object(delivery.groups, "trial", trial), patch.object(delivery.subprocess, "check_output",
+                return_value="ext4"), patch.object(delivery.os, "sched_getaffinity", return_value={1, 2, 3}), \
+                patch("builtins.print"):
+            await delivery.compare(bench, args)
+        self.assertIs(bench.configure, original)
+        self.assertEqual(invocations, [(8, True, ("text", 0)), (8, False, ("text", 0)),
+                                       (8, False, ("text", 96)), (8, True, ("text", 96)),
+                                       (16, False, ("text", 192)), (16, True, ("text", 192)),
+                                       (16, True, ("text", 288)), (16, False, ("text", 288))])
+        report = compare.save.call_args.args[1]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["rate_per_second"], 100000)
+        self.assertTrue(report["wait_delivery"])
+        self.assertEqual(report["delivery_cpus_by_role"], {"baseline": [1, 3], "candidate": [3, 2, 1]})
+        self.assertEqual(report["event_journal_bytes"], 384 << 20)
+
 
 class Pacing(unittest.IsolatedAsyncioTestCase):
-    async def simulate(self, mode, widths, status=201, fail_at=None, metrics=None):
+    async def simulate(self, mode, widths, status=201, fail_at=None, metrics=None, clients=8, warmup=0,
+                       wait_delivery=False):
         n = sum(widths)
         bodies = [json.dumps({"recipients": [{"email": str(i)}]}).encode() for i in range(n)]
         receiver = SimpleNamespace(done=asyncio.Event(), errors=[])
         pending = set()
         replies = asyncio.Queue()
-        clients = 1 if mode == "sparse" else 8
+        clients = 1 if mode == "sparse" else clients
         sessions = []
 
         @asynccontextmanager
@@ -217,8 +411,15 @@ class Pacing(unittest.IsolatedAsyncioTestCase):
         with patch.object(delivery, "pinned_cpus", return_value=[1, 3]):
             async with asyncio.timeout(2):
                 measure = delivery.measure(bench, 0, 0, bodies, "fixture", receiver, clients, "native",
-                                           mode=mode, parallel=metrics is not None)
-                (row, receipts), _ = await asyncio.gather(measure, sink())
+                                           mode=mode, parallel=metrics is not None, warmup=warmup,
+                                           wait_delivery=wait_delivery)
+                tasks = [asyncio.create_task(coro) for coro in (measure, sink())]
+                try:
+                    (row, receipts), _ = await asyncio.gather(*tasks)
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
         if metrics is not None:
             self.assertEqual(sessions.pop(), ["metrics"])
         else:
@@ -250,6 +451,44 @@ class Pacing(unittest.IsolatedAsyncioTestCase):
 
     async def test_saturated_does_not_wait_for_delivery_between_requests(self):
         await self.simulate("saturated", [24])
+
+    async def test_sustained_waits_for_each_delivery_with_a_partial_tail(self):
+        for clients in (1, 8, 16):
+            widths = [clients] * 4 + [1]
+            row = await self.simulate("sustained", widths, clients=clients, warmup=clients, wait_delivery=True)
+            self.assertEqual(row["steady_latency"]["count"], 2 * clients + 1)
+            self.assertEqual(row["steady_post_overlap"], row["steady_seconds"])
+        with self.assertRaisesRegex(ValueError, "SMTP receiver error"):
+            await self.simulate("sustained", [8] * 4, warmup=8, wait_delivery=True, fail_at=8)
+
+    async def test_sustained_delivery_wait_does_not_stall_other_clients(self):
+        last = asyncio.Event()
+        sent = []
+
+        async def submit(lane, i, wait):
+            self.assertTrue(wait)
+            self.assertEqual(lane, i % 2)
+            sent.append(i)
+            if i == 0:
+                await last.wait()
+            elif i == 5:
+                last.set()
+
+        async with asyncio.timeout(2):
+            await delivery.drive("sustained", 6, submit, 2, wait_delivery=True)
+        self.assertEqual(sent, [0, 1, 3, 5, 2, 4])
+
+    async def test_sustained_collects_all_receipts_even_when_smtp_lags(self):
+        for clients in (1, 8, 16):
+            row = await self.simulate("sustained", [53], clients=clients, warmup=16)
+            self.assertEqual(row["steady_latency"]["count"], 21)
+            self.assertEqual(row["steady_post_overlap"], 0)
+            self.assertEqual(sum(part["count"] for part in row["samples"]), 21)
+        with self.assertRaises(ExceptionGroup) as failure:
+            await self.simulate("sustained", [53], clients=16, warmup=16, status=429)
+        for error in failure.exception.exceptions:
+            self.assertIsInstance(error, ValueError)
+            self.assertIn("HTTP status 429", str(error))
 
     async def test_mixed_drains_each_wave_and_handles_a_partial_tail(self):
         row = await self.simulate("mixed", [1] * 8 + [8] + [1] * 8 + [7])

@@ -195,8 +195,8 @@ receipts can allow duplicates.
 The default writer keeps individual v1 intents and v2 completed receipts. It can group a
 contiguous run of authorized submissions with distinct keys, with up to 16 clients and
 1 MiB of combined request bodies. The group stops at a repeated key, read, validation,
-expired connection or receipt capacity boundary. A login with a recipient quota uses
-the serial path. Large fan-outs can trigger separate commits within a group.
+expired connection or receipt capacity boundary. With file receipts, a login with a recipient
+quota uses the serial path. Large fan-outs can trigger separate commits within a group.
 
 For a new deployment, setting `group_receipts = true` in `[api]` also allows immutable
 v3 receipt files. A ready burst of at least two submissions can collect more requests
@@ -258,11 +258,24 @@ Preserve the spool and reconcile it with independent records before resuming.
 Removal of an entire tail without a trace is indistinguishable from an earlier
 snapshot. This journal cannot replace backups.
 
-For an unmetered HTTP-only sender with `relay_from = []` and no SMTP logins, available
-Blood tasks prepare distinct submissions while the loop serves sockets. Independent
-requests can finish out of order. Duplicate keys, reads and quota checks remain
-ordered. Metered accounts retain serial admission. A configured smart host can
-reuse outbound sessions across gaps up to 50 ms.
+For an HTTP-only sender with `relay_from = []` and no SMTP logins, available
+Blood tasks can sign distinct submissions while the loop serves sockets.
+Independent unmetered requests can finish out of order. Duplicate keys and reads
+wait for earlier writes. A configured smart host can reuse outbound sessions
+across gaps up to 50 ms.
+
+With `message_rate`, the server may prepare a group when the available allowance
+covers 100 recipients per request, starting at two requests. It admits requests
+in order and charges only the recipients actually staged. Replays, conflicts
+and rejected requests consume no allowance. A failed sync leaves the outcome
+uncertain and retains those charges until restart. The server falls back to
+individual checks when credit runs low. This does not change the rate or require
+a configuration change.
+
+With signing on delivery, metered grouping also pauses while the queue holds
+at least 16 messages. This limits how far a burst can get ahead of the signers.
+Single submissions can still enter the queue. A metered submission requesting
+an enabled provisional response always takes the individual path.
 
 ## Sign on delivery
 

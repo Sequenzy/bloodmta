@@ -31,6 +31,8 @@ repository or external mail account is required.
   to a visible From domain and up to two DKIM identities.
   With delivery signing, [parallel DKIM](API.md#optional-parallel-dkim-signing)
   can use a second idle worker for two RSA signatures on one message.
+  See [sustained delivery results](bench/mta/results/sustained/README.md)
+  for the effects of quota checks and signing time on throughput.
 - [Delivery limits](docs/configuration.md) bound outbound connections,
   message buffers and outstanding MX lookups. A fixed relay with
   `outbound_tls = "verified"` now requires `smart_host_name`.

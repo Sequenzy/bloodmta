@@ -102,7 +102,71 @@ async def measure(bench, pid, port, bodies, token, receiver, clients, route):
     return result, receipts
 
 
-async def trial(bench, binary, root, expected, keys, clients, route):
+def journal_config(text, key_count, journal_bytes, sign_on_submit):
+    marker = "sign_on_delivery = true\n"
+    require(text.count(marker) == 1 and text.count("[[dkim]]") == key_count
+            and text.count("journal_receipts = true\n") == 1, "unexpected template")
+    if sign_on_submit:
+        # v5 stores permanent receipts, but cannot export event history.
+        return text.replace(marker, "sign_on_delivery = false\nkumo_static = true\n")
+    extra = ("reserved_journal = true\nprefill_journal = true\n"
+             f"event_journal_bytes = {journal_bytes}\nkumo_static = true\n")
+    return text.replace(marker, marker + extra)
+
+
+def verify_stdout(fixture, raw, expected, receipts):
+    require(raw.endswith(b"\n"), "empty or truncated event log")
+    evidence.verify_recovery(fixture, expected, receipts, map(evidence.decode, raw.splitlines()))
+    return dict(stdout_sha256=hashlib.sha256(raw).hexdigest(),
+                observed_accepted=len(expected), observed_delivered=len(expected))
+
+
+def check_recovered_queue(raw, count):
+    for name, value in ((b"blodmta_queued_messages", 0), (b"blodmta_receipts", count)):
+        rows = [line for line in raw.splitlines() if re.match(rb"\s*" + name + rb"\b", line)]
+        require(rows == [name + b" " + str(value).encode()], "unexpected recovered queue or receipt count")
+
+
+async def check_receipts(bench, port, token, receipts):
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    root = f"http://{bench.HOST}:{port}/v1"
+    seen = set()
+    async with bench.Session(headers) as session:
+        # A damaged journal can still serve known keys. Check readiness and
+        # queue depth before a fast shutdown could hide undelivered mail.
+        async with session.get(root + "/health", allow_redirects=False) as response:
+            require(response.status == 200 and await response.read() == b'{"live":true,"ready":true}',
+                    "relay unready after recovery")
+        async with session.get(root + "/metrics", allow_redirects=False) as response:
+            require(response.status == 200, "recovery metrics unavailable")
+            check_recovered_queue(await response.read(), len(receipts))
+        url = root + "/receipts/lookup"
+        for offset in range(0, len(receipts), 128):
+            batch = receipts[offset:offset + 128]
+            keys = [f"send-{offset + i}" for i in range(len(batch))]
+            async with session.post(url, json=keys, allow_redirects=False) as response:
+                require(response.status == 200, "receipt recovery failed")
+                found = verify_lookup(await response.read(), keys, [r["request_sha256"] for r in batch], seen)
+                require(found == batch, "changed receipt after restart")
+
+
+async def recover_submit(bench, cmd, work, env, port, token, receipts):
+    require((work / "spool/LOCK/v5").is_file(), "missing v5 receipt journal")
+    with tempfile.TemporaryFile(dir=work) as log:
+        process = subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=subprocess.DEVNULL)
+        try:
+            bench.load.wait_for(port, process)
+            async with asyncio.timeout(60):
+                await check_receipts(bench, port, token, receipts)
+            process.terminate()
+            require(await asyncio.to_thread(process.wait, 30) == 0, "restart shutdown failed")
+        finally:
+            if process.poll() is None:
+                bench.load.stop(process)
+        require(log.tell() == 0, "unexpected event after restart")
+
+
+async def trial(bench, binary, root, expected, keys, clients, route, *, journal_bytes=64 << 20, sign_on_submit=False):
     n = len(expected)
     token = "bm1_" + secrets.token_hex(32)
     receiver = bench.Receiver(n)
@@ -131,14 +195,10 @@ async def trial(bench, binary, root, expected, keys, clients, route):
                                            server.sockets[0].getsockname()[1],
                                            SimpleNamespace(messages=n, respond_async=False), keys, token)
             conf = work / "config.toml"
-            text = conf.read_text()
-            marker = "sign_on_delivery = true\n"
-            require(text.count(marker) == 1 and text.count("[[dkim]]") == len(keys), "unexpected template")
-            extra = ("reserved_journal = true\nprefill_journal = true\n"
-                     "event_journal_bytes = 67108864\nkumo_static = true\n")
-            conf.write_text(text.replace(marker, marker + extra))
+            conf.write_text(journal_config(conf.read_text(), len(keys), journal_bytes, sign_on_submit))
             with tempfile.TemporaryFile(dir=work) as log:
-                process = subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=log)
+                process = subprocess.Popen(cmd, cwd=work, env=env, stdout=log,
+                                           stderr=subprocess.DEVNULL if sign_on_submit else log)
                 try:
                     bench.load.wait_for(port, process)
                     await asyncio.sleep(.6)
@@ -150,14 +210,21 @@ async def trial(bench, binary, root, expected, keys, clients, route):
                 finally:
                     if process.poll() is None:
                         bench.load.stop(process)
+                if sign_on_submit:
+                    log.seek(0)
+                    row.update(verify_stdout(fixture, log.read(), expected, receipts))
+                    await recover_submit(bench, cmd, work, env, port, token, receipts)
+                    row.update(recovered_receipts=n)
         if active:
             await asyncio.wait_for(asyncio.gather(*active), 5)
         require(not receiver.errors, "SMTP receiver error")
         bench.validate(receiver.mail, expected, bench.public_keys(keys, False))
-        proof = dict(receipts=receipts)
-        evidence.export_events(fixture, binary, work, expected, proof)
-        row.update(verified_deliveries=n, verified_signatures=n * len(keys), export_sha256=proof["export_sha256"],
-                   recovered_accepted=proof["recovered_accepted"], recovered_delivered=proof["recovered_delivered"])
+        if not sign_on_submit:
+            proof = dict(receipts=receipts)
+            evidence.export_events(fixture, binary, work, expected, proof)
+            row.update(export_sha256=proof["export_sha256"], recovered_accepted=proof["recovered_accepted"],
+                       recovered_delivered=proof["recovered_delivered"])
+        row.update(verified_deliveries=n, verified_signatures=n * len(keys))
         return row
 
 
