@@ -90,17 +90,26 @@ dkim_files = ["/etc/bloodmta/dkim-customers.toml"]
 ```
 
 Each external file contains only `[[dkim]]` sections and is validated together
-with inline entries (including profile rules and conflicting-key checks).
-Private key files must be regular files up to 1 MiB without group-write or
-world-access permission bits (for example `0600` or `0640`).
+with inline entries (including profile rules, strict DNS label checks, and
+conflicting-key checks). Both external `dkim_files` and private key files must
+be regular files (not symlinks on the final path component; replace atomically
+via rename of a regular file). Private key files must be non-empty, up to 1 MiB,
+and without group-write or world-access permission bits (for example `0600` or
+`0640`).
 
 Trigger `POST /api/admin/reload/v1` or `SIGHUP` to add new signing domains,
 update external `dkim_files`, or rotate private keys on disk with zero downtime.
-BloodMTA pre-parses and validates every new/changed RSA key before swapping the
-atomic-refcounted key ring; unchanged keys reuse their existing OpenSSL handles
-and in-flight parallel signers finish safely on retained references. If any key
-or file fails validation, the reload returns HTTP `422` and keeps the previous
-key ring active.
+BloodMTA pre-parses and runs OpenSSL private-key consistency checks on every
+new/changed RSA key before publishing an immutable, generation-pinned key table
+(signing workers cache their retained generation table in thread-local storage,
+so steady-state signing takes zero locks and in-flight single or parallel-split
+signatures always complete on one consistent generation). Unchanged keys reuse
+their existing OpenSSL handles. Under `api.sign_on_delivery = true`, prior
+signing-policy fingerprints are durably persisted to `<spool>/signing-policies-v1`
+before commit so mixed-generation queues reopen cleanly after a crash or restart,
+while removing a signing domain that still has queued or in-flight mail is
+rejected with HTTP `422` (`code: "dkim_in_use"`). If any key or file fails
+validation, the reload returns HTTP `422` and keeps the previous key ring active.
 
 ## Boundaries
 
