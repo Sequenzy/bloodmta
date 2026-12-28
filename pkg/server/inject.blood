@@ -72,6 +72,303 @@ priv struct Content {
     /// Absent for raw mail, which supplies its own headers.
     priv subject: Option<str> = .None
     priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// True when `text` was decoded by the pure-ASCII fast path.
+    priv ascii: bool = false
+    /// True when every line in `text` is already proven <= 998 bytes, NUL-free,
+    /// and strictly CRLF-terminated (including the last line).
+    priv crlf_valid: bool = false
+}
+
+@inline(always) @overflow(wrap)
+priv fn ascii_stop_mask(x: simd<u8, 32>) -> u32 {
+    let space = std.simd.u8x32.splat(32)
+    let high = std.simd.u8x32.splat(128)
+    let quote = std.simd.u8x32.splat('"')
+    let slash = std.simd.u8x32.splat('\\')
+    ((((x - space) | x) >= high) | (x == quote) | (x == slash)).bitmask()
+}
+
+@inline(always) @overflow(wrap)
+priv fn scan_ascii_plain(json: [u8], from: u64) -> u64 {
+    let n = json.len
+    let i = from
+    if n >= 32u64 {
+        let lim = n - 32u64
+        while i <= lim {
+            let m = ascii_stop_mask(std.simd.u8x32.load(json, i))
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i += 32u64
+        }
+    }
+    while i < n {
+        let c = json[i]
+        if c < 32u8 || c >= 128u8 || c == '"' || c == '\\' { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns the byte offset past the closing quote, or `0` to fall back to `Pull`.
+/// Also proves whether every decoded line is <= 998 bytes, NUL-free, and strictly
+/// CRLF-terminated so `render` can skip rescanning the post-header body.
+@overflow(wrap)
+priv fn unescape_ascii_into(json: [u8], start: u64, mut w: std.bytes.SpareWriter, mut crlf_valid: bool) -> u64 {
+    let n = json.len
+    let i = start + 1u64
+    let line_len = 0u64
+    let valid = true
+    loop {
+        let stop = scan_ascii_plain(json, i)
+        if stop >= n { return 0u64 }
+        if stop > i {
+            w.push_bytes(json[i..stop])
+            line_len += stop - i
+            if line_len > 998u64 { valid = false }
+        }
+        let c = json[stop]
+        if c == '"' {
+            crlf_valid = valid && line_len == 0u64
+            return stop + 1u64
+        }
+        if c != '\\' { return 0u64 }
+        i = stop
+        while i < n && json[i] == '\\' {
+            if i + 1u64 >= n { return 0u64 }
+            let esc = json[i + 1u64]
+            if esc == 'r' && i + 3u64 < n && json[i + 2u64] == '\\' && json[i + 3u64] == 'n' {
+                w.push('\r')
+                w.push('\n')
+                line_len = 0u64
+                i += 4u64
+                continue
+            }
+            let decoded: u8 = match esc {
+                'r' => { valid = false; '\r' }
+                'n' => { valid = false; '\n' }
+                't' => '\t'
+                '"' => '"'
+                '\\' => '\\'
+                '/' => '/'
+                'b' => 8u8
+                'f' => 12u8
+                _ => return 0u64
+            }
+            w.push(decoded)
+            line_len += 1u64
+            if line_len > 998u64 { valid = false }
+            i += 2u64
+        }
+    }
+}
+
+/// Fast-path pure-ASCII JSON string unescaper. Handles `\r`, `\n`, `\t`, `\"`,
+/// `\\`, `\/`, `\b`, `\f` directly via `SpareWriter` and falls back to
+/// `std.json.Pull` on `\u`, non-ASCII bytes, raw controls, or invalid escapes.
+@overflow(wrap)
+priv fn unescape_ascii_str(json: [u8], start: u64, mut out: std.bytes.Bytes, mut crlf_valid: bool) -> Option<u64> {
+    let n = json.len
+    if start >= n || json[start] != '"' { return .None }
+    let max_add = n - start - 1u64
+    let end_pos: u64 = 0u64
+    let valid = false
+    let _ = out.write_spare(max_add) { mut w =>
+        end_pos = unescape_ascii_into(json, start, mut w, mut valid)
+    }
+    if end_pos == 0u64 {
+        out.clear()
+        return .None
+    }
+    crlf_valid = valid
+    .Some(end_pos)
+}
+
+@inline(always)
+priv fn skip_json_ws(json: [u8], from: u64) -> u64 {
+    let at = from
+    while at < json.len {
+        let c = json[at]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
+        at += 1u64
+    }
+    at
+}
+
+/// Reads an unescaped, pure-ASCII JSON string, returning its inner byte span.
+/// Any escape, raw control, or non-ASCII byte returns `.None` for `Pull` fallback.
+@inline
+priv fn read_plain_ascii(json: [u8], mut at: u64) -> Option<(u64, u64)> {
+    if at >= json.len || json[at] != '"' { return .None }
+    let start = at + 1u64
+    let stop = scan_ascii_plain(json, start)
+    if stop >= json.len || json[stop] != '"' { return .None }
+    at = stop + 1u64
+    .Some((start, stop))
+}
+
+priv fn read_fast_recipients(json: [u8], mut at: u64) -> Option<Vec<str>> {
+    if at >= json.len || json[at] != '[' { return .None }
+    at = skip_json_ws(json, at + 1u64)
+    if at >= json.len || json[at] == ']' { return .None }
+    let out = Vec.new<str>()
+    loop {
+        if out.len() == MAX_SUBMISSION_RECIPIENTS { return .None }
+        if at >= json.len || json[at] != '{' { return .None }
+        at = skip_json_ws(json, at + 1u64)
+        let .Some((k0, k1)) = read_plain_ascii(json, mut at) else { return .None }
+        if !std.bytes.eq(json[k0..k1], b"email") { return .None }
+        at = skip_json_ws(json, at)
+        if at >= json.len || json[at] != ':' { return .None }
+        at = skip_json_ws(json, at + 1u64)
+        let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+        let .Ok(raw) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+        let .Ok(email) = try canonical_mailbox(move raw, "recipients") else { return .None }
+        if out.contains(email) { return .None }
+        out.push(move email)
+        at = skip_json_ws(json, at)
+        if at >= json.len || json[at] != '}' { return .None }
+        at = skip_json_ws(json, at + 1u64)
+        if at < json.len && json[at] == ',' {
+            at = skip_json_ws(json, at + 1u64)
+            continue
+        }
+        if at < json.len && json[at] == ']' {
+            at += 1u64
+            return .Some(move out)
+        }
+        return .None
+    }
+}
+
+priv fn read_fast_content(json: [u8], mut at: u64) -> Option<Content> {
+    if at >= json.len { return .None }
+    if json[at] == '"' {
+        let text = std.bytes.Bytes.new()
+        let crlf_valid = false
+        let .Some(next) = unescape_ascii_str(json, at, mut text, mut crlf_valid) else { return .None }
+        at = next
+        return .Some(Content { text, ascii: true, crlf_valid })
+    }
+    if json[at] != '{' { return .None }
+    at = skip_json_ws(json, at + 1u64)
+    if at >= json.len || json[at] == '}' { return .None }
+    let content = Content {}
+    let have_text = false
+    loop {
+        let .Some((k0, k1)) = read_plain_ascii(json, mut at) else { return .None }
+        let key = json[k0..k1]
+        at = skip_json_ws(json, at)
+        if at >= json.len || json[at] != ':' { return .None }
+        at = skip_json_ws(json, at + 1u64)
+        if std.bytes.eq(key, b"subject") && content.subject is .None {
+            let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+            if v1 - v0 > 989u64 { return .None }
+            for c in json[v0..v1] { if c < 32u8 || c == 127u8 { return .None } }
+            let .Ok(subject) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+            content.subject = .Some(move subject)
+        } else if std.bytes.eq(key, b"text") && !have_text {
+            let text = std.bytes.Bytes.new()
+            let crlf_valid = false
+            let .Some(next) = unescape_ascii_str(json, at, mut text, mut crlf_valid) else { return .None }
+            at = next
+            content.text = move text
+            content.ascii = true
+            content.crlf_valid = crlf_valid
+            have_text = true
+        } else { return .None }
+        at = skip_json_ws(json, at)
+        if at < json.len && json[at] == ',' {
+            at = skip_json_ws(json, at + 1u64)
+            continue
+        }
+        if at < json.len && json[at] == '}' {
+            at += 1u64
+            if content.subject is .None || !have_text { return .None }
+            return .Some(move content)
+        }
+        return .None
+    }
+}
+
+priv struct ParsedFast {
+    priv sender: str
+    priv recipients: Vec<str>
+    priv content: Content
+    priv tenant: str
+    priv campaign: str
+    priv signing_domain: str
+}
+
+/// Pure-ASCII fast path for valid submission objects. Returns `.None` on any
+/// non-ASCII byte, `\u` escape, schema issue, or syntax error so `std.json.Pull`
+/// remains the single source of truth for all edge cases and error codes.
+priv fn fast_read_submission(json: [u8], domains: [str], labels: bool) -> Option<ParsedFast> {
+    let at = skip_json_ws(json, 0u64)
+    if at >= json.len || json[at] != '{' { return .None }
+    at = skip_json_ws(json, at + 1u64)
+    if at >= json.len || json[at] == '}' { return .None }
+    let sender = ""
+    let have_metadata = false
+    let tenant = ""
+    let campaign = ""
+    let signing_domain = ""
+    let recipients = Vec.new<str>()
+    let content: Option<Content> = .None
+    loop {
+        let .Some((k0, k1)) = read_plain_ascii(json, mut at) else { return .None }
+        let key = json[k0..k1]
+        at = skip_json_ws(json, at)
+        if at >= json.len || json[at] != ':' { return .None }
+        at = skip_json_ws(json, at + 1u64)
+        if std.bytes.eq(key, b"envelope_sender") && sender.is_empty() {
+            let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+            let .Ok(raw) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+            let .Ok(addr) = try canonical_mailbox(move raw, "envelope_sender") else { return .None }
+            let domain = smtp.domain_of(addr)
+            if !domains.any({ allowed => std.text.eq_ignore_ascii_case(allowed, domain) }) { return .None }
+            sender = move addr
+        } else if std.bytes.eq(key, b"recipients") && recipients.is_empty() {
+            let .Some(list) = read_fast_recipients(json, mut at) else { return .None }
+            recipients = move list
+        } else if std.bytes.eq(key, b"content") && content is .None {
+            let .Some(c) = read_fast_content(json, mut at) else { return .None }
+            content = .Some(move c)
+        } else if labels && std.bytes.eq(key, b"queue_metadata_sha256") && !have_metadata {
+            let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+            if v1 - v0 != 64u64 { return .None }
+            let .Ok(hex) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+            let digest = [0u8; 32]
+            if (try std.enc.hex_decode(hex, mut digest)) is .Err(_) { return .None }
+            have_metadata = true
+        } else if labels && std.bytes.eq(key, b"queue_signing_domain") && signing_domain.is_empty() {
+            let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+            let .Ok(s) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+            if !dns.is_host_name(s) { return .None }
+            signing_domain = move s
+        } else if labels && std.bytes.eq(key, b"queue_tenant") && tenant.is_empty() {
+            let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+            let .Ok(s) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+            if !valid_queue_label(s) { return .None }
+            tenant = move s
+        } else if labels && std.bytes.eq(key, b"queue_campaign") && campaign.is_empty() {
+            let .Some((v0, v1)) = read_plain_ascii(json, mut at) else { return .None }
+            let .Ok(s) = try std.text.from_utf8_slice(json[v0..v1]) else { return .None }
+            if !valid_queue_label(s) { return .None }
+            campaign = move s
+        } else { return .None }
+        at = skip_json_ws(json, at)
+        if at < json.len && json[at] == ',' {
+            at = skip_json_ws(json, at + 1u64)
+            continue
+        }
+        if at < json.len && json[at] == '}' {
+            at = skip_json_ws(json, at + 1u64)
+            break
+        }
+        return .None
+    }
+    if at != json.len || sender.is_empty() || recipients.is_empty() { return .None }
+    let .Some(value) = move content else { return .None }
+    .Some(ParsedFast { sender, recipients, content: move value, tenant, campaign, signing_domain })
 }
 
 /// An escaped JSON string decodes directly into the scratch buffer. Raw MIME
@@ -125,6 +422,7 @@ priv struct HeaderSummary {
     priv received: u64 = 0
     priv have_date: bool = false
     priv have_id: bool = false
+    priv eight_bit: bool = false
 }
 
 @derive(Copy)
@@ -171,17 +469,62 @@ priv fn check_size(n: u64, recipients: u64, max_message: u64) fails { InvalidSub
     if n > MAX_FANOUT_BYTES / recipients { fail invalid("recipients", "fanout_too_large") }
 }
 
+/// Vectorized post-header validation for CRLF-formatted raw MIME bodies.
+/// Stops at the last partial 32-byte chunk or at the start of any bare-LF line
+/// so the caller finishes normalization and size checks identically.
+@overflow(wrap)
+priv fn scan_crlf_body(source: [u8], start: u64, ascii: bool, mut eight_bit: bool) -> u64 fails { InvalidSubmission } {
+    let n = source.len
+    let pos = start
+    let line_start = start
+    let cr = std.simd.u8x32.splat('\r')
+    let lf = std.simd.u8x32.splat('\n')
+    let nul = std.simd.u8x32.splat(0u8)
+    let acc = std.simd.u8x32.splat(0u8)
+    if n >= 32u64 {
+        let lim = n - 32u64
+        while pos <= lim {
+            let v = std.simd.u8x32.load(source, pos)
+            if !ascii && !eight_bit { acc = acc | v }
+            let mask = ((v == cr) | (v == lf) | (v == nul)).bitmask()
+            if mask == 0u32 {
+                pos += 32u64
+                if pos - line_start > 998u64 { fail invalid("content", "invalid_content") }
+                continue
+            }
+            let hit = pos + mask.trailing_zeros().to_u64()
+            if hit - line_start > 998u64 { fail invalid("content", "invalid_content") }
+            let c = source[hit]
+            if c == '\r' {
+                if hit + 1u64 >= n || source[hit + 1u64] != '\n' { fail invalid("content", "invalid_content") }
+                pos = hit + 2u64
+                line_start = pos
+            } else if c == 0u8 {
+                fail invalid("content", "invalid_content")
+            } else {
+                break
+            }
+        }
+    }
+    if !ascii && !eight_bit && (acc >= std.simd.u8x32.splat(128u8)).any() { eight_bit = true }
+    line_start
+}
+
 priv fn render(sender: str, move content: Content, recipients: u64, max_message: u64) -> (std.bytes.Bytes, HeaderSummary) fails { InvalidSubmission } {
     let source = content.text.view_of()
     check_size(source.len, recipients, max_message)?
     let out = std.bytes.Bytes.new()
     let in_headers = true
+    let ascii = content.ascii
+    let eight_bit = false
     if content.subject is .Some(subject) {
         out = std.bytes.Bytes.with_capacity(source.len + 256)
         // Every recipient gets the same message. Never publish the envelope list.
         out.push_str("From: $sender\r\nTo: undisclosed-recipients:;\r\nSubject: $subject\r\n")
         out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: ")
-        out.push_str(if std.bytes.find_non_ascii(source, 0, source.len) == source.len { "7bit\r\n\r\n" } else { "8bit\r\n\r\n" })
+        let body_eight_bit = !ascii && std.bytes.find_non_ascii(source, 0, source.len) < source.len
+        out.push_str(if body_eight_bit { "8bit\r\n\r\n" } else { "7bit\r\n\r\n" })
+        eight_bit = body_eight_bit || !std.text.is_ascii(subject) || !std.text.is_ascii(sender)
         in_headers = false
     }
     let headers = Headers {}
@@ -191,9 +534,22 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
     let from = 0u64
     let at: u64 = 0
     while at < source.len {
+        if !in_headers && out.is_empty() {
+            if content.crlf_valid { break }
+            if source.len - at >= 32 {
+                let advanced = scan_crlf_body(source, at, ascii, mut eight_bit)?
+                if advanced > at {
+                    at = advanced
+                    if at == source.len { break }
+                }
+            }
+        }
         let end = std.bytes.find_byte3(source, at, source.len, '\r', '\n', 0)
         let line = source[at..end]
         if line.len > 998 || (end < source.len && source[end] == 0) { fail invalid("content", "invalid_content") }
+        if !ascii && !eight_bit && content.subject is .None && std.bytes.find_non_ascii(line, 0, line.len) < line.len {
+            eight_bit = true
+        }
         if in_headers {
             if line.len == 0 {
                 if !headers.from_text { fail invalid("content", "invalid_from") }
@@ -218,6 +574,7 @@ priv fn render(sender: str, move content: Content, recipients: u64, max_message:
         }
     }
     if in_headers { fail invalid("content", "invalid_content") }
+    headers.summary.eight_bit = eight_bit
     if out.is_empty() { return (move content.text, headers.summary) }
     if from < source.len { out.push_bytes(source[from..source.len]) }
     check_size(out.len(), recipients, max_message)?
@@ -288,6 +645,11 @@ pub fn parse_submission(json: str, domains: [str], max_message: u64) -> Submissi
 }
 
 priv fn parse_labeled_submission(json: str, domains: [str], max_message: u64, labels: bool) -> Submission fails { InvalidSubmission } {
+    if fast_read_submission(json, domains, labels) is .Some(fast) {
+        let ParsedFast { sender, recipients, content, tenant, campaign, signing_domain } = move fast
+        let (body, headers) = render(sender, move content, recipients.len(), max_message)?
+        return Submission { sender, recipients, body, headers, tenant, campaign, signing_domain }
+    }
     let p = std.json.Pull.with_surrogates(json, .Reject)
     read_submission(mut p, json, domains, max_message, labels) catch {
         std.json.Bad { .. } => fail invalid("request", "invalid_json")
