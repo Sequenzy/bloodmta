@@ -1,0 +1,850 @@
+/// Bounded linear-time Thompson NFA regex engine for bounce classification rules.
+///
+/// Guarantees O(input.len * states.len) matching time with zero backtracking and
+/// stack-allocated bitsets (up to 256 NFA states per pattern). Untrusted patterns
+/// and hostile SMTP replies can never cause catastrophic backtracking or traps.
+namespace reports
+
+pub const MAX_PATTERN_LEN: u64 = 512
+pub const MAX_NFA_STATES: u64 = 256
+pub const MAX_GROUP_DEPTH: u64 = 16
+pub const MAX_REPEAT: u64 = 32
+
+@derive(Eq, Show)
+pub struct RegexError { pub why: str }
+
+priv fn rx_err(why: str) -> RegexError { RegexError { why: why.clone() } }
+
+/// A 256-bit byte class bitmap (4 x u64) for O(1) character-class checks.
+@derive(Copy, Eq)
+priv struct ByteSet {
+    priv w0: u64 = 0
+    priv w1: u64 = 0
+    priv w2: u64 = 0
+    priv w3: u64 = 0
+}
+
+priv fn ByteSet.add(mut s: ByteSet, b: u8) {
+    let idx = b.to_u64()
+    if idx < 64 { s.w0 |= 1u64 << idx }
+    else if idx < 128 { s.w1 |= 1u64 << (idx - 64) }
+    else if idx < 192 { s.w2 |= 1u64 << (idx - 128) }
+    else { s.w3 |= 1u64 << (idx - 192) }
+}
+
+priv fn ByteSet.add_fold(mut s: ByteSet, b: u8, icase: bool) {
+    s.add(b)
+    if icase {
+        if b >= 'A' && b <= 'Z' { s.add(b + 32) }
+        else if b >= 'a' && b <= 'z' { s.add(b - 32) }
+    }
+}
+
+priv fn ByteSet.contains(s: ByteSet, b: u8) -> bool {
+    let idx = b.to_u64()
+    if idx < 64 { (s.w0 & (1u64 << idx)) != 0 }
+    else if idx < 128 { (s.w1 & (1u64 << (idx - 64))) != 0 }
+    else if idx < 192 { (s.w2 & (1u64 << (idx - 128))) != 0 }
+    else { (s.w3 & (1u64 << (idx - 192))) != 0 }
+}
+
+priv fn ByteSet.invert(s: ByteSet) -> ByteSet {
+    ByteSet { w0: ~s.w0, w1: ~s.w1, w2: ~s.w2, w3: ~s.w3 }
+}
+
+priv fn ByteSet.union(a: ByteSet, b: ByteSet) -> ByteSet {
+    ByteSet { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
+}
+
+priv fn digits_set() -> ByteSet {
+    let s = ByteSet {}
+    for b in 48u64..=57u64 { s.add(b.to_u8()) }
+    s
+}
+
+priv fn word_set() -> ByteSet {
+    let s = ByteSet {}
+    for b in 48u64..=57u64 { s.add(b.to_u8()) }
+    for b in 65u64..=90u64 { s.add(b.to_u8()) }
+    for b in 97u64..=122u64 { s.add(b.to_u8()) }
+    s.add('_')
+    s
+}
+
+priv fn space_set() -> ByteSet {
+    let s = ByteSet {}
+    s.add(' ')
+    s.add('\t')
+    s.add('\r')
+    s.add('\n')
+    s.add(11u8)
+    s.add(12u8)
+    s
+}
+
+priv fn any_set() -> ByteSet {
+    // `.` matches any byte except newline (matching standard regex semantics).
+    let s = ByteSet { w0: std.u64.MAX, w1: std.u64.MAX, w2: std.u64.MAX, w3: std.u64.MAX }
+    // Clear '\n' (10)
+    s.w0 &= ~(1u64 << 10)
+    s
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+@derive(Copy, Eq)
+priv enum Op {
+    /// Matches one byte in `classes[arg]`, transitions to `out1`.
+    Class { arg: u16, out1: u16 },
+    /// Matches single literal byte `byte` (or its ASCII case fold when `icase`), transitions to `out1`.
+    Literal { byte: u8, icase: bool, out1: u16 },
+    /// Epsilon split to `out1` and `out2`.
+    Split { out1: u16, out2: u16 },
+    /// Epsilon jump to `out1`.
+    Jump { out1: u16 },
+    /// Zero-width assertion: 0 = ^, 1 = $, 2 = \b, 3 = \B.
+    Assert { kind: u8, out1: u16 },
+    /// Accepting state.
+    Match,
+}
+
+/// Compiled linear-time regex.
+pub struct Regex {
+    priv states: Vec<Op>
+    priv classes: Vec<ByteSet>
+    priv start: u16
+    /// True when the whole pattern is anchored at start (`^`).
+    priv anchored_start: bool
+    /// Optional case-folded literal substring required for a match (fast skip).
+    priv required_lit: Vec<u8>
+    priv required_icase: bool
+}
+
+priv const NO_STATE: u16 = 65535
+
+priv struct Compiler {
+    priv src: Vec<u8>
+    priv pos: u64
+    priv states: Vec<Op>
+    priv classes: Vec<ByteSet>
+    priv icase: bool
+    priv depth: u64
+}
+
+priv struct Frag {
+    priv start: u16
+    priv outs: Vec<u16>
+}
+
+priv fn Compiler.emit(mut c: Compiler, op: Op) -> u16 fails { RegexError } {
+    if c.states.len() >= MAX_NFA_STATES { fail rx_err("pattern exceeds maximum state budget") }
+    let id = c.states.len().to_u16()
+    c.states.push(op)
+    id
+}
+
+priv fn Compiler.add_class(mut c: Compiler, set: ByteSet) -> u16 fails { RegexError } {
+    for i in 0..c.classes.len() {
+        if c.classes[i] == set { return i.to_u16() }
+    }
+    if c.classes.len() >= 1024 { fail rx_err("too many character classes") }
+    let idx = c.classes.len().to_u16()
+    c.classes.push(set)
+    idx
+}
+
+priv fn Compiler.patch(mut c: Compiler, outs: Vec<u16>, target: u16) {
+    for id in outs {
+        let i = id.to_u64()
+        c.states[i] = match c.states[i] {
+            .Class { arg, .. } => .Class { arg, out1: target }
+            .Literal { byte, icase, .. } => .Literal { byte, icase, out1: target }
+            .Jump { .. } => .Jump { out1: target }
+            .Assert { kind, .. } => .Assert { kind, out1: target }
+            .Split { out1, out2 } => .Split {
+                out1: if out1 == NO_STATE { target } else { out1 },
+                out2: if out2 == NO_STATE { target } else { out2 },
+            }
+            .Match => .Match
+        }
+    }
+}
+
+priv fn Compiler.concat(mut c: Compiler, a: Frag, move b: Frag) -> Frag {
+    c.patch(a.outs, b.start)
+    Frag { start: a.start, outs: b.outs }
+}
+
+priv fn Compiler.alternate(mut c: Compiler, a: Frag, b: Frag) -> Frag fails { RegexError } {
+    let s = c.emit(.Split { out1: a.start, out2: b.start })?
+    let outs = Vec.with_capacity<u16>(a.outs.len() + b.outs.len())
+    for x in a.outs { outs.push(x) }
+    for x in b.outs { outs.push(x) }
+    Frag { start: s, outs }
+}
+
+priv fn Compiler.empty_frag(mut c: Compiler) -> Frag fails { RegexError } {
+    let s = c.emit(.Jump { out1: NO_STATE })?
+    Frag { start: s, outs: [s] }
+}
+
+priv fn Compiler.clone_frag(mut c: Compiler, f: Frag) -> Frag fails { RegexError } {
+    // Reachable states in fragment `f` (bounded by MAX_NFA_STATES).
+    let map = Vec.filled<u16>(c.states.len(), NO_STATE)
+    let queue = Vec.new<u16>()
+    queue.push(f.start)
+    map[f.start.to_u64()] = c.emit(c.states[f.start.to_u64()])?
+    let head = 0u64
+    while head < queue.len() {
+        let old_id = queue[head]
+        head += 1
+        let new_id = map[old_id.to_u64()]
+        let op = c.states[old_id.to_u64()]
+        match op {
+            .Class { arg, out1 } => {
+                let n1 = clone_target(mut c, mut map, mut queue, out1)?
+                c.states[new_id.to_u64()] = .Class { arg, out1: n1 }
+            }
+            .Literal { byte, icase, out1 } => {
+                let n1 = clone_target(mut c, mut map, mut queue, out1)?
+                c.states[new_id.to_u64()] = .Literal { byte, icase, out1: n1 }
+            }
+            .Jump { out1 } => {
+                let n1 = clone_target(mut c, mut map, mut queue, out1)?
+                c.states[new_id.to_u64()] = .Jump { out1: n1 }
+            }
+            .Assert { kind, out1 } => {
+                let n1 = clone_target(mut c, mut map, mut queue, out1)?
+                c.states[new_id.to_u64()] = .Assert { kind, out1: n1 }
+            }
+            .Split { out1, out2 } => {
+                let n1 = clone_target(mut c, mut map, mut queue, out1)?
+                let n2 = clone_target(mut c, mut map, mut queue, out2)?
+                c.states[new_id.to_u64()] = .Split { out1: n1, out2: n2 }
+            }
+            .Match => {}
+        }
+    }
+    let outs = Vec.with_capacity<u16>(f.outs.len())
+    for old_out in f.outs {
+        let mapped = map[old_out.to_u64()]
+        if mapped != NO_STATE { outs.push(mapped) }
+    }
+    Frag { start: map[f.start.to_u64()], outs }
+}
+
+priv fn clone_target(mut c: Compiler, mut map: Vec<u16>, mut queue: Vec<u16>, target: u16) -> u16 fails { RegexError } {
+    if target == NO_STATE { return NO_STATE }
+    let idx = target.to_u64()
+    if idx >= map.len() { return target }
+    if map[idx] == NO_STATE {
+        map[idx] = c.emit(c.states[idx])?
+        queue.push(target)
+    }
+    map[idx]
+}
+
+priv fn Compiler.parse_alt(mut c: Compiler) -> Frag fails { RegexError } {
+    let left = c.parse_seq()?
+    while c.pos < c.src.len() && c.src[c.pos] == '|' {
+        c.pos += 1
+        let right = c.parse_seq()?
+        left = c.alternate(left, right)?
+    }
+    left
+}
+
+priv fn Compiler.parse_seq(mut c: Compiler) -> Frag fails { RegexError } {
+    let acc: Option<Frag> = .None
+    while c.pos < c.src.len() {
+        let ch = c.src[c.pos]
+        if ch == ')' || ch == '|' { break }
+        // Handle inline flag toggles like (?i) or (?-i) directly in sequence.
+        if ch == '(' && c.pos + 2 < c.src.len() && c.src[c.pos + 1] == '?' {
+            if c.pos + 3 < c.src.len() && c.src[c.pos + 2] == 'i' && c.src[c.pos + 3] == ')' {
+                c.icase = true
+                c.pos += 4
+                continue
+            }
+            if c.pos + 4 < c.src.len() && c.src[c.pos + 2] == '-' && c.src[c.pos + 3] == 'i' && c.src[c.pos + 4] == ')' {
+                c.icase = false
+                c.pos += 5
+                continue
+            }
+        }
+        let atom = c.parse_atom()?
+        let quantified = c.parse_quantifier(move atom)?
+        acc = match acc {
+            .None => .Some(quantified)
+            .Some(prev) => .Some(c.concat(prev, move quantified))
+        }
+    }
+    match acc {
+        .Some(f) => f
+        .None => c.empty_frag()?
+    }
+}
+
+priv fn Compiler.parse_quantifier(mut c: Compiler, move atom: Frag) -> Frag fails { RegexError } {
+    if c.pos >= c.src.len() { return atom }
+    let ch = c.src[c.pos]
+    if ch == '*' {
+        c.pos += 1
+        if c.pos < c.src.len() && c.src[c.pos] == '?' { c.pos += 1 }
+        let s = c.emit(.Split { out1: atom.start, out2: NO_STATE })?
+        c.patch(atom.outs, s)
+        return Frag { start: s, outs: [s] }
+    }
+    if ch == '+' {
+        c.pos += 1
+        if c.pos < c.src.len() && c.src[c.pos] == '?' { c.pos += 1 }
+        let s = c.emit(.Split { out1: atom.start, out2: NO_STATE })?
+        c.patch(atom.outs, s)
+        return Frag { start: atom.start, outs: [s] }
+    }
+    if ch == '?' {
+        c.pos += 1
+        if c.pos < c.src.len() && c.src[c.pos] == '?' { c.pos += 1 }
+        let s = c.emit(.Split { out1: atom.start, out2: NO_STATE })?
+        let outs = Vec.with_capacity<u16>(atom.outs.len() + 1)
+        for x in atom.outs { outs.push(x) }
+        outs.push(s)
+        return Frag { start: s, outs }
+    }
+    if ch == '{' {
+        let saved = c.pos
+        let parsed = c.parse_repeat_bounds()
+        let .Some((lo, hi_opt)) = parsed else {
+            c.pos = saved
+            return atom
+        }
+        if c.pos < c.src.len() && c.src[c.pos] == '?' { c.pos += 1 }
+        if lo > MAX_REPEAT { fail rx_err("quantifier repeat exceeds limit") }
+        if hi_opt is .Some(hi) && (hi < lo || hi > MAX_REPEAT) {
+            fail rx_err("invalid quantifier bounds")
+        }
+        return c.expand_repeat(atom, lo, hi_opt)?
+    }
+    atom
+}
+
+priv fn Compiler.parse_repeat_bounds(mut c: Compiler) -> Option<(u64, Option<u64>)> {
+    if c.pos >= c.src.len() || c.src[c.pos] != '{' { return .None }
+    c.pos += 1
+    let lo_start = c.pos
+    let lo = 0u64
+    while c.pos < c.src.len() && c.src[c.pos] >= '0' && c.src[c.pos] <= '9' {
+        if lo <= MAX_REPEAT { lo = lo * 10 + (c.src[c.pos] - '0').to_u64() }
+        c.pos += 1
+    }
+    if c.pos == lo_start || c.pos >= c.src.len() { return .None }
+    if c.src[c.pos] == '}' {
+        c.pos += 1
+        return .Some((lo, .Some(lo)))
+    }
+    if c.src[c.pos] != ',' { return .None }
+    c.pos += 1
+    if c.pos < c.src.len() && c.src[c.pos] == '}' {
+        c.pos += 1
+        return .Some((lo, .None))
+    }
+    let hi_start = c.pos
+    let hi = 0u64
+    while c.pos < c.src.len() && c.src[c.pos] >= '0' && c.src[c.pos] <= '9' {
+        if hi <= MAX_REPEAT { hi = hi * 10 + (c.src[c.pos] - '0').to_u64() }
+        c.pos += 1
+    }
+    if c.pos == hi_start || c.pos >= c.src.len() || c.src[c.pos] != '}' { return .None }
+    c.pos += 1
+    .Some((lo, .Some(hi)))
+}
+
+priv fn Compiler.expand_repeat(mut c: Compiler, atom: Frag, lo: u64, hi_opt: Option<u64>) -> Frag fails { RegexError } {
+    let acc: Option<Frag> = .None
+    // Required `lo` copies. Only reuse `atom` on the final copy when no optional/star
+    // suffix follows, so every `clone_frag(atom)` sees the original unpatched fragment.
+    for i in 0..lo {
+        let is_last_use = i + 1 == lo && hi_opt == .Some(lo)
+        let copy = if is_last_use { atom.clone() } else { c.clone_frag(atom)? }
+        acc = match acc {
+            .None => .Some(copy)
+            .Some(prev) => .Some(c.concat(prev, move copy))
+        }
+    }
+    match hi_opt {
+        .Some(hi) => {
+            for _ in lo..hi {
+                let copy = c.clone_frag(atom)?
+                let s = c.emit(.Split { out1: copy.start, out2: NO_STATE })?
+                let outs = Vec.with_capacity<u16>(copy.outs.len() + 1)
+                for x in copy.outs { outs.push(x) }
+                outs.push(s)
+                let opt = Frag { start: s, outs }
+                acc = match acc {
+                    .None => .Some(opt)
+                    .Some(prev) => .Some(c.concat(prev, move opt))
+                }
+            }
+        }
+        .None => {
+            let copy = c.clone_frag(atom)?
+            let s = c.emit(.Split { out1: copy.start, out2: NO_STATE })?
+            c.patch(copy.outs, s)
+            let star = Frag { start: s, outs: [s] }
+            acc = match acc {
+                .None => .Some(star)
+                .Some(prev) => .Some(c.concat(prev, move star))
+            }
+        }
+    }
+    match acc {
+        .Some(f) => f
+        .None => c.empty_frag()?
+    }
+}
+
+priv fn Compiler.parse_atom(mut c: Compiler) -> Frag fails { RegexError } {
+    if c.pos >= c.src.len() { fail rx_err("unexpected end of pattern") }
+    let ch = c.src[c.pos]
+    if ch == '(' {
+        if c.depth >= MAX_GROUP_DEPTH { fail rx_err("group nesting exceeds limit") }
+        c.pos += 1
+        let saved_icase = c.icase
+        if c.pos + 1 < c.src.len() && c.src[c.pos] == '?' {
+            if c.src[c.pos + 1] == ':' {
+                c.pos += 2
+            } else if c.pos + 2 < c.src.len() && c.src[c.pos + 1] == 'i' && c.src[c.pos + 2] == ':' {
+                c.icase = true
+                c.pos += 3
+            } else if c.pos + 3 < c.src.len() && c.src[c.pos + 1] == '-' && c.src[c.pos + 2] == 'i' && c.src[c.pos + 3] == ':' {
+                c.icase = false
+                c.pos += 4
+            } else {
+                fail rx_err("unsupported group modifier")
+            }
+        }
+        c.depth += 1
+        let inner = c.parse_alt()?
+        c.depth -= 1
+        c.icase = saved_icase
+        if c.pos >= c.src.len() || c.src[c.pos] != ')' { fail rx_err("unclosed group") }
+        c.pos += 1
+        return inner
+    }
+    if ch == '[' { return c.parse_class()? }
+    if ch == '.' {
+        c.pos += 1
+        let idx = c.add_class(any_set())?
+        let s = c.emit(.Class { arg: idx, out1: NO_STATE })?
+        return Frag { start: s, outs: [s] }
+    }
+    if ch == '^' {
+        c.pos += 1
+        let s = c.emit(.Assert { kind: 0, out1: NO_STATE })?
+        return Frag { start: s, outs: [s] }
+    }
+    if ch == '$' {
+        c.pos += 1
+        let s = c.emit(.Assert { kind: 1, out1: NO_STATE })?
+        return Frag { start: s, outs: [s] }
+    }
+    if ch == '\\' { return c.parse_escape()? }
+    if ch == '*' || ch == '+' || ch == '?' { fail rx_err("unexpected quantifier") }
+    c.pos += 1
+    let s = c.emit(.Literal { byte: ch, icase: c.icase, out1: NO_STATE })?
+    Frag { start: s, outs: [s] }
+}
+
+priv fn Compiler.parse_escape(mut c: Compiler) -> Frag fails { RegexError } {
+    c.pos += 1
+    if c.pos >= c.src.len() { fail rx_err("trailing backslash") }
+    let esc = c.src[c.pos]
+    c.pos += 1
+    if esc == 'b' {
+        let s = c.emit(.Assert { kind: 2, out1: NO_STATE })?
+        return Frag { start: s, outs: [s] }
+    }
+    if esc == 'B' {
+        let s = c.emit(.Assert { kind: 3, out1: NO_STATE })?
+        return Frag { start: s, outs: [s] }
+    }
+    if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+        let set = match esc {
+            'd' => digits_set()
+            'D' => digits_set().invert()
+            'w' => word_set()
+            'W' => word_set().invert()
+            's' => space_set()
+            _ => space_set().invert()
+        }
+        let idx = c.add_class(set)?
+        let s = c.emit(.Class { arg: idx, out1: NO_STATE })?
+        return Frag { start: s, outs: [s] }
+    }
+    let b: u8 = match esc {
+        't' => '\t'
+        'r' => '\r'
+        'n' => '\n'
+        _ => esc
+    }
+    let s = c.emit(.Literal { byte: b, icase: c.icase, out1: NO_STATE })?
+    Frag { start: s, outs: [s] }
+}
+
+priv fn Compiler.parse_class(mut c: Compiler) -> Frag fails { RegexError } {
+    c.pos += 1
+    let negated = false
+    if c.pos < c.src.len() && c.src[c.pos] == '^' { negated = true; c.pos += 1 }
+    let set = ByteSet {}
+    let first = true
+    while c.pos < c.src.len() {
+        let ch = c.src[c.pos]
+        if ch == ']' && !first {
+            c.pos += 1
+            if negated { set = set.invert() }
+            let idx = c.add_class(set)?
+            let s = c.emit(.Class { arg: idx, out1: NO_STATE })?
+            return Frag { start: s, outs: [s] }
+        }
+        first = false
+        let (single, range_start) = c.parse_class_item(mut set)?
+        if single && c.pos + 1 < c.src.len() && c.src[c.pos] == '-' && c.src[c.pos + 1] != ']' {
+            c.pos += 1
+            let end_b = c.parse_class_byte()?
+            if end_b < range_start { fail rx_err("invalid character class range") }
+            for b in range_start.to_u64()..=end_b.to_u64() { set.add_fold(b.to_u8(), c.icase) }
+        }
+    }
+    fail rx_err("unclosed character class")
+}
+
+priv fn Compiler.parse_class_byte(mut c: Compiler) -> u8 fails { RegexError } {
+    if c.pos >= c.src.len() { fail rx_err("unclosed character class") }
+    let ch = c.src[c.pos]
+    c.pos += 1
+    if ch != '\\' { return ch }
+    if c.pos >= c.src.len() { fail rx_err("trailing backslash in class") }
+    let esc = c.src[c.pos]
+    c.pos += 1
+    match esc { 't' => '\t', 'r' => '\r', 'n' => '\n', _ => esc }
+}
+
+priv fn Compiler.parse_class_item(mut c: Compiler, mut set: ByteSet) -> (bool, u8) fails { RegexError } {
+    let ch = c.src[c.pos]
+    if ch == '\\' && c.pos + 1 < c.src.len() {
+        let next = c.src[c.pos + 1]
+        if next == 'd' || next == 'D' || next == 'w' || next == 'W' || next == 's' || next == 'S' {
+            c.pos += 2
+            let sub = match next {
+                'd' => digits_set()
+                'D' => digits_set().invert()
+                'w' => word_set()
+                'W' => word_set().invert()
+                's' => space_set()
+                _ => space_set().invert()
+            }
+            set = set.union(sub)
+            return (false, 0)
+        }
+    }
+    let b = c.parse_class_byte()?
+    set.add_fold(b, c.icase)
+    (true, b)
+}
+
+/// Compiles a bounded linear-time regex. Fails on invalid syntax or resource limits.
+pub fn Regex.compile(pattern: str, case_insensitive: bool) -> Regex fails { RegexError } {
+    let bytes = std.bytes.of_str(pattern)
+    if bytes.is_empty() { fail rx_err("empty pattern") }
+    if bytes.len() > MAX_PATTERN_LEN { fail rx_err("pattern exceeds maximum length") }
+    let c = Compiler { src: bytes, pos: 0, states: [], classes: [], icase: case_insensitive, depth: 0 }
+    let frag = c.parse_alt()?
+    if c.pos != c.src.len() { fail rx_err("unexpected trailing token") }
+    let match_id = c.emit(.Match)?
+    c.patch(frag.outs, match_id)
+    let anchored = is_anchored_start(c.states, frag.start)
+    let (lit, lit_icase) = extract_required_literal(pattern, case_insensitive)
+    Regex {
+        states: c.states, classes: c.classes, start: frag.start,
+        anchored_start: anchored, required_lit: lit, required_icase: lit_icase,
+    }
+}
+
+priv fn is_anchored_start(states: Vec<Op>, start: u16) -> bool {
+    let cur = start
+    for _ in 0..16 {
+        if cur == NO_STATE || cur.to_u64() >= states.len() { return false }
+        match states[cur.to_u64()] {
+            .Assert { kind: 0, .. } => return true
+            .Jump { out1 } => cur = out1
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Returns the byte offset just past `}` if `src[pos..]` is a valid `{m}`, `{m,}`, or `{m,n}`
+/// repeat quantifier; otherwise `.None` (meaning `{` is parsed as a literal byte).
+priv fn repeat_bound_end(src: [u8], pos: u64) -> Option<u64> {
+    if pos >= src.len || src[pos] != '{' { return .None }
+    let p = pos + 1
+    let lo_start = p
+    while p < src.len && src[p] >= '0' && src[p] <= '9' { p += 1 }
+    if p == lo_start || p >= src.len { return .None }
+    if src[p] == '}' { return .Some(p + 1) }
+    if src[p] != ',' { return .None }
+    p += 1
+    if p < src.len && src[p] == '}' { return .Some(p + 1) }
+    let hi_start = p
+    while p < src.len && src[p] >= '0' && src[p] <= '9' { p += 1 }
+    if p == hi_start || p >= src.len || src[p] != '}' { return .None }
+    .Some(p + 1)
+}
+
+/// Extracts the longest guaranteed top-level literal run (when there is no top-level `|`).
+/// Used only as a sound fast-reject prefilter: if this literal is absent, the regex cannot match.
+priv fn extract_required_literal(pattern: str, default_icase: bool) -> (Vec<u8>, bool) {
+    let src = std.bytes.of_str(pattern)
+    let depth = 0u64
+    let in_class = false
+    let best = Vec.new<u8>()
+    let cur = Vec.new<u8>()
+    let icase = default_icase
+    let i = 0u64
+    while i < src.len() {
+        let ch = src[i]
+        if in_class {
+            if ch == '\\' && i + 1 < src.len() { i += 2; continue }
+            if ch == ']' { in_class = false }
+            i += 1
+            continue
+        }
+        if ch == '[' {
+            if cur.len() > best.len() { best = cur.clone() }
+            cur.clear()
+            in_class = true
+            i += 1
+            if i < src.len() && src[i] == '^' { i += 1 }
+            if i < src.len() && src[i] == ']' { i += 1 }
+            continue
+        }
+        if ch == '(' {
+            if cur.len() > best.len() { best = cur.clone() }
+            cur.clear()
+            if depth == 0 && i + 3 < src.len() && src[i + 1] == '?' && src[i + 2] == 'i' && src[i + 3] == ')' {
+                if !icase && !best.is_empty() { return ([], default_icase) }
+                icase = true; i += 4; continue
+            }
+            if depth == 0 && i + 4 < src.len() && src[i + 1] == '?' && src[i + 2] == '-' && src[i + 3] == 'i' && src[i + 4] == ')' {
+                // Mixed case sensitivity: skip prefilter to stay 100% sound.
+                return ([], default_icase)
+            }
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == ')' {
+            if depth > 0 { depth -= 1 }
+            if cur.len() > best.len() { best = cur.clone() }
+            cur.clear()
+            i += 1
+            continue
+        }
+        if ch == '|' {
+            if depth == 0 { return ([], default_icase) }
+            if cur.len() > best.len() { best = cur.clone() }
+            cur.clear()
+            i += 1
+            continue
+        }
+        if depth > 0 {
+            if ch == '\\' && i + 1 < src.len() { i += 2 } else { i += 1 }
+            continue
+        }
+        if ch == '.' || ch == '^' || ch == '$' {
+            if cur.len() > best.len() { best = cur.clone() }
+            cur.clear()
+            i += 1
+            continue
+        }
+        if ch == '*' || ch == '+' || ch == '?' {
+            // Quantifier applies to previous byte; if optional (*, ?), drop it from required run.
+            if (ch == '*' || ch == '?') && !cur.is_empty() { let _ = try cur.pop() }
+            if cur.len() > best.len() { best = cur.clone() }
+            cur.clear()
+            i += 1
+            continue
+        }
+        if ch == '{' {
+            if repeat_bound_end(src.view_of(), i) is .Some(end) {
+                if !cur.is_empty() { let _ = try cur.pop() }
+                if cur.len() > best.len() { best = cur.clone() }
+                cur.clear()
+                i = end
+                continue
+            }
+        }
+        let lit_byte: Option<u8> = if ch == '\\' && i + 1 < src.len() {
+            let next = src[i + 1]
+            i += 2
+            match next {
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'b' | 'B' => .None
+                't' => .Some('\t')
+                'r' => .Some('\r')
+                'n' => .Some('\n')
+                _ => .Some(next)
+            }
+        } else {
+            i += 1
+            .Some(ch)
+        }
+        match lit_byte {
+            .Some(b) => cur.push(if icase && b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            .None => {
+                if cur.len() > best.len() { best = cur.clone() }
+                cur.clear()
+            }
+        }
+    }
+    if cur.len() > best.len() { best = cur }
+    if best.len() < 2 { return ([], icase) }
+    (best, icase)
+}
+
+priv fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn contains_literal(haystack: [u8], needle: [u8], icase: bool) -> bool {
+    if needle.len == 0 { return true }
+    if haystack.len < needle.len { return false }
+    if !icase { return std.bytes.find(haystack, 0, haystack.len, needle) < haystack.len }
+    let first = needle[0]
+    let limit = haystack.len - needle.len
+    let i = 0u64
+    while i <= limit {
+        if ascii_lower(haystack[i]) == first {
+            let ok = true
+            for j in 1..needle.len {
+                if ascii_lower(haystack[i + j]) != needle[j] { ok = false; break }
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// 256-bit stack-allocated active state set for allocation-free Thompson NFA simulation.
+@derive(Copy)
+priv struct StateSet {
+    priv w0: u64 = 0
+    priv w1: u64 = 0
+    priv w2: u64 = 0
+    priv w3: u64 = 0
+}
+
+priv fn StateSet.is_empty(s: StateSet) -> bool { (s.w0 | s.w1 | s.w2 | s.w3) == 0 }
+
+priv fn StateSet.has(s: StateSet, id: u16) -> bool {
+    let i = id.to_u64()
+    if i < 64 { (s.w0 & (1u64 << i)) != 0 }
+    else if i < 128 { (s.w1 & (1u64 << (i - 64))) != 0 }
+    else if i < 192 { (s.w2 & (1u64 << (i - 128))) != 0 }
+    else if i < 256 { (s.w3 & (1u64 << (i - 192))) != 0 }
+    else { false }
+}
+
+priv fn StateSet.set(mut s: StateSet, id: u16) {
+    let i = id.to_u64()
+    if i < 64 { s.w0 |= 1u64 << i }
+    else if i < 128 { s.w1 |= 1u64 << (i - 64) }
+    else if i < 192 { s.w2 |= 1u64 << (i - 128) }
+    else if i < 256 { s.w3 |= 1u64 << (i - 192) }
+}
+
+priv fn assert_holds(kind: u8, input: [u8], pos: u64) -> bool {
+    if kind == 0 { return pos == 0 }
+    if kind == 1 { return pos == input.len }
+    let prev_word = pos > 0 && is_word_byte(input[pos - 1])
+    let next_word = pos < input.len && is_word_byte(input[pos])
+    let boundary = prev_word != next_word
+    if kind == 2 { boundary } else { !boundary }
+}
+
+/// Computes epsilon-closure starting from `seed` at byte offset `pos`.
+/// Returns true immediately if the accepting `.Match` state is reached.
+priv fn add_state(states: [Op], mut set: StateSet, seed: u16, input: [u8], pos: u64) -> bool {
+    let stack = [0u16; 512]
+    let top = 0u64
+    stack[0] = seed
+    top = 1
+    while top > 0 {
+        top -= 1
+        let id = stack[top]
+        if id == NO_STATE || id.to_u64() >= states.len || set.has(id) { continue }
+        set.set(id)
+        match states[id.to_u64()] {
+            .Match => return true
+            .Jump { out1 } => {
+                if out1 != NO_STATE && !set.has(out1) && top < 512 { stack[top] = out1; top += 1 }
+            }
+            .Split { out1, out2 } => {
+                if out2 != NO_STATE && !set.has(out2) && top < 512 { stack[top] = out2; top += 1 }
+                if out1 != NO_STATE && !set.has(out1) && top < 512 { stack[top] = out1; top += 1 }
+            }
+            .Assert { kind, out1 } => {
+                if assert_holds(kind, input, pos) && out1 != NO_STATE && !set.has(out1) && top < 512 {
+                    stack[top] = out1
+                    top += 1
+                }
+            }
+            .Class { .. } | .Literal { .. } => {}
+        }
+    }
+    false
+}
+
+/// Returns true if `r` matches anywhere inside `input` (or at index 0 when anchored with `^`).
+/// Runs in strictly bounded O(input.len * states.len) time with zero heap allocations.
+pub fn Regex.is_match(r: Regex, input: [u8]) -> bool {
+    if !r.required_lit.is_empty() && !contains_literal(input, r.required_lit.view_of(), r.required_icase) {
+        return false
+    }
+    let states = r.states.view_of()
+    let classes = r.classes.view_of()
+    let cur = StateSet {}
+    if add_state(states, mut cur, r.start, input, 0) { return true }
+    for pos in 0..input.len {
+        let ch = input[pos]
+        let next = StateSet {}
+        // Advance all active consuming states in `cur` across `ch`.
+        let words: [u64; 4] = [cur.w0, cur.w1, cur.w2, cur.w3]
+        for wi in 0..4u64 {
+            let bits = words[wi]
+            while bits != 0 {
+                let tz = bits.trailing_zeros()
+                bits &= bits - 1
+                let sid = wi * 64 + tz
+                if sid >= states.len { break }
+                match states[sid] {
+                    .Literal { byte, icase, out1 } => {
+                        let matched = if icase { ascii_lower(ch) == ascii_lower(byte) } else { ch == byte }
+                        if matched && add_state(states, mut next, out1, input, pos + 1) { return true }
+                    }
+                    .Class { arg, out1 } => {
+                        if classes[arg.to_u64()].contains(ch) && add_state(states, mut next, out1, input, pos + 1) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // For unanchored patterns, allow a new match to begin at `pos + 1`.
+        if !r.anchored_start && add_state(states, mut next, r.start, input, pos + 1) { return true }
+        cur = next
+        if cur.is_empty() && r.anchored_start { return false }
+    }
+    false
+}

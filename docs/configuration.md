@@ -112,6 +112,15 @@ listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
 Public Suffix List setup and license notes, `Authentication-Results` handling
 and event log fields.
 
+## Bounce classification, VERP, and report processing
+
+Bounce classification (`[bounce_classifier]`), VERP return-path rewriting and
+decoding (`[verp]`), authenticated outbound tracking headers
+(`[tracking_header]`), and inbound DSN/ARF report intake (`[[report_receiver]]`)
+are all off by default. See [bounce classification and report processing](bounces-feedback.md)
+for rule file syntax, forgery protection, unparseable mail handling, event
+schemas, and spool compatibility.
+
 ## SMTP memory limits
 
 Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity
@@ -283,6 +292,14 @@ Keep [administrative snapshots and companions](queue-admin.md#restore-controls-w
 with the spool. Older executables may ignore holds and cancellations.
 [Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
 files under `<spool>/webhooks/` without altering existing spool segment layouts.
+
+Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
+Messages without policy `pool` or `meta` keep the original on-disk envelope
+encoding; messages that attach durable policy `pool` or `meta` set envelope
+flag bits 8 and 16, which older executables reject as `BadEnvelope`.
+
+An optional `name` key on `[[pool]]` names a pool so compiled policy hooks can
+select it explicitly without matching `sender_domains`.
 
 New server spools can share repeated payloads within one commit. Keep the entire private
 spool directory together, including its `LOCK` directory and receipts. Old executables cannot
