@@ -408,6 +408,77 @@ priv fn scan_template_fields(json: str) -> bool fails { std.json.Bad } {
     false
 }
 
+/// Single-pass property-order-independent check for template, structured, or
+/// deferred fields on `/api/inject/v1`. Plain non-deferred `Static` raw MIME
+/// submissions return false so they stay on the legacy Kumo static path
+/// (preserving >256 KiB / 35 MiB raw bodies, `sign_on_delivery`, `parallel_dkim`,
+/// and `pack_bodies`).
+priv fn kumo_uses_templates(json: str) -> bool {
+    scan_kumo_template_fields(json) catch { std.json.Bad { .. } => false }
+}
+
+priv fn scan_kumo_template_fields(json: str) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    if p.peek_kind()? != .Object { return false }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if key == "template_dialect" {
+            if p.peek_kind()? == .Str {
+                if p.read_str()? != "Static" { return true }
+            } else {
+                p.skip_value()?
+            }
+        } else if key == "content" {
+            if p.peek_kind()? != .Str { return true }
+            p.skip_value()?
+        } else if key == "deferred_generation" {
+            if p.peek_kind()? == .Bool {
+                if p.read_bool()? { return true }
+            } else {
+                p.skip_value()?
+            }
+        } else if key == "global_substitutions" ||
+            key == "queue_tenant" || key == "queue_campaign" ||
+            key == "queue_signing_domain" || key == "queue_metadata_sha256" {
+            return true
+        } else if key == "substitutions" {
+            if p.peek_kind()? == .Object {
+                p.enter_object()?
+                if p.next_field_key()? is .Some(_) { return true }
+            } else {
+                return true
+            }
+        } else if key == "recipients" && p.peek_kind()? == .Array {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(ek) {
+                if ek == .Object {
+                    p.enter_object()?
+                    while p.next_field_key()? is .Some(rk) {
+                        let rkey = std.json.key_str(rk)?
+                        if rkey == "name" {
+                            if p.peek_kind()? != .Null { return true }
+                            p.read_null()?
+                        } else if rkey == "substitutions" {
+                            if p.peek_kind()? == .Object {
+                                p.enter_object()?
+                                if p.next_field_key()? is .Some(_) { return true }
+                            } else {
+                                return true
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else { p.skip_value()? }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    false
+}
+
 /// Configuration-independent replay counter extractor for `/api/inject/v1`.
 /// Called only AFTER the exact SHA-256 request digest has matched a durable receipt,
 /// so toggling `templates` or `queue_labels` never breaks replay of accepted keys.
@@ -648,7 +719,7 @@ priv fn prepare_template_intent(
                 meta: r.meta.clone(),
             })
         }
-        if est_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        if count > 1 && est_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
         let deferred_sign = !config.signing.is_empty() && (
             config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, sender_domain) }) ||
             policy.Policy.active().dkim
@@ -762,7 +833,7 @@ priv fn prepare_template_intent(
             fail problem(422, "invalid_headers", "content", false)
         }
         total_fanout += msg_body.len() + top.len()
-        if total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        if count > 1 && total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
         items.push(mta.PreparedItem {
             recipient: r.email.clone(),
             eight_bit,
@@ -870,7 +941,7 @@ priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, body: str
         }
         if headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
         cumulative_bytes += msg_body.len()
-        if cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        if job.recipients.len() > 1 && cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
         let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
         let sub = Submission {
             sender: job.sender.clone(),
@@ -902,14 +973,15 @@ priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, body: str
 
 /// Runs `on_message` for every rendered recipient inside a background policy worker.
 priv fn evaluate_template_batch_policy(move batch: EagerTemplateBatch, max_message: u64) -> EagerTemplateBatch needs { policy.Policy } fails { Answer } {
-    let out = Vec.with_capacity<RenderedRecipientItem>(batch.items.len())
+    let count = batch.items.len()
+    let out = Vec.with_capacity<RenderedRecipientItem>(count)
     let cumulative_bytes = 0u64
     for item in move batch.items {
         let .Some(ctx) = move item.ctx else { fail problem(422, "policy_rejected", "message", false) }
         let decision = inspect_message(mut item.submission.body, move ctx)
         let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move item.submission, move decision, max_message)?
         cumulative_bytes += updated.body.len()
-        if cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        if count > 1 && cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
         let merged_meta = item.meta
         if !pmeta.is_empty() {
             for m in move pmeta { merged_meta.push(move m) }
@@ -1019,7 +1091,7 @@ priv fn finish_template_batch_intent(
             fail problem(422, "invalid_headers", "content", false)
         }
         total_fanout += msg_body.len() + top.len()
-        if total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        if count > 1 && total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
         prepared.push(mta.PreparedItem {
             recipient: item.recipient,
             eight_bit,

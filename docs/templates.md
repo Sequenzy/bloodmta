@@ -259,5 +259,7 @@ records under one atomic durable receipt:
 - **Tradeoffs**: lowers HTTP submission latency and dramatically shrinks spool
   writes for large multi-recipient HTML/attachment batches, while deferring
   body rendering, `on_message` header edits, and DKIM signing to delivery time
-  (queue-routing overrides `tenant`/`campaign`/`pool` and persistent `Accepted`
-  event metadata from `on_message` require eager generation).
+  (queue-routing overrides `tenant`/`campaign`/`pool`/`routing_domain` and
+  persistent `Accepted` event metadata from `on_message` require eager
+  generation; a delivery-time `routing_domain` override that differs from the
+  envelope's effective routing domain fails closed instead of misrouting).
