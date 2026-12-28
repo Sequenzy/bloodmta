@@ -330,32 +330,45 @@ def run_live_wire_fuzz(binary):
             ("/api/inject/v1", tok, static_body_seed),
             ("/api/admin/suspend/v1", adm, admin_body_seed),
         ]
-        for i in range(45):
+        clean_hits = {p: 0 for p, _, _ in body_targets}
+        for i in range(48):
             path, bearer, seed_body = body_targets[i % len(body_targets)]
             mut_body = mutate_bytes(rng, seed_body)
+            # Admin endpoints reject Idempotency-Key before invoking admin_input().
+            idem_hdr = "" if path.startswith("/api/admin/") else f"Idempotency-Key: fuzz-{i}\r\n"
             req = (
                 f"POST {path} HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{api_port}\r\n"
                 f"Authorization: Bearer {bearer}\r\n"
                 f"Content-Type: application/json\r\n"
-                f"Idempotency-Key: fuzz-{i}\r\n"
+                f"{idem_hdr}"
                 f"Content-Length: {len(mut_body)}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode() + mut_body
-            if i % 3 == 2:
-                # Every 3rd case also mutates the raw HTTP header framing itself.
+            # Stride 4 is coprime to len(body_targets)==3 so every endpoint gets both
+            # clean-framed body mutations (12 each) and raw header-framing mutations (4 each).
+            raw_mut = (i % 4 == 3)
+            if raw_mut:
                 req = mutate_bytes(rng, req)
+            resp = b""
             try:
                 with socket.create_connection(("127.0.0.1", api_port), timeout=2) as s:
-                    s.settimeout(0.2)
+                    s.settimeout(0.5)
                     s.sendall(req)
                     try:
-                        s.recv(1024)
+                        resp = s.recv(1024)
                     except OSError:
                         pass
             except OSError:
                 pass
+            if not raw_mut:
+                assert resp.startswith(b"HTTP/1.1 "), f"missing HTTP response for {path}: {resp!r}"
+                assert not resp.startswith(b"HTTP/1.1 401"), f"auth rejected on {path}: {resp!r}"
+                assert b"unexpected_key" not in resp, f"early key rejection on {path}: {resp!r}"
+                clean_hits[path] += 1
             assert proc.poll() is None, f"BloodMTA crashed on HTTP/Admin fuzz input #{i}"
+        for path, hits in clean_hits.items():
+            assert hits >= 10, f"insufficient clean-framed body fuzz hits on {path}: {hits}"
 
         # 4. Genuine post-101 WebSocket live-trace fuzzing (valid Upgrade -> wait for 101 ->
         #    send mutated raw frames and mutated JSON inside valid masked text frames).
@@ -422,7 +435,7 @@ def run_live_wire_fuzz(binary):
             time.sleep(0.02)
         with sink.lock:
             assert any(b"post-fuzz ok" in b for _, _, b in sink.received), "canary mail not delivered after fuzz storm"
-        print(f"[live-fuzz] OK (40 SMTP + {starttls_hit} post-220 STARTTLS + 45 HTTP/Static/Admin + {ws_upgraded} post-101 WS + canary)")
+        print(f"[live-fuzz] OK (40 SMTP + {starttls_hit} post-220 STARTTLS + 48 HTTP/Static/Admin + {ws_upgraded} post-101 WS + canary)")
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)

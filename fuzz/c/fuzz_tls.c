@@ -65,10 +65,6 @@ static void cleanup_contexts(void) {
 }
 
 static void ensure_contexts(void) {
-    if (!g_atexit_registered) {
-        atexit(cleanup_contexts);
-        g_atexit_registered = 1;
-    }
     if (!g_server_ctx) {
         if (blodmta_tls_server((const uint8_t *)TEST_CERT, sizeof(TEST_CERT) - 1,
                                (const uint8_t *)TEST_KEY, sizeof(TEST_KEY) - 1,
@@ -80,6 +76,11 @@ static void ensure_contexts(void) {
         if (blodmta_tls_client(&g_client_ctx) != 0) {
             abort();
         }
+    }
+    /* Register after OpenSSL initialization so LIFO atexit frees contexts before OPENSSL_cleanup(). */
+    if (!g_atexit_registered) {
+        atexit(cleanup_contexts);
+        g_atexit_registered = 1;
     }
 }
 

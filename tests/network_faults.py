@@ -138,6 +138,7 @@ class Mta:
                 f'{api_cfg}{extra}'
             )
         self.env = {**os.environ, **(env or {})}
+        self.workers = workers
         self.process = None
         self.log = None
         self.run_log_offset = 0
@@ -155,6 +156,17 @@ class Mta:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
                 if self.api_port:
                     socket.create_connection(("127.0.0.1", self.api_port), 1).close()
+                if self.workers <= 1:
+                    # Wait for Server.run_ready() to emit the startup spool-count line
+                    # so callers checking last_run_text() do not race with started().
+                    for _ in range(200):
+                        assert self.process.poll() is None, f"BloodMTA ({self.name}) died:\n{self.text()}"
+                        if "messages in the spool" in self.last_run_text():
+                            return
+                        time.sleep(0.01)
+                    raise AssertionError(
+                        f"BloodMTA ({self.name}) listened without startup log:\n{self.last_run_text()}"
+                    )
                 return
             except OSError:
                 time.sleep(0.01)
@@ -811,7 +823,7 @@ def test_inbound_tcp_resets_and_no_spool_leak():
     r = FaultReceiver(out_port)
     try:
         m.start()
-        assert f"{len(expected)} messages in the spool" in m.last_run_text(), m.last_run_text()[-800:]
+        assert f", {len(expected)} messages in the spool" in m.last_run_text(), m.last_run_text()[-800:]
         got = r.wait_for_unique_rcpts(expected.keys())
         time.sleep(0.3)
         seen = {}
@@ -864,7 +876,7 @@ def test_outbound_tcp_resets_mid_protocol_and_ambiguous_data():
         # Restart check against this restart's OWN log slice: queue must be completely empty.
         m.stop()
         m.start()
-        assert "0 messages in the spool" in m.last_run_text(), m.last_run_text()[-500:]
+        assert ", 0 messages in the spool" in m.last_run_text(), m.last_run_text()[-500:]
         m.stop()
     finally:
         r.close()
@@ -1086,7 +1098,7 @@ def test_tls_partial_records_and_abrupt_close_without_close_notify():
         assert seen == expected
         m.stop()
         m.start()
-        assert "0 messages in the spool" in m.last_run_text(), m.last_run_text()[-500:]
+        assert ", 0 messages in the spool" in m.last_run_text(), m.last_run_text()[-500:]
         m.stop()
     finally:
         r.close()
@@ -1204,9 +1216,11 @@ def test_temporary_partition_workers_fd_and_memory_baseline():
             )
             tcp_reset(s)
 
-    r = FaultReceiver(out_port, faults=["rst_accept", "rst_ehlo"])
+    # One pre-EHLO fault and one post-EHLO fault so backoff resets once connected instead
+    # of stacking two pre-EHLO doublings on top of a slow-disk partition window.
+    r = FaultReceiver(out_port, faults=["rst_accept", "rst_data_mid"])
     try:
-        got = r.wait_for_unique_rcpts(expected.keys(), timeout=35)
+        got = r.wait_for_unique_rcpts(expected.keys(), timeout=45)
         time.sleep(0.5)
         seen = {}
         for _, rcpt, raw_body, _ in got:

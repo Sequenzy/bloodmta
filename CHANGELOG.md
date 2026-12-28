@@ -135,7 +135,7 @@ First experimental preview. Use only with local test mail.
     SIMD-vs-scalar Base64 packing & CRC32C), Blood randomized mutation and
     complexity-bound fuzz suites across every network-byte parser (`pkg/smtp`,
     `pkg/mail`, `pkg/dns`, `pkg/server`, `pkg/webhook`, `pkg/reports`,
-    `pkg/mailauth`, `pkg/shaping`), and a CI-runnable smoke runner
+    `pkg/mailauth`, `pkg/shaping`, `pkg/spool`), and a CI-runnable smoke runner
     (`fuzz/run_smoke.py`).
   - Fix three parser bugs found during fuzzing and auditing: guard
     `parse_spf_record` against UTF-8 character-boundary traps on non-ASCII
