@@ -2,11 +2,11 @@
 namespace server
 
 /// Waits for something to do, for at most `longest_ms`, and does it.
-pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
     turn_body(mut s, longest_ms, { mut server, now => store_arrived(mut server, now); try settle(mut server, now) })?
 }
 
-@inline priv fn turn_body(mut s: Server, longest_ms: u64, prepare: |mut Server, u64| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal } fails { std.sys.IoError } {
+@inline priv fn turn_body(mut s: Server, longest_ms: u64, prepare: |mut Server, u64| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
     if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
     if s.config.worker == 0 || s.waiting.len() < 3 {
         let _ = poll_once(mut s, std.num.min(time_to_wait(s, now_ms()), longest_ms))?
@@ -35,6 +35,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         }
     }
     if s.authenticating > 0 { drain_inbound_auth(mut s, now) }
+    if !s.config.report_receivers.is_empty() && !s.arrived.is_empty() { drain_report_arrivals(mut s, now) }
     if s.config.worker == 0 && !s.config.reuse_relay { resume_paused(mut s, now) }
     prepare(mut s, now)?
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
@@ -105,13 +106,18 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     if !s.async_seals { sign_inline(mut s, now) }
     publish_webhooks(mut s)
     sync_webhook_acks(mut s)
-    write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
+    let events = s.engine.take_events()
+    let had_events = !events.is_empty()
+    write_events(events, now, s.config.worker, mut s.event_log_failed)
+    if had_events && policy.Policy.active().site { s.refresh_site_policies() }
 }
 
 priv fn can_lookup(s: Server) -> bool { s.config.lookup_slots == 0 || s.looking < s.config.lookup_slots }
 
 priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
-    if !s.seals.is_empty() || !s.waiting.is_empty() || !s.arrived.is_empty() || (!s.api_active && !s.api_ready.is_empty()) { return 0 }
+    if !s.seals.is_empty() || !s.waiting.is_empty() || !s.arrived.is_empty() ||
+        !s.rcpt_pending.is_empty() || !s.msg_pending.is_empty() || !s.api_policy_pending.is_empty() ||
+        (!s.api_active && !s.api_ready.is_empty()) { return 0 }
     let wake = std.num.min(s.next_second_ms, s.next_tidy_ms)
     if s.config.api is .Some(api) && api.journal_receipts && s.engine.expirable_receipts() &&
         (s.receipt_count >= api.max_receipts || !s.engine.event_budget_available()) {
@@ -144,7 +150,7 @@ priv fn can_resume(s: Server, p: Waiting, now: u64) -> bool {
     s.stopping || now >= c.resume_ms || (c.idle_until_ms != 0 && s.sealing < MAX_SEALS && s.engine.has_ready(c.site))
 }
 
-priv fn resume_paused(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
+priv fn resume_paused(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
     // Compact the original list in place. A pump can only pause its own
     // socket again. Keep its original place and discard the appended copy.
     let count = s.paused.len()
@@ -195,11 +201,11 @@ priv fn event_counts(s: Server, events: Vec<std.sys.PollEvent>, kind: u64) -> Ve
 }
 
 /// A zero timeout only processes sockets that are ready right now.
-priv fn poll_once(mut s: Server, wait_ms: u64) -> bool needs { std.tasks.Tasks, spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } fails { std.sys.IoError } {
+priv fn poll_once(mut s: Server, wait_ms: u64) -> bool needs { std.tasks.Tasks, spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, policy.Policy } fails { std.sys.IoError } {
     poll_sockets(mut s, wait_ms * 1_000_000)?
 }
 
-priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Tasks, spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } fails { std.sys.IoError } {
+priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Tasks, spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, policy.Policy } fails { std.sys.IoError } {
     // Poll.wait clears the vector and keeps its capacity. Move it out
     // while dispatching, since callbacks need the entire server.
     let events = std.mem.replace(mut s.poll_events, Vec.new<std.sys.PollEvent>())
@@ -217,7 +223,7 @@ priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Task
         if kind == LISTENER { take_clients(mut s, at) }
         else if kind == API_LISTENER { accept_api(mut s, at) }
         else if kind == API && at < s.api_clients.len() && s.api_clients[at].link.live && s.api_clients[at].link.serial == serial {
-            if s.api_clients[at].request is .Some(_) {
+            if s.api_clients[at].request is .Some(_) || s.api_clients[at].working {
                 if s.api_clients[at].link.reading {
                     std.sys.Poll.deregister(mut s.poller, s.api_clients[at].link.fd)?
                     s.api_clients[at].link.reading = false
@@ -261,7 +267,7 @@ priv fn pause_sender(mut link: Link, mut poller: std.sys.Poller, at: u64, termin
 
 /// While the disk works, the loop can read the next messages and deliver previously
 /// committed mail. Bound extra polls even when a waiting sender has more data queued.
-priv fn commit_while_busy(mut s: Server, now: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks } {
+priv fn commit_while_busy(mut s: Server, now: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks, policy.Policy } {
     if s.waiting.len() < 4 || s.stopping || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
         return ((try s.engine.commit(seconds(now))) is .Ok(_), .None)
     }
@@ -288,7 +294,7 @@ priv fn commit_while_busy(mut s: Server, now: u64) -> (bool, Option<std.sys.IoEr
 
 /// Only the clients whose mail is in this commit may be answered. Arrivals
 /// observed during the sync stay in the arrival list until the next turn.
-priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.tasks.Tasks, std.sys.Clock, peer.Peers } fails { std.sys.IoError } {
+priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.tasks.Tasks, std.sys.Clock, peer.Peers, policy.Policy } fails { std.sys.IoError } {
     if !s.pending_api.is_empty() {
         // Only v6 HTTP-only servers can have a pending group. Use the
         // journal path on timeout too, so disk errors freeze unknown keys.
@@ -306,17 +312,17 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
 
 /// A poll error and a commit failure are independent. Answer exactly the batch
 /// that reached the disk before propagating any error from the overlapping poll.
-priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } fails { std.sys.IoError } {
+priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } fails { std.sys.IoError } {
     answer_batch(mut s, now, safe)
     if poll_error is .Some(why) { fail why }
 }
 
-priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     let answered = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
     answer_senders(mut s, move answered, now, safe)
 }
 
-priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     s.disk_error = !safe
     for w in answered {
         // The client may have hung up meanwhile. Its message is still ours to deliver.
@@ -338,7 +344,8 @@ priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, saf
 }
 
 /// Ends connections that have been idle for too long.
-priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock } {
+priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, policy.Policy } {
+    if policy.Policy.active().site { s.refresh_site_policies() }
     for i in 0..s.api_clients.len() {
         if s.api_clients[i].link.live && !s.api_clients[i].working && now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i) }
     }
@@ -375,7 +382,7 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
     close_all_tracers(mut s)
     // Flush replies for work already completed. Do not start new submissions.
     for i in 0..s.api_clients.len() {
-        if !s.api_clients[i].link.live || s.api_clients[i].link.closing { continue }
+        if !s.api_clients[i].link.live || s.api_clients[i].link.closing || s.api_clients[i].working { continue }
         if s.api_clients[i].request is .Some(_) {
             s.api_clients[i].request = .None
             reply_api(mut s, i, problem(503, "shutting_down", "request", true))
@@ -390,7 +397,12 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
     }
 }
 
-pub fn Server.is_idle(s: Server) -> bool { let (a, b) = s.connections(); a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending() }
+pub fn Server.is_idle(s: Server) -> bool {
+    let (a, b) = s.connections()
+    a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && s.policy_in_flight == 0 &&
+        s.rcpt_pending.is_empty() && s.msg_pending.is_empty() && s.api_policy_pending.is_empty() &&
+        !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending()
+}
 
 priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
     for raw in s.listeners {
@@ -402,7 +414,7 @@ priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 
 /// Closes everything and commits. Messages that were on their way are sent again after the next
 /// start. Returns how many messages stay in the spool.
-pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } fails { spool.Error } {
+pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } fails { spool.Error } {
     close_sockets(mut s)
     let now = now_ms()
     // The first commit makes bounces safe, the second ends the messages they are about,
@@ -452,7 +464,7 @@ priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.T
 /// Borrow at most one waiting job between socket polls, only after a gap
 /// in commits. A persistent HTTP client needs time to return with its next
 /// POST before the loop starts a blocking signature.
-priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer } {
+priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer, policy.Policy } {
     let width = crew.lanes.len()
     if s.sealing <= width || now < s.last_commit_ms + 3 || s.stopping { return }
     let .Some(api) = s.config.api else { return }
