@@ -34,6 +34,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
             }
         }
     }
+    if s.authenticating > 0 { drain_inbound_auth(mut s, now) }
     if s.config.worker == 0 && !s.config.reuse_relay { resume_paused(mut s, now) }
     prepare(mut s, now)?
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
@@ -62,6 +63,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         }
     }
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
+    sync_webhook_acks(mut s)
     let receipt_full = s.config.api is .Some(api) && api.journal_receipts && s.receipt_count >= api.max_receipts &&
         s.engine.receipts_expirable_now(seconds(now))
     let urgent_tidy = now >= s.next_trim_ms && s.waiting.is_empty() &&
@@ -73,10 +75,18 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
         s.next_tidy_ms = now + 10_000
         if urgent_tidy { s.next_trim_ms = now + 100 }
-        s.engine.tidy(seconds(now)) catch { why =>
+        let before_floor = s.engine.event_floor().reclaimed_through
+        let before_expired = s.engine.expired_receipts()
+        let failed = false
+        s.engine.tidy(seconds(now)) catch { why => {
+            failed = true
             write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker, mut s.event_log_failed)
+        } }
+        if urgent_tidy && (failed || (s.engine.event_floor().reclaimed_through == before_floor && s.engine.expired_receipts() == before_expired)) {
+            s.next_trim_ms = s.next_tidy_ms
         }
         if s.config.api is .Some(api) && api.journal_receipts { s.receipt_count = s.engine.receipt_count() }
+        reclaim_webhook_wal(mut s)
     } else if now >= s.next_trim_ms && (s.config.worker != 0 || s.config.api is .Some(api) && api.journal_receipts) {
         // At high throughput several gigabytes can pass through the spool
         // between full cleanups. Retire at most one file per short interval.
@@ -88,6 +98,8 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         if s.config.api is .Some(api) && api.journal_receipts { s.receipt_count = s.engine.receipt_count() }
     }
     if !s.async_seals { sign_inline(mut s, now) }
+    publish_webhooks(mut s)
+    sync_webhook_acks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
 }
 
@@ -106,7 +118,7 @@ priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
         let left = s.pending_by.saturating_sub(std.sys.Clock.now() / 1_000_000)
         wake = std.num.min(wake, now.saturating_add(left))
     } else if s.engine.has_pending() { wake = std.num.min(wake, s.last_commit_ms + LINGER_MS) }
-    if s.looking > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
+    if s.looking > 0 || s.authenticating > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
     for p in s.paused {
         if !is_paused(s, p) { continue }
         if can_resume(s, p, now) { return 0 }
@@ -152,6 +164,7 @@ priv fn parallel_width(s: Server) -> u64 needs { std.tasks.Tasks } {
     if s.config.worker != 0 || s.api_active { return 1 }
     let free = std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved).saturating_sub(1)
     let busy = std.num.min(s.signers, s.preparing) + s.sealing
+    if s.pair_pending { busy += 1 }
     let cpu = std.tasks.Tasks.width().saturating_sub(busy)
     std.num.max(1, std.num.min(cpu, free))
 }
@@ -218,6 +231,8 @@ priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Task
             inbound_event(mut s, at, ev)
         } else if kind == OUTBOUND && at < s.outbound.len() && s.outbound[at].link.live && s.outbound[at].link.serial == serial {
             outbound_event(mut s, at, ev)
+        } else if kind == TRACE && at < s.tracers.len() && s.tracers[at].link.live && s.tracers[at].link.serial == serial {
+            trace_event(mut s, at, ev, now_ms())
         } else { continue }
         progress = true
     }
@@ -280,30 +295,37 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
     if s.waiting.is_empty() && (!s.engine.has_pending() || now < s.last_commit_ms + LINGER_MS) { return }
     s.last_commit_ms = now
     let (safe, poll_error) = commit_while_busy(mut s, now)
+    if safe { publish_webhooks(mut s) }
     settle_batch(mut s, now, safe, move poll_error)?
 }
 
 /// A poll error and a commit failure are independent. Answer exactly the batch
 /// that reached the disk before propagating any error from the overlapping poll.
-priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls } fails { std.sys.IoError } {
+priv fn settle_batch(mut s: Server, now: u64, safe: bool, move poll_error: Option<std.sys.IoError>) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } fails { std.sys.IoError } {
     answer_batch(mut s, now, safe)
     if poll_error is .Some(why) { fail why }
 }
 
-priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn answer_batch(mut s: Server, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     let answered = std.mem.replace(mut s.waiting, Vec.new<Waiting>())
     answer_senders(mut s, move answered, now, safe)
 }
 
-priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, safe: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     s.disk_error = !safe
     for w in answered {
         // The client may have hung up meanwhile. Its message is still ours to deliver.
         if !is_there(s, w) { continue }
+        let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
         if safe {
             s.inbound[w.at].session.accept(mut s.inbound[w.at].link.out, "Queued")
         } else {
             s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store the message now, try again later" })
+        }
+        if s.trace_in > 0 && s.inbound[w.at].link.out.len() > from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[w.at].link.out.view_range(from, s.inbound[w.at].link.out.len()))
+            trace_inbound_write(mut s, w.at, sent.view_of(), now)
         }
         s.inbound[w.at].waiting = false
         pump_inbound(mut s, w.at, now)
@@ -311,29 +333,41 @@ priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, saf
 }
 
 /// Ends connections that have been idle for too long.
-priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers } {
+priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock } {
     for i in 0..s.api_clients.len() {
         if s.api_clients[i].link.live && !s.api_clients[i].working && now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i) }
     }
     for i in 0..s.inbound.len() {
         if !s.inbound[i].link.live || now < s.inbound[i].link.deadline_ms { continue }
+        let from = if s.trace_in > 0 { s.inbound[i].link.out.len() } else { 0 }
         s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Idle for too long")
+        if s.trace_in > 0 && s.inbound[i].link.out.len() > from {
+            let sent = std.bytes.Bytes.new()
+            sent.push_bytes(s.inbound[i].link.out.view_range(from, s.inbound[i].link.out.len()))
+            trace_inbound_write(mut s, i, sent.view_of(), now)
+        }
         let _ = flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i)
         close_inbound(mut s, i)
     }
     for i in 0..s.outbound.len() {
         if s.outbound[i].link.live && now >= s.outbound[i].link.deadline_ms { lose_outbound(mut s, i, "timed out", now) }
     }
+    for i in 0..s.tracers.len() {
+        if s.tracers[i].link.live && s.tracers[i].link.deadline_ms != 0 && now >= s.tracers[i].link.deadline_ms {
+            close_tracer(mut s, i)
+        }
+    }
 }
 
 /// Stops taking mail. Connections finish what they are doing. Call [[Server.turn]] until
 /// [[Server.is_idle]], but not for too long, then [[Server.finish]].
-pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if s.stopping { return }
     s.stopping = true
     close_listeners(mut s)
     s.api_ready.clear()
     s.api_active = false
+    close_all_tracers(mut s)
     // Flush replies for work already completed. Do not start new submissions.
     for i in 0..s.api_clients.len() {
         if !s.api_clients[i].link.live || s.api_clients[i].link.closing { continue }
@@ -351,7 +385,7 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls 
     }
 }
 
-pub fn Server.is_idle(s: Server) -> bool { let (a, b) = s.connections(); a + b == 0 && s.preparing == 0 && s.sealing == 0 && !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending() }
+pub fn Server.is_idle(s: Server) -> bool { let (a, b) = s.connections(); a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending() }
 
 priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
     for raw in s.listeners {
@@ -366,11 +400,23 @@ priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } fails { spool.Error } {
     close_sockets(mut s)
     let now = now_ms()
-    // The first commit makes bounces safe, the second one ends the messages they are about.
-    let saved = try { s.engine.commit(seconds(now))?; s.engine.commit(seconds(now))? }
+    // The first commit makes bounces safe, the second ends the messages they are about,
+    // and any further commits drain remaining closing dependencies before publishing webhooks.
+    let saved = try {
+        s.engine.commit(seconds(now))?
+        s.engine.commit(seconds(now))?
+        while s.engine.has_pending() && s.engine.staged_bytes() > 0 {
+            s.engine.commit(seconds(now))?
+        }
+    }
     let left = s.engine.held()
+    // `e.detailed` only holds already-committed events, so publish even if a later commit failed.
+    publish_webhooks(mut s)
+    sync_webhook_acks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
-    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.close(seconds(now))?
@@ -381,7 +427,9 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, worker_quotas, worker_log_failure, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.abandon()
@@ -389,22 +437,29 @@ pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.
 
 priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     close_listeners(mut s)
+    close_all_tracers(mut s)
     for i in 0..s.api_clients.len() { close_api(mut s, i) }
     for client in mut s.inbound { client.session.wipe_input(); close_link(mut client.link, mut s.poller) }
     for i in 0..s.outbound.len() { close_link(mut s.outbound[i].link, mut s.poller) }
     let _ = try std.sys.Poll.close(mut s.poller)
 }
 
-/// A saturated signing queue can leave the loop sleeping while a single
-/// worker drains it. Borrow at most one waiting job between socket polls,
-/// only after a gap in commits. A persistent HTTP client needs time to
-/// return with its next POST before the loop starts a blocking signature.
+/// Borrow at most one waiting job between socket polls, only after a gap
+/// in commits. A persistent HTTP client needs time to return with its next
+/// POST before the loop starts a blocking signature.
 priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer } {
-    if crew.lanes.len() != 1 || s.sealing <= 1 || now < s.last_commit_ms + 3 || s.stopping { return }
+    let width = crew.lanes.len()
+    if s.sealing <= width || now < s.last_commit_ms + 3 || s.stopping { return }
     let .Some(api) = s.config.api else { return }
     if !api.delivery_cpus.is_empty() || api.async_submissions || !s.api_ready.is_empty() ||
         !s.arrived.is_empty() || !s.waiting.is_empty() ||
         s.engine.has_pending() && now >= s.last_commit_ms + LINGER_MS { return }
+    // With several workers, only help drain a sustained dual-key
+    // backlog. Leave short bursts and lone split jobs to the workers.
+    // Avoid starting another pair of signatures just before a commit.
+    if width > 1 && (s.config.signing.len() != 2 || s.pair_pending ||
+        s.sealing < width * 2 || crew.backlog.len() < width ||
+        s.engine.has_pending() && now + 2 >= s.last_commit_ms + LINGER_MS) { return }
     if crew.backlog.try_recv() is .Ok(job) {
         let answer = seal_work(move job, s.config.signing, s.config.signing_policy)
         finish_seal(mut s, move answer, now, true)

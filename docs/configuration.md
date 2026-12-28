@@ -13,8 +13,13 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   ipv4 = "192.0.2.10"         # and `ipv6`
     #   ehlo = "a.out.example.org"  # `hostname` if left out
     #   [[pool]]
+    #   name = "primary"             # optional name for inspection and rebind (`egress_pool`)
     #   sources = { a = 1, b = 3 }
     #   sender_domains = ["news.example.org"]  # without it, the pool is for everybody else
+    #   [[pool]]
+    #   name = "backup"
+    #   sources = { b = 1 }
+    #   default = false              # named standby pool, used only when mail is rebound to it
     # Google, Microsoft, Yahoo and Apple have careful limits of their own, for each source. Change
     # them, or add other providers. [limits] is for each set of mail servers outside of these.
     #   [limits]
@@ -98,6 +103,14 @@ individual addresses.
 The SMTP and HTTP lists are independent. Set both to enforce the same
 policy on both paths. Neither changes message headers, recalls queued
 mail, filters internally generated bounces or updates from feedback.
+
+## Inbound authentication (SPF, DKIM and DMARC)
+
+Inbound SPF, DKIM and DMARC checks are off by default and configured per
+listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
+`"reject"`). See [inbound authentication](inbound-auth.md) for all settings,
+Public Suffix List setup and license notes, `Authentication-Results` handling
+and event log fields.
 
 ## SMTP memory limits
 
@@ -268,6 +281,8 @@ refuse `LOCK/v12`–`v16` at lock validation.
 The [retained event formats](event-atomicity.md) require a full spool backup.
 Keep [administrative snapshots and companions](queue-admin.md#restore-controls-with-the-spool)
 with the spool. Older executables may ignore holds and cancellations.
+[Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
+files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 New server spools can share repeated payloads within one commit. Keep the entire private
 spool directory together, including its `LOCK` directory and receipts. Old executables cannot

@@ -45,12 +45,20 @@ queued_count_by_provider{provider="smart-host"} 4
   `connection_count_by_provider` count occupied outgoing slots including
   dials. A connection shared by several queues counts once. Multiple provider
   groups can have the same public ready name.
+- `total_connection_count` counts total accepted inbound SMTP connections
+  under `service="esmtp_listener"` and total established outbound SMTP
+  sessions under `service="smtp_client"` since process start.
 
 Only nonempty scheduled queues and occupied connections contribute detail
-rows. A site with delayed work can have a ready count of zero. Collection
-walks queues and sites. It does not read envelopes or issue DNS requests.
-An oversized scrape returns HTTP 413 at the 1 MiB response limit. Discard
-failed scrapes and keep the previous successful observation.
+rows. A site with delayed work can have a ready count of zero. To bound
+scrape size and memory under high domain or MX churn, each dynamic label
+family (`scheduled_count`, `ready_count`, `connection_count`,
+`queued_count_by_provider`, `connection_count_by_provider`) tracks at most
+256 distinct dynamic labels (`blodmta_metrics_label_limit`) and folds
+additional labels into `__other__` (`smtp_client:__other__` for ready sites).
+Collection walks queues and sites. It does not read envelopes or issue DNS
+requests. An oversized scrape returns HTTP 413 at the 1 MiB response limit.
+Discard failed scrapes and keep the previous successful observation.
 
 ## Read the traffic counters
 

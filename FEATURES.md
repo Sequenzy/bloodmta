@@ -75,12 +75,13 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
-- [ ] Remote webhook delivery, downstream reconciliation and automatic event retention
-- [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce and label changes
+- [x] [Remote webhook delivery](docs/webhooks.md) with HTTPS verification, HMAC signing, batching, durable per-endpoint positions and retries
+- [ ] Downstream reconciliation and automatic event retention
+- [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce, label changes, log suppression and KumoMTA compatibility
 - [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
-- [ ] Routing changes and live trace
+- [x] [Routing changes and live trace](docs/queue-admin.md#rebind-routing-changes-and-expire)
 - [x] Basic Prometheus gauges, liveness and readiness through the local API
-- [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic
+- [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic with bounded label cardinality
 - [x] Aggregate SMTP input and body buffer limit with backpressure
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
 - [x] [Receipt expiry and capacity checks](docs/receipt-capacity.md) for indefinite journal operation (`v12`–`v16`, up to 10,000,000 concurrent receipts) and offline event recovery
@@ -96,7 +97,8 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Automatic shaping from provider responses
 - [ ] Shared throttles (Redis), moving queues between nodes
 - [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
-- [ ] SPF, DKIM and DMARC checks on inbound mail, ARC
+- [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
+- [ ] ARC (Authenticated Received Chain)
 - [ ] HAProxy PROXY protocol and SOCKS5 egress
 - [ ] Log sinks: Kafka, AMQP, NATS
 - [ ] Secrets from Vault
