@@ -176,18 +176,23 @@ RETAINED = {
     'v9single': '8fbfdd8be53c11df53af96c3639077bdf50845cf795597011658c8f918695f23',
     'v9pre': 'c1b94ce32f909428be1243efede7c1fceee713861ce73b9d1527e0a888c41fe2',
     'v9presingle': 'fcf74a5e4a4816a9775ad08b28001beea01171d820fe0c392f643e686bda0daa',
+    'v9main': 'ffbcad197cf1a6e2561d33ab3062343653b23fb8704d42b5346b0fbe001e79c3',
+    'v9mainsingle': '181400d3321c1656a6d1b97b6abf07e55b38268f7e7ceace514fd68d11304b66',
 }
 
 
-def retained_series(folder, output, version, *, prebuilt=False):
+def retained_series(folder, output, version, *, policy, prebuilt=False, main=False):
     """Export all raw trials, including the append control and any misses."""
     build = ('866606433e7c911135741660a4160eb49c94b908a3c3faeedb5461e9d785bfd2' if prebuilt else
              '610903157ff4b8841c484ca57c94ab3f741ab868348c0aef7a8e03a6576b291a')
-    policy = 'http201' + version + ('prebuilt' if prebuilt else '')
     protocol = 'HTTP 201 ' + version + (' prebuilt' if prebuilt else ' stream')
+    if main:
+        check(version == 'v9' and not prebuilt, policy)
+        build = 'f586b46b274b7f73958b7c4743ee9951c5770379d0151e30f2998e43a072e641'
+        protocol = 'HTTP 201 v9 main fc0b856 stream'
     rows = []
     for signatures in (1, 2):
-        key = version + ('pre' if prebuilt else '') + ('single' if signatures == 1 else '')
+        key = version + ('main' if main else 'pre' if prebuilt else '') + ('single' if signatures == 1 else '')
         path = folder / f'http-201-retained-{key}.json.gz'
         raw = gzip.decompress(path.read_bytes())
         check(sha256(raw).hexdigest() == RETAINED[key], path)
@@ -196,6 +201,8 @@ def retained_series(folder, output, version, *, prebuilt=False):
         driver = 'pilot_single.py' if signatures == 1 else 'pilot_bench.py'
         files = report['sha256']
         check(report['complete'] is True and report['messages'] == n and report['rounds'] == 3
+              and report['journal_receipts'] and report['sign_on_delivery'] and report['event_journal_bytes'] == 64 << 20
+              and report.get('delivery_cpus') == ([4, 7] if signatures == 1 else None)
               and report['cpus'] == [4, 5, 6, 7] and report['mode'] == 201
               and report['keep_alive'] and report['clients'] == report['outstanding'] == report['messages_per_post'] == 1
               and report['reserved_journal'] is (version == 'v9') and report['prefill_journal'] is report['reserved_journal']
@@ -224,6 +231,7 @@ def retained_series(folder, output, version, *, prebuilt=False):
                           and r['pending_responses'] == r['receipt_requests'] == 0
                           and isclose(cpu, r['cpu_ticks'] / report['clock_ticks_per_s'])
                           and isclose(r['cpu_us'], cpu * 1e6 / n) and isclose(r['cpu_cores'], cpu / elapsed)
+                          and isclose(r['cpu_pct'], 100 * cpu / elapsed / len(report['cpus']))
                           and isclose(r['confirmed_per_s'] * elapsed, n), (path, case, i, role))
                     if role == 'bloodmta':
                         check(r['recovered_accepted'] == r['recovered_delivered'] == len(r['receipts']) == n, path)
@@ -318,14 +326,20 @@ def main():
     writer.writerow(COLUMNS.split(','))
     data = {host: dataset(host, getattr(args, host), writer, getattr(args, host + '_http') or getattr(args, host))
             for host in HOSTS}
-    for version, prebuilt in [('v8', False), ('v9', False), ('v9', True)]:
-        key = 'http201' + version + ('prebuilt' if prebuilt else '')
-        data['server'][key] = retained_series(args.server_http or args.server, writer, version, prebuilt=prebuilt)
+    # Keep the original CSV order. The server chart selects the last stream run.
+    retained = {
+        'http201v8': dict(version='v8'),
+        'http201v9candidate': dict(version='v9'),
+        'http201v9prebuilt': dict(version='v9', prebuilt=True),
+        'http201v9': dict(version='v9', main=True),
+    }
+    for key, series in retained.items():
+        data['server'][key] = retained_series(args.server_http or args.server, writer, policy=key, **series)
     # Validate both sets completely before touching the files served to visitors.
     (args.output / 'benchmarks.json').write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
     (args.output / 'trials.csv').write_text(stream.getvalue())
     for name in HOSTS:
-        for policy in ('forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed', 'http201v8', 'http201v9', 'http201v9prebuilt'):
+        for policy in ('forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed', *retained):
             if policy.startswith('http201v') and name != 'server':
                 continue
             rows = data[name].get(policy, data[name]['rows'])
