@@ -77,7 +77,7 @@ Every parser that reads untrusted network bytes has curated seed corpora under
 | Shaping TOML config, durations/rates, linear-time Thompson NFA regex | [`pkg/shaping/fuzz_tests.blood`](../pkg/shaping/fuzz_tests.blood) | — |
 | OpenSSL TLS memory BIO, partial records, PEM/CA loaders | [`pkg/ossl/tls_tests.blood`](../pkg/ossl/tls_tests.blood) | [`fuzz/c/fuzz_tls.c`](../fuzz/c/fuzz_tls.c) |
 | OpenSSL DKIM RSA DER SPKI & Ed25519 verification, PEM key loader | [`pkg/ossl/ossl_tests.blood`](../pkg/ossl/ossl_tests.blood) | [`fuzz/c/fuzz_verify.c`](../fuzz/c/fuzz_verify.c) |
-| Spool MIME Base64 packing (differential SIMD vs scalar) & CRC32C | [`pkg/spool/packing.blood`](../pkg/spool/packing.blood) | [`fuzz/c/fuzz_packing.c`](../fuzz/c/fuzz_packing.c) |
+| Spool multipart MIME Base64 packing (differential SIMD vs scalar) & CRC32C | [`pkg/spool/fuzz_tests.blood`](../pkg/spool/fuzz_tests.blood) | [`fuzz/c/fuzz_packing.c`](../fuzz/c/fuzz_packing.c) |
 
 ### CI-runnable bounded smoke suite
 
