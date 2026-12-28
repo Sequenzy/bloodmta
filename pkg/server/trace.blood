@@ -11,6 +11,7 @@ priv const TRACE_BUFFER_LIMIT: u64 = 262_144
 priv const TRACE_REQUEST_LIMIT: u64 = 16_384
 priv const TRACE_LINE_LIMIT: u64 = 2048
 priv const TRACE_BODY_PREVIEW: u64 = 4096
+priv const TRACE_IDLE_MS: u64 = 300_000
 priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 priv struct TraceFilter {
@@ -26,6 +27,7 @@ priv struct TraceFilter {
     priv tenant: str = ""
     priv mail_from: str = ""
     priv rcpt_to: str = ""
+    priv has_msg_filter: bool = false
     priv include_body: bool = false
     priv only_new: bool = false
     priv only_one: bool = false
@@ -94,6 +96,8 @@ priv fn ws_parse_client_frame(input: [u8]) -> Result<Option<(u8, std.bytes.Bytes
         pos = 10
     }
     if plen > TRACE_REQUEST_LIMIT { return .Err(1009) }
+    // RFC 6455 section 5.5: control frames (opcode >= 8) must have payload <= 125 bytes.
+    if (opcode & 0x08) != 0 && plen > 125 { return .Err(1002) }
     if input.len < pos + 4 + plen { return .Ok(.None) }
     let mask = [input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]
     pos += 4
@@ -211,14 +215,31 @@ priv fn parse_trace_filter(body: str, outbound: bool) -> TraceFilter fails { std
         }
     }
     if !p.at_end() { fail bad_admin("invalid_json", "request") }
+    filter.has_msg_filter = !filter.domain.is_empty() || !filter.routing_domain.is_empty() ||
+        !filter.campaign.is_empty() || !filter.tenant.is_empty() ||
+        !filter.mail_from.is_empty() || !filter.rcpt_to.is_empty()
     filter
 }
 
 priv fn is_trace_upgrade(request: HttpRequest) -> Option<bool> {
-    if !request.ws_upgrade || !request.authorized { return .None }
+    if !request.ws_upgrade || !request.authorized || !request.key.is_empty() { return .None }
     if request.path == "/api/admin/trace-smtp-server/v1" { return .Some(false) }
     if request.path == "/api/admin/trace-smtp-client/v1" { return .Some(true) }
     .None
+}
+
+priv fn has_inbound_body_tracer(s: Server) -> bool {
+    for t in s.tracers {
+        if t.link.live && t.configured && !t.outbound && !t.link.closing && t.filter.include_body { return true }
+    }
+    false
+}
+
+priv fn has_outbound_body_tracer(s: Server) -> bool {
+    for t in s.tracers {
+        if t.link.live && t.configured && t.outbound && !t.link.closing && t.filter.include_body { return true }
+    }
+    false
 }
 
 priv fn active_tracer_count(s: Server) -> u64 {
@@ -239,7 +260,7 @@ priv fn recount_tracers(mut s: Server) {
     s.trace_out = outn
 }
 
-priv fn upgrade_trace(mut s: Server, api_idx: u64, request: HttpRequest, outbound: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn upgrade_trace(mut s: Server, api_idx: u64, request: HttpRequest, outbound: bool, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     if !(s.config.api is .Some(api) && api.admin_token_sha256 is .Some(_)) {
         reply_api(mut s, api_idx, problem(404, "not_found", "path", false))
         return
@@ -261,7 +282,9 @@ priv fn upgrade_trace(mut s: Server, api_idx: u64, request: HttpRequest, outboun
     s.api_clients[api_idx].link.fd = -1
     s.api_clients[api_idx].link.reading = false
     s.api_clients[api_idx].link.writing = false
-    let link = new_link(raw, serial, 0)
+    // Require the initial filter frame within API_TIMEOUT_MS so stalled upgrades
+    // cannot occupy MAX_TRACERS permanently.
+    let link = new_link(raw, serial, now + API_TIMEOUT_MS)
     link.reading = true
     link.writing = false
     link.out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
@@ -295,20 +318,30 @@ priv fn read_tracer(mut t: Tracer, limit: u64) -> Got needs { std.sys.Net } {
     receive_upto(t.link, mut t.input, limit)
 }
 
-priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn finish_tracer(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    s.tracers[i].link.closing = true
+    s.tracers[i].link.deadline_ms = now + API_TIMEOUT_MS
+    recount_tracers(mut s)
+    if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) || is_flushed(s.tracers[i].link) {
+        close_tracer(mut s, i)
+    }
+}
+
+priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     if i >= s.tracers.len() || !s.tracers[i].link.live { return }
     if (ev.error || ev.hangup) && !ev.readable { close_tracer(mut s, i); return }
     if ev.writable {
         if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) { close_tracer(mut s, i); return }
         if s.tracers[i].link.closing && is_flushed(s.tracers[i].link) { close_tracer(mut s, i); return }
+        if s.tracers[i].configured && is_flushed(s.tracers[i].link) {
+            s.tracers[i].link.deadline_ms = now + TRACE_IDLE_MS
+        }
     }
     if !ev.readable || s.tracers[i].link.closing { return }
     let spare = TRACE_REQUEST_LIMIT + 16 - std.num.min(s.tracers[i].input.len(), TRACE_REQUEST_LIMIT + 16)
     if spare == 0 {
         ws_push_close(mut s.tracers[i].link.out, 1009)
-        s.tracers[i].link.closing = true
-        let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-        close_tracer(mut s, i)
+        finish_tracer(mut s, i, now)
         return
     }
     match read_tracer(mut s.tracers[i], spare) {
@@ -316,14 +349,13 @@ priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sy
         .Nothing => return
         _ => { close_tracer(mut s, i); return }
     }
+    let saw_keepalive = false
     loop {
         match ws_parse_client_frame(s.tracers[i].input.view_of()) {
             .Ok(.None) => break
             .Err(code) => {
                 ws_push_close(mut s.tracers[i].link.out, code)
-                s.tracers[i].link.closing = true
-                let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-                close_tracer(mut s, i)
+                finish_tracer(mut s, i, now)
                 return
             }
             .Ok(.Some((opcode, payload, consumed))) => {
@@ -331,22 +363,19 @@ priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sy
                 else { s.tracers[i].input.consume(consumed) }
                 if opcode == 8 {
                     ws_push_close(mut s.tracers[i].link.out, 1000)
-                    s.tracers[i].link.closing = true
-                    let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-                    close_tracer(mut s, i)
+                    finish_tracer(mut s, i, now)
                     return
                 } else if opcode == 9 {
                     if payload.len() <= 125 && s.tracers[i].link.out.len() + payload.len() + 4 <= TRACE_BUFFER_LIMIT {
                         ws_push_frame(mut s.tracers[i].link.out, 10, payload.view_of())
                     }
+                    saw_keepalive = true
                 } else if opcode == 10 {
-                    // Pong: ignore.
+                    saw_keepalive = true
                 } else if opcode == 1 && !s.tracers[i].configured {
                     let text = payload.to_str() catch { std.Malformed { .. } => {
                         ws_push_close(mut s.tracers[i].link.out, 1007)
-                        s.tracers[i].link.closing = true
-                        let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-                        close_tracer(mut s, i)
+                        finish_tracer(mut s, i, now)
                         return
                     } }
                     let filter = parse_trace_filter(text, s.tracers[i].outbound) catch {
@@ -354,9 +383,7 @@ priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sy
                             let err = r#"{"error":{"code":"invalid_json","field":"request"}}"#
                             ws_push_frame(mut s.tracers[i].link.out, 1, std.bytes.of_str(err))
                             ws_push_close(mut s.tracers[i].link.out, 1008)
-                            s.tracers[i].link.closing = true
-                            let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-                            close_tracer(mut s, i)
+                            finish_tracer(mut s, i, now)
                             return
                         }
                         BadAdmin { code, field: fld } => {
@@ -367,29 +394,34 @@ priv fn trace_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sy
                             err.push_str("}}")
                             ws_push_frame(mut s.tracers[i].link.out, 1, err.view_of())
                             ws_push_close(mut s.tracers[i].link.out, 1008)
-                            s.tracers[i].link.closing = true
-                            let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-                            close_tracer(mut s, i)
+                            finish_tracer(mut s, i, now)
                             return
                         }
                     }
                     s.tracers[i].filter = move filter
                     s.tracers[i].configured = true
+                    s.tracers[i].link.deadline_ms = now + TRACE_IDLE_MS
                     recount_tracers(mut s)
                 } else {
                     ws_push_close(mut s.tracers[i].link.out, 1002)
-                    s.tracers[i].link.closing = true
-                    let _ = flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i)
-                    close_tracer(mut s, i)
+                    finish_tracer(mut s, i, now)
                     return
                 }
             }
         }
     }
-    if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) { close_tracer(mut s, i) }
+    if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) {
+        close_tracer(mut s, i)
+    } else if s.tracers[i].configured {
+        if saw_keepalive && is_flushed(s.tracers[i].link) {
+            s.tracers[i].link.deadline_ms = now + TRACE_IDLE_MS
+        } else if !is_flushed(s.tracers[i].link) {
+            s.tracers[i].link.deadline_ms = std.num.min(s.tracers[i].link.deadline_ms, now + API_TIMEOUT_MS)
+        }
+    }
 }
 
-priv fn push_tracer_frame(mut s: Server, i: u64, payload: [u8]) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn push_tracer_frame(mut s: Server, i: u64, payload: [u8], now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     if !s.tracers[i].link.live || s.tracers[i].link.closing { return }
     let need = payload.len + 10
     if s.tracers[i].link.out.len() + need > TRACE_BUFFER_LIMIT {
@@ -407,13 +439,16 @@ priv fn push_tracer_frame(mut s: Server, i: u64, payload: [u8]) needs { std.sys.
     s.tracers[i].sent_events += 1
     if s.tracers[i].filter.max_events > 0 && s.tracers[i].sent_events >= s.tracers[i].filter.max_events {
         ws_push_close(mut s.tracers[i].link.out, 1000)
-        s.tracers[i].link.closing = true
-        recount_tracers(mut s)
+        finish_tracer(mut s, i, now)
+        return
     }
     if !flush_link(mut s.tracers[i].link, mut s.poller, TRACE, i) {
         close_tracer(mut s, i)
-    } else if s.tracers[i].link.closing && is_flushed(s.tracers[i].link) {
-        close_tracer(mut s, i)
+    } else if is_flushed(s.tracers[i].link) {
+        s.tracers[i].link.deadline_ms = now + TRACE_IDLE_MS
+    } else {
+        // Cap stalled writes to API_TIMEOUT_MS while output remains buffered.
+        s.tracers[i].link.deadline_ms = std.num.min(s.tracers[i].link.deadline_ms, now + API_TIMEOUT_MS)
     }
 }
 
@@ -431,19 +466,6 @@ priv fn sanitize_wire(raw: [u8], max_bytes: u64) -> str {
     }
     if raw.len > max_bytes { out.push_str("...[truncated]") }
     out.to_str() ?? ""
-}
-
-priv fn starts_ci(line: [u8], prefix: str) -> bool {
-    line.len >= prefix.len() && std.bytes.eq_ignore_ascii_case(line, 0, prefix.len(), prefix)
-}
-
-/// Redact any SMTP AUTH command payload (PLAIN/LOGIN initial response or args).
-priv fn redact_inbound_line(line: [u8]) -> (str, bool) {
-    let trimmed = std.bytes.trim_ascii_start(line)
-    if starts_ci(trimmed, "auth") && (trimmed.len == 4 || trimmed[4] == ' ' || trimmed[4] == '\t') {
-        return ("AUTH [redacted]", true)
-    }
-    (sanitize_wire(line, TRACE_LINE_LIMIT), false)
 }
 
 priv fn matches_inbound_tracer(t: Tracer, serial: u32, peer_ip: str) -> bool {
@@ -471,12 +493,12 @@ priv fn emit_inbound_event(mut s: Server, serial: u32, peer_ip: str, kind: str, 
     for i in 0..s.tracers.len() {
         if !matches_inbound_tracer(s.tracers[i], serial, peer_ip) { continue }
         if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = serial }
-        push_tracer_frame(mut s, i, frame.view_of())
+        push_tracer_frame(mut s, i, frame.view_of(), now_ms)
     }
 }
 
-priv fn emit_inbound_body(mut s: Server, serial: u32, peer_ip: str, raw: [u8], now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
-    if s.trace_in == 0 || raw.len == 0 { return }
+priv fn emit_inbound_body_preview(mut s: Server, serial: u32, peer_ip: str, preview: str, total_bytes: u64, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_in == 0 || total_bytes == 0 { return }
     let sid = session_uuid(serial)
     let when = admin_stamp(now_ms)
     let hidden = std.bytes.Bytes.with_capacity(192)
@@ -486,13 +508,13 @@ priv fn emit_inbound_body(mut s: Server, serial: u32, peer_ip: str, raw: [u8], n
     field(mut hidden, "session_id", sid)
     field(mut hidden, "peer_addr", peer_ip)
     field(mut hidden, "kind", "MessageData")
-    field(mut hidden, "payload", "[body omitted: ${raw.len} bytes]")
-    hidden.push_str(",\"bytes\":${raw.len},\"redacted\":true}")
+    field(mut hidden, "payload", "[body omitted: $total_bytes bytes]")
+    hidden.push_str(",\"bytes\":$total_bytes,\"redacted\":true}")
     let shown = std.bytes.Bytes.new()
     for i in 0..s.tracers.len() {
         if !matches_inbound_tracer(s.tracers[i], serial, peer_ip) { continue }
         if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = serial }
-        if s.tracers[i].filter.include_body {
+        if s.tracers[i].filter.include_body && !preview.is_empty() {
             if shown.is_empty() {
                 shown.push_str("{\"when\":")
                 std.json.push_str(mut shown, when)
@@ -500,45 +522,24 @@ priv fn emit_inbound_body(mut s: Server, serial: u32, peer_ip: str, raw: [u8], n
                 field(mut shown, "session_id", sid)
                 field(mut shown, "peer_addr", peer_ip)
                 field(mut shown, "kind", "MessageData")
-                field(mut shown, "payload", sanitize_wire(raw, TRACE_BODY_PREVIEW))
-                shown.push_str(",\"bytes\":${raw.len},\"redacted\":false}")
+                field(mut shown, "payload", preview)
+                shown.push_str(",\"bytes\":$total_bytes,\"redacted\":false}")
             }
-            push_tracer_frame(mut s, i, shown.view_of())
+            push_tracer_frame(mut s, i, shown.view_of(), now_ms)
         } else {
-            push_tracer_frame(mut s, i, hidden.view_of())
+            push_tracer_frame(mut s, i, hidden.view_of(), now_ms)
         }
     }
 }
 
-priv fn trace_inbound_read(mut s: Server, idx: u64, raw: [u8], was_body: bool, was_auth: bool, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
-    if s.trace_in == 0 || raw.len == 0 { return }
+priv fn emit_inbound_trace_items(mut s: Server, idx: u64, move items: Vec<smtp.TraceItem>, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+    if s.trace_in == 0 { return }
     let serial = s.inbound[idx].link.serial
     let peer_ip = s.inbound[idx].ip.clone()
-    if was_body {
-        emit_inbound_body(mut s, serial, peer_ip, raw, now_ms)
-        return
-    }
-    if was_auth {
-        emit_inbound_event(mut s, serial, peer_ip, "Read", "[AUTH response redacted]", true, 0, now_ms)
-        return
-    }
-    let pos: u64 = 0
-    while pos < raw.len {
-        let lf = std.bytes.find_byte(raw, pos, raw.len, '\n')
-        let end = if lf < raw.len { lf + 1 } else { raw.len }
-        let line_end = if end > pos && raw[end - 1] == '\n' { end - 1 } else { end }
-        if line_end > pos && raw[line_end - 1] == '\r' { line_end -= 1 }
-        let line = raw[pos..line_end]
-        let (text, redacted) = redact_inbound_line(line)
-        emit_inbound_event(mut s, serial, peer_ip, "Read", text, redacted, 0, now_ms)
-        let trimmed = std.bytes.trim_ascii_start(line)
-        let is_data = (trimmed.len == 4 && starts_ci(trimmed, "data")) ||
-            (trimmed.len >= 5 && starts_ci(trimmed, "bdat") && (trimmed[4] == ' ' || trimmed[4] == '\t'))
-        pos = end
-        if is_data && pos < raw.len {
-            // Pipelined body bytes arrived in the same packet as DATA/BDAT.
-            emit_inbound_body(mut s, serial, peer_ip, raw[pos..raw.len], now_ms)
-            break
+    for item in move items {
+        match move item {
+            .Line { text, redacted } => emit_inbound_event(mut s, serial, peer_ip, "Read", text, redacted, 0, now_ms)
+            .Body { preview, bytes } => emit_inbound_body_preview(mut s, serial, peer_ip, preview, bytes, now_ms)
         }
     }
 }
@@ -617,7 +618,9 @@ priv fn matches_outbound_tracer(t: Tracer, ctx: OutboundTraceContext) -> bool {
     if !f.ready_queue.is_empty() && ctx.ready_queue != f.ready_queue { return false }
     if !f.egress_pool.is_empty() && ctx.egress_pool != f.egress_pool { return false }
     if !f.egress_source.is_empty() && ctx.egress_source != f.egress_source { return false }
-    // Per-message filters apply once a message is active on the session, matching KumoMTA.
+    // Per-message filters require an active matching message so `only_one` and
+    // event streams never lock onto or emit unrelated connections before MAIL.
+    if f.has_msg_filter && !ctx.has_msg { return false }
     if ctx.has_msg {
         if !f.domain.is_empty() && ctx.domain != f.domain { return false }
         if !f.routing_domain.is_empty() && ctx.routing_domain != f.routing_domain { return false }
@@ -663,27 +666,29 @@ priv fn trace_outbound_event(mut s: Server, idx: u64, kind: str, payload: str, n
     for i in 0..s.tracers.len() {
         if !matches_outbound_tracer(s.tracers[i], ctx) { continue }
         if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = ctx.serial }
-        push_tracer_frame(mut s, i, frame.view_of())
+        push_tracer_frame(mut s, i, frame.view_of(), now_ms)
     }
 }
 
-priv fn trace_outbound_body(mut s: Server, idx: u64, body: [u8], now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn trace_outbound_body(mut s: Server, idx: u64, preview: [u8], total_bytes: u64, now_ms: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
     if s.trace_out == 0 { return }
     let ctx = outbound_trace_context(s, idx)
     let when = admin_stamp(now_ms)
     let hidden = std.bytes.Bytes.with_capacity(256)
-    push_outbound_trace_fields(mut hidden, ctx, when, "MessageData", "[body omitted: ${body.len} bytes]", true, body.len)
+    push_outbound_trace_fields(mut hidden, ctx, when, "MessageData", "[body omitted: $total_bytes bytes]", true, total_bytes)
     let shown = std.bytes.Bytes.new()
     for i in 0..s.tracers.len() {
         if !matches_outbound_tracer(s.tracers[i], ctx) { continue }
         if s.tracers[i].filter.only_one && s.tracers[i].locked_serial == 0 { s.tracers[i].locked_serial = ctx.serial }
         if s.tracers[i].filter.include_body {
             if shown.is_empty() {
-                push_outbound_trace_fields(mut shown, ctx, when, "MessageData", sanitize_wire(body, TRACE_BODY_PREVIEW), false, body.len)
+                let text = sanitize_wire(preview, TRACE_BODY_PREVIEW)
+                let shown_text = if total_bytes > preview.len && !text.ends_with("...[truncated]") { "$text...[truncated]" } else { text }
+                push_outbound_trace_fields(mut shown, ctx, when, "MessageData", shown_text, false, total_bytes)
             }
-            push_tracer_frame(mut s, i, shown.view_of())
+            push_tracer_frame(mut s, i, shown.view_of(), now_ms)
         } else {
-            push_tracer_frame(mut s, i, hidden.view_of())
+            push_tracer_frame(mut s, i, hidden.view_of(), now_ms)
         }
     }
 }

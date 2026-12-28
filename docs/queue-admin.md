@@ -274,7 +274,9 @@ Supported `data` keys:
 - `routing_domain`: override the DNS domain used for MX resolution and
   provider matching without altering the SMTP `RCPT TO` recipient address
   or MIME headers. The scheduled queue name gains the `!<routing_domain>`
-  suffix.
+  suffix. When `smart_host` is configured, `routing_domain` still partitions
+  the scheduled queue and applies provider matching, while delivery continues
+  through the fixed smart host without DNS MX lookups.
 
 Set a hold on the destination queue first if required. Any label, pool or
 routing-domain change, or `always_flush=true`, makes retries immediately
