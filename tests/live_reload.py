@@ -542,19 +542,23 @@ sources = { src-b = 1 }
         rel = json.loads(body)
         assert rel["epoch"] == 3 and rel["sources"] == 1 and rel["pools"] == 1
 
-        # Release the in-flight connection -> must finish cleanly on its original src-a connection!
+        # Release the in-flight connection -> return 451 while held on removed src-a so it MUST
+        # also reroute its retry cleanly to src-b (127.0.0.2) without stranding on removed src-a!
+        sink.defer_rcpt_prefix = "inflight-drain@"
         sink.release_data_event.set()
-        wait_for(lambda: len(sink.find_for("inflight-drain@")) == 1)
-        assert sink.find_for("inflight-drain@")[0]["helo"] == "a.out.example.org"
-        assert sink.find_for("inflight-drain@")[0]["peer_ip"] == "127.0.0.1"
+        wait_for(lambda: any("inflight-drain@" in " ".join(d["rcpts"]) for d in sink.deferred),
+                 timeout=10.0, msg="held in-flight delivery on src-a was not deferred")
+        assert sink.deferred[-1]["helo"] == "a.out.example.org" and sink.deferred[-1]["peer_ip"] == "127.0.0.1"
         sink.hold_rcpt = None
-
-        # Release deferral on reroute-queued -> previously queued mail on removed src-a MUST reroute to src-b (127.0.0.2)!
         sink.defer_rcpt_prefix = None
-        wait_for(lambda: len(sink.find_for("reroute-queued@")) == 1, timeout=15.0,
-                 msg="queued message from removed src-a did not reroute to src-b")
+
+        # Both the previously-queued deferral AND the deferred in-flight delivery MUST reroute to src-b (127.0.0.2)!
+        wait_for(lambda: len(sink.find_for("reroute-queued@")) == 1 and len(sink.find_for("inflight-drain@")) == 1,
+                 timeout=15.0, msg="queued/inflight messages from removed src-a did not reroute to src-b")
         m_rq = sink.find_for("reroute-queued@")[0]
+        m_if = sink.find_for("inflight-drain@")[0]
         assert m_rq["helo"] == "b.out.example.org" and m_rq["peer_ip"] == "127.0.0.2", f"unexpected reroute: {m_rq}"
+        assert m_if["helo"] == "b.out.example.org" and m_if["peer_ip"] == "127.0.0.2", f"unexpected inflight reroute: {m_if}"
 
         # New message also immediately uses src-b (127.0.0.2)!
         send_smtp(smtp_port, "u@alpha.example.org", "after-pool@recipient.test", "after-pool")
@@ -775,19 +779,56 @@ parallel_dkim = true
         assert st == 201, f"HTTP submission {key} failed: {st} {body}"
 
     write_sod(include_alpha=True, include_s2=True, include_beta=False)
+    sod_env = {**os.environ, "BLOOD_THREADS": "4"}
     sink = RecordingSink(sink_port)
     sink.defer_all = True
-    proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)])
+    proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)], env=sod_env)
     try:
         # 1. Accept M1 under policy A (v1 keys) and confirm it is deferred in spool.
         submit_sod("sod-m1", "u@alpha.example.org", "sod-m1@recipient.test")
         wait_for(lambda: any("sod-m1@" in " ".join(d["rcpts"]) for d in sink.deferred),
                  timeout=10.0, msg="sod-m1 was not deferred")
 
-        # 2. Removing alpha.example.org while M1 is queued under sign_on_delivery MUST be rejected (422 dkim_in_use)!
+        # 2. Removing alpha.example.org OR changing it incompatibly to a profiled identity
+        #    while M1 is queued under sign_on_delivery MUST be rejected (422 dkim_in_use)!
         write_sod(include_alpha=False, include_s2=False, include_beta=True)
         st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
         assert st == 422 and json.loads(body)["code"] == "dkim_in_use", f"expected 422 dkim_in_use, got {st} {body}"
+
+        atomic_write(conf_path, f"""
+hostname = "sod.example.org"
+listen = ["127.0.0.1:{smtp_port}"]
+relay_from = []
+smart_host = "127.0.0.1"
+remote_port = {sink_port}
+outbound_tls = "off"
+spool = "{spool_dir}"
+
+[retry]
+first_seconds = 1
+longest_seconds = 2
+give_up_seconds = 60
+
+[[dkim]]
+domain = "alpha.example.org"
+selector = "s1"
+key_file = "{s1_priv}"
+profile = "customer"
+from_domain = "other.example.org"
+
+[api]
+port = {api_port}
+username = "api-sod"
+token_sha256 = "{api_sha}"
+admin_token_sha256 = "{admin_sha}"
+sender_domains = ["alpha.example.org"]
+max_receipts = 500
+journal_receipts = true
+sign_on_delivery = true
+parallel_dkim = true
+""")
+        st, body = http_req(api_port, "POST", "/api/admin/reload/v1", admin_token, body="{}")
+        assert st == 422 and json.loads(body)["code"] == "dkim_in_use", f"expected 422 dkim_in_use on incompatible profile change, got {st} {body}"
 
         # 3. Rotate s1 + s2 to v2 and add beta.example.org -> policy B!
         make_rsa_pair(s1_priv, s1_pub_v2)
@@ -800,22 +841,44 @@ parallel_dkim = true
         submit_sod("sod-m2", "u@beta.example.org", "sod-m2@recipient.test")
         wait_for(lambda: any("sod-m2@" in " ".join(d["rcpts"]) for d in sink.deferred),
                  timeout=10.0, msg="sod-m2 was not deferred")
-    finally:
-        stop_proc(proc, threads)
 
-    # 4. Restart BloodMTA with policy B on the mixed-generation spool and release sink!
+        # Abrupt crash (SIGKILL, NOT graceful SIGTERM!) to verify true crash recovery on mixed-generation spool!
+        proc.kill()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            stop_proc(proc, threads)
+        else:
+            for t in threads:
+                t.join(timeout=5)
+
+    # 4. Restart BloodMTA with policy B on the crashed mixed-generation spool and release sink!
     sink.defer_all = False
-    proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)])
+    proc, events, _, _, threads = start_proc([binary, "serve", str(conf_path)], env=sod_env)
     try:
         wait_for(lambda: len(sink.find_for("sod-m1@")) == 1 and len(sink.find_for("sod-m2@")) == 1,
-                 timeout=15.0, msg="mixed-generation messages did not reopen and deliver after restart")
+                 timeout=15.0, msg="mixed-generation messages did not reopen and deliver after SIGKILL crash")
         m1_raw = sink.find_for("sod-m1@")[0]["raw"]
         m2_raw = sink.find_for("sod-m2@")[0]["raw"]
         assert dkim_verify_selector(m1_raw, b"s1", s1_pub_v2) and dkim_verify_selector(m1_raw, b"s2", s2_pub_v2)
         assert dkim_verify_selector(m2_raw, b"b1", b_pub)
 
         # 5. Concurrent parallel_dkim burst while rotating BOTH s1 and s2 from v2 -> v3!
-        # Every single message MUST have both s1 and s2 from the SAME generation (zero mixed-gen pairs!).
+        # Send lone deliveries (spaced slightly so parallel_dkim split triggers!) AND verify
+        # blodmta_parallel_dkim_pairs advances AND zero messages have mixed-generation signatures!
+        st_m0, prom0 = http_req(api_port, "GET", "/metrics", admin_token)
+        assert st_m0 == 200
+        pairs_before = 0
+        for line in prom0.splitlines():
+            if line.startswith("blodmta_parallel_dkim_pairs "):
+                pairs_before = int(line.split()[1])
+
+        # First confirm lone-delivery parallel split fires before rotation, then run concurrent rotation!
+        for j in range(3):
+            k = f"par-pre-{j}"
+            submit_sod(k, "u@alpha.example.org", f"{k}@recipient.test")
+            wait_for(lambda k=k: len(sink.find_for(f"{k}@")) == 1, timeout=10.0)
+
         s1_v3_staged = work / "sod_s1_v3.tmp.pem"
         s2_v3_staged = work / "sod_s2_v3.tmp.pem"
         make_rsa_pair(s1_v3_staged, s1_pub_v3)
@@ -857,6 +920,21 @@ parallel_dkim = true
         assert not burst_errs, f"parallel_dkim burst errors: {burst_errs}"
         wait_for(lambda: all(len(sink.find_for(f"{k}@")) == 1 for k in burst_keys), timeout=20.0,
                  msg="not all parallel_dkim burst messages delivered")
+        # Send lone post-rotation deliveries too so parallel split exercises rotated v3 keys!
+        for j in range(3):
+            k = f"par-post-{j}"
+            submit_sod(k, "u@alpha.example.org", f"{k}@recipient.test")
+            wait_for(lambda k=k: len(sink.find_for(f"{k}@")) == 1, timeout=10.0)
+            burst_keys.append(k)
+
+        st_m1, prom1 = http_req(api_port, "GET", "/metrics", admin_token)
+        assert st_m1 == 200
+        pairs_after = 0
+        for line in prom1.splitlines():
+            if line.startswith("blodmta_parallel_dkim_pairs "):
+                pairs_after = int(line.split()[1])
+        assert pairs_after > pairs_before, f"expected blodmta_parallel_dkim_pairs to advance, got before={pairs_before} after={pairs_after}"
+
         v2_pairs, v3_pairs = 0, 0
         for k in burst_keys:
             raw = sink.find_for(f"{k}@")[0]["raw"]
@@ -884,7 +962,7 @@ parallel_dkim = true
         wait_for(lambda: len(sink.find_for("sod-s1-only@")) == 1, timeout=10.0)
         raw_s1 = sink.find_for("sod-s1-only@")[0]["raw"]
         assert dkim_verify_selector(raw_s1, b"s1", s1_pub_v3) and b"s=s2;" not in raw_s1
-        print(f"ok   sign_on_delivery_parallel_and_crash_recovery (v2_pairs={v2_pairs}, v3_pairs={v3_pairs})")
+        print(f"ok   sign_on_delivery_parallel_and_sigkill_crash_recovery (v2_pairs={v2_pairs}, v3_pairs={v3_pairs}, parallel_splits={pairs_after - pairs_before})")
     finally:
         stop_proc(proc, threads)
         sink.close()

@@ -83,6 +83,7 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
     let code: u8 = 0
     let deadline: u64 = 0
     let last = 0u64
+    let seen_prepare = 0u64
     let seen_epoch = 0u64
     s.run_dispatch(incoming, { mut server =>
         let closed = server.released_clients()
@@ -90,13 +91,18 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
             released.with({ total => total.store(closed, .Release) })
             last = closed
         }
+        let prep_gen = bus_prepare_current(reload_bus)
+        if prep_gen != seen_prepare {
+            bus_ack_prepare(reload_bus, index, prep_gen)
+            seen_prepare = prep_gen
+        }
         let cur_epoch = bus_current(reload_bus)
         if cur_epoch != seen_epoch {
             if bus_take_copy(reload_bus) is .Some((ep_ver, sp, ep)) {
                 ep.limits.max_connections = portion(ep.limits.max_connections.to_u64(), index, count).to_u32()
                 server.apply_worker_reload(move sp, move ep)
                 seen_epoch = ep_ver
-                bus_ack(reload_bus, ep_ver)
+                bus_ack_commit(reload_bus, index, ep_ver)
             }
         }
         if !stop.load(.Acquire) { return false }
@@ -170,6 +176,27 @@ priv fn reload_multi_worker(
         }
     }
     let StagedHostReload { server_patch: sp, engine_patch: ep, keys: staged_keys, .. } = move staged
+    // Phase 1 prepare barrier: verify all workers are responsive BEFORE committing keys,
+    // quotas, policy state, or worker patches so a timeout leaves active state 100% intact.
+    let prep_gen = bus_begin_prepare(reload_bus)
+    for inbox in inboxes { inbox.wake.wake() }
+    let prep_deadline = std.sys.Clock.now() / 1_000_000 + 5_000
+    while bus_prepared_count(reload_bus, prep_gen) < inboxes.len() && !stop.load(.Acquire) && std.sys.Clock.now() / 1_000_000 < prep_deadline {
+        std.sys.Clock.sleep(std.time.millis(5))
+        for inbox in inboxes { inbox.wake.wake() }
+    }
+    let prep_ready = bus_prepared_count(reload_bus, prep_gen)
+    if prep_ready < inboxes.len() {
+        staged_keys.abort()
+        let detail = "timed out waiting for workers to prepare reload ($prep_ready/${inboxes.len()} ready, keeping previous config)"
+        say("configuration reload failed (worker_timeout on workers): $detail")
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"code\":\"worker_timeout\",\"field\":\"workers\",\"detail\":")
+        std.json.push_str(mut out, detail)
+        out.push_str("}\n")
+        write_worker_reload_line(journal, failed, out.view_of())
+        return
+    }
     let policy_notified = policy.Policy.active().reload
     if policy_notified {
         let src_names = Vec.with_capacity<str>(sp.sources.len())
@@ -207,22 +234,11 @@ priv fn reload_multi_worker(
     std.sync.Shared.with_mutex(budget, { mut b => b.update(quota_cfg, mono_ms) })
     epoch = bus_publish(reload_bus, move sp, move ep)
     for inbox in inboxes { inbox.wake.wake() }
-    let deadline = std.sys.Clock.now() / 1_000_000 + 5_000
-    while bus_applied(reload_bus) < inboxes.len() && !stop.load(.Acquire) && std.sys.Clock.now() / 1_000_000 < deadline {
+    while bus_applied_count(reload_bus, epoch) < inboxes.len() && !stop.load(.Acquire) {
         std.sys.Clock.sleep(std.time.millis(5))
         for inbox in inboxes { inbox.wake.wake() }
     }
-    let applied_n = bus_applied(reload_bus)
-    if applied_n < inboxes.len() {
-        let detail = "timed out waiting for workers to install reload epoch $epoch ($applied_n/${inboxes.len()} installed)"
-        say("configuration reload failed (worker_timeout on workers): $detail")
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"code\":\"worker_timeout\",\"field\":\"workers\",\"detail\":")
-        std.json.push_str(mut out, detail)
-        out.push_str("}\n")
-        write_worker_reload_line(journal, failed, out.view_of())
-        return
-    }
+    if bus_applied_count(reload_bus, epoch) < inboxes.len() { return }
     say("reloaded configuration across ${inboxes.len()} workers (epoch $epoch, $dkim_n DKIM identities, $src_n sources, $pool_n pools)")
     let out = std.bytes.Bytes.new()
     out.push_str("{\"ms\":$ms,\"event\":\"config_reloaded\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"dkim_identities\":$dkim_n,\"sources\":$src_n,\"pools\":$pool_n,\"shaping_reloaded\":false,\"policy_notified\":$policy_notified}\n")
@@ -341,7 +357,7 @@ priv fn serve_workers(settings: Settings, config_path: str, baseline: RestartBas
     defer std.sync.Shared.release_atomic(move failed)
     let budget = std.sync.Shared.new_mutex(server.LoginBudget.new(settings.server))
     defer std.sync.Shared.release_mutex(move budget)
-    let reload_bus = new_worker_reload_bus()
+    let reload_bus = new_worker_reload_bus(settings.workers)
     defer release_worker_reload_bus(move reload_bus)
     let code: u8 = 0
     scope {
