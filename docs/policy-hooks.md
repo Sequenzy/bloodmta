@@ -63,13 +63,14 @@ Runs on both SMTP (`DATA` / `BDAT`) and HTTP (`POST /v1/submissions`,
 durable spooling.
 
 - **Input:** `MessageContext { channel (.Smtp | .Http), sender, recipients, helo, client_ip, protocol, authenticated, auth_user, tenant, campaign, headers, size, eight_bit, utf8 }`
-  with helpers `ctx.header(name)` and `ctx.headers_named(name)` (case-insensitive).
+  plus `meta`, `recipient_meta`, `auth` and `raw`, with helpers `ctx.header(name)` and `ctx.headers_named(name)` (case-insensitive).
 - **Output:** `MessageDecision.Accept { mutation }` or `MessageDecision.Reject { code, enhanced, text }`.
 - **Mutations (`MessageMutation`):**
   - `headers`: `HeaderOp.Add`, `HeaderOp.Replace`, `HeaderOp.Remove` (applied
     before DKIM signing; body bytes after the header blank line stay untouched;
     invalid header names or CR/LF/NUL values are rejected safely).
-  - `meta`: durable key/value pairs (`Vec<mail.Meta>`).
+  - `meta`: durable key/value pairs (`Vec<mail.Meta>`). Policy values override matching input keys.
+  - `routing_domain`: optional DNS name selecting the delivery route without changing the envelope recipient.
   - `tenant`, `campaign`: optional scheduled queue label overrides.
   - `pool`: optional named egress pool (stored durably with the message).
 - On HTTP, a 4yz policy rejection maps to HTTP `503` (`retryable: true`) and a
@@ -80,11 +81,12 @@ durable spooling.
 Runs when scheduling a message (pool lookup), when computing its next retry
 or expiry time (`next_try`), and when refreshing policy holds.
 
-- **Input:** `QueueContext { domain, tenant, campaign, sender, pool }` and
+- **Input:** `QueueContext { domain, tenant, campaign, sender, pool, meta }` and
   `base: QueueConfig { retry: queue.RetryPolicy, pool: str, suspended: bool }`.
 - **Output:** `QueueConfig` overriding `retry.first`, `retry.longest`,
   `retry.max_age`, `pool`, and/or `suspended` (holds the scheduled queue until
-  cleared).
+  cleared). Scheduling and retry see envelope metadata. Periodic queue-wide hold
+  refresh has no individual message and receives empty metadata.
 
 ### 4. Source selection (`select_source`)
 
@@ -118,7 +120,7 @@ Controls delivery behavior per `(source, destination site)` pair:
 Runs before signing each message (both eager SMTP/HTTP signing and v6
 sign-on-delivery).
 
-- **Input:** `DkimContext { sender, sender_domain, recipients, tenant, campaign, meta, headers }`,
+- **Input:** `DkimContext { sender, sender_domain, recipients, tenant, campaign, meta, recipient_meta, headers }`,
   `available: [dkim.Setup]`, and `default_setups: Vec<dkim.Setup>`.
 - **Output:** Ordered `Vec<dkim.Setup>` to sign with; return `[]` to skip signing.
 
@@ -147,25 +149,47 @@ background policy workers with a poller waker:
 - When `async_inbound` is `false` (the default), no policy worker threads or
   channels are created.
 
+### Scan before routing
+
+Set `message_body: true` together with `message: true` to receive the MIME
+in `ctx.raw`. By default it is an empty `std.bytes.Bytes` with no body copy.
+For SMTP, `ctx.auth` contains the trusted `mailauth.MessageAuth` after
+configured inbound checks. Forged headers for the local authserv-id have
+already been stripped. The generated Authentication-Results field is added
+at storage time. HTTP and unchecked SMTP have `auth: .None`.
+
+On [Static injection](kumo-native.md#recipient-metadata), `ctx.meta` holds
+the incoming single-recipient map. For a shared message, `ctx.recipient_meta`
+contains one map per recipient in address order when any metadata is supplied.
+With no input maps this vector is empty. There is one message decision and
+one shared signature selection per submission. Hook 6 sees the merged maps.
+At deferred signing it sees the stored recipient's `meta` and the same
+nonempty map in `recipient_meta[0]`.
+
+The [external example](../examples/custom-policy/main.blood) uses
+`async_inbound` and `message_body`, posts the bytes to a loopback scanner and
+sets `routing_domain: .Some("scan.example.org")` on acceptance. Configure a
+matching [HTTP destination](configuration.md#http-queue-delivery) for durable
+forwarding. Bound scanner time and reject temporarily on outages. Only
+accepted mail enters the spool. A retry of queued delivery skips scanning.
+
 ## Durable metadata and spool compatibility
 
 Metadata set in `on_message` is normalized (sorted by unique key, at most 32
 entries, key ≤ 128 bytes, value ≤ 1024 bytes, total encoded ≤ 8192 bytes) and
 stored inside the spool `Envelope` alongside optional `pool`:
 
-- It survives restarts, retries, and segment compaction (including `v10`/`v11`
+- It survives restarts, retries, and segment compaction (including `v10`/`v11` and `v15`/`v16`
   retained-journal compaction).
 - It appears as `"meta": { ... }` in the live JSON-lines event log, retained
-  `v8`–`v11` event records, remote webhook payloads, live
+  `v8`–`v11` and `v15`/`v16` event records, remote webhook payloads, live
   `/api/admin/events/v1/<cursor>` pages, offline `export-events`, and
   `observe_log`.
-- **Effect on existing spools:** Existing spools (`LOCK/v1`–`LOCK/v11`) remain
-  fully readable with no migration. Messages without policy `pool` or `meta`
-  keep the exact same on-disk envelope encoding as earlier releases, and emit
-  no `"meta"` field in JSON logs. Messages that carry policy `pool` or `meta`
-  set previously unused envelope flag bits (`8` and `16`); downgrading to an
-  older BloodMTA binary cannot decode those records (`BadEnvelope`), so drain
-  or stay on a compatible build when using policy metadata or pools.
+- Existing spools remain readable. The optional envelope fields `pool`, `meta`,
+  `routing_domain` and [`suppress_dsn`](configuration.md#http-failure-reporting)
+  use flag bits 8, 16, 32 and 64. Static metadata reuses the same encoding as
+  policy metadata. Unset fields leave the encoding unchanged. Drain messages
+  using newer flags before downgrading to a binary that cannot decode them.
 - **Core promise:** Mail answered with `250` or `201` is still staged and synced
   before acknowledgement; policy mutations and rejections happen strictly before
   acceptance.

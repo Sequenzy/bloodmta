@@ -1,0 +1,222 @@
+namespace server
+
+pub struct TransportConfig {
+    pub sts: bool = false
+    pub rpt: bool = false
+    pub test_port: u16 = 0
+    pub dir: str = ""
+}
+
+priv struct CachedSts {
+    priv domain: str
+    priv id: str = ""
+    priv fetched: u32 = 0
+    priv policy: Sts = Sts {}
+    priv failed_id: str = ""
+    priv retry: u32 = 0
+    priv failure: str = ""
+}
+
+pub struct PolicyCache {
+    priv recent: Vec<CachedSts> = []
+    priv active: Vec<str> = []
+}
+
+pub fn PolicyCache.new() -> PolicyCache { PolicyCache {} }
+
+priv fn sts_expires(c: CachedSts) -> u32 { c.fetched.saturating_add(c.policy.age) }
+
+priv fn sts_refresh(c: CachedSts, id: str, now: u32) -> bool {
+    if id.is_empty() || (id == c.failed_id && now < c.retry) { return false }
+    let interval = std.num.clamp(c.policy.age / 2, 1, 86_400)
+    id != c.id || now >= sts_expires(c) || now >= c.fetched.saturating_add(interval)
+}
+
+priv fn decode_sts(data: str) -> Option<CachedSts> {
+    let end = data.find("\n") ?? { return .None }
+    let header = data[0..end].clone().split(" ")
+    if header.len() != 4 { return .None }
+    let rest = data[end + 1..data.len()].clone()
+    if fingerprint(rest) != header[3] { return .None }
+    let fetched = std.num.parse_u64(header[2]) ?? { return .None }
+    if fetched > std.u32.MAX.to_u64() { return .None }
+    .Some(CachedSts { domain: header[0].clone(), id: header[1].clone(), fetched: fetched.to_u32(), policy: parse_sts(rest)? })
+}
+
+/// Eight ways per bucket. Never displace a live policy to make room.
+priv fn disk_sts(dir: str, domain: str, now: u32) -> (str, CachedSts) needs { std.sys.Fs } fails { dns.NoRoute } {
+    let digest = std.crypto.sha256(domain)
+    let bucket = std.bytes.load_u16_be(digest, 0).to_u64() % 512
+    let free = ""
+    for i in 0..8 {
+        let path = std.path.join(dir, "sts-$bucket-$i")
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 17_000) catch {
+            std.sys.IoError { kind: .NotFound, .. } => { free = path.clone(); continue }
+            _ => fail .Temporary { why: "MTA-STS cache read failed" }
+        }
+        let .Some(c) = decode_sts(data.to_str() ?? "") else { fail .Temporary { why: "MTA-STS cache corrupt" } }
+        if c.domain == domain { return (path, c) }
+        if sts_expires(c) <= now { free = path.clone() }
+    }
+    (free, CachedSts { domain: domain.clone() })
+}
+
+priv fn save_sts(dir: str, c: CachedSts, now: u32) needs { std.sys.Fs } fails { dns.NoRoute } {
+    let (path, _) = disk_sts(dir, c.domain, now)?
+    let body = c.policy.body
+    let text = "${c.domain} ${c.id} ${c.fetched} ${fingerprint(body)}\n$body"
+    if path.is_empty() || write_receipt(path, text) != .Durable { fail .Temporary { why: "MTA-STS cache full or unavailable" } }
+}
+
+priv fn fetch_sts(config: dns.ResolverConfig, options: TransportConfig, domain: str, stop: std.sync.Atomic<bool>)
+    -> Sts needs { dns.Transport, std.sys.Clock, std.sys.Net, std.sys.Poll, secure.Tls } fails { NetProblem } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let host = "mta-sts.$domain"
+    let url = webhook.parse_url("https://$host/.well-known/mta-sts.txt") catch { _ => fail net_err("invalid policy host") }
+    let addresses = Vec.new<std.sys.SocketAddr>()
+    let port: u16 = if options.test_port == 0 { 443 } else { options.test_port }
+    for kind in [dns.Kind.A, dns.Kind.Aaaa] {
+        let left = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
+        if left == 0 { break }
+        let bounded = dns.ResolverConfig { deadline_ms: std.num.min(left, 3000).to_u32(), ..config.clone() }
+        let .Ok(answer) = try dns.lookup(bounded, host, kind) else { continue }
+        if answer.status != .Ok { continue }
+        for item in answer.data {
+            if item is .Address { address } {
+                let sock = match address {
+                    .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, port)
+                    .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, port)
+                }
+                if options.test_port == 0 {
+                    if dns.is_local(address) { continue }
+                } else if !is_loopback_sockaddr(sock) { continue }
+                if addresses.len() < 8 { addresses.push(sock) }
+            }
+        }
+    }
+    let conn = dial_webhook(addresses, url, true, deadline, stop)?
+    defer close_conn(move conn)
+    let req = "GET /.well-known/mta-sts.txt HTTP/1.1\r\nHost: $host\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
+    let response = exchange_http(mut conn, std.bytes.of_str(req), true, deadline, 0, stop)?
+    if response.status != 200 { fail net_err("unexpected HTTP status") }
+    parse_sts(std.text.from_utf8_slice(response.body) ?? "") ?? { fail net_err("invalid policy") }
+}
+
+priv fn cached_sts(mut cache: PolicyCache, dir: str, domain: str, now: u32) -> CachedSts needs { std.sys.Fs } fails { dns.NoRoute } {
+    if cache.active.contains(domain) { fail .Temporary { why: "MTA-STS refresh pending" } }
+    for c in cache.recent { if c.domain == domain { return c.clone() } }
+    let (_, c) = disk_sts(dir, domain, now)?
+    c
+}
+
+priv fn update_sts(mut cache: PolicyCache, c: CachedSts, dir: str, save: bool, now: u32) needs { std.sys.Fs } fails { dns.NoRoute } {
+    for i in 0..cache.active.len() {
+        if cache.active[i] == c.domain {
+            let _ = cache.active.remove(i) catch { _ => fail .Temporary { why: "MTA-STS refresh state unavailable" } }
+            break
+        }
+    }
+    if save { save_sts(dir, c, now)? }
+    for i in 0..cache.recent.len() {
+        if cache.recent[i].domain == c.domain { cache.recent[i] = c.clone(); return }
+    }
+    if cache.recent.len() >= 128 {
+        let _ = cache.recent.remove(0) catch { _ => fail .Temporary { why: "MTA-STS cache state unavailable" } }
+    }
+    cache.recent.push(c.clone())
+}
+
+priv fn current_sts(shared: std.sync.Shared<std.sync.Mutex<PolicyCache>>, config: dns.ResolverConfig,
+    options: TransportConfig, domain: str, now: u32, stop: std.sync.Atomic<bool>) -> CachedSts
+    needs { dns.Transport, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, secure.Tls } fails { dns.NoRoute } {
+    let id = sts_id(discovery(config, "_mta-sts.$domain", "v=STSv1")) ?? ""
+    let known = std.sync.Shared.with_mutex(shared, { mut cache =>
+        let entry = try cached_sts(mut cache, options.dir, domain, now)
+        if entry is .Ok(c) && sts_refresh(c, id, now) { cache.active.push(domain.clone()) }
+        entry
+    })
+    let c = match move known { .Ok(value) => value, .Err(e) => fail e }
+    if sts_refresh(c, id, now) {
+        let save = false
+        match try fetch_sts(config, options, domain, stop) {
+            .Ok(policy) => {
+                c = CachedSts { domain: domain.clone(), id, policy, fetched: now }
+                save = true
+            }
+            .Err(e) => {
+                c.retry = now.saturating_add(300)
+                c.failed_id = id
+                c.failure = if e.why == "invalid policy" { "sts-policy-invalid" }
+                    else if e.why.contains("certificate") { "sts-webpki-invalid" } else { "sts-policy-fetch-error" }
+            }
+        }
+        let updated = std.sync.Shared.with_mutex(shared, { mut cache => try update_sts(mut cache, c, options.dir, save, now) })
+        if updated is .Err(e) { fail e }
+    } else {
+        c.failure = ""
+        if sts_expires(c) <= now { c.policy = Sts {} }
+    }
+    if sts_expires(c) <= now && !c.failure.is_empty() { c.policy = Sts {} }
+    c
+}
+
+pub fn secure_route(mut route: dns.Route, mut events: std.bytes.Bytes, config: dns.ResolverConfig, options: TransportConfig, domain: str,
+    shared: std.sync.Shared<std.sync.Mutex<PolicyCache>>, now: u32, stop: std.sync.Atomic<bool>)
+    needs { dns.Transport, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, secure.Tls } fails { dns.NoRoute } {
+    if !sts_host(domain) {
+        if config.dane == .Strict { fail .Temporary { why: "DNSSEC requires a DNS destination" } }
+        return
+    }
+    let bounded = dns.ResolverConfig { deadline_ms: 3000, ..config.clone() }
+    let rua = if options.rpt { report_uris(discovery(bounded, "_smtp._tls.$domain", "v=TLSRPTv1")) } else { "" }
+    route.expires = std.num.min(route.expires, now.saturating_add(300))
+    for h in route.hosts {
+        let p = dns.TransportPolicy { domain: domain.clone(), expanded: route.expanded.clone(), rua: rua.clone(), report: options.rpt }
+        if route.secure_mx {
+            match try dns.lookup(bounded, "_25._tcp.${h.name}", .Tlsa) {
+                .Err(e) => { p.blocked = "DNSSEC TLSA lookup: ${e.why}"; p.failure = "dnssec-invalid" }
+                .Ok(r) => {
+                    route.expires = std.num.min(route.expires, now.saturating_add(r.lifetime()))
+                    if !r.authenticated && config.dane == .Strict {
+                        p.blocked = "DNSSEC: unauthenticated TLSA response"
+                        p.failure = "dnssec-invalid"
+                    } else if r.authenticated && r.status == .Ok && !r.data.is_empty() {
+                        p.require_tls = true
+                        for rr in dns.usable_tlsa(r.data) {
+                            if rr[2] == 0 {
+                                let accepted = secure.Tls.accepts_tlsa(h.name, rr) catch {
+                                    _ => fail .Temporary { why: "DANE TLSA decoder unavailable" }
+                                }
+                                if !accepted { continue }
+                            }
+                            p.tlsa.push(rr.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if options.rpt && (p.require_tls || !p.blocked.is_empty()) && h.name != domain {
+            p.rua = report_uris(discovery(bounded, "_smtp._tls.${h.name}", "v=TLSRPTv1"))
+        }
+        if p.require_tls && p.tlsa.is_empty() {
+            if options.rpt { tls_event(mut events, p, h.name, "tlsa-invalid", now.to_u64() * 1000) }
+            p.rua = rua.clone()
+        }
+        route.security.push(p)
+    }
+    if options.sts && route.security.any({ p => p.tlsa.is_empty() && p.blocked.is_empty() }) {
+        let c = current_sts(shared, bounded, options, domain, now, stop)?
+        if options.rpt && !c.failure.is_empty() {
+            tls_event(mut events, dns.TransportPolicy { domain: domain.clone(), rua }, "", c.failure, now.to_u64() * 1000)
+        }
+        if !c.policy.mode.is_empty() {
+            let refresh = c.fetched.saturating_add(std.num.clamp(c.policy.age / 2, 1, 86_400))
+            let until = if refresh > now { refresh } else { sts_expires(c) }
+            route.expires = std.num.min(route.expires, until)
+        }
+        for i in 0..route.hosts.len() {
+            if !route.security[i].tlsa.is_empty() || !route.security[i].blocked.is_empty() { continue }
+            apply_sts(mut route.security[i], c.policy, route.hosts[i].name)
+        }
+    }
+}

@@ -95,6 +95,25 @@ This limit counts entries, not bytes. The fixed relay bypasses this pool.
 The [loopback drill](../tests/mx_budget.py) exercises 512 stalled domains,
 the filter, restart and delivery through an explicit local override.
 
+## Direct MX transport security
+
+All options default to disabled. A fixed smart host and disabled outbound
+TLS are incompatible with enabled transport policies. Both DANE modes
+require explicit loopback DNSSEC validators.
+
+```toml
+[dns]
+servers = ["127.0.0.1"]
+
+[transport_security]
+mta_sts = true
+dane = "validating"  # off, validating, strict
+tls_rpt = true
+```
+
+See [transport security](transport-security.md) for AD trust, strict mode,
+cache limits, test-only HTTPS settings and daily report export.
+
 ## Verify a fixed SMTP relay
 
 For an isolated test with a TLS-capable loopback receiver, use the
@@ -163,16 +182,44 @@ are all off by default. See [bounce classification and report processing](bounce
 for rule file syntax, forgery protection, unparseable mail handling, event
 schemas, and spool compatibility.
 
-## SMTP memory limits
+## Inbound memory limits
 
-Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity
+Set `max_inbound_bytes` at the top level to limit SMTP buffer capacity and HTTP upload reservations
 across connections. The default is 268,435,456 bytes (256 MiB). Size it above `max_message` to
 leave room for socket reads and concurrent senders. The limit includes unused buffer capacity.
-TLS state, envelope addresses, replies, queued messages and HTTP requests use separate memory.
+TLS state, envelope addresses, replies, queued messages and fixed HTTP read buffers use separate memory.
 
 When a body no longer fits, the server discards it through the DATA terminator or the end of
 the current BDAT chunk and replies `452`. If even the incoming read cannot fit, it replies
 `421` and closes the connection. In both cases the client can retry later.
+
+### Large HTTP submissions
+
+The top-level `max_message` (alias `max_message_size`) limits normalized MIME,
+default 50 MiB. Specify only one spelling. In `[api]`, `max_request_bytes`
+limits the complete JSON body for validation, submission and Static injection
+(default 1 MiB, range 1024–41943040 bytes). Other routes retain their 1 MiB
+limit. Size the request for Base64 wrapping, escaped line breaks and JSON
+fields. A 25 MiB binary attachment fits in a 35 MiB message with room for
+ordinary headers. For example, add the first two settings before any tables
+and the third inside the existing API section.
+
+```toml
+max_message_size = 36700160
+max_inbound_bytes = 268435456
+
+[api]
+max_request_bytes = 41943040
+```
+
+The listener reserves six times Content-Length from `max_inbound_bytes` for
+request bytes and preparation work through completion or disconnect. A worker
+keeps its reservation until it returns. A 40 MiB upload reserves 240 MiB.
+A request over its individual limit gets 413. Insufficient shared space gives
+retryable 503 `inbound_busy`. The 16 initial 64 KiB reads are separately bounded.
+Leave additional RAM for the spool, signing, transport workers and the runtime.
+The existing 32 MiB packing ceiling is unchanged. Larger MIME stays byte-exact
+in ordinary records. Multi-recipient submissions still share a 32 MiB total.
 
 ### Aggregate outbound limits
 
@@ -260,6 +307,78 @@ shares quotas, suppression, keys and receipt storage across both POST routes.
 [Queue controls](queue-admin.md) and [monitoring](kumo-monitor.md) use a
 separate admin credential and work independently of this setting.
 
+### HTTP failure reporting
+
+Set `suppress_dsn = true` in `[api]` when you monitor terminal failures through
+JSONL or [webhooks](webhooks.md). The default is `false`. The setting applies
+to new `/v1/submissions` and `/api/inject/v1` recipients. It leaves SMTP mail
+unchanged. A bounced or expired recipient still produces the normal event
+and accounting, without queuing a separate delivery status notification to
+the envelope sender. With webhooks enabled and no retained journal, the
+webhook WAL provides durable retries. Monitor its backlog.
+
+This boolean works with either receipt mode and does not require DKIM.
+Retained event journals already suppress HTTP DSNs regardless of this
+setting. Otherwise the choice is stored per envelope and survives retries
+and restarts, including later configuration changes.
+
+## HTTP queue delivery
+
+Use a single worker. Each `[[http_delivery]]` selects an exact recipient
+domain, or the effective routing domain when a [policy](policy-hooks.md) or
+admin override sets one. Matching queues bypass SMTP and MX lookup. The
+URL always comes from configuration. Unmatched domains use ordinary SMTP
+routing. Keep the route configured until the queue drains, including across
+restarts. Removing it changes the transport for outstanding mail.
+
+```toml
+[[http_delivery]]
+domain = "scan.example.org"
+url = "https://receive.example.org/mail"
+bearer_token_env = "FORWARD_TOKEN"
+secret_env = "FORWARD_SIGNING_SECRET"
+concurrency = 2
+timeout_ms = 10000
+```
+
+The default concurrency is one per configured domain (1–16, at most 32
+workers total). Attempts count against `max_outbound` and `max_outbound_bytes`
+when set. The timeout covers DNS, connection, TLS, upload and response
+(default 10000 ms, range 100–120000). HTTPS checks the system CA chain and
+hostname. Local and special-use addresses are blocked after resolution.
+For a synthetic test with `http://127.0.0.1:8080/mail`, set
+`allow_loopback = true` explicitly. Only a loopback literal or `localhost`
+can use that exemption. Redirects are never followed.
+
+Both authentication options are optional and can be combined. Set their
+environment variables before starting the process. Missing, empty or
+multiline values fail startup. Neither value can exceed 4096 bytes.
+
+- `bearer_token_env` names an RFC 6750 bearer token. The worker sends it
+  in `Authorization` on every attempt.
+- `secret_env` names an HMAC key of at least 32 bytes. Use an independent
+  random secret per receiver. As with [webhooks](webhooks.md), verify
+  `X-BloodMTA-Signature` as `sha256=` followed by the lowercase hexadecimal
+  HMAC-SHA256 of the ASCII `X-BloodMTA-Timestamp`, a literal period and
+  the exact request body bytes. The timestamp is Unix seconds. Check its
+  freshness, compare in constant time and reject invalid requests before
+  using any supplied data. New attempts can have new signatures.
+
+Each POST carries JSON with string fields `id`, `sender`, `recipient`,
+`routing_domain` and `mime_base64`, plus the string map `meta`. Decode
+standard Base64 to get the complete signed MIME, including the locally added
+`Authentication-Results` when inbound verification ran. The worker streams
+Base64 in chunks. It signs pending messages before posting. The receiver
+must durably accept the message before replying 2xx. Deduplicate using the
+`Idempotency-Key` (the same decimal `id`) scoped to the originating spool.
+
+A 2xx response delivers, 4xx except 429 bounces, and other outcomes including
+429, 5xx, redirects, malformed responses, timeouts and network errors defer.
+The scheduler uses the usual jittered retry and expiry policy. Logs include
+the HTTP status in the reply or reason. Recovery can repeat a POST if a
+receiver accepted it before the local finish record synced. This transport
+delivers messages independently of [event webhooks](webhooks.md).
+
 ## Submission rates
 
 Set `message_rate = "100/min"` inside an individual `[[auth]]` or `[api]` section to
@@ -336,9 +455,10 @@ with the spool. Older executables may ignore holds and cancellations.
 files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
-Messages without policy `pool` or `meta` keep the original on-disk envelope
-encoding; messages that attach durable policy `pool` or `meta` set envelope
-flag bits 8 and 16, which older executables reject as `BadEnvelope`.
+The optional envelope fields `pool`, `meta`, `routing_domain` and `suppress_dsn`
+use flag bits 8, 16, 32 and 64 respectively. Unset fields leave the encoding unchanged. Drain
+messages using a new flag before downgrading to a binary that rejects it as
+`BadEnvelope`.
 
 An optional `name` key on `[[pool]]` names a pool so compiled policy hooks can
 select it explicitly without matching `sender_domains`.

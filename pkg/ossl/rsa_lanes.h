@@ -372,6 +372,12 @@ static void lanes_sqr(lanes_num r, const lanes_num a, const lanes_pair *p, int n
 
 #define LANES_BARRIER() atomic_signal_fence(memory_order_acq_rel)
 
+/* Prevent compilers from proving a 0/1 carry/borrow bit is boolean and emitting a branch. */
+LANES_INLINE uint64_t lanes_ct_mask(uint64_t bit) {
+    volatile uint64_t v = bit;
+    return 0 - v;
+}
+
 /* Constant-time CIOS 11-limb Montgomery multiplication: r = a * b * 2^-704 mod p->modulus. */
 LANES_NOINLINE void scalar_mul_683(uint64_t r[SCALAR_LIMBS], const uint64_t a[SCALAR_LIMBS], const uint64_t b[SCALAR_LIMBS], const scalar_prime *p) {
     const uint64_t *n = p->modulus;
@@ -731,8 +737,8 @@ static uint32_t lanes_limb(const uint64_t *v, int words, int bit) {
 
 /* Simultaneous 3-prime exponentiation: NEON (p1, p2) interleaved with scalar 64-bit (p3). */
 static void lanes_power_3prime(lanes_num r0, lanes_num r1, const uint64_t m[32], const lanes_pair *p, const scalar_prime *sp, int bits, lanes_work *w) {
-    /* Horner reduction for NEON (p1, p2) */
-    int pieces = (2048 + LIMBS_683 * LIMB - 1) / (LIMBS_683 * LIMB);
+    /* Horner reduction for NEON (p1, p2): ceil(2048 / (24 * 29)) = 3 pieces. */
+    const int pieces = 3;
     memset(w->x, 0, sizeof(w->x));
     for (int piece = pieces - 1; piece >= 0; --piece) {
         for (int i = 0; i < LIMBS_683; ++i) for (int l = 0; l < 2; ++l) w->x[i][l] += lanes_limb(m, 32, (piece * LIMBS_683 + i) * LIMB);
@@ -752,7 +758,7 @@ static void lanes_power_3prime(lanes_num r0, lanes_num r1, const uint64_t m[32],
             unsigned __int128 s = (unsigned __int128)w->sx[i] + chunk[i] + carry;
             w->sx[i] = (uint64_t)s; carry = (uint64_t)(s >> 64);
         }
-        uint64_t msk = 0 - carry;
+        uint64_t msk = lanes_ct_mask(carry);
         carry = 0;
         for (int i = 0; i < SCALAR_LIMBS; ++i) {
             unsigned __int128 s = (unsigned __int128)w->sx[i] + (sp->one[i] & msk) + carry;
@@ -776,16 +782,16 @@ static void lanes_power_3prime(lanes_num r0, lanes_num r1, const uint64_t m[32],
     /* Simultaneous 5-bit fixed-window exponentiation */
     int top = (bits - 1) / WINDOW * WINDOW;
     lanes_lookup_683_p3(w->y, w->sx, w->table, w->stable,
-        lanes_limb(p->exponent[0], 17, top) % ENTRIES,
-        lanes_limb(p->exponent[1], 17, top) % ENTRIES,
-        lanes_limb(sp->exponent, SCALAR_LIMBS, top) % ENTRIES);
+        lanes_limb(p->exponent[0], 17, top) & (ENTRIES - 1),
+        lanes_limb(p->exponent[1], 17, top) & (ENTRIES - 1),
+        lanes_limb(sp->exponent, SCALAR_LIMBS, top) & (ENTRIES - 1));
     lanes_reverse(w->x, w->y, LIMBS_683);
     for (int bit = top - WINDOW; bit >= 0; bit -= WINDOW) {
         for (int i = 0; i < WINDOW; ++i) lanes_sqr_683_p3(w->x, w->x, p, w->sx, w->sx, sp);
         lanes_lookup_683_p3(w->y, w->sy, w->table, w->stable,
-            lanes_limb(p->exponent[0], 17, bit) % ENTRIES,
-            lanes_limb(p->exponent[1], 17, bit) % ENTRIES,
-            lanes_limb(sp->exponent, SCALAR_LIMBS, bit) % ENTRIES);
+            lanes_limb(p->exponent[0], 17, bit) & (ENTRIES - 1),
+            lanes_limb(p->exponent[1], 17, bit) & (ENTRIES - 1),
+            lanes_limb(sp->exponent, SCALAR_LIMBS, bit) & (ENTRIES - 1));
         lanes_mul_683_p3_rev(w->x, w->x, w->y, p, w->sx, w->sx, w->sy, sp);
     }
     lanes_reverse(w->y, p->share, LIMBS_683);
@@ -796,8 +802,9 @@ static void lanes_power_3prime(lanes_num r0, lanes_num r1, const uint64_t m[32],
 
 /* For each lane, r = (m mod N)^d * share mod N, below 2.01 N. m has 32 words. */
 static void lanes_power(lanes_num r, const uint64_t m[32], const lanes_pair *p, int n, int bits, lanes_work *w) {
-    /* m mod N in Montgomery form, by Horner's rule on pieces of the size of R */
-    int pieces = (2048 + n * LIMB - 1) / (n * LIMB);
+    /* m mod N in Montgomery form, by Horner's rule on pieces of the size of R:
+     * ceil(2048 / (36 * 29)) = 2 for 1024-bit primes, ceil(2048 / (24 * 29)) = 3 for 683-bit primes. */
+    const int pieces = n == LIMBS_1024 ? 2 : 3;
     memset(w->x, 0, sizeof(w->x));
     for (int piece = pieces - 1; piece >= 0; --piece) {
         for (int i = 0; i < n; ++i) for (int l = 0; l < 2; ++l) w->x[i][l] += lanes_limb(m, 32, (piece * n + i) * LIMB);
@@ -815,13 +822,13 @@ static void lanes_power(lanes_num r, const uint64_t m[32], const lanes_pair *p, 
     }
     int top = (bits - 1) / WINDOW * WINDOW;
     lanes_lookup(w->x, w->table,
-        lanes_limb(p->exponent[0], 17, top) % ENTRIES,
-        lanes_limb(p->exponent[1], 17, top) % ENTRIES, n);
+        lanes_limb(p->exponent[0], 17, top) & (ENTRIES - 1),
+        lanes_limb(p->exponent[1], 17, top) & (ENTRIES - 1), n);
     for (int bit = top - WINDOW; bit >= 0; bit -= WINDOW) {
         for (int i = 0; i < WINDOW; ++i) lanes_sqr(w->x, w->x, p, n);
         lanes_lookup(w->y, w->table,
-            lanes_limb(p->exponent[0], 17, bit) % ENTRIES,
-            lanes_limb(p->exponent[1], 17, bit) % ENTRIES, n);
+            lanes_limb(p->exponent[0], 17, bit) & (ENTRIES - 1),
+            lanes_limb(p->exponent[1], 17, bit) & (ENTRIES - 1), n);
         lanes_mul(w->x, w->x, w->y, p, n);
     }
     /* `share` is not in Montgomery form, so this also leaves it */

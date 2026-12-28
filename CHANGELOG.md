@@ -4,11 +4,22 @@
 
 First experimental preview. Use only with local test mail.
 
+- Accept bounded recipient metadata on native Static injection. Expose metadata,
+  opt-in MIME bytes and verified inbound authentication to compiled policies.
+- Allow HTTP submission bodies up to 40 MiB with shared inbound reservations.
+- Deliver selected domains over HTTP(S) through the durable queue with
+  optional bearer and HMAC-SHA256 authentication. Policy
+  routing overrides and opt-in `api.suppress_dsn` use new optional envelope
+  flags. Drain those messages before downgrading. Existing envelopes remain readable.
+
 - Accept SMTP and authenticated loopback HTTP submissions. Validate requests
   and look up durable receipts by idempotency key.
 - Recover a disk-backed queue after restart, retry temporary failures and
   generate bounces. Deliver through MX records or a smart host.
 - Support STARTTLS, SMTP AUTH, DKIM, source pools and provider limits.
+- Add opt-in [MTA-STS and DANE](docs/transport-security.md) for direct MX
+  delivery, with a persistent policy cache, trusted loopback DNSSEC
+  validation, TLS session events and daily TLS-RPT export.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
@@ -131,7 +142,29 @@ First experimental preview. Use only with local test mail.
   `POST /api/xfer/inject/v1`, `GET /api/admin/cluster/v1`) over optional HTTPS
   `cluster.xfer_listen` with durable destination `fsync` before source removal
   and preservation of durable metadata, `pool`, `attempts`, `due`, `received`,
-  `expires_at`, and `routing_domain`.
+  `expires_at`, `routing_domain`, and `suppress_dsn`.
+- Add [deterministic network-failure simulation and parser fuzzing suites](docs/testing-proof.md):
+  - Loopback network-fault suite (`tests/network_faults.py`) plus deterministic
+    Blood simulations (`pkg/mta/net_fault_tests.blood`, `pkg/ossl/tls_tests.blood`,
+    `pkg/dns/resolver_tests.blood`) covering abrupt TCP resets mid-command /
+    mid-DATA / mid-BDAT / mid-HTTP / post-dot, slow byte-by-byte peers and
+    half-open stalls, partial TLS records and abrupt TLS close without
+    `close_notify`, DNS UDP timeouts / `TC=1` truncation / TCP fallback
+    failures / malformed wire replies, and temporary partitions with recovery,
+    verifying byte-exact delivery of every `250`/`201`/`200` message, zero
+    leaked partial spool records, and FD/RSS return to baseline.
+  - Curated seed corpora (`fuzz/corpus/`), Clang ASan/UBSan + libFuzzer C/FFI
+    harnesses (`fuzz/c/` for TLS, DKIM verification/PEM, and differential
+    SIMD-vs-scalar Base64 packing & CRC32C), Blood randomized mutation and
+    complexity-bound fuzz suites across every network-byte parser (`pkg/smtp`,
+    `pkg/mail`, `pkg/dns`, `pkg/server`, `pkg/webhook`, `pkg/reports`,
+    `pkg/mailauth`, `pkg/shaping`, `pkg/spool`), and a CI-runnable smoke runner
+    (`fuzz/run_smoke.py`).
+  - Fix three parser bugs found during fuzzing and auditing: guard
+    `parse_spf_record` against UTF-8 character-boundary traps on non-ASCII
+    inputs, reject `bm1.` VERP tokens containing stripped whitespace/control/UTF-8
+    bytes instead of verifying them, and bound consecutive HTTP `1xx` interim
+    responses in `webhook.ResponseParser`.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.
