@@ -1,0 +1,392 @@
+/// Unit, tamper, legacy-compatibility, capacity-rollover, and simulated
+/// crash/disk-failure tests for crash-safe receipt expiry (layouts v12–v16).
+namespace spool
+
+priv fn v12_options(retention: u32) -> Options {
+    Options {
+        journal: true, share_bodies: true, segment_bytes: 4096,
+        receipt_retention_seconds: retention, receipt_retention_explicit: true,
+        ..disk_options()
+    }
+}
+
+priv fn v15_options(retention: u32) -> Options {
+    Options {
+        receipt_retention_seconds: retention, receipt_retention_explicit: true,
+        ..v10_options()
+    }
+}
+
+priv fn v16_options(retention: u32) -> Options {
+    Options {
+        receipt_retention_seconds: retention, receipt_retention_explicit: true,
+        ..v11_options()
+    }
+}
+
+test "receipt expiry keeps replays within retention, expires after retention, and accepts expired keys as new" {
+    provide { Hardware, std.sys.MemFs } {
+        for mode in [0u64, 1u64, 2u64] {
+            let dir = "/exp-$mode"
+            let opts = if mode == 0 { v12_options(60) } else if mode == 1 { v15_options(60) } else { v16_options(60) }
+            let marker = if mode == 0 { "v12" } else if mode == 1 { "v15" } else { "v16" }
+            let body_len = if mode == 2 { 4200u64 } else { 2400u64 }
+            let (s, _) = open(dir, opts)?
+            defer s.abandon()
+            assert s.expirable_receipts() && s.receipt_retention_seconds() == 60
+            assert std.sys.Fs.exists("$dir/LOCK/$marker")?
+            assert s.oldest_receipt_time() == 0 && s.expired_receipts() == 0
+
+            // Submit 4 messages across multiple segments at t=1000.
+            let refs = fill_segments(mut s, 1, 4, body_len, 1000)?
+            assert s.segment_count() >= 3 && s.proof_count() == 4 && s.oldest_receipt_time() == 1000
+            for r in refs {
+                if mode == 0 { s.finish(r)? }
+                else { s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())? }
+            }
+            s.commit()?
+            assert s.len() == 0
+
+            if mode > 0 {
+                // Before consumer ack, no segment or receipt may expire even well past retention.
+                assert s.reclaim_at(5000)? == 0 && s.expire_receipts_at(5000)? == 0
+                assert s.proof_count() == 4 && s.expired_receipts() == 0
+                let .Some(stream) = s.event_stream() else { assert false; return }
+                s.record_ack(stream, "c", s.event_head_cursor(), 1002)?
+            }
+
+            // Reclaim finished segments into BLODARC2 archives.
+            assert s.reclaim_at(1010)? >= 2
+            // Still within 60s retention at t=1059: zero receipts expire, all 4 replay.
+            assert s.expire_receipts_at(1059)? == 0
+            assert s.proof_count() == 4 && s.expired_receipts() == 0
+            for i in 1..=4u64 {
+                assert s.proof(numbered_binding(i).name) is .Some(p) && p.first == i
+            }
+
+            // At t=1060, archived segments expire (provided no retained segment holds their Finish event).
+            let expired_now = s.expire_receipts_at(1060)?
+            if mode == 0 {
+                assert expired_now >= 2 && s.expired_receipts() >= 2
+            } else {
+                // In v15/v16, if Finish events live in the sole remaining active segment, sealing + reclaiming it unblocks all archives.
+                if s.seal_for_expiry(1060)? {
+                    let _ = s.reclaim_at(1060)?
+                }
+                let _ = s.expire_receipts_at(1060)?
+                assert s.proof_count() == 0 && s.expired_receipts() == 4
+            }
+            // Key 1 is now unknown and can be accepted as a fresh submission!
+            assert s.proof(numbered_binding(1).name) is .None
+            let reused = s.append_submission(numbered_binding(1), [envelope("new-1")], b"", b"fresh", 0, "t", 1061)?
+            s.commit()?
+            assert reused[0].id > 4
+            assert s.proof(numbered_binding(1).name) is .Some(p) && p.first == reused[0].id
+        }
+    }
+}
+
+test "receipt never expires while any recipient is queued or before its retained events are cleaned up" {
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/pin-v15"
+        let opts = Options { event_retention_seconds: 120, ..v15_options(180) }
+        with_store(dir, opts) { mut s, _ => try {
+            // Submit a 2-recipient batch in seg 1 (ids 1, 2) at t=1000.
+            let b1 = numbered_binding(1)
+            let pair = s.append_submission(b1, [envelope("r1"), envelope("r2")], b"", body_for(1, 2400).view_of(), 0, "t", 1000)?
+            s.commit()?
+            // Finish only recipient 1; keep recipient 2 queued!
+            s.finish_event(pair[0], event_json(1_001_000, "delivered", pair[0].id, "r1@x.test").view_of())?
+            s.commit()?
+            // Fill later segments at t=1002 and finish them.
+            let more = fill_segments(mut s, 2, 4, 2400, 1002)?
+            for r in more {
+                s.finish_event(r, event_json(1_003_000, "delivered", r.id, "m@x.test").view_of())?
+            }
+            s.commit()?
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "c", s.event_head_cursor(), 1004) catch { _ => fail Error.Corrupt }
+            // At t=1100 (< 1003 + 120 event retention), compaction/reclaim cannot run.
+            assert !s.compact_at(100, 1100)?
+            assert s.expire_receipts_at(5000)? == 0
+            // At t=1200 (>= 1003 + 120), compact relocates recipient 2 forward and archives seg 1!
+            assert s.compact_at(100, 1200)?
+            assert s.event_floor().reclaimed_through >= 1 && s.len() == 1
+            // Even at t=99999 (way past 180s receipt retention), receipt 1 MUST NOT expire while recipient 2 is queued!
+            assert s.expire_receipts_at(99_999)? == 0
+            assert s.proof(b1.name) is .Some(p) && p.first == 1 && p.count == 2
+            assert s.is_submission(pair[1])
+            // Now finish recipient 2 in the active segment at t=1300!
+            s.finish_event(pair[1], event_json(1_300_000, "delivered", pair[1].id, "r2@x.test").view_of())?
+            s.commit()?
+            assert s.len() == 0
+            // Its Finish event is in the active segment and not yet acknowledged or past event_retention!
+            // Receipt 1 STILL MUST NOT expire before that Finish event may be cleaned up!
+            assert s.expire_receipts_at(99_999)? == 0
+            assert s.proof(b1.name) is .Some(_)
+            // Acknowledge the Finish event, still before 1300 + 120 = 1420 event retention -> still blocked!
+            s.record_ack(stream, "c", s.event_head_cursor(), 1301) catch { _ => fail Error.Corrupt }
+            assert !s.seal_for_expiry(1419)?
+            assert s.expire_receipts_at(1419)? == 0
+            assert s.proof(b1.name) is .Some(_)
+            // At t=1420 (event retention elapsed AND receipt retention elapsed): seal, reclaim, expire!
+            assert s.seal_for_expiry(1420)?
+            assert s.reclaim_at(1420)? >= 1
+            assert s.expire_receipts_at(1420)? >= 1
+            assert s.proof(b1.name) is .None && s.expired_receipts() >= 5
+        } }?
+    }
+}
+
+test "bounded per-turn scrubbing preserves hash-table probe chains and handles immediate key reuse" {
+    provide { Hardware, std.sys.MemFs } {
+        let opts = Options { segment_bytes: 2 * 1024 * 1024, ..v12_options(10) }
+        let (s, _) = open("/scrub", opts)?
+        defer s.abandon()
+        // Insert 3000 receipts (> EVICT_BUDGET = 2048) in segment 1 at t=100, then 1000 in segment 2 at t=105.
+        let env = envelope("a")
+        for i in 1..=3000u64 {
+            let _ = s.append_submission(numbered_binding(i), [env.clone()], b"", b"x", 0, "t", 100)?
+            if i % 100 == 0 {
+                s.commit()?
+                for r in s.refs() { s.finish(r)? }
+                s.commit()?
+            }
+        }
+        // Trigger time-bounded rollover at t=105 (span = max(1, 10/8) = 1s).
+        for i in 3001..=4000u64 {
+            let _ = s.append_submission(numbered_binding(i), [env.clone()], b"", b"x", 0, "t", 105)?
+            if i % 100 == 0 {
+                s.commit()?
+                for r in s.refs() { s.finish(r)? }
+                s.commit()?
+            }
+        }
+        assert s.reclaim_at(106)? >= 1
+        assert s.proof_count() == 4000
+        // Expire segment 1 at t=110: runs only ONE bounded scrub batch (2048 < 3000)!
+        assert s.expire_receipts_one_at(110)?
+        assert s.proof_count() == 1000 && s.expired_receipts() == 3000
+        // Before scrubbing finishes, expired keys are immediately invisible and can be reused!
+        assert s.proof(numbered_binding(1).name) is .None
+        assert s.proof(numbered_binding(2999).name) is .None
+        let reused = s.append_submission(numbered_binding(2999), [env.clone()], b"", b"reused", 0, "t", 111)?
+        s.commit()?
+        // Finish scrubbing in bounded turns.
+        while s.scrub_expired_receipts() > 0 {}
+        // Verify reused key and EVERY remaining retained key (3001..=4000) are still found intact!
+        assert s.proof(numbered_binding(2999).name) is .Some(p) && p.first == reused[0].id
+        for i in 3001..=4000u64 {
+            assert s.proof(numbered_binding(i).name) is .Some(p) && p.first == i
+        }
+        assert s.proof(numbered_binding(1).name) is .None
+    }
+}
+
+test "submitting more than max_receipts in total runs indefinitely across rolling windows" {
+    provide { Hardware, std.sys.MemFs } {
+        let cap = 25u64
+        for reserved in [false, true] {
+            let dir = if reserved { "/indef-v16" } else { "/indef-v15" }
+            let opts = Options {
+                max_receipts: cap,
+                ..(if reserved { v16_options(8) } else { v15_options(8) })
+            }
+            let (s, _) = open(dir, opts)?
+            defer s.abandon()
+            let now = 1000u32
+            let total_submitted = 0u64
+            let env = envelope("u")
+            // Submit 100 messages (> 4x max_receipts = 25) in waves while acknowledging and expiring.
+            for wave in 0..10u64 {
+                for j in 0..10u64 {
+                    total_submitted += 1
+                    let pair = s.append_submission(numbered_binding(total_submitted), [env.clone()], b"", b"payload", 0, "t", now)?
+                    s.commit()?
+                    s.finish_event(pair[0], event_json(now.to_u64() * 1000, "delivered", pair[0].id, "u@x.test").view_of())?
+                    s.commit()?
+                }
+                let .Some(stream) = s.event_stream() else { assert false; return }
+                s.record_ack(stream, "live", s.event_head_cursor(), now.to_u64())?
+                now += 5
+                let _ = s.reclaim_at(now)?
+                if s.seal_for_expiry(now)? { let _ = s.reclaim_at(now)? }
+                let _ = s.expire_receipts_at(now)?
+                assert s.proof_count() <= cap
+            }
+            assert total_submitted == 100 && s.expired_receipts() >= 75
+            assert s.proof_count() + s.expired_receipts() == total_submitted
+        }
+    }
+}
+
+test "tampering with receipt-floor-v1 or retained BLODARC2 archives fails closed" {
+    provide { Hardware, std.sys.MemFs } {
+        let dir = "/tamper-rf"
+        let opts = v15_options(20)
+        with_store(dir, opts) { mut s, _ => try {
+            let r1 = fill_segments(mut s, 1, 2, 2400, 1000)?
+            for r in r1 { s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())? }
+            s.commit()?
+            let r2 = fill_segments(mut s, 3, 2, 2400, 1050)?
+            for r in r2 { s.finish_event(r, event_json(1_051_000, "delivered", r.id, "a@x.test").view_of())? }
+            s.commit()?
+            let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+            s.record_ack(stream, "live", s.event_head_cursor(), 1052) catch { _ => fail Error.Corrupt }
+            assert s.reclaim_at(1055)? >= 2
+            assert s.expire_receipts_at(1055)? >= 1
+            assert s.receipt_floor().expired_through >= 1 && s.expired_receipts() >= 1
+        } }?
+        // Baseline reopen succeeds.
+        let exp_through = 0u64
+        let first_ret = 0u64
+        with_store(dir, opts) { mut s, report => {
+            assert report.damage.is_empty()
+            exp_through = s.receipt_floor().expired_through
+            first_ret = s.receipt_floor().first_retained
+            .Ok(())
+        } }?
+
+        // 1. Corrupting or deleting receipt-floor-v1 fails recovery.
+        let rf_path = "$dir/receipt-floor-v1"
+        let rf_bytes = std.sys.Fs.read(rf_path)?
+        flip(rf_path, 20)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.remove(rf_path)?
+        assert open_fails(dir, opts)
+        std.sys.Fs.write(rf_path, rf_bytes)?
+
+        // 2. Corrupting or deleting the oldest retained archive (if archived) fails recovery.
+        let arc_path = file_path(dir, "receipts-", first_ret)
+        if std.sys.Fs.exists(arc_path)? {
+            let arc_bytes = std.sys.Fs.read(arc_path)?
+            flip(arc_path, 40)?
+            assert open_fails(dir, opts)
+            std.sys.Fs.remove(arc_path)?
+            assert open_fails(dir, opts)
+            std.sys.Fs.write(arc_path, arc_bytes)?
+        }
+
+        // 3. Re-creating an older archive below expired_through fails recovery (if exp_through > 1).
+        if exp_through >= 1 {
+            let stale = file_path(dir, "receipts-", exp_through)
+            // Note: exact exp_through is treated as interrupted unlink and cleaned up; below exp_through must fail!
+            if exp_through > 1 {
+                let older = file_path(dir, "receipts-", exp_through - 1)
+                std.sys.Fs.write(older, Vec.filled<u8>(72, 0))?
+                assert open_fails(dir, opts)
+                std.sys.Fs.remove(older)?
+            }
+            let _ = stale
+        }
+
+        // 4. Healthy again once restored.
+        let (s, report) = open(dir, opts)?
+        assert report.damage.is_empty() && s.receipt_floor().expired_through == exp_through
+        s.abandon()
+    }
+}
+
+test "simulated crashes and disk failures at every step of receipt expiry preserve all mail and receipts" {
+    provide { Hardware, std.sim.SimDisk, std.sys.SimFs } {
+        for mode in [0u64, 1u64, 2u64] {
+            let dir = "/sim-rf"
+            let opts = if mode == 0 { v12_options(20) } else if mode == 1 { v15_options(20) } else { v16_options(20) }
+            let body_len = if mode == 2 { 4200u64 } else { 2400u64 }
+            for fail_op in 1..24u64 {
+                for dropped in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    let live_id = 0u64
+                    {
+                        let (s, _) = open(dir, opts)?
+                        defer s.abandon()
+                        // Batch 1 (t=1000): will expire at t=1060.
+                        let r1 = fill_segments(mut s, 1, 2, body_len, 1000)?
+                        for r in r1 {
+                            if mode == 0 { s.finish(r)? }
+                            else { s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())? }
+                        }
+                        s.commit()?
+                        // Batch 2 (t=1050): key 3 stays LIVE, key 4 finishes!
+                        let r2 = fill_segments(mut s, 3, 2, body_len, 1050)?
+                        live_id = r2[0].id
+                        if mode == 0 { s.finish(r2[1])? }
+                        else { s.finish_event(r2[1], event_json(1_051_000, "delivered", r2[1].id, "a@x.test").view_of())? }
+                        s.commit()?
+                        if mode > 0 {
+                            let .Some(stream) = s.event_stream() else { assert false; return }
+                            s.record_ack(stream, "live", s.event_head_cursor(), 1052)?
+                        }
+                        let _ = s.reclaim_at(1055)?
+                        // Inject disk fault at `fail_op` during receipt expiry (save_receipt_floor / unlink / sync_dir)!
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fail_op, space: 0, drop_dirty_on_sync_eio: dropped })
+                        let _ = try s.expire_receipts_at(1060)
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    }
+                    std.sim.Disk.crash(200 + fail_op * 5 + mode * 17 + (if dropped { 1 } else { 0 }))
+                    with_store(dir, opts) { mut s, report => try {
+                        assert report.damage.is_empty() && !report.receipts_uncertain
+                        // Live message (id 3) and its receipt MUST always survive!
+                        assert s.len() == 1 && s.refs()[0].id == live_id
+                        assert s.proof(numbered_binding(3).name) is .Some(p) && p.first == live_id
+                        assert s.proof(numbered_binding(4).name) is .Some(p) && p.first == 4
+                        if mode > 0 { assert s.is_submission(s.refs()[0]) }
+                        // Retrying expiry after recovery converges cleanly to expired_through >= 1.
+                        let _ = s.expire_receipts_at(1060)?
+                        assert s.receipt_floor().expired_through >= 1 && s.expired_receipts() >= 1
+                        assert s.proof(numbered_binding(1).name) is .None
+                        assert s.len() == 1 && s.refs()[0].id == live_id
+                    } }?
+                }
+            }
+        }
+    }
+}
+
+test "legacy v5–v11 spools never reinterpret silently and refuse explicit receipt retention" {
+    provide { Hardware, std.sys.MemFs } {
+        for marker in ["v5", "v6", "v7", "v10", "v11"] {
+            let dir = "/leg-$marker"
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            std.sys.Fs.create_dir_mode("$dir/LOCK", 448)?
+            let fd = std.sys.Fs.open("$dir/LOCK/$marker", .ReadWriteCreateNew)?
+            std.sys.Fs.close(move fd)?
+            let base = if marker == "v5" {
+                Options { journal: true, share_bodies: true, segment_bytes: 4096, ..disk_options() }
+            } else if marker == "v6" {
+                Options { journal: true, share_bodies: true, sign_on_delivery: true, segment_bytes: 4096, ..disk_options() }
+            } else if marker == "v7" {
+                Options { journal: true, share_bodies: true, sign_on_delivery: true, reserved: true, segment_bytes: 2 * BLOCK_BYTES, ..disk_options() }
+            } else if marker == "v10" {
+                v10_options()
+            } else {
+                v11_options()
+            }
+            // Explicit receipt_retention_seconds MUST be refused on legacy spools.
+            let explicit = Options { receipt_retention_seconds: 3600, receipt_retention_explicit: true, ..base }
+            assert open_fails(dir, explicit)
+            // Omitted (default) retention opens in legacy permanent mode without converting or writing receipt-floor-v1.
+            let implicit = Options { receipt_retention_seconds: DEFAULT_RECEIPT_RETENTION_SECONDS, receipt_retention_explicit: false, ..base }
+            with_store(dir, implicit) { mut s, _ => try {
+                assert !s.expirable_receipts() && s.receipt_retention_seconds() == 0
+                assert std.sys.Fs.exists("$dir/LOCK/$marker") catch { std.sys.IoError { .. } => false }
+                let refs = fill_segments(mut s, 1, 3, if marker == "v7" || marker == "v11" { 4200 } else { 2400 }, 1000)?
+                for r in refs {
+                    if marker == "v10" || marker == "v11" {
+                        s.finish_event(r, event_json(1_001_000, "delivered", r.id, "a@x.test").view_of())?
+                    } else { s.finish(r)? }
+                }
+                s.commit()?
+                if marker == "v10" || marker == "v11" {
+                    let .Some(stream) = s.event_stream() else { assert false; return .Ok(()) }
+                    s.record_ack(stream, "c", s.event_head_cursor(), 1002) catch { _ => fail Error.Corrupt }
+                }
+                let _ = s.reclaim_at(99_999_999)?
+                assert s.expire_receipts_at(99_999_999)? == 0
+                assert s.proof_count() == 3 && s.expired_receipts() == 0
+                assert !(std.sys.Fs.exists("$dir/receipt-floor-v1") catch { std.sys.IoError { .. } => true })
+            } }?
+        }
+    }
+}

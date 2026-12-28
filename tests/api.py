@@ -349,7 +349,7 @@ def delivery_signing(config, reserved=False):
         assert len(m.events("accepted")) == 1
         m.stop(signal.SIGKILL)
         m.log.close()
-        assert Path(m.dir, "spool/LOCK", "v7" if reserved else "v6").is_file()
+        assert Path(m.dir, "spool/LOCK", "v14" if reserved else "v13").is_file()
         if reserved:
             assert next(Path(m.dir, "spool").glob("seg-*.log")).stat().st_size == 8 * 1024 * 1024
             cfg.write_text(original.replace("reserved_journal = true", "reserved_journal = false"))

@@ -25,7 +25,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Append-only segment log, checksummed records
 - [x] Group commit: one fsync covers many messages, `250 OK` only after it
 - [x] Crash recovery: torn tails truncated, corruption reported and never delivered
-- [x] Segment reclaim for ordinary layouts and consumer-acknowledged cleanup/compaction for retained `v10`/`v11` layouts. Legacy `v8`/`v9` spools keep every segment.
+- [x] Segment reclaim for ordinary layouts and consumer-acknowledged cleanup/compaction for retained `v10`/`v11`/`v15`/`v16` layouts. Legacy `v8`/`v9` spools keep every segment.
 - [x] Compact in-memory index (target: 32 bytes per queued message)
 - [x] Disk-full handling: refuse new mail with 452, keep delivering
 
@@ -83,7 +83,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic
 - [x] Aggregate SMTP input and body buffer limit with backpressure
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
-- [x] [Receipt capacity checks](docs/receipt-capacity.md) and offline event recovery for finite batches
+- [x] [Receipt expiry and capacity checks](docs/receipt-capacity.md) for indefinite journal operation (`v12`–`v16`, up to 10,000,000 concurrent receipts) and offline event recovery
 - [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
 - [ ] Global memory accounting including outbound mail, TLS and queues
 - [x] [Static recipient suppression](API.md#http-recipient-suppression) for new HTTP submissions

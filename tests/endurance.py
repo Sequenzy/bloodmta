@@ -21,7 +21,7 @@ import e2e
 from api import ApiMta, BASE, DIGEST, PORT, POST, TOKEN, delivery_policy, lookup
 
 AUTH = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
-MAX_RECEIPTS = 1_000_000
+MAX_RECEIPTS = 10_000_000
 WINDOW = 256
 
 
@@ -259,7 +259,7 @@ def run():
     parser.add_argument("--replay-every", type=int, default=1_000, metavar="MESSAGES")
     args = parser.parse_args()
     if not 1 <= args.messages <= MAX_RECEIPTS or min(args.sample_every, args.replay_every) < 1:
-        parser.error("use 1 to 1000000 messages and positive sample and replay intervals")
+        parser.error("use 1 to 10000000 messages and positive sample and replay intervals")
     e2e.BIN = str(args.binary.resolve())
     extra, keys, fallback = delivery_policy(f'''[api]
 port = {PORT}
@@ -277,7 +277,7 @@ event_journal_bytes = 17179869184
         try:
             relay = Relay("endurance", sink.server_address[1], relay="[]", extra=extra, top="max_outbound = 1\n")
             try:
-                assert Path(relay.dir, "spool/LOCK/v11").is_file()
+                assert Path(relay.dir, "spool/LOCK/v16").is_file()
                 exercise(args, relay, sink, ids)
                 relay.stop()
             finally:

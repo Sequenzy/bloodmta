@@ -1,0 +1,247 @@
+/// Durable receipt expiry anchor (`receipt-floor-v1`) and crash-safe expiry
+/// of archived receipt segments for layouts v12–v16.
+namespace spool
+
+pub const DEFAULT_RECEIPT_RETENTION_SECONDS: u32 = 604_800
+pub const MIN_RECEIPT_RETENTION_SECONDS: u32 = 3_600
+pub const MAX_RECEIPT_RETENTION_SECONDS: u32 = 31_536_000
+
+priv const RECEIPT_FLOOR_MAGIC: [u8; 8] = b"BLODRFL1"
+priv const RECEIPT_FLOOR_BYTES: u64 = 80
+priv const EVICT_BUDGET: u64 = 2048
+
+/// Durable boundary separating intentionally expired receipt archives from the
+/// oldest retained receipt archive (or oldest retained segment if no archives remain).
+@derive(Copy, Eq, Show)
+pub struct ReceiptFloor {
+    pub stream_salt: u64 = 0
+    pub expired_through: u64 = 0
+    pub first_retained: u64 = 1
+    pub first_retained_salt: u64 = 0
+    pub expired_receipts: u64 = 0
+    pub expired_max_id: u64 = 0
+}
+
+priv fn encode_receipt_floor(f: ReceiptFloor) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(RECEIPT_FLOOR_BYTES)
+    out.push_bytes(RECEIPT_FLOOR_MAGIC)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u64_le(f.stream_salt)
+    out.push_u64_le(f.expired_through)
+    out.push_u64_le(f.first_retained)
+    out.push_u64_le(f.first_retained_salt)
+    out.push_u64_le(f.expired_receipts)
+    out.push_u64_le(f.expired_max_id)
+    out.push_u64_le(0)
+    out.push_u64_le(std.hash.xxh64(out.view_of(), 0))
+    out
+}
+
+priv fn decode_receipt_floor(bytes: [u8]) -> Option<ReceiptFloor> {
+    if bytes.len != RECEIPT_FLOOR_BYTES || !std.bytes.eq(bytes[0..8], RECEIPT_FLOOR_MAGIC) { return .None }
+    if std.bytes.load_u32_le(bytes, 8) != 1 || std.bytes.load_u32_le(bytes, 12) != 0 { return .None }
+    if std.bytes.load_u64_le(bytes, 64) != 0 { return .None }
+    if std.bytes.load_u64_le(bytes, 72) != std.hash.xxh64(bytes[0..72], 0) { return .None }
+    let expired_through = std.bytes.load_u64_le(bytes, 24)
+    let first_retained = std.bytes.load_u64_le(bytes, 32)
+    if expired_through == 0 || first_retained <= expired_through { return .None }
+    .Some(ReceiptFloor {
+        stream_salt: std.bytes.load_u64_le(bytes, 16),
+        expired_through,
+        first_retained,
+        first_retained_salt: std.bytes.load_u64_le(bytes, 40),
+        expired_receipts: std.bytes.load_u64_le(bytes, 48),
+        expired_max_id: std.bytes.load_u64_le(bytes, 56),
+    })
+}
+
+priv fn save_receipt_floor(dir: str, floor: ReceiptFloor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = encode_receipt_floor(floor)
+    let file = std.sys.AtomicFile.create(std.path.join(dir, "receipt-floor-v1"), 384)?
+    file.write_all(data.view_of()) catch { why => { file.abort(); fail why } }
+    file.commit_durable(.Stable)?
+}
+
+priv fn load_receipt_floor(dir: str) -> Option<ReceiptFloor> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "receipt-floor-v1")
+    let stat = try std.sys.Fs.lstat(path)
+    if stat is .Err(why) {
+        if why.kind == .NotFound { return .None }
+        fail why.clone()
+    }
+    let .Ok(st) = stat else { return .None }
+    if st.kind != .File || st.len != RECEIPT_FLOOR_BYTES || st.nlink > 1 { fail std.sys.io(.Invalid, path) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, RECEIPT_FLOOR_BYTES)?
+    let .Some(floor) = decode_receipt_floor(bytes.view_of()) else { fail std.sys.io(.Invalid, path) }
+    .Some(floor)
+}
+
+/// Minimum message ID touched by any retained event in `s.segments`, or u64.MAX
+/// if no retained segment contains events.
+priv fn min_retained_event_id(s: Store) -> u64 {
+    let lo = std.u64.MAX
+    for g in s.segments {
+        if g.min_event_id > 0 && g.min_event_id < lo { lo = g.min_event_id }
+    }
+    lo
+}
+
+/// Time-span rollover target so receipts inside one segment do not span an
+/// entire retention period and pin memory or capacity past their deadline.
+priv fn max_receipt_segment_span(retention: u32) -> u32 {
+    std.num.max(1, std.num.min(3600, retention / 8))
+}
+
+priv fn archive_receipts_expirable(s: Store, b: ReceiptBatch, now: u32) -> bool {
+    if !s.receipt_expirable || !b.archived || b.expired { return false }
+    if s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment() { return false }
+    if b.live_recipients != 0 { return false }
+    if s.event_reclaimable {
+        if b.seg_id > s.floor.reclaimed_through { return false }
+        if b.max_id > 0 && min_retained_event_id(s) <= b.max_id { return false }
+    }
+    if b.rows.is_empty() { return true }
+    b.newest_created > 0 && now >= b.newest_created.saturating_add(s.options.receipt_retention_seconds)
+}
+
+/// Whether this spool supports automatic receipt expiry (layouts v12–v16).
+pub fn Store.expirable_receipts(s: Store) -> bool { s.receipt_expirable }
+
+/// Effective receipt retention time in seconds (0 for legacy non-expiring spools).
+pub fn Store.receipt_retention_seconds(s: Store) -> u32 {
+    if s.receipt_expirable { s.options.receipt_retention_seconds } else { 0 }
+}
+
+/// Cumulative count of receipts expired and removed across the lifetime of this spool.
+pub fn Store.expired_receipts(s: Store) -> u64 { s.receipt_floor.expired_receipts }
+
+pub fn Store.receipt_floor(s: Store) -> ReceiptFloor { s.receipt_floor }
+
+/// Unix timestamp (seconds) of the oldest retained receipt, or 0 if none are retained.
+pub fn Store.oldest_receipt_time(s: Store) -> u32 {
+    for i in s.book.active_first..s.book.batches.len() {
+        let b = s.book.batches[i]
+        if !b.expired && !b.rows.is_empty() && b.oldest_created > 0 { return b.oldest_created }
+    }
+    0
+}
+
+/// True if at least one receipt archive can be expired now, or sealing/reclaiming
+/// can free expired receipts now (used by the server loop for urgent cleanup at max_receipts).
+pub fn Store.receipts_expirable_now(s: Store, now: u32) -> bool {
+    if !s.receipt_expirable || s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment() { return false }
+    if s.book.active_first < s.book.batches.len() {
+        let b = s.book.batches[s.book.active_first]
+        if archive_receipts_expirable(s, b, now) { return true }
+    }
+    if s.segments.len() > 1 && s.segments[0].live == 0 {
+        let seg = s.segments[0]
+        if !s.event_reclaimable || segment_events_reclaimable(s, seg, now) {
+            let b_idx = s.book.batches.len() - s.segments.len()
+            let b = s.book.batches[b_idx]
+            if b.live_recipients == 0 && (b.rows.is_empty() || (b.newest_created > 0 && now >= b.newest_created.saturating_add(s.options.receipt_retention_seconds))) {
+                return true
+            }
+        }
+    }
+    can_seal_for_expiry(s, now)
+}
+
+/// Whether sealing the sole active segment will allow its expired receipts (or
+/// an expired archive pinned only by its Finish events) to be reclaimed and expired.
+priv fn can_seal_for_expiry(s: Store, now: u32) -> bool {
+    if !s.receipt_expirable || s.syncing != 0 || !s.staged.is_empty() || s.active is .None { return false }
+    if s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment() || s.removed_oldest || s.removed_oldest_receipt { return false }
+    if s.segments.len() != 1 { return false }
+    let active = s.segments[0]
+    if active.live != 0 { return false }
+    if s.event_reclaimable && !segment_events_reclaimable(s, active, now) { return false }
+    let active_batch = s.book.batches[s.book.batches.len() - 1]
+    // Case A: active segment itself has receipts that are all past retention.
+    if !active_batch.rows.is_empty() && active_batch.live_recipients == 0 &&
+        active_batch.newest_created > 0 && now >= active_batch.newest_created.saturating_add(s.options.receipt_retention_seconds) {
+        return true
+    }
+    // Case B: oldest archived batch is past retention and blocked only by an event in this active segment.
+    if s.event_reclaimable && active.min_event_id > 0 && s.book.active_first < s.book.batches.len() - 1 {
+        let oldest = s.book.batches[s.book.active_first]
+        if oldest.archived && !oldest.expired && oldest.live_recipients == 0 && oldest.max_id > 0 &&
+            active.min_event_id <= oldest.max_id &&
+            (oldest.rows.is_empty() || (oldest.newest_created > 0 && now >= oldest.newest_created.saturating_add(s.options.receipt_retention_seconds))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Seal the sole active segment into a fresh empty successor so that its
+/// already-finished, acknowledged, expired receipts can be reclaimed and expired.
+pub fn Store.seal_for_expiry(mut s: Store, now: u32) -> bool needs { Hardware, std.sys.Fs } fails { Error } {
+    if !can_seal_for_expiry(s, now) { return false }
+    seal_active(mut s)
+    start_segment(mut s) catch { e => fail io_error(e) }
+    true
+}
+
+/// Advance bounded in-memory hash-table scrubbing for already-expired receipt batches.
+pub fn Store.scrub_expired_receipts(mut s: Store) -> u64 {
+    scrub_expired(mut s.book, EVICT_BUDGET)
+}
+
+/// Expire at most `limit` oldest eligible archived receipt files in a crash-safe
+/// 3-step sequence:
+///   1. Atomically write and sync `receipt-floor-v1`.
+///   2. Unlink `receipts-<K>.log`.
+///   3. `fsync` the spool directory before evicting from memory or touching `K+1`.
+pub fn Store.expire_receipts_at(mut s: Store, now: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    expire_receipts_prefix(mut s, std.u64.MAX, now)?
+}
+
+/// Bounded per-turn expiry: scrubs up to EVICT_BUDGET stale hash-table slots and
+/// expires at most one oldest eligible receipt archive.
+pub fn Store.expire_receipts_one_at(mut s: Store, now: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let _ = scrub_expired(mut s.book, EVICT_BUDGET)
+    expire_receipts_prefix(mut s, 1, now)? > 0
+}
+
+priv fn expire_receipts_prefix(mut s: Store, limit: u64, now: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    if s.syncing != 0 { fail .BatchFull }
+    if !s.receipt_expirable { return 0 }
+    if s.book.uncertain || s.pipeline_error is .Some(_) || s.has_damaged_segment() || s.removed_oldest { return 0 }
+    let gone = 0u64
+    while gone < limit && s.book.active_first + 1 < s.book.batches.len() {
+        let idx = s.book.active_first
+        let batch = s.book.batches[idx]
+        if s.pending_receipt_floor is .None && !archive_receipts_expirable(s, batch, now) { break }
+        try {
+            if s.pending_receipt_floor is .None {
+                let next = s.book.batches[idx + 1]
+                let next_floor = ReceiptFloor {
+                    stream_salt: if s.has_stream { s.stream_salt } else { 0 },
+                    expired_through: batch.seg_id,
+                    first_retained: next.seg_id,
+                    first_retained_salt: next.seg_salt,
+                    expired_receipts: s.receipt_floor.expired_receipts + batch.rows.len(),
+                    expired_max_id: std.num.max(s.receipt_floor.expired_max_id, batch.max_id),
+                }
+                save_receipt_floor(s.dir, next_floor)?
+                s.pending_receipt_floor = .Some(next_floor)
+            }
+            if !s.removed_oldest_receipt {
+                let path = file_path(s.dir, "receipts-", batch.seg_id)
+                if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+                s.removed_oldest_receipt = true
+            }
+            sync_dir(s.dir)?
+        } catch { e => fail io_error(e) }
+        s.removed_oldest_receipt = false
+        if std.mem.replace(mut s.pending_receipt_floor, .None) is .Some(committed) {
+            s.receipt_floor = committed
+        }
+        mark_batch_expired(mut s.book, idx)
+        gone += 1
+    }
+    let _ = scrub_expired(mut s.book, EVICT_BUDGET)
+    gone
+}

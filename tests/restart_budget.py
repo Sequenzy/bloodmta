@@ -34,7 +34,7 @@ def experiment(mode, extra, verify):
     with api.Receiver(0) as sink:
         mta = api.ApiMta(mode, sink.server_address[1], relay="[]", extra=extra)
         spool = Path(mta.dir, "spool")
-        assert (spool / "LOCK" / "v11").is_file()
+        assert (spool / "LOCK" / "v16").is_file()
         for i in range(10):
             if i and mode != "continuous":
                 mta.start()
@@ -94,7 +94,7 @@ if __name__ == "__main__":
             assert data["deliveries"] == (0 if mode == "idle" else 10)
             assert all(row["health_before"] == 200 and row["segments"] == 1
                        and row["charged_before"] == row["charged_after"] == 8 << 20 for row in data["rows"])
-        print("ok   v11 continuous, clean restart and idle restart held one segment, 40 signatures verified")
+        print("ok   v16 continuous, clean restart and idle restart held one segment, 40 signatures verified")
     finally:
         api.cleanup_servers()
         shutil.rmtree(api.WORK)

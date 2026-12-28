@@ -41,6 +41,20 @@ First experimental preview. Use only with local test mail.
   or damaged files, expose journal cleanup Prometheus gauges, add `--ack` to
   `tools/live_events.py`, and keep existing `LOCK/v8` and `LOCK/v9` spools
   untouched without conversion.
+- Add crash-safe receipt expiry (`LOCK/v12`–`v16`, binary `BLODARC2`
+  archives, durable `receipt-floor-v1`, bounded per-turn eviction) so
+  `api.max_receipts` bounds concurrently retained receipts rather than a
+  lifetime total. Raise the journal ceiling from 1,000,000 to 10,000,000
+  (~102 bytes/receipt at 10M, ~3.5s restart), default
+  `api.receipt_retention_seconds` to 604,800 (7 days, minimum 3,600s,
+  never shorter than `event_retention_seconds`), never expire receipts with
+  queued recipients or uncleaned retained events, return retryable HTTP 503
+  `receipt_limit` with `Retry-After` when full, expose
+  `blodmta_receipts_remaining`, `blodmta_receipts_expired`,
+  `blodmta_receipt_oldest_seconds`, and `blodmta_receipt_retention_seconds`,
+  update `tools/receipt_capacity.py`, and keep pre-existing `v5`–`v11` and
+  file-based spools in legacy permanent-receipt mode without silent
+  conversion.
 - Accept [exact queue names and compound durations](docs/queue-admin.md)
   from Kumo clients. Reject empty lists and ambiguous selectors.
 - Expose [queue and provider gauges, traffic counters and redacted server

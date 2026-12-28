@@ -12,27 +12,67 @@ priv fn save_event_tip(dir: str, id: u64, header: [u8]) needs { std.sys.Fs } fai
     file.commit_durable(.Stable)?
 }
 
-/// Choose v10/v11 for new spools and keep existing v8/v9 spools without
-/// reinterpreting or converting them.
-priv fn event_version(lock_dir: str, o: Options) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Choose v15/v16 for new expirable retained spools (or v10/v11 when
+/// receipt_retention_seconds == 0) and keep existing v8/v9/v10/v11 spools
+/// untouched without silent conversion or reinterpretation.
+priv fn event_version(lock_dir: str, o: Options) -> (str, bool, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let legacy = if o.reserved { "v9" } else { "v8" }
-    let modern = if o.reserved { "v11" } else { "v10" }
+    let pr1 = if o.reserved { "v11" } else { "v10" }
+    let expirable = if o.reserved { "v16" } else { "v15" }
     if std.sys.Fs.exists(std.path.join(lock_dir, legacy))? {
-        if o.event_retention_seconds != 0 { fail std.sys.io(.Invalid, lock_dir) }
-        return (legacy, false)
+        if o.event_retention_seconds != 0 || o.receipt_retention_explicit { fail std.sys.io(.Invalid, lock_dir) }
+        return (legacy, false, false)
     }
-    (modern, true)
+    if std.sys.Fs.exists(std.path.join(lock_dir, pr1))? {
+        if o.receipt_retention_explicit { fail std.sys.io(.Invalid, lock_dir) }
+        return (pr1, true, false)
+    }
+    if std.sys.Fs.exists(std.path.join(lock_dir, expirable))? {
+        if o.receipt_retention_seconds == 0 { fail std.sys.io(.Invalid, lock_dir) }
+        return (expirable, true, true)
+    }
+    if o.receipt_retention_seconds != 0 { (expirable, true, true) } else { (pr1, true, false) }
+}
+
+/// Choose v12/v13/v14 for new expirable non-retained journals and keep
+/// existing v5/v6/v7 spools untouched without silent conversion.
+priv fn journal_version(lock_dir: str, o: Options) -> (str, bool, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let legacy = if o.reserved { "v7" } else if o.sign_on_delivery { "v6" } else { "v5" }
+    let expirable = if o.reserved { "v14" } else if o.sign_on_delivery { "v13" } else { "v12" }
+    if std.sys.Fs.exists(std.path.join(lock_dir, legacy))? {
+        if o.receipt_retention_explicit { fail std.sys.io(.Invalid, lock_dir) }
+        return (legacy, false, false)
+    }
+    if std.sys.Fs.exists(std.path.join(lock_dir, expirable))? {
+        if o.receipt_retention_seconds == 0 { fail std.sys.io(.Invalid, lock_dir) }
+        return (expirable, false, true)
+    }
+    if o.receipt_retention_seconds != 0 { (expirable, false, true) } else { (legacy, false, false) }
 }
 
 /// Verify an archive file's checksum and header before completing an
 /// interrupted segment unlink.
-priv fn verify_archive_checksum(dir: str, id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn verify_archive_checksum(dir: str, id: u64, v2: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = file_path(dir, "receipts-", id)
     let st = std.sys.Fs.lstat(path)?
+    if v2 {
+        if st.kind != .File || st.nlink > 1 || st.len < ARCHIVE2_HEADER + 8 || (st.len - ARCHIVE2_HEADER - 8) % ARCHIVE2_ROW != 0 {
+            fail std.sys.io(.Invalid, path)
+        }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, ARCHIVE2_HEADER + 8 + ARCHIVE2_ROW * MAX_PROOFS)?
+        let bytes = data.view_of()
+        if bytes.len != st.len || !std.bytes.eq(bytes[0..8], ARCHIVE2_MAGIC) ||
+            std.bytes.load_u32_le(bytes, 8) != 2 || std.bytes.load_u32_le(bytes, 12) != 0 ||
+            std.bytes.load_u64_le(bytes, 16) != id || std.bytes.load_u64_le(bytes, 24) >= id ||
+            std.bytes.load_u64_le(bytes, bytes.len - 8) != std.hash.xxh64(bytes[0..bytes.len - 8], 0) {
+            fail std.sys.io(.Invalid, path)
+        }
+        return
+    }
     if st.kind != .File || st.nlink > 1 || st.len < 24 || (st.len - 24) % ARCHIVE_ROW != 0 {
         fail std.sys.io(.Invalid, path)
     }
-    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 24 + ARCHIVE_ROW * MAX_PROOFS)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 24 + ARCHIVE_ROW * LEGACY_MAX_PROOFS)?
     let bytes = data.view_of()
     if bytes.len != st.len || std.bytes.load_u64_le(bytes, 0) != id ||
         std.bytes.load_u64_le(bytes, 8) >= id ||
@@ -41,7 +81,7 @@ priv fn verify_archive_checksum(dir: str, id: u64) needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, reclaimable: bool) -> (u64, EventFloor, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, reclaimable: bool, receipt_expirable: bool) -> (u64, EventFloor, ReceiptFloor, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let floor_path = std.path.join(dir, "event-floor-v1")
     let ack_path = std.path.join(dir, "event-ack-v1")
     if !reclaimable {
@@ -50,15 +90,16 @@ priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, recla
         let tip = verify_tip(dir, files, 1)?
         verify_segment_sequence(dir, files, reserved, 1, 0)?
         let salt = if !files.is_empty() && files[0].header is .Some(h) { h.salt } else { 0u64 }
-        return (tip, EventFloor { stream_salt: salt, first_retained: 1, first_retained_salt: salt }, false)
+        return (tip, EventFloor { stream_salt: salt, first_retained: 1, first_retained_salt: salt }, ReceiptFloor {}, false)
     }
     let saved_floor = load_event_floor(dir)?
+    let saved_rfloor: Option<ReceiptFloor> = if receipt_expirable { load_receipt_floor(dir)? } else { .None }
     let has_ack = std.sys.Fs.exists(ack_path)?
     if files.is_empty() {
-        if saved_floor is .Some(_) || has_ack || std.sys.Fs.exists(std.path.join(dir, "event-tip-v1"))? || has_archives(dir)? {
+        if saved_floor is .Some(_) || saved_rfloor is .Some(_) || has_ack || std.sys.Fs.exists(std.path.join(dir, "event-tip-v1"))? || has_archives(dir)? {
             fail std.sys.io(.Invalid, dir)
         }
-        return (0, EventFloor {}, false)
+        return (0, EventFloor {}, ReceiptFloor {}, false)
     }
     let floor = match saved_floor {
         .Some(f) => {
@@ -73,7 +114,7 @@ priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, recla
                 if nh.id != f.first_retained || nh.salt != f.first_retained_salt || nh.prev_id != f.reclaimed_through {
                     fail std.sys.io(.Invalid, dir)
                 }
-                verify_archive_checksum(dir, f.reclaimed_through)?
+                verify_archive_checksum(dir, f.reclaimed_through, receipt_expirable)?
                 drop_segment(dir, f.reclaimed_through, false)?
                 let _ = files.remove(0) catch { NotFound { .. } => fail std.sys.io(.Invalid, dir) }
             }
@@ -92,16 +133,32 @@ priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, recla
                 first_retained_cursor: 0, reclaimed_events: 0 }
         }
     }
-    // Check receipt archive files: every reclaimed segment must have its
-    // archive, and at most one orphan archive for first_retained is allowed
-    // after a crash between archiving and updating event-floor-v1.
+    let rfloor = match saved_rfloor {
+        .Some(rf) => {
+            if rf.stream_salt != floor.stream_salt || rf.expired_through > floor.reclaimed_through ||
+                rf.first_retained != rf.expired_through + 1 || rf.expired_max_id > floor.reclaimed_max_id {
+                fail std.sys.io(.Invalid, dir)
+            }
+            rf
+        }
+        .None => ReceiptFloor { stream_salt: floor.stream_salt, first_retained: 1 }
+    }
+    // Check receipt archive files: every reclaimed segment after expired_through
+    // must have its archive; at most one interrupted unlink at expired_through and
+    // at most one orphan archive at event_floor.first_retained are allowed.
     let archived_count = 0u64
     let removed_orphan = false
     for entry in std.sys.Fs.list(dir)? {
         if !entry.name.starts_with("receipts-") || entry.name == "receipts-uncertain" { continue }
         let .Some(id) = parse_archive_name(entry.name) else { fail std.sys.io(.Invalid, dir) }
-        if id <= floor.reclaimed_through {
+        if id > rfloor.expired_through && id <= floor.reclaimed_through {
             archived_count += 1
+        } else if rfloor.expired_through > 0 && id == rfloor.expired_through {
+            let stale = file_path(dir, "receipts-", id)
+            let st = std.sys.Fs.lstat(stale)?
+            if st.kind != .File || st.nlink > 1 { fail std.sys.io(.Invalid, stale) }
+            std.sys.Fs.remove(stale)?
+            removed_orphan = true
         } else if id == floor.first_retained && has_ack {
             let orphan = file_path(dir, "receipts-", id)
             let st = std.sys.Fs.lstat(orphan)?
@@ -111,11 +168,11 @@ priv fn verify_event_chain(dir: str, mut files: Vec<File>, reserved: bool, recla
         } else { fail std.sys.io(.Invalid, dir) }
     }
     if removed_orphan { sync_dir(dir)? }
-    if archived_count != floor.reclaimed_through { fail std.sys.io(.Invalid, dir) }
+    if archived_count != floor.reclaimed_through - rfloor.expired_through { fail std.sys.io(.Invalid, dir) }
     let tip = verify_tip(dir, files, floor.first_retained)?
     if floor.reclaimed_through > 0 && tip == 0 { fail std.sys.io(.Invalid, dir) }
     verify_segment_sequence(dir, files, reserved, floor.first_retained, floor.reclaimed_through)?
-    (tip, floor, has_ack)
+    (tip, floor, rfloor, has_ack)
 }
 
 priv fn verify_tip(dir: str, files: Vec<File>, first_retained: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -308,7 +365,7 @@ pub fn read_events_summary(dir: str, move options: Options, visit: |u64, History
     try {
         private_dir(dir, false)?
         let lock_dir = std.path.join(dir, "LOCK")
-        let (version, _) = event_version(lock_dir, options)?
+        let (version, _, _) = event_version(lock_dir, options)?
         layout_marker(lock_dir, version, false)?
     } catch { e => fail io_error(e) }
     let (s, report) = open(dir, move options)?
