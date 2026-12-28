@@ -1,0 +1,626 @@
+/// Inbound bounce (RFC 3464 DSN) and complaint (RFC 5965 ARF) report intake,
+/// durable fsynced event logging, and bounded quarantine for unparseable mail.
+///
+/// Processed reports are logged durably BEFORE replying 250 OK and then finished,
+/// never relayed and never generating a bounce for a bounce. All reports are
+/// treated as untrusted: inbound SPF/DKIM/DMARC outcomes from `mailauth` are
+/// recorded directly on the event, and no automated suppression or queue action
+/// is ever taken.
+namespace server
+
+@derive(Copy, Eq, Show)
+pub enum UnparseableAction {
+    /// Save raw message atomically to `<spool>/reports/quarantine/` and log `report_unparseable`.
+    Quarantine,
+    /// Refuse at SMTP DATA with 550 5.6.0 and log `report_unparseable`.
+    Reject,
+    /// Durably log `report_unparseable` metadata without keeping the raw body, then answer 250.
+    LogOnly,
+}
+
+pub fn UnparseableAction.label(a: UnparseableAction) -> str {
+    match a {
+        .Quarantine => "quarantine"
+        .Reject => "reject"
+        .LogOnly => "log_only"
+    }
+}
+
+/// Configured address/domain endpoint that receives bounce and/or complaint reports.
+@derive(Eq, Show)
+pub struct ReportReceiver {
+    /// Optional index into `Config.listen`. `.None` matches all listeners.
+    pub listener: Option<u64> = .None
+    /// Lowercased DNS domains where any address is treated as a report recipient.
+    pub domains: Vec<str> = []
+    /// Exact bare addresses (lowercased) treated as report recipients.
+    pub addresses: Vec<str> = []
+    pub accept_dsn: bool = true
+    pub accept_arf: bool = true
+    pub on_unparseable: UnparseableAction = .Quarantine
+    pub max_report_bytes: u64 = reports.DEFAULT_MAX_REPORT_BYTES
+    pub max_quarantine_bytes: u64 = 67_108_864
+    pub max_quarantine_files: u64 = 10_000
+}
+
+/// Durable append-only store for processed report events and quarantined unparseable mail.
+/// Stored under `<spool>/reports/`, independent of the message segment chain so existing
+/// spool formats (v1..v9) remain unchanged.
+priv struct ReportStore {
+    priv dir: str
+    priv events_path: str
+    priv quarantine_dir: str
+    priv seq: u64 = 0
+    priv quarantine_bytes: u64 = 0
+    priv quarantine_files: u64 = 0
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != .Dir { fail std.sys.io(.Invalid, path) }
+        return
+    }
+    std.sys.Fs.create_dir_mode(path, 448)?
+    if (try std.path.parent(path)) is .Ok(parent) {
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    }
+}
+
+/// Maximum report recipients accepted in one SMTP transaction (prevents report amplification DoS).
+priv const MAX_REPORT_RCPTS: u64 = 16
+
+@derive(Copy, Eq, Show)
+priv enum QuarantineError {
+    Full,
+    Io { kind: std.sys.IoKind },
+}
+
+priv fn read_exact_at(fd: std.os.Fd, offset: u64, want: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    let got = 0u64
+    while got < want {
+        let n = std.sys.Fs.read_at(fd, offset + got, want - got, mut out)?
+        if n == 0 { break }
+        got += n
+    }
+}
+
+/// Opens `<spool>/reports/` and truncates any torn trailing line left by a prior crash
+/// before 250 OK. Scans backward in 64 KiB chunks so even large ARF records (> 64 KiB)
+/// are truncated cleanly to the previous newline.
+priv fn open_report_store(spool_dir: str) -> ReportStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(spool_dir, "reports")
+    let qdir = std.path.join(dir, "quarantine")
+    let events_path = std.path.join(dir, "events.log")
+    ensure_private_dir(dir)?
+    ensure_private_dir(qdir)?
+
+    // Recover torn tail on events.log if a prior crash occurred mid-append before 250 OK.
+    let fd = std.sys.Fs.open(events_path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd)?
+    if len > 0 {
+        let last_byte = std.bytes.Bytes.with_capacity(1)
+        read_exact_at(fd, len - 1, 1, mut last_byte)?
+        if last_byte.len() == 1 && last_byte.view_of()[0] != '\n' {
+            let cut = 0u64
+            let cursor = len
+            let chunk = std.bytes.Bytes.with_capacity(65_536)
+            let found = false
+            while cursor > 0 && !found {
+                let probe = std.num.min(cursor, 65_536)
+                let base = cursor - probe
+                read_exact_at(fd, base, probe, mut chunk)?
+                let view = chunk.view_of()
+                let i = view.len
+                while i > 0 {
+                    i -= 1
+                    if view[i] == '\n' {
+                        cut = base + i + 1
+                        found = true
+                        break
+                    }
+                }
+                cursor = base
+            }
+            std.sys.Fs.truncate(fd, cut)?
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+
+    let q_bytes = 0u64
+    let q_files = 0u64
+    let max_seq = 0u64
+    for entry in std.sys.Fs.list(qdir)? {
+        if !entry.name.ends_with(".eml") { continue }
+        let full = std.path.join(qdir, entry.name)
+        if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+            q_files += 1
+            q_bytes = q_bytes.saturating_add(st.len)
+            if (try entry.name.find("-")) is .Ok(dash) {
+                let rest = entry.name[dash + 1..entry.name.len() - 4]
+                let parsed: Option<u64> = try std.num.parse_u64(rest)
+                if parsed is .Some(n) && n > max_seq { max_seq = n }
+            }
+        }
+    }
+    ReportStore { dir, events_path, quarantine_dir: qdir, seq: max_seq, quarantine_bytes: q_bytes, quarantine_files: q_files }
+}
+
+priv fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written = 0u64
+    while written < data.len {
+        let n = std.sys.Fs.write_at(fd, offset + written, data[written..data.len])?
+        if n == 0 { fail std.sys.io(.Other { code: 0 }, "short write") }
+        written += n
+    }
+}
+
+/// Appends complete newline-terminated JSON event lines and fsyncs before returning.
+/// On write or sync failure, rolls back to the prior file size and fails so the caller
+/// replies 452 instead of 250.
+priv fn append_report_durable(store: ReportStore, lines: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(store.events_path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.size(fd)?
+    let res = try {
+        write_all_at(fd, before, lines)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if res is .Err(why) {
+        let _ = try std.sys.Fs.truncate(fd, before)
+        let _ = try std.sys.Fs.sync(fd, .Ordered)
+        fail why
+    }
+}
+
+/// Atomically writes and fsyncs an unparseable message to quarantine within configured limits.
+priv fn quarantine_report_durable(
+    mut store: ReportStore,
+    raw: [u8],
+    now: u64,
+    max_bytes: u64,
+    max_files: u64,
+) -> str needs { std.sys.Fs } fails { QuarantineError } {
+    if store.quarantine_files >= max_files || store.quarantine_bytes.saturating_add(raw.len) > max_bytes {
+        fail .Full
+    }
+    store.seq = store.seq.wrapping_add(1)
+    let name = "$now-${store.seq}.eml"
+    let path = std.path.join(store.quarantine_dir, name)
+    let file = std.sys.AtomicFile.create(path, 384) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    file.write_all(raw) catch { std.sys.IoError { kind, .. } => { file.abort(); fail .Io { kind } } }
+    file.commit_durable(.Stable) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    store.quarantine_files += 1
+    store.quarantine_bytes = store.quarantine_bytes.saturating_add(raw.len)
+    name
+}
+
+priv fn undo_quarantine_file(mut store: ReportStore, name: str, size: u64) needs { std.sys.Fs } {
+    if name.is_empty() { return }
+    let path = std.path.join(store.quarantine_dir, name)
+    if (try std.sys.Fs.remove(path)) is .Ok(_) {
+        store.quarantine_files = store.quarantine_files.saturating_sub(1)
+        store.quarantine_bytes = store.quarantine_bytes.saturating_sub(size)
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.quarantine_dir))
+    }
+}
+
+priv fn dedupe_report_recipients(recipients: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(std.num.min(recipients.len, MAX_REPORT_RCPTS))
+    let seen = std.Set.new<str>()
+    for to in recipients {
+        if out.len() >= MAX_REPORT_RCPTS { break }
+        let key = dns.to_lower(to)
+        if seen.insert(move key) { out.push(to.clone()) }
+    }
+    out
+}
+
+/// Returns the matching `ReportReceiver` index for `(listener, recipient)`, if any.
+priv fn match_report_receiver(receivers: Vec<ReportReceiver>, listener: u64, recipient: str) -> Option<u64> {
+    if receivers.is_empty() { return .None }
+    let domain = dns.to_lower(smtp.domain_of(recipient))
+    if domain.is_empty() { return .None }
+    let lower_addr = dns.to_lower(recipient)
+    for i in 0..receivers.len() {
+        let r = receivers[i]
+        if r.listener is .Some(want) && want != listener { continue }
+        if r.domains.contains(domain) || r.addresses.contains(lower_addr) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_report_listener(mut s: Server, at: u64, listener: u64) {
+    while s.report_listeners.len() <= at { s.report_listeners.push(0) }
+    s.report_listeners[at] = listener
+}
+
+priv fn report_listener_of(s: Server, at: u64) -> u64 {
+    if at < s.report_listeners.len() { s.report_listeners[at] } else { 0 }
+}
+
+priv fn is_report_transaction(s: Server, at: u64) -> bool {
+    if s.config.report_receivers.is_empty() { return false }
+    let rcpts = s.inbound[at].session.recipients()
+    if rcpts.len == 0 { return false }
+    match_report_receiver(s.config.report_receivers, report_listener_of(s, at), rcpts[0]) is .Some(_)
+}
+
+priv fn opt_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    if !value.is_empty() { field(mut out, name, value) }
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, name: str, items: Vec<str>) {
+    out.push_byte(',')
+    std.json.push_str(mut out, name)
+    out.push_str(":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_verp_fields(mut out: std.bytes.Bytes, dec: reports.VerpDecoded) {
+    if dec.status == .None { return }
+    field(mut out, "verp_status", dec.status.label())
+    out.push_str(",\"verp_verified\":")
+    out.push_str(if dec.status == .Verified { "true" } else { "false" })
+    opt_field(mut out, "verp_id", dec.verp_id)
+    if dec.original_id is .Some(id) {
+        out.push_str(",\"original_id\":\"")
+        out.push_u64(id)
+        out.push_byte('"')
+        out.push_str(",\"original_worker\":")
+        out.push_u64(dec.original_worker)
+    }
+}
+
+priv fn push_tracking_fields(mut out: std.bytes.Bytes, status: reports.TrackingStatus, payload: Option<reports.TrackingPayload>) {
+    if status == .None { return }
+    field(mut out, "tracking_status", status.label())
+    out.push_str(",\"tracking_verified\":")
+    out.push_str(if status == .Verified { "true" } else { "false" })
+    if payload is .Some(p) {
+        out.push_str(",\"tracking\":{")
+        let first = true
+        if !p.id.is_empty() {
+            out.push_str("\"id\":"); std.json.push_str(mut out, p.id); first = false
+        }
+        if !p.sender.is_empty() {
+            if !first { out.push_byte(',') }
+            out.push_str("\"sender\":"); std.json.push_str(mut out, p.sender); first = false
+        }
+        if !p.recipient.is_empty() {
+            if !first { out.push_byte(',') }
+            out.push_str("\"recipient\":"); std.json.push_str(mut out, p.recipient); first = false
+        }
+        if !p.tenant.is_empty() {
+            if !first { out.push_byte(',') }
+            out.push_str("\"tenant\":"); std.json.push_str(mut out, p.tenant); first = false
+        }
+        if !p.campaign.is_empty() {
+            if !first { out.push_byte(',') }
+            out.push_str("\"campaign\":"); std.json.push_str(mut out, p.campaign); first = false
+        }
+        if !first { out.push_byte(',') }
+        out.push_str("\"timestamp\":")
+        out.push_u64(p.timestamp.to_u64())
+        if p.worker != 0 {
+            out.push_str(",\"worker\":")
+            out.push_u64(p.worker)
+        }
+        out.push_byte('}')
+    }
+}
+
+priv fn push_auth_object(mut out: std.bytes.Bytes, auth: Option<mailauth.MessageAuth>) {
+    let .Some(a) = auth else { return }
+    out.push_str(",\"auth\":{\"spf\":")
+    std.json.push_str(mut out, a.spf.result.label())
+    if !a.spf.domain.is_empty() { field(mut out, "spf_domain", a.spf.domain) }
+    if a.spf_helo is .Some(h) { field(mut out, "spf_helo", h.result.label()) }
+    field(mut out, "dkim", a.dkim_overall.label())
+    out.push_str(",\"dkim_domains\":[")
+    let first = true
+    for sig in a.dkim {
+        if sig.testing || sig.result != .Pass || sig.domain.is_empty() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, sig.domain)
+    }
+    out.push_byte(']')
+    field(mut out, "dmarc", a.dmarc.result.label())
+    if !a.dmarc.from_domain.is_empty() { field(mut out, "dmarc_from", a.dmarc.from_domain) }
+    if a.dmarc.policy is .Some(pol) { field(mut out, "dmarc_policy", pol.label()) }
+    field(mut out, "dmarc_disposition", a.dmarc.disposition.label())
+    out.push_byte('}')
+}
+
+priv fn build_dsn_events(
+    config: Config,
+    dsn: reports.DsnReport,
+    recipients: [str],
+    sender: str,
+    client_ip: str,
+    sha256: str,
+    auth: Option<mailauth.MessageAuth>,
+    now: u64,
+) -> std.bytes.Bytes {
+    let (t_status, t_payload): (reports.TrackingStatus, Option<reports.TrackingPayload>) = match config.tracking {
+        .Some(tcfg) => reports.decode_tracking_value(tcfg, dsn.returned.tracking_raw)
+        .None => (.None, .None)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    for to in recipients {
+        let verp_dec = match config.verp {
+            .Some(vcfg) => reports.decode_verp(vcfg, to)
+            .None => reports.VerpDecoded {}
+        }
+        for rcpt in dsn.recipients {
+            let category = match config.classifier {
+                .Some(c) => c.classify(reports.extract_smtp_code(rcpt.diagnostic_code), rcpt.status, rcpt.diagnostic_code)
+                .None => ""
+            }
+            out.push_str("{\"ms\":")
+            out.push_u64(now)
+            field(mut out, "event", "oob_bounce")
+            out.push_str(",\"trusted\":false")
+            field(mut out, "to", to)
+            field(mut out, "from", sender)
+            opt_field(mut out, "client_ip", client_ip)
+            field(mut out, "recipient", rcpt.final_recipient)
+            opt_field(mut out, "original_recipient", rcpt.original_recipient)
+            field(mut out, "action", rcpt.action)
+            field(mut out, "status", rcpt.status)
+            opt_field(mut out, "bounce_classification", category)
+            opt_field(mut out, "diagnostic_code", rcpt.diagnostic_code)
+            opt_field(mut out, "reporting_mta", dsn.reporting_mta)
+            opt_field(mut out, "remote_mta", rcpt.remote_mta)
+            opt_field(mut out, "original_envelope_id", dsn.original_envelope_id)
+            opt_field(mut out, "original_message_id", dsn.returned.message_id)
+            opt_field(mut out, "arrival_date", dsn.arrival_date)
+            opt_field(mut out, "last_attempt_date", rcpt.last_attempt_date)
+            opt_field(mut out, "final_log_id", rcpt.final_log_id)
+            push_verp_fields(mut out, verp_dec)
+            push_tracking_fields(mut out, t_status, t_payload)
+            push_auth_object(mut out, auth)
+            field(mut out, "sha256", sha256)
+            out.push_str("}\n")
+        }
+    }
+    out
+}
+
+priv fn build_arf_events(
+    config: Config,
+    arf: reports.ArfReport,
+    recipients: [str],
+    sender: str,
+    client_ip: str,
+    sha256: str,
+    auth: Option<mailauth.MessageAuth>,
+    now: u64,
+) -> std.bytes.Bytes {
+    let (t_status, t_payload): (reports.TrackingStatus, Option<reports.TrackingPayload>) = match config.tracking {
+        .Some(tcfg) => reports.decode_tracking_value(tcfg, arf.returned.tracking_raw)
+        .None => (.None, .None)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    for to in recipients {
+        let verp_dec = match config.verp {
+            .Some(vcfg) => reports.decode_verp(vcfg, to)
+            .None => reports.VerpDecoded {}
+        }
+        out.push_str("{\"ms\":")
+        out.push_u64(now)
+        field(mut out, "event", "feedback")
+        out.push_str(",\"trusted\":false")
+        field(mut out, "to", to)
+        field(mut out, "from", sender)
+        opt_field(mut out, "client_ip", client_ip)
+        field(mut out, "feedback_type", arf.feedback_type)
+        field(mut out, "user_agent", arf.user_agent)
+        field(mut out, "version", arf.version)
+        out.push_str(",\"incidents\":")
+        out.push_u64(arf.incidents.to_u64())
+        opt_field(mut out, "original_mail_from", arf.original_mail_from)
+        push_str_array(mut out, "original_rcpt_to", arf.original_rcpt_to)
+        opt_field(mut out, "original_envelope_id", arf.original_envelope_id)
+        opt_field(mut out, "original_message_id", arf.returned.message_id)
+        opt_field(mut out, "original_from", arf.returned.from)
+        opt_field(mut out, "original_to", arf.returned.to)
+        opt_field(mut out, "reporting_mta", arf.reporting_mta)
+        opt_field(mut out, "source_ip", arf.source_ip)
+        opt_field(mut out, "arrival_date", arf.arrival_date)
+        opt_field(mut out, "reported_auth_results", arf.reported_auth_results)
+        if !arf.reported_domains.is_empty() { push_str_array(mut out, "reported_domains", arf.reported_domains) }
+        if !arf.reported_uris.is_empty() { push_str_array(mut out, "reported_uris", arf.reported_uris) }
+        push_verp_fields(mut out, verp_dec)
+        push_tracking_fields(mut out, t_status, t_payload)
+        push_auth_object(mut out, auth)
+        field(mut out, "sha256", sha256)
+        out.push_str("}\n")
+    }
+    out
+}
+
+priv fn build_unparseable_events(
+    config: Config,
+    recipients: [str],
+    sender: str,
+    client_ip: str,
+    reason: str,
+    action: UnparseableAction,
+    size: u64,
+    sha256: str,
+    quarantine_file: str,
+    auth: Option<mailauth.MessageAuth>,
+    now: u64,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(384)
+    for to in recipients {
+        let verp_dec = match config.verp {
+            .Some(vcfg) => reports.decode_verp(vcfg, to)
+            .None => reports.VerpDecoded {}
+        }
+        out.push_str("{\"ms\":")
+        out.push_u64(now)
+        field(mut out, "event", "report_unparseable")
+        out.push_str(",\"trusted\":false")
+        field(mut out, "to", to)
+        field(mut out, "from", sender)
+        opt_field(mut out, "client_ip", client_ip)
+        field(mut out, "reason", reason)
+        field(mut out, "action", action.label())
+        out.push_str(",\"size\":")
+        out.push_u64(size)
+        field(mut out, "sha256", sha256)
+        opt_field(mut out, "quarantine_file", quarantine_file)
+        push_verp_fields(mut out, verp_dec)
+        push_auth_object(mut out, auth)
+        out.push_str("}\n")
+    }
+    out
+}
+
+/// Drains arrived messages addressed to configured report receivers before relay preparation.
+/// Loops so pipelined report messages read inside `pump_inbound` are never handed to relay staging.
+priv fn drain_report_arrivals(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } {
+    let relay = Vec.new<Waiting>()
+    while !s.arrived.is_empty() {
+        let batch = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
+        for w in batch {
+            if !is_there(s, w) { continue }
+            if is_report_transaction(s, w.at) {
+                handle_report_message(mut s, w, now)
+            } else {
+                relay.push(w)
+            }
+        }
+    }
+    s.arrived = move relay
+}
+
+/// Processes one incoming message addressed to a configured report receiver.
+/// Durably logs (and quarantines if unparseable and configured) BEFORE replying 250 OK.
+/// Never enqueues the message for relay and never generates a bounce.
+priv fn handle_report_message(mut s: Server, w: Waiting, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } {
+    if !is_there(s, w) { return }
+    let i = w.at
+    let auth: Option<mailauth.MessageAuth> = if i < s.auth_slots.len() {
+        s.auth_slots[i].header.clear()
+        std.mem.replace(mut s.auth_slots[i].result, .None)
+    } else { .None }
+    let raw = s.inbound[i].session.body()
+    let sender = s.inbound[i].session.sender().address
+    let recipients = dedupe_report_recipients(s.inbound[i].session.recipients())
+    let client_ip = s.inbound[i].ip.clone()
+    if recipients.is_empty() {
+        s.inbound[i].waiting = false
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Report receiver unavailable" })
+        pump_inbound(mut s, i, now)
+        return
+    }
+    let .Some(rx_idx) = match_report_receiver(s.config.report_receivers, report_listener_of(s, i), recipients[0]) else {
+        s.inbound[i].waiting = false
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Report receiver unavailable" })
+        pump_inbound(mut s, i, now)
+        return
+    }
+    if s.event_log_failed || s.report_store is .None {
+        s.inbound[i].waiting = false
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store report now, try again later" })
+        pump_inbound(mut s, i, now)
+        return
+    }
+    let rx = s.config.report_receivers[rx_idx]
+    let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
+    let tracking_header = match s.config.tracking {
+        .Some(tcfg) => tcfg.header_name.clone()
+        .None => ""
+    }
+    let parsed = try reports.parse_report(raw, reports.ParseOptions {
+        max_bytes: rx.max_report_bytes,
+        tracking_header,
+    })
+    let event_lines = std.bytes.Bytes.new()
+    let unparseable_reason = ""
+    let q_file = ""
+    match move parsed {
+        .Ok(.Dsn { report }) => {
+            if !rx.accept_dsn { unparseable_reason = "report_type_disabled" }
+            else { event_lines = build_dsn_events(s.config, report, recipients.view_of(), sender, client_ip, sha256, auth, now) }
+        }
+        .Ok(.Arf { report }) => {
+            if !rx.accept_arf { unparseable_reason = "report_type_disabled" }
+            else { event_lines = build_arf_events(s.config, report, recipients.view_of(), sender, client_ip, sha256, auth, now) }
+        }
+        .Err(err) => { unparseable_reason = err.code }
+    }
+    if !unparseable_reason.is_empty() {
+        if rx.on_unparseable == .Quarantine {
+            let .Some(store) = std.mem.replace(mut s.report_store, .None) else { return }
+            let saved = try quarantine_report_durable(mut store, raw, now, rx.max_quarantine_bytes, rx.max_quarantine_files)
+            s.report_store = .Some(move store)
+            match saved {
+                .Ok(fname) => q_file = fname
+                .Err(.Full) => {
+                    // Quarantine cap reached by untrusted traffic: refuse with 452 without
+                    // tripping `s.disk_error`, which would degrade `/v1/health` readiness.
+                    s.inbound[i].waiting = false
+                    s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Report quarantine full, try again later" })
+                    pump_inbound(mut s, i, now)
+                    return
+                }
+                .Err(.Io { .. }) => {
+                    s.disk_error = true
+                    s.inbound[i].waiting = false
+                    s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store report now, try again later" })
+                    pump_inbound(mut s, i, now)
+                    return
+                }
+            }
+        }
+        event_lines = build_unparseable_events(
+            s.config, recipients.view_of(), sender, client_ip, unparseable_reason,
+            rx.on_unparseable, raw.len, sha256, q_file, auth, now,
+        )
+        if rx.on_unparseable == .Reject {
+            if s.report_store is .Some(store) {
+                if (try append_report_durable(store, event_lines.view_of())) is .Err(_) { s.disk_error = true }
+            }
+            if (try Journal.write(event_lines.view_of())) is .Err(_) { s.event_log_failed = true }
+            s.inbound[i].waiting = false
+            s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.6.0", text: "Unparseable report" })
+            pump_inbound(mut s, i, now)
+            return
+        }
+    }
+    let durable = if s.report_store is .Some(store) {
+        (try append_report_durable(store, event_lines.view_of())) is .Ok(_)
+    } else { false }
+    if !durable {
+        if !q_file.is_empty() {
+            if std.mem.replace(mut s.report_store, .None) is .Some(store) {
+                undo_quarantine_file(mut store, q_file, raw.len)
+                s.report_store = .Some(move store)
+            }
+        }
+        s.disk_error = true
+        s.inbound[i].waiting = false
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Cannot store report now, try again later" })
+        pump_inbound(mut s, i, now)
+        return
+    }
+    if (try Journal.write(event_lines.view_of())) is .Err(_) { s.event_log_failed = true }
+    let ok_text = if unparseable_reason.is_empty() { "Report recorded" }
+        else if rx.on_unparseable == .Quarantine { "Report quarantined" }
+        else { "Report logged" }
+    s.inbound[i].session.accept(mut s.inbound[i].link.out, ok_text)
+    s.inbound[i].waiting = false
+    pump_inbound(mut s, i, now)
+}

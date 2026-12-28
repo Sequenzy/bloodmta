@@ -8,24 +8,36 @@ priv struct Work {
     priv round: u64
     priv now: u32
     priv sender: str
+    priv recipient: str = ""
+    priv tenant: str = ""
     priv body: std.bytes.Bytes
 }
 
 priv struct Prepared {
     priv client: Waiting
     priv top: Result<std.bytes.Bytes, mta.Rejection>
+    priv tracking_id: str = ""
     priv body: std.bytes.Bytes
 }
 
 priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer } {
+    sign_forever_tracking(jobs, done, signing, host, .None, stopping, threshold, wake)
+}
+
+priv fn sign_forever_tracking(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, tracking: Option<reports.TrackingConfig>, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer } {
     while !stopping.load(.Acquire) {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let Work { client, worker, round, now, sender, body } = move job
+        let Work { client, worker, round, now, sender, recipient, tenant, body } = move job
         let at = client.at
-        let top = try mta.prepare(signing, host, message_tag(worker, round, at), sender, body.view_of(), now)
+        let (top, tracking_id): (Result<std.bytes.Bytes, mta.Rejection>, str) = match try mta.prepare_with_tracking(
+            signing, host, message_tag(worker, round, at), sender, recipient, tenant, "", body.view_of(), now, worker, tracking,
+        ) {
+            .Ok((bytes, tid)) => (.Ok(move bytes), tid)
+            .Err(why) => (.Err(why), "")
+        }
         // The channel is unbounded, with at most max_inbound jobs charged
         // across both channels. The receiver stays open until workers join.
-        if done.send(Prepared { client, top, body }) is .Err(_) { return }
+        if done.send(Prepared { client, top, tracking_id, body }) is .Err(_) { return }
         let need = threshold.load(.SeqCst)
         if need != 0 && wake is .Some(signal) && done.len() >= need {
             let (_, claimed) = threshold.compare_exchange(need, 0, .AcqRel, .Relaxed)
@@ -34,9 +46,9 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
     }
 }
 
-priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement } {
+priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, signing: Vec<dkim.Setup>, host: str, tracking: Option<reports.TrackingConfig>, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement } {
     let pinned = pin_fast_worker(ready, fast_only)
-    sign_forever(jobs, done, signing, host, stopping, threshold, wake)
+    sign_forever_tracking(jobs, done, signing, host, tracking, stopping, threshold, wake)
     if pinned && !Placement.unpin() { failed.store(true, .Release) }
 }
 
@@ -202,6 +214,7 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     s.signers = width
     let signing = s.config.signing.clone()
     let host = s.config.hostname.clone()
+    let tracking = s.config.tracking.clone()
     let jobs = std.sync.Channel.new<Work>(0)
     let done = std.sync.Channel.new<Prepared>(0)
     let stopping = std.sync.Atomic.new(false)
@@ -210,7 +223,7 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, signing, host, stopping, threshold, wake, fast_only, ready, failed) }) }
+        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, signing, host, tracking, stopping, threshold, wake, fast_only, ready, failed) }) }
         let bound = wait_fast_loop(ready, fast_only, width)
         result = run(mut s, jobs, done)
         if bound && !Placement.unpin() { failed.store(true, .Release) }
@@ -228,23 +241,42 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
     if !s.arrived.is_empty() {
         let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
         s.rounds = s.rounds.wrapping_add(1)
+        let has_tracking = s.config.tracking is .Some(_)
         for w in arrived {
             if !is_there(s, w) { continue }
+            if has_tracking { strip_client_tracking(mut s, w.at) }
             let sender = s.inbound[w.at].session.sender().address
             let domain = smtp.domain_of(sender)
             if !s.config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, domain) }) {
-                let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at), sender, s.inbound[w.at].session.body(), seconds(now))
-                store_prepared(mut s, w, top, now)
+                if !has_tracking {
+                    let top = try mta.prepare(s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at), sender, s.inbound[w.at].session.body(), seconds(now))
+                    store_prepared(mut s, w, top, now)
+                    continue
+                }
+                let res = try mta.prepare_with_tracking(
+                    s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at),
+                    sender, single_recipient(s.inbound[w.at].session), s.inbound[w.at].session.identity(), "",
+                    s.inbound[w.at].session.body(), seconds(now), s.config.worker, s.config.tracking,
+                )
+                match res {
+                    .Ok((bytes, tid)) => {
+                        set_tracking_id(mut s, w.at, move tid)
+                        store_prepared(mut s, w, .Ok(bytes), now)
+                    }
+                    .Err(why) => store_prepared(mut s, w, .Err(why), now)
+                }
                 continue
             }
             // Closed sockets can leave jobs behind. Cap those along with live
             // sessions, independent of how fast the socket slots are reused.
             if s.preparing >= s.config.max_inbound { store_prepared(mut s, w, .Err(.Busy), now); continue }
+            let recipient = if has_tracking { single_recipient(s.inbound[w.at].session) } else { "" }
+            let tenant = if has_tracking { s.inbound[w.at].session.identity() } else { "" }
             let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())
             // Move the charge to the job. A disconnect releases only the rest.
             let bytes = body.cap()
             s.inbound[w.at].held_bytes -= bytes
-            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, body }
+            let work = Work { client: w, worker: s.config.worker, round: s.rounds, now: seconds(now), sender, recipient, tenant, body }
             if jobs.try_send(move work) is .Ok(_) {
                 s.preparing += 1
             } else {
@@ -262,8 +294,11 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
     for _ in 0..ready {
         if !s.waiting.is_empty() && s.engine.batch_full() { break }
         let .Ok(answer) = done.try_recv() else { break }
-        let Prepared { client: w, top, body } = move answer
-        if restore_body(mut s, w, move body) { store_prepared(mut s, w, top, now) }
+        let Prepared { client: w, top, tracking_id, body } = move answer
+        if restore_body(mut s, w, move body) {
+            if !tracking_id.is_empty() { set_tracking_id(mut s, w.at, move tracking_id) }
+            store_prepared(mut s, w, top, now)
+        }
     }
 }
 
