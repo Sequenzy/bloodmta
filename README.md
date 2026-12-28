@@ -41,6 +41,10 @@ repository or external mail account is required.
 - [Retained events](docs/event-atomicity.md) recover committed decisions
   after a crash. These opt-in formats require a fresh finite spool, retain
   message bodies and change DSN handling. Stop the relay before export.
+- [Bounce classification, VERP, and report processing](docs/bounces-feedback.md)
+  classifies SMTP failures using operator-editable rule files, rewrites or
+  decodes VERP return paths, adds an authenticated tracking header before DKIM
+  signing, and durably logs inbound RFC 3464 DSN and RFC 5965 ARF reports.
 
 For KumoMTA clients, [native Static injection](docs/kumo-native.md)
 accepts raw MIME at `POST /api/inject/v1` on an opt-in journal account.

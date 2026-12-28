@@ -1,0 +1,189 @@
+namespace mta
+
+priv fn reports_test_secret(seed: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32)
+    for i in 0..32u64 { out.push(seed.wrapping_add(i.to_u8())) }
+    out
+}
+
+test "bounce classification populates category on deferred, bounced, expired and retained export" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let now = 1_800_000_000u32
+        let classifier = reports.Classifier.builtin_iana()?
+        let settings = Settings {
+            hostname: "mx.example.org",
+            classifier: .Some(classifier),
+            retry: queue.RetryPolicy { first: 60, longest: 120, max_age: 100 },
+        }
+        let (e, _) = Engine.open("/q", move settings, 7, now)?
+        defer e.abandon()
+        let msg = Incoming {
+            sender: "news@example.org", recipients: ["a@dest.example", "b@dest.example"],
+            eight_bit: false, helo: "client.example", client_ip: "127.0.0.1", protocol: "ESMTP",
+        }
+        e.accept(msg, b"", b"From: news@example.org\r\nSubject: Hi\r\n\r\nHello\r\n", now)?
+        e.commit(now)?
+        let _ = e.take_events()
+
+        let .Some((q, domain)) = e.unresolved() else { assert false; return }
+        e.routed(q, dns.Route { hosts: [dns.Host { name: domain.clone(), addresses: [.V4 { bits: 1 }] }], site: domain }, now)
+        let ms = now.to_u64() * 1000
+        let .Some((site, _)) = e.connect(ms) else { assert false; return }
+        e.connected(site)
+
+        // First recipient: permanent 550 5.1.1 -> Bounced with InvalidRecipient.
+        let .Send { message: m1 } = e.take(site, ms) else { assert false; return }
+        e.refused(move m1, "mx.dest.example", smtp.Reply { code: 550, enhanced: "5.1.1", lines: ["User unknown"] }, now)
+        // Second recipient: temporary 452 4.2.2 -> Deferred with QuotaIssues.
+        let .Send { message: m2 } = e.take(site, ms) else { assert false; return }
+        e.refused(move m2, "mx.dest.example", smtp.Reply { code: 452, enhanced: "4.2.2", lines: ["Mailbox full"] }, now)
+        e.commit(now)?
+        let evs = e.take_events()
+        assert evs.any({ v => v is .Deferred { category, .. } && category == "QuotaIssues" })
+        assert evs.any({ v => v is .Bounced { category, .. } && category == "InvalidRecipient" })
+        // Commit the bounce's dependent finish.
+        e.commit(now)?
+
+        // Verify retained-journal decision_matches roundtrips bounce_classification cleanly.
+        let line = std.bytes.Bytes.new()
+        let ev = Event.Bounced { id: 9, recipient: "u@dest.example", why: "550 5.1.1 User unknown", source: "", site: "mx", category: "InvalidRecipient" }
+        append_event(mut line, ev, 1000)
+        assert (std.text.from_utf8_slice(line.view_of()) ?? "").contains("\"bounce_classification\":\"InvalidRecipient\"")
+        assert decision_matches(.Finish { id: 9 }, line.view_of(), "u@dest.example")
+    }
+}
+
+test "VERP rewrites outbound MAIL FROM while preserving client VERP and null bounce senders" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let now = 1_800_000_000u32
+        let vcfg = reports.VerpConfig {
+            domain: "bounce.example.org",
+            prefix: "bounces",
+            separator: "+",
+            secret: reports_test_secret(0x41),
+            rewrite: true,
+            preserve_client_verp: true,
+        }
+        let settings = Settings { hostname: "mx.example.org", verp: .Some(vcfg.clone()) }
+        let (e, _) = Engine.open("/q", move settings, 9, now)?
+        defer e.abandon()
+        // 1) Normal sender -> rewritten with authenticated bm1. token carrying spool id.
+        e.accept(Incoming {
+            sender: "news@example.org", recipients: ["u1@dest.example"], eight_bit: false,
+            helo: "c", client_ip: "127.0.0.1", protocol: "ESMTP",
+        }, b"", b"From: news@example.org\r\n\r\nHi\r\n", now)?
+        // 2) Client-chosen VERP -> preserved unchanged.
+        e.accept(Incoming {
+            sender: "bounces+client-99@bounce.example.org", recipients: ["u2@dest.example"], eight_bit: false,
+            helo: "c", client_ip: "127.0.0.1", protocol: "ESMTP",
+        }, b"", b"From: news@example.org\r\n\r\nHi\r\n", now)?
+        // 3) Null bounce sender -> never rewritten.
+        e.accept(Incoming {
+            sender: "", recipients: ["u3@dest.example"], eight_bit: false,
+            helo: "c", client_ip: "127.0.0.1", protocol: "ESMTP",
+        }, b"", b"From: mailer-daemon@example.org\r\n\r\nHi\r\n", now)?
+        e.commit(now)?
+
+        let .Some((q, domain)) = e.unresolved() else { assert false; return }
+        e.routed(q, dns.Route { hosts: [dns.Host { name: domain.clone(), addresses: [.V4 { bits: 1 }] }], site: domain }, now)
+        let ms = now.to_u64() * 1000
+        let .Some((site, _)) = e.connect(ms) else { assert false; return }
+        e.connected(site)
+
+        let .Send { message: m1 } = e.take(site, ms) else { assert false; return }
+        let dec = reports.decode_verp(vcfg, m1.message.sender)
+        assert dec.status == .Verified && dec.original_id == .Some(m1.id)
+
+        let .Send { message: m2 } = e.take(site, ms) else { assert false; return }
+        assert m2.message.sender == "bounces+client-99@bounce.example.org"
+
+        let .Send { message: m3 } = e.take(site, ms) else { assert false; return }
+        assert m3.message.sender == ""
+    }
+}
+
+priv layer DummySigner: dkim.Signer {
+    fn algorithm(_key: str) -> dkim.Algorithm fails { dkim.SignError } { .Ed25519Sha256 }
+    fn sign(_key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } { digest.to_vec() }
+}
+
+test "prepare_with_tracking inserts tracking header before DKIM signing" {
+    provide { DummySigner } {
+        let tcfg = reports.TrackingConfig {
+            header_name: "X-BloodMTA-Ref",
+            secret: reports_test_secret(0x77),
+            include_recipient: true,
+            include_tenant: true,
+            include_campaign: true,
+            dkim_sign: true,
+        }
+        let headers = dkim.default_headers()
+        headers.push("x-bloodmta-ref")
+        let setup = dkim.Setup { key: "k", domain: "example.org", selector: "s1", headers, oversign: ["from", "x-bloodmta-ref"] }
+        let body = b"From: news@example.org\r\nSubject: Hi\r\n\r\nBody\r\n"
+        let (top, tid) = prepare_with_tracking(
+            [setup], "mx.example.org", "1.0", "news@example.org", "alice@dest.example",
+            "t1", "c1", body, 1_800_000_000u32, 0, .Some(tcfg.clone()),
+        )?
+        assert tid == "1800000000.1.0"
+        let text = std.text.from_utf8_slice(top.view_of()) ?? ""
+        let dkim_at = text.find("DKIM-Signature:")?
+        let track_at = text.find("X-BloodMTA-Ref: v1.")?
+        // DKIM-Signature sits above X-BloodMTA-Ref and lists x-bloodmta-ref in h=.
+        assert dkim_at < track_at
+        assert text.contains("x-bloodmta-ref")
+    }
+}
+
+priv layer RsaDummySigner: dkim.Signer {
+    fn algorithm(_key: str) -> dkim.Algorithm fails { dkim.SignError } { .RsaSha256 }
+    fn sign(_key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } { digest.to_vec() }
+}
+
+test "parallel delivery pair signing inserts tracking header identically before DKIM signing" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, RsaDummySigner } {
+        let tcfg = reports.TrackingConfig {
+            header_name: "X-BloodMTA-Ref",
+            secret: reports_test_secret(0x77),
+            include_recipient: true,
+            include_tenant: true,
+            include_campaign: true,
+            dkim_sign: true,
+        }
+        let headers = dkim.default_headers()
+        headers.push("x-bloodmta-ref")
+        let key1 = dkim.Setup { key: "k1", domain: "x.test", selector: "s1", headers: headers.clone(), oversign: ["from", "x-bloodmta-ref"] }
+        let key2 = dkim.Setup { key: "k2", domain: "x.test", selector: "s2", headers, oversign: ["from", "x-bloodmta-ref"] }
+        let keys: Vec<dkim.Setup> = [key1, key2]
+        let policy = "a".repeat(64)
+        let settings = Settings {
+            hostname: "mx.example.org", journal: true, pack_bodies: true, recent_slots: 1,
+            signing_policy: policy.clone(), tracking: .Some(tcfg.clone()),
+        }
+        let (e, _) = Engine.open("/q", move settings, 31, 1_800_000_000u32)?
+        defer e.abandon()
+        let binding = spool.Binding { name: "b".repeat(64), hash: "c".repeat(64) }
+        e.accept(Incoming {
+            binding: .Some(binding), sign_on_delivery: true,
+            sender: "a@x.test", recipients: ["b@y.test"], eight_bit: false,
+            tenant: "t1", campaign: "c1", helo: "c", client_ip: "127.0.0.1", protocol: "HTTP",
+        }, b"", b"From: a@x.test\r\nMessage-ID: <test@x.test>\r\n\r\nhello\r\n", 1_800_000_000u32)?
+        e.commit(1_800_000_000u32)?
+        let .Some((q, domain)) = e.unresolved() else { assert false; return }
+        e.routed(q, dns.Route { hosts: [dns.Host { name: domain.clone(), addresses: [.V4 { bits: 1 }] }], site: domain }, 1_800_000_000u32)
+        let ms = 1_800_000_000u64 * 1000
+        let .Some((site, _)) = e.connect(ms) else { assert false; return }
+        e.connected(site)
+        let .Sign { job } = e.take(site, ms) else { assert false; return }
+        let .Ok(single) = job.clone().sign(keys.clone(), policy.clone()) else { assert false; return }
+        let .Ok((pair, first, second)) = job.prepare_pair(keys, policy) else { assert false; return }
+        let .Ok(paired) = pair.finish(first.sign(), second.sign()) else { assert false; return }
+        let single_wire = std.text.from_utf8_slice(single.bytes.view_range(single.body_from, single.bytes.len())) ?? ""
+        let paired_wire = std.text.from_utf8_slice(paired.bytes.view_range(paired.body_from, paired.bytes.len())) ?? ""
+        assert single_wire == paired_wire
+        let dkim_at = paired_wire.find("DKIM-Signature:")?
+        let track_at = paired_wire.find("X-BloodMTA-Ref: v1.")?
+        assert dkim_at < track_at
+        assert paired_wire.contains("x-bloodmta-ref")
+    }
+}
