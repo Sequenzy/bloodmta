@@ -46,16 +46,17 @@ static EVP_PKEY_CTX *candidate[MAX_THREADS][KEYS];
 #endif
 
 static void usage(int status) {
-    fprintf(status ? stderr : stdout,
+    static const char help[] =
 #ifdef SIGNING_CANDIDATE
-            "Compare two linked shims. This build rejects --provider.\n"
-            "Usage: signing_provider [--threads 1,4,8,16,24,32]\n"
+        "Compare two linked shims. This build rejects --provider.\n"
+        "Usage: signing_provider [--threads 1,4,8,16,24,32]\n"
 #else
-            "Omit --provider for production only. Use default for a software control.\n"
-            "Usage: signing_provider [--provider NAME] [--threads 1,4,8,16,24,32]\n"
+        "Omit --provider for production only. Use default for a software control.\n"
+        "Usage: signing_provider [--provider NAME] [--threads 1,4,8,16,24,32]\n"
 #endif
-            "                        [--pairs 2048] [--rounds 4]\n"
-            "Threads 1..64, pairs >= max threads and <= %u, rounds 1..1000.\n", MAX_PAIRS);
+        "                        [--pairs 2048] [--rounds 4]\n"
+        "Threads 1..64, pairs >= max threads and <= %u, rounds 1..1000.\n";
+    fprintf(status ? stderr : stdout, help, MAX_PAIRS);
     exit(status);
 }
 
