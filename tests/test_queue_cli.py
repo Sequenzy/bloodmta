@@ -1,0 +1,163 @@
+"""Loopback HTTP peer with synthetic credentials. No relay or spool needed."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import unittest
+
+
+CLIENT = Path(__file__).resolve().parents[1] / "tools" / "queue_cli.py"
+TOKEN = "bm1_" + "a" * 64
+QUEUE = "pool|1:route@target.test"
+READY = "unspecified->mx.test,mx2.test@smtp_client"
+UID = "12345678-9abc-4def-8123-456789abcdef"
+SUSPEND = "/api/admin/suspend/v1"
+HOLD = ("hold", "scheduled", QUEUE, "300", "review")
+RESUME = ("resume", "scheduled", QUEUE, UID)
+RULE = dict(id=UID, duration="12s", expires="2027-01-01T00:00:00Z", reason="confidential")
+EXACT = dict(RULE, queue_names=[QUEUE])
+COUNTS = dict(num_scheduled=3, delayed_metric=2, held=1)
+
+
+class Peer(BaseHTTPRequestHandler):
+    def respond(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.server.requests.append((self.command, self.path, self.headers, body))
+        if not self.server.responses:
+            return
+        response = self.server.responses.pop(0)
+        if response is None:
+            return
+        if isinstance(response, bytes):
+            self.wfile.write(response)
+            return
+        status, value = response
+        raw = json.dumps(value).encode()
+        self.send_response(status)
+        if status == 307:
+            self.send_header("Location", "/confidential")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    do_GET = do_POST = do_DELETE = respond
+
+    def log_message(self, *args):
+        pass
+
+
+class QueueClient(unittest.TestCase):
+    def setUp(self):
+        peer = self.peer = HTTPServer(("127.0.0.1", 0), Peer)
+        peer.requests, peer.responses = [], []
+        thread = threading.Thread(target=peer.serve_forever, args=(.01,), daemon=True)
+        thread.start()
+        self.addCleanup(peer.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(peer.shutdown)
+
+    def cli(self, *args, status=0, token=TOKEN):
+        env = {"BLOODMTA_ADMIN_TOKEN": token, "BLOODMTA_TOKEN": TOKEN,
+               "http_proxy": "http://127.0.0.1:1", "no_proxy": ""}
+        run = subprocess.run([sys.executable, "-B", "-O", CLIENT, "--port", str(self.peer.server_port), *args],
+                             env=env, capture_output=True, timeout=12)
+        self.assertNotIn(TOKEN.encode(), run.stdout + run.stderr)
+        self.assertNotIn(b"confidential", run.stdout + run.stderr)
+        self.assertEqual(run.returncode, status, run)
+        self.assertEqual(run.stdout if status else run.stderr, b"")
+        return json.loads(run.stderr if status else run.stdout)
+
+    def sent(self, expected):
+        self.assertEqual(len(expected), len(self.peer.requests))
+        for (verb, path, headers, raw), (method, endpoint, data) in zip(self.peer.requests, expected):
+            self.assertEqual((verb, path), (method, endpoint))
+            self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
+            self.assertEqual(headers["Host"], f"127.0.0.1:{self.peer.server_port}")
+            if data is not None:
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertEqual(int(headers["Content-Length"]), len(raw))
+                self.assertEqual(json.loads(raw), data)
+            else:
+                self.assertFalse(raw)
+        self.peer.requests.clear()
+        self.assertFalse(self.peer.responses)
+
+    def test_read_only_no_samples_or_reasons(self):
+        self.peer.responses = [(200, dict(COUNTS, queue_name=QUEUE, messages=[], now="confidential")),
+                               (200, [EXACT, dict(RULE, id="a"+UID[1:], domain="target.test")])]
+        self.assertEqual(self.cli("inspect", "scheduled", QUEUE), dict(COUNTS, queue_name=QUEUE))
+        rows = self.cli("list", "scheduled")
+        self.assertEqual(rows[0], dict(id=UID, duration="12s", selector={"queue_names": [QUEUE]}))
+        self.assertEqual(rows[1]["selector"], {"domain": "target.test"})
+        self.sent([("GET", "/api/admin/inspect-sched-q/v1?queue_name=pool%7C1%3Aroute%40target.test&limit=0", None),
+                   ("GET", SUSPEND, None)])
+
+    def test_reject_unrelated_counts_and_message_samples(self):
+        for changes in (dict(queue_name="other.test"), dict(held=True), dict(held=4),
+                        dict(messages=[{"recipient": "confidential"}])):
+            self.peer.responses = [(200, dict(COUNTS, queue_name=QUEUE, messages=[]) | changes)]
+            self.cli("inspect", "scheduled", QUEUE, status=3)
+            self.sent([("GET", "/api/admin/inspect-sched-q/v1?queue_name=pool%7C1%3Aroute%40target.test&limit=0", None)])
+
+    def test_hold_and_exact_resume_both_queue_types(self):
+        for kind, name, selector, path in (("ready", READY, {"name": READY}, "/api/admin/suspend-ready-q/v1"),
+                                           ("scheduled", QUEUE, {"queue_names": [QUEUE]}, SUSPEND)):
+            self.peer.responses = [(200, {"id": UID}), (200, [dict(RULE, **selector)]), (200, {})]
+            self.assertEqual(self.cli("hold", kind, name, "86400", "review"), {"id": UID})
+            self.assertEqual(self.cli("resume", kind, name, UID), {"removed": UID})
+            self.sent([("POST", path, dict(selector, duration="86400s", reason="review")),
+                       ("GET", path, None), ("DELETE", path, {"id": UID})])
+        state = dict(ready_count=3, connection_count=2, suspended=RULE)
+        self.peer.responses = [(200, dict(COUNTS, queue_name=READY, messages=[], state=state))]
+        self.assertEqual(self.cli("inspect", "ready", READY), dict(COUNTS, queue_name=READY, connection_count=2))
+        self.sent([("GET", "/api/admin/inspect-ready-q/v1?queue_name=unspecified-%3Emx.test%2Cmx2.test%40smtp_client&limit=0", None)])
+
+    def test_never_delete_a_broader_or_different_hold(self):
+        for records in ([], [dict(RULE, domain="target.test")], [dict(RULE, queue_names=[QUEUE, "other.test"])],
+                        [dict(RULE, queue_names=["other.test"])], [dict(EXACT, id="a"+UID[1:])]):
+            self.peer.responses = [(200, records)]
+            self.assertEqual(self.cli(*RESUME, status=1)["code"], "no_exact_hold")
+            self.sent([("GET", SUSPEND, None)])
+        for records in ([EXACT, EXACT], [dict(EXACT, domain="target.test")], [dict(RULE, domain={})],
+                        [dict(EXACT, queue_names=[TOKEN+"@target.test"])], [dict(EXACT, duration=True)],
+                        [dict(EXACT, expires=None)], [dict(EXACT, reason={"name": "confidential"})]):
+            self.peer.responses = [(200, records)]
+            self.cli(*RESUME, status=3)
+            self.sent([("GET", SUSPEND, None)])
+
+    def test_no_retry_redirect_or_raw_peer_errors(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+        duplicate = b'{"id":"confidential","id":"' + UID.encode() + b'"}'
+        for bad in (None, (307, TOKEN), (503, {"error": "confidential"}), (200, {"id": TOKEN}),
+                    (401, TOKEN), (400, dict(code="outcome_unknown", field="api", retryable=False)),
+                    (200, dict(id=UID, body="confidential")), head + b"1048577\r\n\r\n",
+                    head + b"2\r\nContent-Length: 2\r\n\r\n{}", head + b"3\r\n\r\n{}",
+                    head + str(len(duplicate)).encode() + b"\r\n\r\n" + duplicate):
+            self.peer.responses = [bad]
+            self.assertEqual(self.cli(*HOLD, status=4)["code"], "outcome_unknown")
+            self.sent([("POST", SUSPEND, dict(queue_names=[QUEUE], duration="300s", reason="review"))])
+        self.peer.responses = [(200, [EXACT]), None]
+        self.cli(*RESUME, status=4)
+        self.sent([("GET", SUSPEND, None), ("DELETE", SUSPEND, {"id": UID})])
+        self.peer.responses = [(401, dict(code="unauthorized", field=TOKEN, retryable=False))]
+        self.assertEqual(self.cli(*HOLD, status=1)["code"], "http_401")
+        self.sent([("POST", SUSPEND, dict(queue_names=[QUEUE], duration="300s", reason="review"))])
+
+    def test_reject_unsafe_arguments_before_connect(self):
+        for args in (("bounce", "scheduled", QUEUE), ("rebind",), ("--port", "1", *HOLD),
+                     ("inspect", "ready", QUEUE), ("hold", "scheduled", READY, "10", "x"),
+                     ("hold", "scheduled", "*.test", "60", "x"), ("list", "ready", "confidential"),
+                     ("hold", "scheduled", QUEUE, "0", "x"), ("hold", "scheduled", QUEUE, "86401", "x"),
+                     ("hold", "scheduled", QUEUE, "2", " "), (*HOLD[:-1], TOKEN), (*HOLD[:-1], "x\r\ny"),
+                     ("resume", "scheduled", QUEUE, "confidential"), ("resume", "scheduled", QUEUE)):
+            self.cli(*args, status=2)
+        self.cli(*HOLD, token="", status=2)
+        self.cli(*HOLD, token=TOKEN+"\r\n", status=2)
+        self.sent([])
+
+
+if __name__ == "__main__":
+    unittest.main()

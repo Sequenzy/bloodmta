@@ -24,7 +24,8 @@ repository or external mail account is required.
   their receipts. Restart after changing the list.
 - [Queue administration](docs/queue-admin.md) uses a separate token for
   inspection, holds, cancellation and relabeling. Keep all rule and label
-  files with the spool when restoring a test.
+  files with the spool when restoring a test. The [queue CLI](docs/queue-cli.md)
+  can inspect counts and manage temporary holds on individual queues.
 - [Signing profiles](docs/dkim-identities.md) bind each envelope domain
   to a visible From domain and up to two DKIM identities.
 - [Delivery limits](docs/configuration.md) bound outbound connections,
@@ -37,10 +38,14 @@ repository or external mail account is required.
 The [Static adapter](docs/kumo-static.md) accepts raw MIME at
 `POST /api/inject/v1` on a separate loopback listener. It requires a stable
 idempotency key and confirms the native receipt before replying. The
-[signed notifier](docs/notifications.md) forwards offline exports to a
-durable local inbox. The [crash drill](docs/retained-drill.md) exercises
+[live sender](docs/live-events.md) forwards committed v8 and v9 events to a
+signed loopback inbox. Compare the result against a [stopped journal
+export](docs/notifications.md). A [report importer](docs/feedback.md)
+matches collector-authenticated feedback to delivered mail for manual review.
+The [crash drill](docs/retained-drill.md) exercises
 both journal layouts and shows how a lost final SMTP reply can still
-produce duplicate delivery.
+produce duplicate delivery. The [endurance test](docs/endurance.md)
+checks each receipt, SMTP copy, signature and event in a longer run.
 
 The [feature checklist](FEATURES.md) tracks remaining gaps with KumoMTA.
 These features are experimental. Test with synthetic messages only.

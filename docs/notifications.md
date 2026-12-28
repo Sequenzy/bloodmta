@@ -16,6 +16,9 @@ not acknowledge or reclaim spool space. The inbox records local verdicts.
 An SMTP disconnect after remote acceptance can still leave delivery
 uncertain.
 
+For a running relay, choose the [live sender](live-events.md) with a
+separate inbox and sender state. Never point two senders at one inbox.
+
 ## First use
 
 Use Linux, Python 3.11+ with SQLite, a dedicated account, and trusted local

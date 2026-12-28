@@ -44,33 +44,53 @@ priv fn verify_event_chain(dir: str, files: Vec<File>, reserved: bool) -> u64 ne
     tip
 }
 
-priv fn check_event_frames(found: Vec<Found>, reserved: bool) fails { std.sys.IoError } {
-    let batch = if reserved { BLOCK_BYTES } else { SEGMENT_HEADER }
-    let padded = false
+/// The live cursor may pause inside a group. Keep the same framing
+/// state and enforce the same boundaries as full recovery.
+priv struct EventFrames {
+    priv batch: u64 = 0
+    priv padded: bool = false
+}
+
+priv fn check_frame(mut f: EventFrames, r: Record, at: u64, allocation: u64) fails { std.sys.IoError } {
+    let reserved = allocation != 0
+    if at == SEGMENT_HEADER {
+        f.batch = if reserved { BLOCK_BYTES } else { SEGMENT_HEADER }
+        f.padded = false
+    }
+    if r.kind == .Padding {
+        if !reserved || r.bound || r.id != 0 || r.attempts != 0 || r.env_len != 0 || r.env_crc != 0 ||
+            (at + record_len(r)) % BLOCK_BYTES != 0 || record_len(r) > BLOCK_BYTES + RECORD_HEADER {
+            fail std.sys.io(.Invalid, "event journal padding")
+        }
+        if at == SEGMENT_HEADER && r.batch == 0 && r.due.to_u64() == allocation { return }
+        if f.padded || at <= f.batch || r.batch.to_u64() != f.batch || r.due != 0 {
+            fail std.sys.io(.Invalid, "event journal reserved page")
+        }
+        f.padded = true
+        return
+    }
+    if r.batch.to_u64() != f.batch {
+        if r.batch.to_u64() != at || (reserved && at % BLOCK_BYTES != 0) {
+            fail std.sys.io(.Invalid, "event journal boundary")
+        }
+        f.batch = at
+        f.padded = false
+    }
+    if f.padded || r.id == 0 || r.id == std.u64.MAX { fail std.sys.io(.Invalid, "event journal frame") }
+    if r.kind == .Message || r.kind == .Shared { return }
+    if r.bound || r.env_len != 0 || r.env_crc != 0 || r.body_len.to_u64() > MAX_EVENT_BYTES ||
+        (r.kind == .Finish && r.body_len == 0) ||
+        ((r.kind == .Receipt || r.kind == .Quarantine) && r.body_len != 0) {
+        fail std.sys.io(.Invalid, "event journal length")
+    }
+}
+
+priv fn check_event_frames(found: Vec<Found>, allocation: u64) fails { std.sys.IoError } {
+    let frames = EventFrames {}
     for x in found {
         let .Some(r) = x.record else { fail std.sys.io(.Invalid, "event journal gap") }
-        if reserved && x.from == SEGMENT_HEADER { continue }
-        if r.batch.to_u64() != batch {
-            if r.batch.to_u64() != x.from || (reserved && x.from % BLOCK_BYTES != 0) {
-                fail std.sys.io(.Invalid, "event journal boundary")
-            }
-            batch = x.from
-            padded = false
-        }
-        if padded { fail std.sys.io(.Invalid, "event journal padding") }
-        if reserved && r.kind == .Padding && x.from > batch && r.batch != 0 {
-            padded = true
-            continue
-        }
-        if !x.sound || r.id == 0 || r.id == std.u64.MAX || r.kind == .Padding {
-            fail std.sys.io(.Invalid, "event journal frame")
-        }
-        if r.kind == .Message || r.kind == .Shared { continue }
-        if r.bound || r.env_len != 0 || r.env_crc != 0 || r.body_len.to_u64() > MAX_EVENT_BYTES ||
-            (r.kind == .Finish && r.body_len == 0) ||
-            ((r.kind == .Receipt || r.kind == .Quarantine) && r.body_len != 0) {
-            fail std.sys.io(.Invalid, "event journal length")
-        }
+        if !x.sound { fail std.sys.io(.Invalid, "event journal frame") }
+        check_frame(mut frames, r, x.from, allocation)?
     }
 }
 
@@ -124,18 +144,25 @@ priv fn read_segment_events(dir: str, seg: Segment, visit: |HistoryItem, [u8]| -
         let .Some(r) = record_at(mut w, fd, seg.salt, at, seg.len, mut last)? else { fail std.sys.io(.Invalid, path) }
         let start = at + RECORD_HEADER
         at += record_len(r)
-        if r.kind == .Receipt || r.kind == .Padding || (r.kind == .Retry && r.body_len == 0) { continue }
-        let id = r.id
-        let (item, len, sum): (HistoryItem, u64, u32) = match r.kind {
-            .Message => (.Envelope { id }, r.env_len.to_u64(), r.env_crc)
-            .Shared => (.Envelope { id }, r.env_len.to_u64() & 65535, r.env_crc)
-            .Retry => (.Retry { id, due: r.due, attempts: r.attempts }, r.body_len.to_u64(), r.crc)
-            .Finish => (.Finish { id }, r.body_len.to_u64(), r.crc)
-            _ => fail std.sys.io(.Invalid, path)
-        }
-        if len > MAX_EVENT_BYTES { fail std.sys.io(.Invalid, path) }
-        let (a, b) = fill(mut w, fd, start, len, at)?
-        let bytes = w.bytes.view_range(a, b)
-        if b - a != len || std.hash.crc32c(bytes) != sum || !visit(item, bytes) { fail std.sys.io(.Invalid, path) }
+        if !history_record(mut w, fd, path, r, start, at, visit)? { fail std.sys.io(.Invalid, path) }
     }
+}
+
+/// Both readers use the same envelope and decision checksum checks.
+priv fn history_record(mut w: Window, fd: std.os.Fd, path: str, r: Record, start: u64, at: u64,
+    visit: |HistoryItem, [u8]| -> bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.kind == .Receipt || r.kind == .Padding || (r.kind == .Retry && r.body_len == 0) { return true }
+    let id = r.id
+    let (item, len, sum): (HistoryItem, u64, u32) = match r.kind {
+        .Message => (.Envelope { id }, r.env_len.to_u64(), r.env_crc)
+        .Shared => (.Envelope { id }, r.env_len.to_u64() & 65535, r.env_crc)
+        .Retry => (.Retry { id, due: r.due, attempts: r.attempts }, r.body_len.to_u64(), r.crc)
+        .Finish => (.Finish { id }, r.body_len.to_u64(), r.crc)
+        _ => fail std.sys.io(.Invalid, path)
+    }
+    if len > MAX_EVENT_BYTES { fail std.sys.io(.Invalid, path) }
+    let (a, b) = fill(mut w, fd, start, len, at)?
+    let bytes = w.bytes.view_range(a, b)
+    if b - a != len || std.hash.crc32c(bytes) != sum { fail std.sys.io(.Invalid, path) }
+    visit(item, bytes)
 }

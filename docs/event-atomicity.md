@@ -87,6 +87,24 @@ rollback, including restoration of a valid earlier ending of the newest
 segment or a coordinated rollback of all files. If independent receipts,
 the previous export and the current spool disagree, stop and investigate.
 
+## Clean v9 restarts
+
+After a healthy v9 close, an optional [resume hint](../pkg/spool/resume.blood)
+identifies a partially used reservation. Full recovery still verifies the
+entire chain and padding. Only the newest segment at the durable tip can
+resume, with the original identity, allocation, committed length and next
+ID. The writer unlinks the hint and syncs the directory **before** its
+first write. A failure at either step stops commits. Reopening for export
+or without writing leaves the hint available. No hint can restore mail,
+authorize reuse of a committed block or reclaim old data.
+
+A missing or invalid hint, an unclean stop after writing, or a full segment
+can require a new allocation. Never recreate the hint by hand. Keep disk
+headroom for another segment. [The restart test](../tests/restart_budget.py)
+checks ten small messages across clean stops, continuous operation and
+idle restarts with a 64 MiB threshold. Each case must keep a single 8 MiB
+allocation. This is a space regression test, independent of throughput.
+
 ## Getting the events to a receiver
 
 Check [receipt capacity](receipt-capacity.md) and available disk space.
@@ -96,6 +114,13 @@ bytes. At the threshold the API is unready and rejects fresh keys with
 can take usage above it. Draining and exporting free no space. There is
 no archive, compaction, reclamation, automatic expiry or consumer
 checkpoint in these layouts.
+
+For updates during delivery, run a [live signed sender](live-events.md)
+with a dedicated local inbox. It reads committed records through one
+administrator cursor. The live reader checks frame boundaries, receipt
+and padding checksums, envelopes and projected decisions. It skips body
+data and unallocated history. Use full recovery to check message payloads
+and all reservation bytes.
 
 Pause admission, drain for a final audit and stop the relay. Run
 `bloodmta export-events CONFIG` with the original configuration. Use
