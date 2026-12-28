@@ -69,6 +69,19 @@ could keep the finish and lose the bounce.
 `spool.finish` is written after the remote server accepts the message. A crash between
 the two repeats the delivery, which is the safe direction.
 
+## Outbound transport security
+
+For [policy-aware MX delivery](docs/transport-security.md), the DNS workers
+discover STS, TLSA and reporting records. Each worker owns a client TLS
+context for verified HTTPS. The shared policy cache serializes disk access
+and keeps network operations outside the lock. Only explicitly configured
+loopback validators can supply trusted DNSSEC status. The engine includes
+the routing domain in the site binding while retaining provider limits.
+The socket loop applies the selected MX policy before STARTTLS and checks
+the current binding before reusing a connection. OpenSSL verifies TLSA
+associations during the handshake. Session results go to the JSONL journal
+for offline daily aggregation.
+
 ## Parallel smart-host relay
 
 A dispatcher hands accepted sockets from all SMTP listeners to bounded worker
