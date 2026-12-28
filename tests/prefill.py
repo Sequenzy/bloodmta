@@ -46,7 +46,7 @@ def prepared(target):
 
 
 def exercise(retain_events=False):
-    layout = "v9" if retain_events else "v7"
+    layout = "v11" if retain_events else "v7"
     # Allow for two committed segments, a prefill and fresh writes on restart.
     config = CONFIG + (f"event_journal_bytes = {8 * SEGMENT}\n" if retain_events else "")
     extra, _, verify = delivery_policy(config, reserved=True)

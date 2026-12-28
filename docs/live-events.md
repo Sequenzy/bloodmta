@@ -8,8 +8,9 @@ batches to [the signed inbox](../tools/event_receiver.py). A separate
 shutdown. Keep relay stdout separate. Its timestamps can differ, decisions
 can appear before sync, and a crash can lose lines.
 
-Use a finite, single-worker [v8 or v9 journal](event-atomicity.md) with
-`api.event_journal_bytes` enabled from creation. Configure a separate
+Use a single-worker [retained event journal](event-atomicity.md) (`v10`/`v11`
+for automatic cleanup, or legacy `v8`/`v9`) with `api.event_journal_bytes`
+enabled from creation. Configure a separate
 [administrator credential](queue-admin.md#enable-the-api) under
 `[api]`. This credential grants broad queue access across tenants.
 Run on a trusted Linux host with Python 3.11+, local storage that honors
@@ -72,24 +73,28 @@ The reader stops on an invalid transition or inconsistent
 response. A stream identifier alone cannot authenticate a server or
 prove the contents of a journal.
 
-Cursor zero resets the relay's single reader. Avoid competing API reads.
-After sender restart or HTTP 409 the sender reads again from zero,
-checking the stream, event count, raw cursor and a rolling SHA-256 digest
-over all previously consumed event objects in order. It verifies the
-entire prefix and compares frozen and waiting events against it before
-retrying or sending new events. Changed history,
-a shorter prefix, a different spool or repeated cursor conflicts require
-investigation. HTTP 503, a connection failure or a truncated response
-pauses forwarding. A new spool may have no segment yet. Investigate
-sustained failures and check the relay's health and disk capacity.
+Cursor `0` (or the current `floor` after cleanup) resets the relay's single
+reader. Avoid competing API reads. After sender restart or HTTP 409 the
+sender reads again from zero. If earlier segments were intentionally cleaned
+up, the relay answers HTTP `410 Gone` (`code: "events_reclaimed"`) with the
+`stream`, `floor` and `reclaimed_events`. The sender verifies the stream and
+that `floor` and `reclaimed_events` do not exceed its already-delivered
+checkpoint, then resumes verification from `floor` through its current cursor
+and compares frozen and waiting events against it before retrying or sending
+new events. Changed history, a shorter prefix, a different spool or repeated
+cursor conflicts require investigation. HTTP 503, a connection failure or a
+truncated response pauses forwarding. A new spool may have no segment yet.
+Investigate sustained failures and check the relay's health and disk capacity.
 
 The sender commits new events, active recipients and progress together.
 It queues at most 100,000 waiting records plus a frozen batch and can
 hold one more bounded page in memory. An invalid or lost acknowledgment
 keeps the original batch for retry. Backoff starts at 30 seconds and
 doubles to a 20-minute ceiling. The inbox deduplicates retries after a
-restart. Monitor free space in the inbox and retained spool throughout
-the run. Reading or acknowledging events frees no spool space.
+restart. Pass `--ack` (and optional `--ack-consumer NAME`, default `live`)
+on `v10`/`v11` spools to post the cursor to `POST /api/admin/events/v1/ack`
+only after every queued event through that cursor has a signed inbox
+acknowledgment. Without `--ack`, reading events frees no spool space.
 
 For a bounded pass, stop the continuous sender and use `--once`. The two
 status commands need no credentials and make no network requests.
@@ -101,9 +106,11 @@ python3 -B tools/live_events.py --status --state "$RUN/outbox"
 python3 -B tools/event_receiver.py --status --state "$RUN/inbox"
 ```
 
-- Exit 0 from `--once` means the last page reported no more events and
-  the inbox signed receipts for all events through that point.
-- Exit 1 indicates an unavailable feed, a pending retry or more pages.
+- Exit 0 from `--once` means the last page reported no more events,
+  the inbox signed receipts for all events through that point, and (with
+  `--ack`) the relay acknowledged the cursor.
+- Exit 1 indicates an unavailable feed, a pending retry, an unrecorded
+  `--ack` (`ack_pending: true`), or more pages.
   Inspect `caught_up`, `pending` and `retry_at` (Unix seconds). Each pass
   includes full prefix verification and up to 64 pages from the checkpoint
   onward. Prefer continuous polling for larger histories.
@@ -116,6 +123,10 @@ Pause admissions, drain if final verdicts are needed, let the sender
 catch up and stop it. Stop the relay and disable automatic restarts.
 Using the original configuration, run a checked offline sync and require
 exit 0 before comparing. Keep the audit file separate from relay stdout.
+Note that `tools/sync_events.py` and `--verify-export` expect an
+un-reclaimed export starting at cursor `0`; once `v10`/`v11` cleanup has
+reclaimed earlier segments, `export-events` starts at `first_retained_cursor`
+and writes the cleanup boundary summary to stderr.
 
 ```sh
 TMPDIR="$RUN/audit" SQLITE_TMPDIR="$RUN/audit" \

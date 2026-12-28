@@ -146,8 +146,28 @@ class FakeDns:
                 break
             except OSError:
                 self.udp.close()
-        threading.Thread(target=self.serve_udp, daemon=True).start()
-        threading.Thread(target=self.serve_tcp, daemon=True).start()
+        self.stopping = threading.Event()
+        self.threads = [threading.Thread(target=serve, daemon=True) for serve in (self.serve_udp, self.serve_tcp)]
+        for thread in self.threads:
+            thread.start()
+
+    def close(self):
+        # Closing a socket from another thread need not wake recvfrom or
+        # accept. Wake both listeners on loopback before releasing them.
+        self.stopping.set()
+        try:
+            self.udp.sendto(b"", self.udp.getsockname())
+            if not getattr(self, "deaf", False):
+                with socket.create_connection(self.tcp.getsockname(), timeout=2):
+                    pass
+            for thread in self.threads:
+                thread.join(timeout=2)
+                assert not thread.is_alive(), "DNS fixture did not stop"
+        finally:
+            self.udp.close()
+            self.tcp.close()
+            for sock in getattr(self, "fillers", ()):
+                sock.close()
 
     @staticmethod
     def name(n):
@@ -176,6 +196,8 @@ class FakeDns:
     def serve_udp(self):
         while True:
             query, peer = self.udp.recvfrom(4096)
+            if self.stopping.is_set():
+                return
             if reply := self.answer(query, False):
                 self.udp.sendto(b"\0\0" + reply[2:], peer)  # a forged answer with a wrong id comes first
                 self.udp.sendto(reply, peer)
@@ -192,6 +214,9 @@ class FakeDns:
     def serve_tcp(self):
         while not getattr(self, "deaf", False):
             c, _ = self.tcp.accept()
+            if self.stopping.is_set() or getattr(self, "deaf", False):
+                c.close()
+                return
             size = int.from_bytes(c.recv(2, socket.MSG_WAITALL), "big")
             reply = self.answer(c.recv(size, socket.MSG_WAITALL), True)
             c.sendall(len(reply).to_bytes(2, "big") + reply)

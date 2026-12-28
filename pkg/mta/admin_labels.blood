@@ -3,7 +3,23 @@
 namespace mta
 
 @derive(std.Json)
-priv struct Labels { priv id: u64, priv campaign: str, priv tenant: str }
+priv struct Labels {
+    priv id: u64
+    priv campaign: str
+    priv tenant: str
+    @std.Json(omit_empty) priv egress_pool: str = ""
+    @std.Json(omit_empty) priv routing_domain: str = ""
+}
+
+pub struct RebindUpdate {
+    pub campaign: str = ""
+    pub tenant: str = ""
+    pub egress_pool: str = ""
+    pub routing_domain: str = ""
+    pub reason: str
+    pub flush: bool = false
+    pub suppress_logging: bool = false
+}
 
 priv const MAX_LABEL_BYTES: u64 = 4_194_304
 priv const MAX_LABELS: u64 = 10_000
@@ -84,9 +100,14 @@ priv fn load_labels(mut e: Engine, dir: str) needs { std.sys.Fs } fails { spool.
     if rows.len() > MAX_LABELS || std.json.encode(rows) != json { fail .Corrupt }
     let seen = std.Set.new<u64>()
     for row in rows {
-        if row.id == 0 || !seen.insert(row.id) || row.campaign.is_empty() && row.tenant.is_empty() ||
+        if row.id == 0 || !seen.insert(row.id) ||
+            (row.campaign.is_empty() && row.tenant.is_empty() && row.egress_pool.is_empty() && row.routing_domain.is_empty()) ||
             !valid_label(row.campaign) && !row.campaign.is_empty() ||
-            !valid_label(row.tenant) && !row.tenant.is_empty() { fail .Corrupt }
+            !valid_label(row.tenant) && !row.tenant.is_empty() ||
+            !valid_label(row.egress_pool) && !row.egress_pool.is_empty() ||
+            !row.routing_domain.is_empty() && (!dns.is_host_name(row.routing_domain) || row.routing_domain != dns.to_lower(row.routing_domain)) {
+            fail .Corrupt
+        }
     }
     // At most MAX_LABELS IDs matter, independently of total queue depth.
     let live = std.Set.new<u64>()
@@ -96,7 +117,12 @@ priv fn load_labels(mut e: Engine, dir: str) needs { std.sys.Fs } fails { spool.
             live.len() < rows.len()
         }
     }
-    for row in rows { if live.contains(row.id) { e.admin.labels.insert(row.id, row.clone()) } }
+    for row in rows {
+        if !live.contains(row.id) { continue }
+        // Only live queued messages fail closed when a referenced pool was removed.
+        if !row.egress_pool.is_empty() && !has_pool(e.settings.pools, row.egress_pool) { fail .BadOption }
+        e.admin.labels.insert(row.id, row.clone())
+    }
     e.admin.labels_digest = digest.clone()
     if legacy {
         // Adopt only a valid private snapshot, preserving all rows. Empty
@@ -117,13 +143,19 @@ priv fn save_labels(mut a: Admin, labels: Map<u64, Labels>) needs { std.sys.Fs }
 }
 
 priv fn label_queue(mut e: Engine, labels: Labels, lane: Lane) -> u32 {
-    lane_queue(mut e, "${labels.campaign}\n${labels.tenant}\n${lane.source}\n${lane.domain}", lane)
+    let key = if lane.routing_domain.is_empty() { "${labels.campaign}\n${labels.tenant}\n${lane.source}\n${lane.domain}" }
+        else { "${labels.campaign}\n${labels.tenant}\n${lane.source}\n${lane.domain}\n${lane.routing_domain}" }
+    lane_queue(mut e, key, lane)
 }
 
-priv struct Change { priv labels: Labels, priv sender: str, priv recipient: str, priv received: u32, priv attempts: u16, priv meta: Vec<mail.Meta>, priv flush: bool }
+priv struct Change { priv labels: Labels, priv lane: Lane, priv sender: str, priv recipient: str, priv received: u32, priv attempts: u16, priv meta: Vec<mail.Meta>, priv flush: bool }
 
-priv fn plan_changes(e: Engine, items: Vec<queue.Scheduled>, new_campaign: str, new_tenant: str, flush: bool) -> (Map<u64, Labels>, Vec<Change>) needs { std.sys.Fs } fails { spool.Error } {
+priv fn plan_changes(e: Engine, items: Vec<queue.Scheduled>, update: RebindUpdate) -> (Map<u64, Labels>, Vec<Change>) needs { std.sys.Fs } fails { spool.Error } {
     if items.len() > 1024 { fail .BatchFull }
+    if !update.egress_pool.is_empty() && !has_pool(e.settings.pools, update.egress_pool) { fail .BadOption }
+    if !update.routing_domain.is_empty() && (!dns.is_host_name(update.routing_domain) || update.routing_domain != dns.to_lower(update.routing_domain)) {
+        fail .BadOption
+    }
     let updated = Map.new<u64, Labels>()
     if e.admin.labels.len() > 0 {
         e.store.visit_live { r =>
@@ -136,36 +168,55 @@ priv fn plan_changes(e: Engine, items: Vec<queue.Scheduled>, new_campaign: str, 
         let .Some(r) = e.store.by_token(item.token) else { fail .BadRef }
         let m = inspect_envelope(e, r)?
         let q = e.admin.names[item.queue.to_u64()]
-        let tenant = if new_tenant.is_empty() { q.tenant.clone() } else { new_tenant.clone() }
-        let campaign = if new_campaign.is_empty() { q.campaign.clone() } else { new_campaign.clone() }
+        let old_lane = e.lanes[item.queue.to_u64()].clone()
+        let tenant = if update.tenant.is_empty() { q.tenant.clone() } else { update.tenant.clone() }
+        let campaign = if update.campaign.is_empty() { q.campaign.clone() } else { update.campaign.clone() }
         if !tenant.is_empty() && !valid_label(tenant) || !campaign.is_empty() && !valid_label(campaign) { fail .BadOption }
-        let immediate = flush || tenant != q.tenant || campaign != q.campaign
-        let labels = Labels { id: r.id, campaign, tenant }
+        let prior_pool = if e.admin.labels.get_view(r.id) is .Some(ov) { ov.egress_pool.clone() } else { "" }
+        let egress_pool = if update.egress_pool.is_empty() { prior_pool } else { update.egress_pool.clone() }
+        let routing_domain = if update.routing_domain.is_empty() { old_lane.routing_domain.clone() } else { update.routing_domain.clone() }
+        let new_lane = old_lane.clone()
+        if !update.egress_pool.is_empty() {
+            let .Some(src) = source_for_pool(e.settings.pools, update.egress_pool, pool_key(e.settings, r.id)) else { fail .BadOption }
+            new_lane.source = src
+            new_lane.pool = update.egress_pool.clone()
+        }
+        new_lane.routing_domain = routing_domain.clone()
+        let immediate = update.flush || tenant != q.tenant || campaign != q.campaign ||
+            new_lane.source != old_lane.source || new_lane.routing_domain != old_lane.routing_domain
+        let labels = Labels { id: r.id, campaign, tenant, egress_pool, routing_domain }
         updated.insert(r.id, labels.clone())
-        changes.push(Change { labels, sender: m.sender, recipient: m.recipient, received: m.received, attempts: m.attempts, meta: m.meta, flush: immediate })
+        changes.push(Change { labels, lane: new_lane, sender: m.sender, recipient: m.recipient, received: m.received, attempts: m.attempts, meta: m.meta, flush: immediate })
     }
     if updated.len() > MAX_LABELS { fail .TooLarge }
     (updated, changes)
 }
 
 pub fn Engine.admin_rebind(mut e: Engine, sel: Selection, campaign: str, tenant: str, reason: str, flush: bool, now: u32) -> u64 needs { std.sys.Fs, spool.Hardware, policy.Policy } fails { spool.Error } {
+    e.admin_rebind_with(sel, RebindUpdate { campaign: campaign.clone(), tenant: tenant.clone(), reason: reason.clone(), flush }, now)?
+}
+
+pub fn Engine.admin_rebind_with(mut e: Engine, sel: Selection, update: RebindUpdate, now: u32) -> u64 needs { std.sys.Fs, spool.Hardware, policy.Policy } fails { spool.Error } {
     if e.admin.rule_fault { fail .Corrupt }
-    if !e.settings.queue_admin || !specific(sel) || tenant.is_empty() && campaign.is_empty() { fail .BadOption }
+    if !e.settings.queue_admin || !specific(sel) ||
+        (update.tenant.is_empty() && update.campaign.is_empty() && update.egress_pool.is_empty() && update.routing_domain.is_empty()) {
+        fail .BadOption
+    }
     if e.has_pending() { fail .BatchFull }
     let mask = selection(e, sel)
     let items = e.scheduler.withdraw(mask, 1025)
     if items.is_empty() { return 0 }
-    let (labels, changes) = plan_changes(e, items, campaign, tenant, flush) catch {
+    let (labels, changes) = plan_changes(e, items, update) catch {
         why => { restore(mut e, items); fail why }
     }
     save_labels(mut e.admin, labels) catch { why => { restore(mut e, items); fail why } }
     e.admin.labels = move labels
     let clean = true
+    let stamp = now.to_u64() * 1000
     for i in 0..items.len() {
         let item = items[i]
         let c = changes[i]
-        let lane = e.lanes[item.queue.to_u64()].clone()
-        let q = label_queue(mut e, c.labels, lane)
+        let q = label_queue(mut e, c.labels, c.lane)
         let due = item.due
         if c.flush && due > now && e.store.by_token(item.token) is .Some(r) {
             if (try e.store.info(r)) is .Ok(info) {
@@ -174,17 +225,22 @@ pub fn Engine.admin_rebind(mut e: Engine, sel: Selection, campaign: str, tenant:
             } else { clean = false }
         }
         e.scheduler.add(q, item.token, due)
-        e.events.push(.AdminRebind { id: c.labels.id, recipient: c.recipient.clone(), why: reason.clone(), meta: c.meta.clone() })
-        if e.settings.record_details {
-            let shown_tenant = visible_tenant(c.labels.tenant)
-            let domain = dns.to_lower(smtp.domain_of(c.recipient))
-            let queue_label = visible_name(c.labels.campaign, shown_tenant, domain)
-            e.detailed.push(DetailedEvent {
-                kind: "admin_rebind", id: c.labels.id, timestamp_ms: now.to_u64() * 1000,
-                created_ms: c.received.to_u64() * 1000, sender: c.sender.clone(), recipient: c.recipient.clone(),
-                tenant: shown_tenant, campaign: c.labels.campaign.clone(), domain, queue: queue_label,
-                reason: reason.clone(), attempt: c.attempts, meta: detailed_meta(c.meta.view_of()),
-            })
+        touch_queue(mut e, item.queue, stamp)
+        touch_queue(mut e, q, stamp)
+        if !update.suppress_logging {
+            e.events.push(.AdminRebind { id: c.labels.id, recipient: c.recipient.clone(), why: update.reason.clone(), meta: c.meta.clone() })
+            if e.settings.record_details {
+                let shown_tenant = visible_tenant(c.labels.tenant)
+                let domain = dns.to_lower(smtp.domain_of(c.recipient))
+                let base_queue = visible_name(c.labels.campaign, shown_tenant, domain)
+                let queue_label = if c.labels.routing_domain.is_empty() { base_queue } else { "$base_queue!${c.labels.routing_domain}" }
+                e.detailed.push(DetailedEvent {
+                    kind: "admin_rebind", id: c.labels.id, timestamp_ms: stamp,
+                    created_ms: c.received.to_u64() * 1000, sender: c.sender.clone(), recipient: c.recipient.clone(),
+                    tenant: shown_tenant, campaign: c.labels.campaign.clone(), domain, queue: queue_label,
+                    reason: update.reason.clone(), attempt: c.attempts, meta: detailed_meta(c.meta.view_of()),
+                })
+            }
         }
     }
     if e.has_pending() { e.commit(now)? }
