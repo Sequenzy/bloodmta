@@ -6,7 +6,10 @@ external networking for the trials. The endpoints have different response
 contracts. A throughput comparison cannot establish equivalent durability,
 API compatibility or production readiness.
 
-## Build the candidate in a fresh directory
+The Linux server HTTP 201 chart uses a [separate v9 build and procedure](RETAINED.md).
+That report also contains the v8 append control and a second client experiment.
+
+## Build the original candidate in a fresh directory
 
 From a full clone containing these reports, with Blood 0.0.23 on PATH and
 the [build prerequisites](../../../../../README.md#try-it-on-loopback)
@@ -97,16 +100,18 @@ ratios against the older build. They retain its measurements.
 From the repository root, run `python3 bench/mta/results/deferred/dkim-stack/chart_data.py`
 with `--output` pointing to an empty directory. Compare the resulting
 `benchmarks.json` and `trials.csv` with the files in [site](../../../../../site).
-The CSV retains all 540 trials. The 252 original trials keep their
+The CSV retains all 648 trials. The 252 original trials keep their
 labels. Each of the four server v7 series adds 36 BloodMTA and 36 KumoMTA
 trials. The [tuned report](TUNED.md) links to the earlier builds, both
 clients and individual rounds. The CSV numbers the second run’s three
-rounds 4–6 in each six-round series.
+rounds 4–6 in each six-round series. The 108 retained-journal trials
+follow the original 540 rows. They use the confirmed window and leave
+delivery-only, write-volume and POST latency fields blank.
 
 Run `node bench/mta/results/deferred/dkim-stack/check_site.js` from the
 repository root to check all 32 chart views, links, metric values and bar
 lengths. The page opens on the Linux server and SMTP default. HTTP 201
-uses the original stream client on both hosts, with the tuned v7 build
+uses the original stream client on both hosts, with the prewritten v9 build
 on the server and the original v6 build on the laptop. CPU usage is
 the median of process CPU seconds divided by elapsed time and the number of
 available logical CPUs, expressed as a percentage. Use CPU time per email

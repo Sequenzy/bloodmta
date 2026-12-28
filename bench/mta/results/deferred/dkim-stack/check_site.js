@@ -53,7 +53,7 @@ for (const [group, param] of [
 }
 assert(html.includes('data-host="server" aria-pressed="true"'));
 assert(html.includes('data-policy="default" aria-pressed="true"'));
-const policies = ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'];
+const policies = ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed', 'http201v9'];
 assert(!html.includes('<select') && !html.includes('Build and client'));
 assert(html.includes('data-metric="rate" aria-pressed="true"'));
 elements.method.textContent = html.split('<p id="method">')[1].split('</p>')[0];
@@ -77,14 +77,14 @@ function inspect(hostIndex, policyIndex, metric) {
   const mode = policy.startsWith('http201') ? 'http201' : policy;
   assert.equal(elements.comparison.hidden, mode !== 'http201');
   if (mode === 'http201') {
-    assert.equal(policy, host === 'server' ? 'http201v7tuned' : 'http201');
-    assert(elements.comparison.textContent.includes(host === 'server' ? 'Tuned v7' : 'Original v6'));
+    assert.equal(policy, host === 'server' ? 'http201v9' : 'http201');
+    assert(elements.comparison.textContent.includes(host === 'server' ? 'Prewritten v9' : 'Original v6'));
     const hits = data[host][policy].reduce((sum, row) => sum + row[policy].hits, 0);
-    assert(elements.comparison.textContent.includes(hits + ' of ' + (policyIndex >= 4 ? 36 : 18) + ' pairs.'));
+    assert(elements.comparison.textContent.includes(hits + ' of ' + 18 + ' pairs.'));
     assert(elements.comparison.textContent.includes('stream client'));
   }
   const http = policyIndex >= 2;
-  const reserved = policy.startsWith('http201v7');
+  const reserved = policy === 'http201v9';
   assert.equal(elements.hosts.children[hostIndex]['aria-pressed'], 'true');
   assert.equal(elements.hosts.children[1 - hostIndex]['aria-pressed'], 'false');
   for (const button of elements.options.children) {
@@ -94,19 +94,19 @@ function inspect(hostIndex, policyIndex, metric) {
     assert.equal(button['aria-pressed'], String(button.dataset.metric === metric));
   }
   const report = ['', '', '/http-201-full.json', '/http-202-full.json', '/http-201-reserved.json', '/http-201-framed.json', '/http-201-tuned-stream.json', '/http-201-tuned-prebuilt.json'][policyIndex];
-  assert(elements.raw.href.endsWith('/dkim-stack/' + host + report));
+  assert(elements.raw.href.endsWith(reserved ? '/dkim-stack/RETAINED.md' : '/dkim-stack/' + host + report));
   assert(elements.raw.href.includes(http ? '/blob/main/' : '/tree/main/'));
   assert.equal(elements.conditions.textContent, data[host].conditions);
   assert(
     elements.method.textContent.includes(
-      ['forced sync', 'default RocksDB', 'HTTP 201', 'provisional', 'experimental v7', 'prebuilt HTTP', 'original stream', 'prebuilt HTTP'][policyIndex],
+      ['forced sync', 'default RocksDB', 'HTTP 201', 'provisional', 'experimental v7', 'prebuilt HTTP', 'original stream', 'prebuilt HTTP', 'v9 journal'][policyIndex],
     ),
   );
   assert.equal(elements['smtp-setup'].hidden, http);
   assert.equal(elements['http-setup'].hidden, !http);
   assert.equal(elements['reserved-setup'].hidden, !reserved);
   assert.equal(elements['other-runs'].hidden, !reserved);
-  assert.equal(elements['tuned-setup'].hidden, policyIndex < 6);
+  assert.equal(elements['retained-setup'].hidden, !reserved);
   assert.equal(elements.confirmation.hidden, !http);
   assert.equal(elements['extra-checks'].hidden, host !== 'laptop' || policy !== 'http201');
   assert(
@@ -119,7 +119,7 @@ function inspect(hostIndex, policyIndex, metric) {
       }[metric],
     ),
   );
-  if (metric !== 'rate') assert(elements.notice.textContent.includes(reserved ? 'six' : 'three'));
+  if (metric !== 'rate') assert(elements.notice.textContent.includes('three'));
   assert.equal(elements.chart.children.length, 18);
   assert.equal(elements['cpu-note'].hidden, metric === 'peak');
   const rows = http ? data[host][policy] : data[host].rows;
@@ -130,7 +130,7 @@ function inspect(hostIndex, policyIndex, metric) {
     const cap = elements.chart.children[j * 3];
     assert.equal(cap.children[0].textContent, g.label);
     if (metric === 'rate')
-      assert.equal(cap.children[1].textContent, g[policy].ratio.toFixed(2) + '× · ' + g[policy].hits + (reserved ? '/6' : '/3'));
+      assert.equal(cap.children[1].textContent, g[policy].ratio.toFixed(2) + '× · ' + g[policy].hits + '/3');
     else assert.equal(cap.children.length, 1);
     for (let k = 1; k <= 2; k++) {
       const bar = elements.chart.children[j * 3 + k],
@@ -171,14 +171,19 @@ setImmediate(() => {
     assert.equal(data.laptop[key], undefined);
     assert.equal(data.server[key].length, 6);
   }
+  assert(html.includes('dkim-stack/RETAINED.md'));
+  for (const key of ['http201v8', 'http201v9', 'http201v9prebuilt']) {
+    assert.equal(data.laptop[key], undefined);
+    assert.equal(data.server[key].length, 6);
+  }
   inspect(0, 1, 'rate');
   elements.options.children[2].onclick();
-  inspect(0, 6, 'rate');
+  inspect(0, 8, 'rate');
   for (const hostIndex of [1, 0]) {
     elements.hosts.children[hostIndex].onclick();
     for (const tab of elements.options.children) {
       tab.onclick();
-      const build = hostIndex === 0 && tab.dataset.policy === 'http201' ? 'http201v7tuned' : tab.dataset.policy;
+      const build = hostIndex === 0 && tab.dataset.policy === 'http201' ? 'http201v9' : tab.dataset.policy;
       for (const metric of elements.metrics.children) {
         metric.onclick();
         inspect(hostIndex, policies.indexOf(build), metric.dataset.metric);
@@ -189,6 +194,6 @@ setImmediate(() => {
   elements.hosts.children[1].onclick();
   inspect(1, 2, 'peak');
   elements.hosts.children[0].onclick();
-  inspect(0, 6, 'peak');
+  inspect(0, 8, 'peak');
   console.log('Both hosts, all 32 views, HTTP 201 stream results, CPU, peak RAM, hits, bars and links passed.');
 });

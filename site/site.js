@@ -17,7 +17,7 @@ const methods = {
   default: byId('method').textContent,
   http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
-  http201v7tuned: 'Tuned v7 uses the original stream client. BloodMTA waits for disk sync before returning 201.',
+  http201v9: 'The v9 journal retains delivery outcomes. BloodMTA waits for disk sync before returning HTTP 201.',
 };
 const reports = byId('raw').href;
 let host = 'server';
@@ -25,8 +25,8 @@ let mode = 'default';
 let metric = 'rate';
 
 function render(data) {
-  const tuned = host === 'server' && mode === 'http201';
-  const policy = tuned ? 'http201v7tuned' : mode;
+  const retained = host === 'server' && mode === 'http201';
+  const policy = retained ? 'http201v9' : mode;
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
   const unit = {
@@ -46,25 +46,25 @@ function render(data) {
   byId('method').textContent = methods[policy];
   byId('smtp-setup').hidden = http;
   byId('http-setup').hidden = !http;
-  byId('reserved-setup').hidden = !tuned;
+  byId('reserved-setup').hidden = !retained;
   byId('confirmation').hidden = !http;
   byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
   const comparison = byId('comparison');
   comparison.hidden = mode !== 'http201';
   if (!comparison.hidden) {
     const hits = rows.reduce((sum, row) => sum + row[policy].hits, 0);
-    const trials = rows.length * (tuned ? 6 : 3);
-    const version = tuned ? 'Tuned v7' : 'Original v6';
+    const trials = rows.length * 3;
+    const version = retained ? 'Prewritten v9' : 'Original v6';
     comparison.textContent = version + ' with the stream client reached 2× KumoMTA in ' + hits + ' of ' + trials + ' pairs.';
   }
-  byId('tuned-setup').hidden = !tuned;
-  byId('other-runs').hidden = !tuned;
-  const report = tuned ? 'http-201-tuned-stream.json' : 'http-' + policy.slice(4) + '-full.json';
-  byId('raw').href = http
+  byId('retained-setup').hidden = !retained;
+  byId('other-runs').hidden = !retained;
+  const report = 'http-' + policy.slice(4) + '-full.json';
+  byId('raw').href = retained ? reports.replace('/tree/', '/blob/') + '/RETAINED.md' : http
     ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
     : reports + '/' + host;
   byId('unit').textContent = unit;
-  byId('notice').textContent = metric !== 'rate' ? 'Median of ' + (tuned ? 'six' : 'three') + ' trials per workload'
+  byId('notice').textContent = metric !== 'rate' ? 'Median of three trials per workload'
     : 'Paired median vs KumoMTA · rounds reaching 2×';
   byId('cpu-note').hidden = metric === 'peak';
   const chart = byId('chart');
@@ -77,7 +77,7 @@ function render(data) {
     caption.append(title);
     if (metric === 'rate') {
       const ratio = document.createElement('span');
-      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + (tuned ? '/6' : '/3');
+      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + '/3';
       caption.append(ratio);
     }
     chart.append(caption);
