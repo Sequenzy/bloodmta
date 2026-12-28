@@ -108,6 +108,19 @@ pub struct Outbound {
     pub body_from: u64
 }
 
+/// Metadata snapshot for outbound live tracing, read only when a tracer is attached.
+pub struct TraceMeta {
+    pub ready_queue: str
+    pub egress_pool: str
+    pub egress_source: str
+    pub domain: str
+    pub routing_domain: str
+    pub campaign: str
+    pub tenant: str
+    pub sender: str
+    pub recipient: str
+}
+
 pub linear struct Engine {
     priv store: spool.Store
     priv scheduler: queue.Scheduler
@@ -158,7 +171,7 @@ priv struct PendingBounce { priv envelopes: Vec<mail.Envelope>, priv body: std.b
 priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event, priv detail: Option<DetailedEvent> = .None }
 
 /// From where to where.
-priv struct Lane { priv source: str, priv domain: str }
+priv struct Lane { priv source: str, priv domain: str, priv routing_domain: str = "", priv pool: str = "" }
 
 /// How to reach a site.
 pub struct Way {
@@ -166,6 +179,8 @@ pub struct Way {
     pub route: dns.Route
     /// The name of the source to send from, or an empty text for any address.
     pub source: str
+    /// The name of the pool that selected `source`, or empty if unnamed/none.
+    pub pool: str = ""
     /// Messages to send over one connection.
     pub per_connection: u32
 }
@@ -288,22 +303,70 @@ pub fn Engine.take_detailed(mut e: Engine) -> Vec<DetailedEvent> { std.mem.repla
 /// Snapshot of committed retained-journal segment watermarks for read-only consumers.
 pub fn Engine.event_marks(e: Engine) -> (str, Vec<spool.SegmentMark>) { e.store.event_marks() }
 
-priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane {
+priv fn pool_key(settings: Settings, id: u64) -> u64 {
     // Local IDs can be identical in different worker queues. Keep pool
     // selection stable on retry without correlating those independent IDs.
-    let key = if settings.worker_id == 0 || settings.pools.is_empty() { id } else { id ^ std.hash.mix64(settings.worker_id) }
-    Lane { source: source_for(settings.pools, m.sender, key), domain: dns.to_lower(smtp.domain_of(m.recipient)) }
+    if settings.worker_id == 0 || settings.pools.is_empty() { id } else { id ^ std.hash.mix64(settings.worker_id) }
+}
+
+priv fn lookup_domain(lane: Lane) -> str {
+    if lane.routing_domain.is_empty() { lane.domain.clone() } else { lane.routing_domain.clone() }
+}
+
+priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane {
+    let (source, pool) = if settings.pools.is_empty() { ("", "") }
+        else { source_and_pool(settings.pools, m.sender, pool_key(settings, id)) }
+    Lane { source, domain: dns.to_lower(smtp.domain_of(m.recipient)), routing_domain: "", pool }
 }
 
 priv fn queue_name(m: mail.Envelope, lane: Lane) -> str {
     // No field can hold a line break, so two senders cannot share a name by accident.
-    "${m.campaign}\n${m.tenant}\n${lane.source}\n${lane.domain}"
+    if lane.routing_domain.is_empty() { "${m.campaign}\n${m.tenant}\n${lane.source}\n${lane.domain}" }
+    else { "${m.campaign}\n${m.tenant}\n${lane.source}\n${lane.domain}\n${lane.routing_domain}" }
 }
 
 priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 {
     let lane = lane_of(e.settings, envelope, id)
-    if e.admin.labels.len() > 0 && e.admin.labels.lookup(id) is .Some(labels) { return label_queue(mut e, labels, lane) }
+    if e.admin.labels.len() > 0 && e.admin.labels.lookup(id) is .Some(labels) {
+        if !labels.egress_pool.is_empty() {
+            if source_for_pool(e.settings.pools, labels.egress_pool, pool_key(e.settings, id)) is .Some(src) {
+                lane.source = src
+                lane.pool = labels.egress_pool.clone()
+            }
+        }
+        if !labels.routing_domain.is_empty() {
+            lane.routing_domain = labels.routing_domain.clone()
+        }
+        return label_queue(mut e, labels, lane)
+    }
     lane_queue(mut e, queue_name(envelope, lane), lane)
+}
+
+pub fn Engine.has_pool(e: Engine, name: str) -> bool { has_pool(e.settings.pools, name) }
+
+pub fn Engine.default_retry(e: Engine) -> queue.RetryPolicy { e.settings.retry }
+
+pub fn Engine.site_trace_info(e: Engine, site: u32) -> (str, str, str) {
+    let .Some(way) = e.routes.get_view(site) else { return ("", "", "") }
+    (ready_label(way), way.pool.clone(), way.source.clone())
+}
+
+pub fn Engine.outbound_trace_meta(e: Engine, m: Outbound) -> TraceMeta {
+    let (ready_queue, egress_pool, egress_source) = e.site_trace_info(m.site)
+    let lane = if m.queue.to_u64() < e.lanes.len() { e.lanes[m.queue.to_u64()].clone() }
+        else { Lane { source: "", domain: dns.to_lower(smtp.domain_of(m.envelope.recipient)) } }
+    let campaign = m.envelope.campaign.clone()
+    let tenant = visible_tenant(m.envelope.tenant)
+    let routing_domain = lane.routing_domain.clone()
+    if e.admin.labels.len() > 0 && e.admin.labels.get_view(m.id) is .Some(ov) {
+        campaign = ov.campaign.clone()
+        tenant = visible_tenant(ov.tenant)
+        if !ov.routing_domain.is_empty() { routing_domain = ov.routing_domain.clone() }
+    }
+    TraceMeta {
+        ready_queue, egress_pool, egress_source, domain: lane.domain, routing_domain,
+        campaign, tenant, sender: m.envelope.sender.clone(), recipient: m.envelope.recipient.clone(),
+    }
 }
 
 priv fn lane_queue(mut e: Engine, name: str, lane: Lane) -> u32 {
@@ -638,9 +701,12 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
         for d in move std.mem.replace(mut e.admin.ending_detailed, Vec.new<DetailedEvent>()) { e.detailed.push(move d) }
     }
     for d in move staged_detailed { e.detailed.push(move d) }
+    let admin_on = e.settings.queue_admin
+    let now_ms = if admin_on { now.to_u64() * 1000 } else { 0 }
     for a in move arriving {
         let id = lane_queue(mut e, a.queue, a.lane)
         e.scheduler.add(id, a.ref.token(), now)
+        if admin_on { touch_queue(mut e, id, now_ms) }
         e.events.push(move a.event)
         if move a.detail is .Some(d) { e.detailed.push(move d) }
     }

@@ -16,32 +16,61 @@ priv struct HttpJob {
 
 priv struct HttpResult { priv client: Waiting, priv result: Result<Intent, Answer> }
 
-priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer } {
+priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, armed: std.sync.Atomic<bool>) needs { std.sys.Fs, dkim.Signer } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
         // The loop reserves worst-case quota for the whole working prefix.
         // This snapshot is only for preparation. Actual debits stay on the loop.
         let result = try prepare_submit(config, "", job.counted, job.quotas, job.request, job.known, job.events, job.round, job.now, job.ticks)
         if done.try_send(HttpResult { client: job.client, result: move result }) is .Err(_) { return }
-        if wake is .Some(signal) { signal.wake() }
+        if wake is .Some(signal) && claim_wake(armed) { signal.wake() }
     }
 }
 
-@inline priv fn with_http(mut s: Server, width: u64, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, dkim.Signer } fails { std.sys.IoError } {
+priv struct HttpPlacement {
+    priv barrier: std.sync.Barrier
+    priv failed: std.sync.Atomic<bool>
+    priv fast_only: bool
+}
+
+priv fn HttpPlacement.restore(p: HttpPlacement, bound: bool) needs { Placement } {
+    if bound && !Placement.unpin() { p.failed.store(true, .Release) }
+}
+
+priv fn run_http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, armed: std.sync.Atomic<bool>, placement: HttpPlacement) needs { std.sys.Fs, dkim.Signer, Placement } {
+    let bound = pin_fast_worker(placement.barrier, placement.fast_only)
+    http_worker(config, jobs, done, wake, armed)
+    placement.restore(bound)
+}
+
+@inline priv fn with_http(mut s: Server, width: u64, fast_only: bool, armed: std.sync.Atomic<bool>, run: |mut Server, std.sync.Channel<HttpJob>, std.sync.Channel<HttpResult>, Option<std.sys.Waker>| -> Result<(), std.sys.IoError>) needs { std.tasks.Tasks, std.sys.Fs, dkim.Signer, Placement } fails { std.sys.IoError } {
     let wake: Option<std.sys.Waker> = if width > 0 { .Some(s.waker()?) } else { .None }
     let config = s.config.clone()
     let jobs = std.sync.Channel.new<HttpJob>(0)
     let done = std.sync.Channel.new<HttpResult>(0)
+    let placement = HttpPlacement { barrier: std.sync.Barrier.new(width + 1), failed: std.sync.Atomic.new(false), fast_only }
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if width > 0 {
-            for _ in 0..width { workers.push_linear(fork { http_worker(config, jobs, done, wake) }) }
+            for _ in 0..width {
+                workers.push_linear(fork { run_http_worker(config, jobs, done, wake, armed, placement) })
+            }
+        }
+        // The socket loop can spawn a writer on demand. Leave its mask
+        // intact so new carriers inherit the full set of allowed CPUs.
+        if fast_only {
+            let _ = placement.barrier.wait()
+            let _ = placement.barrier.wait()
         }
         result = run(mut s, jobs, done, wake)
         std.sync.Channel.close(jobs)
         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
     }
+    finish_http(mut s, move wake, move jobs, move done, placement.failed.load(.Acquire), move result)?
+}
+
+priv fn finish_http(mut s: Server, move wake: Option<std.sys.Waker>, move jobs: std.sync.Channel<HttpJob>, move done: std.sync.Channel<HttpResult>, failed: bool, move result: Result<(), std.sys.IoError>) fails { std.sys.IoError } {
     match move wake { .Some(w) => w.release(), .None => {} }
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move done)
@@ -50,11 +79,15 @@ priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.s
     s.api_active = false
     for c in mut s.api_clients { c.working = false; c.prepared = .None }
     result?
+    if failed { fail std.sys.io(.Invalid, "restore CPU affinity") }
 }
 
 /// Extend only a prefix of independent requests. An observation, duplicate
 /// key, quota, or capacity barrier waits until all earlier work resolves.
 priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    // Jobs always cover a prefix. A completion alone cannot extend it
+    // when the last waiting request is already assigned.
+    if s.api_ready.is_empty() || s.api_clients[s.api_ready[s.api_ready.len() - 1].at].working { return }
     let count = submission_count(s, now)
     let events = event_status(s)
     let ticks = if s.quotas.is_empty() { 0u64 } else { std.sys.Clock.now() / 1_000_000 }
@@ -93,7 +126,14 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
         if c.prepared is .Some(_) && (!ordered || ready + 1 == group) { ready += 1 }
     }
     s.api_active = group > 0
-    if ready < std.num.min(6, group) || ready == 0 { return }
+    // Aim for two batches plus a returning client. Eight live clients
+    // can start a sync at three results, sixteen at six. Always take
+    // all eligible results and never wait for an undispatched request.
+    if ready == 0 { return }
+    let live = 0u64
+    for client in s.api_clients { if client.link.live { live += 1 } }
+    let goal = std.num.min(6, std.num.max(3, live.saturating_sub(1) / 2))
+    if ready < std.num.min(goal, group) { return }
     let clients = Vec.with_capacity<Waiting>(ready)
     let items = Vec.with_capacity<Result<Intent, Answer>>(ready)
     for w in s.api_ready {
@@ -110,7 +150,7 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
     let (answers, pending) = stage_journal_tail(mut s, move items, now)
     let problem: Option<std.sys.IoError> = .None
     if !pending.is_empty() {
-        let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len())
+        let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len(), live)
         problem = move error
         resolve_journal(mut answers, pending, safe)
     }
@@ -137,8 +177,9 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
 /// Keep the queue writer on one carrier until completion. Only complete
 /// earlier deliveries and prepare requests while it runs. The caller
 /// publishes this batch's exact replies even on a concurrent poll error.
-priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks } {
-    if count < 3 || wake is .None || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
+priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<std.sys.Waker>, now: u64, count: u64, live: u64) -> (bool, Option<std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers, std.tasks.Tasks } {
+    // Even a small tail can overlap reads from the preceding group.
+    if (count < 3 && count >= live) || wake is .None || std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved) < 2 {
         return (commit_journal(mut s, now), .None)
     }
     s.last_commit_ms = now
@@ -172,4 +213,16 @@ priv fn sync_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, wake: Option<s
     s.disk_error = !ok
     if ok { s.receipt_count = s.engine.receipt_count() } else { s.receipt_error = true }
     (ok, move problem)
+}
+
+/// Only use the pool when HTTP is the sole submission path. On hybrid
+/// machines leave one fast core available for the loop and disk writes.
+priv fn http_plan(config: Config, budget: u64) -> (u64, bool) needs { Placement } {
+    let .Some(api) = config.api else { return (0, false) }
+    if budget == 0 || api.sign_on_delivery || !api.journal_receipts ||
+        (api.login.message_rate.count != 0 && api.login.message_rate.count.to_u64() < 2 * MAX_SUBMISSION_RECIPIENTS) ||
+        !config.relay_from.is_empty() || !config.auth.is_empty() { return (0, false) }
+    let slots = std.num.min(budget, API_CONNECTIONS)
+    let fast = if config.signing.is_empty() { 0u64 } else { Placement.fast_cores() }
+    if fast >= 3 { (std.num.min(slots, fast - 1), true) } else { (slots, false) }
 }
