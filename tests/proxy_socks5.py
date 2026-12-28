@@ -280,7 +280,7 @@ def test_inbound_proxy_v1_v2_starttls_and_fail_closed():
     cfg = f'''
 hostname = "mx.bloodmta.test"
 listen = ["127.0.0.1:{p_trusted}", "127.0.0.1:{p_untrusted}"]
-relay_from = ["198.51.100.0/24", "2001:db8::42", "127.0.0.1"]
+relay_from = ["198.51.100.0/24", "2001:db8::/32", "127.0.0.1"]
 spool = "__SPOOL__"
 smart_host = "127.0.0.1"
 remote_port = {sink.server_address[1]}
@@ -292,7 +292,7 @@ key_file = "{key}"
 [[proxy_protocol]]
 listen = "127.0.0.1:{p_trusted}"
 trusted_proxies = ["127.0.0.1/32"]
-timeout_ms = 500
+timeout_ms = 200
 
 [[proxy_protocol]]
 listen = "127.0.0.1:{p_untrusted}"
@@ -362,7 +362,8 @@ max_receipts = 100
             pass
         s.close()
 
-        # 10. Timeout awaiting PROXY header MUST fail closed with zero bytes (no 421!).
+        # 10. Sub-second timeout (200 ms) awaiting PROXY header MUST fail closed promptly (< 600 ms) with zero bytes!
+        t0 = time.monotonic()
         s = socket.create_connection(("127.0.0.1", p_trusted), timeout=5)
         s.settimeout(3)
         try:
@@ -370,7 +371,9 @@ max_receipts = 100
             assert s.recv(1024) == b""
         except (ConnectionResetError, BrokenPipeError):
             pass
+        elapsed = time.monotonic() - t0
         s.close()
+        assert elapsed < 0.75, f"sub-second PROXY timeout took {elapsed:.3f}s (expected < 0.75s)"
 
         got = sink.wait_for(6)
         by_rcpt = {rcpt[0]: body for _, rcpt, body in got}
@@ -534,7 +537,9 @@ def test_outbound_socks5_noauth_auth_domain_tls_and_recovery():
     dns = FakeDns({
         ("example.org", "MX"): [(10, "mx.example.org")],
         ("mx.example.org", "A"): ["127.0.0.1"],
+        ("_smtp._tls.example.org", "TXT"): [b"v=TLSRPTv1; rua=mailto:tls@example.org"],
     })
+    dns.TYPES = {**FakeDns.TYPES, 16: "TXT"}
     cfg_noauth = f'''
 hostname = "mx.bloodmta.test"
 listen = ["127.0.0.1:{smtp_port}"]
@@ -735,6 +740,80 @@ sources = {{ socks-rec = 1 }}
         assert len(got) == 1 and got[0][1] == ["rec@example.org"]
         m4.stop()
         print("ok   outbound SOCKS5 outage deferral and automatic recovery", flush=True)
+
+        # 5. socks5h:// with smart_host MUST still send IPv4 ATYP=0x01 (never "smart-host" ATYP=0x03).
+        sink.mail.clear()
+        socks_rec.targets.clear()
+        smtp_port5 = free_port()
+        cfg_sh = f'''
+hostname = "mx.bloodmta.test"
+listen = ["127.0.0.1:{smtp_port5}"]
+relay_from = ["127.0.0.1/32"]
+spool = "__SPOOL__"
+remote_port = {sink_port}
+smart_host = "127.0.0.1"
+outbound_tls = "off"
+
+[[source]]
+name = "socks-sh"
+socks5_proxy_server = "socks5h://127.0.0.1:{recover_proxy_port}"
+
+[[pool]]
+sources = {{ socks-sh = 1 }}
+'''
+        m5 = CustomMta("socks5h-smarthost", cfg_sh)
+        with smtplib.SMTP("127.0.0.1", smtp_port5, timeout=10) as c:
+            c.sendmail("ann@example.org", ["sh@example.org"], message("smarthost-socks5h"))
+        got = sink.wait_for(1, seconds=10)
+        assert len(got) == 1 and (0x01, "127.0.0.1", sink_port) in socks_rec.targets, socks_rec.targets
+        m5.stop()
+        print("ok   outbound socks5h:// with smart_host uses IPv4 ATYP=0x01", flush=True)
+
+        # 6. SOCKS5 proxy outage with transport_security (MTA-STS + TLS-RPT) enabled MUST defer cleanly without panic!
+        dead_port = free_port()
+        smtp_port6 = free_port()
+        cfg_ts = f'''
+hostname = "mx.bloodmta.test"
+listen = ["127.0.0.1:{smtp_port6}"]
+relay_from = ["127.0.0.1/32"]
+spool = "__SPOOL__"
+remote_port = {sink_port}
+outbound_tls = "opportunistic"
+
+[dns]
+servers = ["127.0.0.1:{dns.port}"]
+allow_local_delivery = true
+
+[transport_security]
+mta_sts = true
+tls_rpt = true
+
+[limits]
+backoff_seconds = 1
+[retry]
+first_seconds = 1
+longest_seconds = 2
+
+[[source]]
+name = "socks-dead"
+socks5_proxy_server = "127.0.0.1:{dead_port}"
+socks5_proxy_timeout_ms = 200
+
+[[pool]]
+sources = {{ socks-dead = 1 }}
+'''
+        m6 = CustomMta("socks5-ts-outage", cfg_ts)
+        with smtplib.SMTP("127.0.0.1", smtp_port6, timeout=10) as c:
+            c.sendmail("ann@example.org", ["ts@example.org"], message("socks-ts-outage"))
+        deadline = time.monotonic() + 8
+        while not m6.events("deferred"):
+            assert time.monotonic() < deadline and m6.process.poll() is None, m6.text()[-1000:]
+            time.sleep(0.02)
+        def_ev = m6.events("deferred")[-1]
+        assert "SOCKS5" in def_ev["why"] and "mx.example.org" in def_ev["why"], def_ev
+        assert "MTA-STS:" not in def_ev["why"], def_ev
+        m6.stop()
+        print("ok   outbound SOCKS5 outage with transport_security defers cleanly without panic", flush=True)
     finally:
         if socks_rec is not None:
             socks_rec.shutdown()

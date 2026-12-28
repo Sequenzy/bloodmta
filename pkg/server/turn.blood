@@ -70,6 +70,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         }
     }
     notify_redis_if_needed(s)
+    sweep_handshakes(mut s, now)
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
     else if s.shaping is .Some(sh) && sh.next_expiry_ms() is .Some(exp) && now >= exp {
         let expired = sh.expire(now)
@@ -165,6 +166,7 @@ priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
     } else if s.engine.has_pending() { wake = std.num.min(wake, s.last_commit_ms + LINGER_MS) }
     if s.looking > 0 || s.authenticating > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
     if s.xfer_inflight > 0 || s.xfer_jobs.any({ j => j.status == .Running }) { wake = std.num.min(wake, now + 50) }
+    if handshake_deadline(s) is .Some(dl) { wake = std.num.min(wake, dl) }
     for p in s.paused {
         if !is_paused(s, p) { continue }
         if can_resume(s, p, now) { return 0 }
@@ -379,6 +381,77 @@ priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, saf
     }
 }
 
+/// Earliest active PROXY or SOCKS5 handshake deadline (O(1) no-op when unconfigured).
+priv fn handshake_deadline(s: Server) -> Option<u64> {
+    let api_pp = s.config.api is .Some(a) && a.proxy_protocol is .Some(_)
+    if s.proxy_slots.is_empty() && s.socks5_slots.is_empty() && !api_pp { return .None }
+    let earliest: Option<u64> = .None
+    if api_pp {
+        for i in 0..s.api_clients.len() {
+            if s.api_clients[i].link.live && s.api_clients[i].awaiting_proxy {
+                let d = s.api_clients[i].link.deadline_ms
+                earliest = .Some(std.num.min(earliest ?? d, d))
+            }
+        }
+    }
+    if !s.proxy_slots.is_empty() {
+        for i in 0..s.inbound.len() {
+            if s.inbound[i].link.live && is_awaiting_proxy(s, i) {
+                let d = s.inbound[i].link.deadline_ms
+                earliest = .Some(std.num.min(earliest ?? d, d))
+            }
+        }
+    }
+    if !s.socks5_slots.is_empty() {
+        for i in 0..s.outbound.len() {
+            if s.outbound[i].link.live && (is_socks5_handshaking(s, i) || (s.outbound[i].dialing && has_socks5_config(s, i))) {
+                let d = s.outbound[i].link.deadline_ms
+                earliest = .Some(std.num.min(earliest ?? d, d))
+            }
+        }
+    }
+    earliest
+}
+
+/// Enforces sub-second PROXY and SOCKS5 handshake deadlines promptly on every turn
+/// (zero overhead when neither feature is configured).
+priv fn sweep_handshakes(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, policy.Policy } {
+    let api_pp = s.config.api is .Some(a) && a.proxy_protocol is .Some(_)
+    if s.proxy_slots.is_empty() && s.socks5_slots.is_empty() && !api_pp { return }
+    if api_pp {
+        for i in 0..s.api_clients.len() {
+            if s.api_clients[i].link.live && s.api_clients[i].awaiting_proxy && now >= s.api_clients[i].link.deadline_ms {
+                s.proxy_rejected_timeout += 1
+                close_api(mut s, i)
+            }
+        }
+    }
+    if !s.proxy_slots.is_empty() {
+        for i in 0..s.inbound.len() {
+            if s.inbound[i].link.live && is_awaiting_proxy(s, i) && now >= s.inbound[i].link.deadline_ms {
+                s.proxy_rejected_timeout += 1
+                close_inbound(mut s, i)
+            }
+        }
+    }
+    if !s.socks5_slots.is_empty() {
+        for i in 0..s.outbound.len() {
+            if !s.outbound[i].link.live || now < s.outbound[i].link.deadline_ms { continue }
+            if is_socks5_handshaking(s, i) {
+                if s.socks5_slots[i].sent_auth { wipe_link_out(mut s.outbound[i].link) }
+                s.socks5_slots[i].active = false
+                s.socks5_slots[i].sent_auth = false
+                s.socks5_slots[i].client.wipe()
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 handshake timed out", true, now)
+            } else if s.outbound[i].dialing && has_socks5_config(s, i) {
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy connect timed out", true, now)
+            }
+        }
+    }
+}
+
 /// Ends connections that have been idle for too long.
 priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, Journal, policy.Policy } {
     if s.shaping is .Some(sh) {
@@ -423,14 +496,12 @@ priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs
                 s.socks5_slots[i].sent_auth = false
                 s.socks5_slots[i].client.wipe()
                 s.socks5_failed += 1
-                s.outbound[i].at = s.outbound[i].targets.len()
-                lose_outbound(mut s, i, "SOCKS5 handshake timed out", now)
+                fail_socks5_outbound(mut s, i, "SOCKS5 handshake timed out", true, now)
                 continue
             }
             if s.outbound[i].dialing && !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
                 s.socks5_failed += 1
-                s.outbound[i].at = s.outbound[i].targets.len()
-                lose_outbound(mut s, i, "SOCKS5 proxy connect timed out", now)
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy connect timed out", true, now)
                 continue
             }
             lose_outbound(mut s, i, "timed out", now)

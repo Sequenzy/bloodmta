@@ -72,6 +72,7 @@ pub struct Socks5Client {
 /// Remains empty (`len == 0`) when no `Source` configures SOCKS5.
 priv struct Socks5Slot {
     priv config: Option<Socks5Config> = .None
+    priv allow_remote_dns: bool = false
     priv active: bool = false
     priv sent_auth: bool = false
     priv client: Socks5Client = Socks5Client {}
@@ -326,9 +327,9 @@ priv fn is_socks5_handshaking(s: Server, i: u64) -> bool {
     i < s.socks5_slots.len() && s.socks5_slots[i].active
 }
 
-priv fn set_socks5_slot(mut s: Server, i: u64, cfg: Socks5Config) {
+priv fn set_socks5_slot(mut s: Server, i: u64, cfg: Socks5Config, allow_remote_dns: bool) {
     while s.socks5_slots.len() <= i { s.socks5_slots.push(Socks5Slot {}) }
-    s.socks5_slots[i] = Socks5Slot { config: .Some(cfg.clone()), active: false, sent_auth: false, client: Socks5Client {} }
+    s.socks5_slots[i] = Socks5Slot { config: .Some(cfg.clone()), allow_remote_dns, active: false, sent_auth: false, client: Socks5Client {} }
 }
 
 priv fn wipe_link_out(mut link: Link) {
@@ -337,6 +338,48 @@ priv fn wipe_link_out(mut link: Link) {
         std.mem.volatile_zero(mut raw)
         link.out = std.bytes.Bytes.new()
         link.sent = 0
+    }
+}
+
+/// Flushes an RFC 1929 auth frame and volatile-zeros `link.out` BEFORE clearing it
+/// as soon as all bytes are sent (or on write error) so plaintext credentials never linger.
+priv fn flush_socks5_auth(mut link: Link, mut poller: std.sys.Poller, at: u64) -> (bool, bool) needs { std.sys.Net, std.sys.Poll } {
+    let healthy = true
+    while healthy && link.sent < link.out.len() {
+        let moved: u64 = 0
+        let blocked = false
+        let _ = with_fd(link.fd) { f =>
+            moved = std.sys.Net.send_from(f, link.out, link.sent) catch {
+                std.sys.IoError { kind: why, .. } => { if is_retry(why) { blocked = true } else { healthy = false }; 0 }
+            }
+            true
+        }
+        link.sent += moved
+        if blocked || moved == 0 { break }
+    }
+    if !healthy {
+        wipe_link_out(mut link)
+        return (false, true)
+    }
+    let done = link.sent >= link.out.len()
+    if done {
+        wipe_link_out(mut link)
+    }
+    let ok = watch(mut link, mut poller, OUTBOUND, at)
+    (ok, done)
+}
+
+/// Erases the cloned password inside `Socks5Slot.config` once a pooled connection is established.
+priv fn wipe_socks5_credentials(mut s: Server, i: u64) {
+    if i >= s.socks5_slots.len() { return }
+    let old = std.mem.replace(mut s.socks5_slots[i].config, .None)
+    if move old is .Some(cfg) {
+        if !cfg.password.is_empty() {
+            let raw = cfg.password.view_of_mut()
+            std.mem.volatile_zero(mut raw)
+            cfg.password.clear()
+        }
+        s.socks5_slots[i].config = .Some(move cfg)
     }
 }
 
@@ -353,9 +396,19 @@ priv fn clear_socks5_slot(mut s: Server, i: u64) {
     s.socks5_slots[i] = Socks5Slot {}
 }
 
-priv fn socks5_target_for(target: Target, resolve_remote: bool) -> Socks5Target {
+/// True when `name` is a real DNS hostname suitable for SOCKS5 ATYP=0x03 remote resolution
+/// (excludes synthetic `"smart-host"` and numeric IPv4/IPv6 literals).
+priv fn is_remote_dns_host(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "smart-host" { return false }
+    if !dns.is_host_name(name) { return false }
+    if (try std.sys.Ipv4Addr.parse(name)) is .Ok(_) { return false }
+    if (try std.sys.Ipv6Addr.parse(name)) is .Ok(_) { return false }
+    true
+}
+
+priv fn socks5_target_for(target: Target, allow_remote_dns: bool) -> Socks5Target {
     let port = target.address.port()
-    if resolve_remote && !target.name.is_empty() && dns.is_host_name(target.name) && target.name.len() <= 255 {
+    if allow_remote_dns && is_remote_dns_host(target.name) {
         return .Domain { host: target.name.clone(), port }
     }
     match target.address {
@@ -365,16 +418,16 @@ priv fn socks5_target_for(target: Target, resolve_remote: bool) -> Socks5Target 
 }
 
 /// Starts the SOCKS5 handshake on an outbound socket right after TCP connect to the proxy finishes.
-/// Returns `false` if starting or flushing failed (caller already closed/advanced via `lose_outbound`).
+/// Returns `false` if starting or flushing failed (caller already closed/advanced via `fail_socks5_outbound`).
 priv fn begin_socks5_handshake(mut s: Server, i: u64, now: u64) -> bool needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
     let .Some(cfg) = s.socks5_slots[i].config else { return true }
     let at = s.outbound[i].at
-    let target = socks5_target_for(s.outbound[i].targets[at], cfg.resolve_remote)
+    let target = socks5_target_for(s.outbound[i].targets[at], s.socks5_slots[i].allow_remote_dns)
     let client = match Socks5Client.start(cfg, target, mut s.outbound[i].link.out) {
         .Ok(c) => move c
         .Err(why) => {
             s.socks5_failed += 1
-            lose_outbound(mut s, i, why, now)
+            fail_socks5_outbound(mut s, i, why, true, now)
             return false
         }
     }
@@ -386,7 +439,7 @@ priv fn begin_socks5_handshake(mut s: Server, i: u64, now: u64) -> bool needs { 
         s.socks5_slots[i].active = false
         s.socks5_slots[i].client.wipe()
         s.socks5_failed += 1
-        lose_outbound(mut s, i, "SOCKS5 proxy connection lost", now)
+        fail_socks5_outbound(mut s, i, "SOCKS5 proxy connection lost", true, now)
         return false
     }
     true
@@ -400,22 +453,27 @@ priv fn handle_outbound_socks5(mut s: Server, i: u64, ev: std.sys.PollEvent, now
         s.socks5_slots[i].sent_auth = false
         s.socks5_slots[i].client.wipe()
         s.socks5_failed += 1
-        lose_outbound(mut s, i, "SOCKS5 proxy connection lost", now)
+        fail_socks5_outbound(mut s, i, "SOCKS5 proxy connection lost", true, now)
         return
     }
     if ev.writable {
-        let had_auth = s.socks5_slots[i].sent_auth
-        if !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) {
-            if had_auth { wipe_link_out(mut s.outbound[i].link) }
+        if s.socks5_slots[i].sent_auth {
+            let (ok, done) = flush_socks5_auth(mut s.outbound[i].link, mut s.poller, i)
+            if done { s.socks5_slots[i].sent_auth = false }
+            if !ok {
+                s.socks5_slots[i].active = false
+                s.socks5_slots[i].sent_auth = false
+                s.socks5_slots[i].client.wipe()
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy connection lost", true, now)
+                return
+            }
+        } else if !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) {
             s.socks5_slots[i].active = false
-            s.socks5_slots[i].sent_auth = false
             s.socks5_slots[i].client.wipe()
             s.socks5_failed += 1
-            lose_outbound(mut s, i, "SOCKS5 proxy connection lost", now)
+            fail_socks5_outbound(mut s, i, "SOCKS5 proxy connection lost", true, now)
             return
-        }
-        if had_auth && is_flushed(s.outbound[i].link) {
-            s.socks5_slots[i].sent_auth = false
         }
     }
     if !ev.readable { return }
@@ -428,7 +486,7 @@ priv fn handle_outbound_socks5(mut s: Server, i: u64, ev: std.sys.PollEvent, now
             s.socks5_slots[i].sent_auth = false
             s.socks5_slots[i].client.wipe()
             s.socks5_failed += 1
-            lose_outbound(mut s, i, "SOCKS5 proxy closed connection during handshake", now)
+            fail_socks5_outbound(mut s, i, "SOCKS5 proxy closed connection during handshake", true, now)
             return
         }
         .Bytes => {}
@@ -440,14 +498,22 @@ priv fn handle_outbound_socks5(mut s: Server, i: u64, ev: std.sys.PollEvent, now
         .NeedMore => {
             if was_method && s.socks5_slots[i].client.stage == .AwaitAuth {
                 s.socks5_slots[i].sent_auth = true
+                let (ok, done) = flush_socks5_auth(mut s.outbound[i].link, mut s.poller, i)
+                if done { s.socks5_slots[i].sent_auth = false }
+                if !ok {
+                    s.socks5_slots[i].active = false
+                    s.socks5_slots[i].sent_auth = false
+                    s.socks5_slots[i].client.wipe()
+                    s.socks5_failed += 1
+                    fail_socks5_outbound(mut s, i, "SOCKS5 proxy connection lost", true, now)
+                }
+                return
             }
             if !flush_link(mut s.outbound[i].link, mut s.poller, OUTBOUND, i) {
-                if s.socks5_slots[i].sent_auth { wipe_link_out(mut s.outbound[i].link) }
                 s.socks5_slots[i].active = false
-                s.socks5_slots[i].sent_auth = false
                 s.socks5_slots[i].client.wipe()
                 s.socks5_failed += 1
-                lose_outbound(mut s, i, "SOCKS5 proxy connection lost", now)
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy connection lost", true, now)
             }
         }
         .Failed { why } => {
@@ -456,11 +522,9 @@ priv fn handle_outbound_socks5(mut s: Server, i: u64, ev: std.sys.PollEvent, now
             s.socks5_slots[i].sent_auth = false
             s.socks5_slots[i].client.wipe()
             s.socks5_failed += 1
-            // Proxy-level auth/protocol errors apply equally to every target on this source.
-            if was_method || was_auth {
-                s.outbound[i].at = s.outbound[i].targets.len()
-            }
-            lose_outbound(mut s, i, why, now)
+            // Proxy-level auth/protocol errors apply equally to every target on this source;
+            // target-level CONNECT errors fail over to the next MX target.
+            fail_socks5_outbound(mut s, i, why, was_method || was_auth, now)
         }
         .Connected { trailing } => {
             s.socks5_slots[i].active = false
