@@ -98,7 +98,13 @@ For each recipient, template variables resolve in this order (later wins):
 3. Per-recipient `substitutions`.
 
 Overriding `email`, `name`, or `to_header` in `substitutions` changes template
-output only; it never alters the SMTP envelope recipient or visible `To` header.
+output only; it never alters the SMTP envelope recipient or the generated `To`
+header on structured or simple-text messages (in a raw MIME template, `To:`
+comes from the template itself).
+
+On `/api/inject/v1`, recipient `metadata` keys `tracking_id` and
+`bounce_classification` are reserved for system-generated event metadata and
+are rejected with `422 invalid_schema`.
 
 ## Request examples
 
@@ -215,19 +221,31 @@ records under one atomic durable receipt:
   HTTP `201` with the receipt and assigned `message_ids`.
 - `POST /v1/validate` always eagerly renders and tests DKIM for all recipients
   even when `deferred_generation: true` is set.
-- **Crash & restart durability**: all deferred records are checksummed in the
-  spool, recovered after `SIGKILL`, and replayable via their receipt key.
+- **Crash, restart & rollback durability**: all deferred records are checksummed
+  in the spool, recovered after `SIGKILL`, and replayable via their receipt key.
+  Each deferred envelope persists the acceptance-time `max_message` ceiling, so
+  lowering `max_message` below queued deferred mail refuses startup safely until
+  the previous limit is restored. Before the first deferred record is staged,
+  BloodMTA durably writes `LOCK/deferred-v1` inside the spool lock directory so
+  older binaries that do not understand deferred envelopes fail closed on open
+  instead of quarantining acknowledged mail. To roll back to a pre-template
+  binary, drain the spool to zero held messages first (`blodmta_queue_messages == 0`)
+  and start from a clean spool (or remove `LOCK/deferred-v1` only once the spool
+  is completely empty).
 - **Delivery materialization & DKIM**: when the scheduler pops a deferred
   message for delivery, it materializes the MIME body from `BLODTPL1` (on the
-  background delivery worker pool when `sign_on_delivery = true`, or inline
-  otherwise), adds deterministic `Date` (from `envelope.received`) and
-  `Message-ID` (using the persisted acceptance hostname), runs `on_message`
-  header edits, rejections, and metadata updates for `dkim_sign` if active,
-  inserts any configured tracking header, enforces `max_message`, computes DKIM
-  signatures over the materialized message, and transmits over SMTP. Permanent
-  template, policy (`5xx`), size, or DKIM header/identity errors close the
-  recipient permanently (`5.6.0`) instead of retrying indefinitely, while
-  transient signer/key failures defer with `4.3.0`.
+  background delivery worker pool whenever `sign_on_delivery = true` or
+  `async_inbound = true` with an active `on_message` hook, or inline otherwise),
+  adds deterministic `Date` (from `envelope.received`), enforces the persisted
+  `max_message` ceiling, runs `on_message` header edits, rejections, and metadata
+  updates for `dkim_sign` if active (presenting the same pre-tracking,
+  pre-generated-`Message-ID` headers to `dkim_sign` as eager mode), inserts any
+  configured tracking header and deterministic `Message-ID` (using the persisted
+  acceptance hostname), computes DKIM signatures over the complete materialized
+  message, and transmits over SMTP. Permanent template, policy (`5xx`), size, or
+  DKIM header/identity errors close the recipient permanently (`5.6.0`) instead
+  of retrying indefinitely, while transient signer/key failures defer with
+  `4.3.0`.
 - **Tradeoffs**: lowers HTTP submission latency and dramatically shrinks spool
   writes for large multi-recipient HTML/attachment batches, while deferring
   body rendering, `on_message` header edits, and DKIM signing to delivery time

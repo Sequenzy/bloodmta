@@ -279,32 +279,7 @@ priv fn push_api_client(mut s: Server, request: HttpRequest, now: u64) -> std.os
 
 priv fn run_one_policy_worker_step(jobs: std.sync.Channel<PolicyJob>, done: std.sync.Channel<PolicyDone>) needs { policy.Policy } {
     let .Ok(job) = jobs.try_recv() else { return }
-    let reply: PolicyDone = match move job {
-        .Rcpt { client, ctx } => .Rcpt { client, decision: policy.Policy.on_rcpt(ctx) }
-        .SmtpMessage { client, ctx, body, orig_cap, max_message } => {
-            match policy.Policy.on_message(ctx) {
-                .Reject { code, enhanced, text } => .SmtpMessage {
-                    client, body, orig_cap, outcome: .Err(policy_smtp_refusal(code, enhanced, text)),
-                }
-                .Accept { mutation } => {
-                    match apply_mutation(move body, move mutation, max_message) {
-                        .Ok((updated, applied)) => .SmtpMessage { client, body: move updated, orig_cap, outcome: .Ok(applied) }
-                        .Err(refusal) => .SmtpMessage { client, body: std.bytes.Bytes.new(), orig_cap, outcome: .Err(refusal) }
-                    }
-                }
-            }
-        }
-        .HttpMessage { client, request, message, kumo_success, ctx, max_message } => {
-            let decision = policy.Policy.on_message(ctx)
-            let outcome = try apply_http_policy_decision(move message, move decision, max_message)
-            .HttpMessage { client, request, kumo_success, outcome }
-        }
-        .HttpTemplate { client, request, batch, max_message } => {
-            let outcome = try evaluate_template_batch_policy(move batch, max_message)
-            .HttpTemplate { client, request, outcome }
-        }
-    }
-    let _ = done.try_send(move reply)
+    let _ = done.try_send(run_policy_job(move job))
 }
 
 test "async_inbound policy workers handle ordinary, eager template, rejected, deferred, and validate HTTP requests" {
@@ -511,5 +486,226 @@ test "eager and deferred max_message accounting match with and without Message-I
             s.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
         }
         s.engine.closed(site)
+    }
+}
+
+test "LOCK/deferred-v1 compatibility marker and max_message downgrade protection" {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, dkim.Ed25519Signer([7u8; 32]), policy.Default } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let cfg = template_config(true, false)
+        cfg.max_message = 8192
+        {
+            let (s, _) = Server.start(cfg.clone(), "/q-compat", mta.Settings { hostname: "mx.example.org" })?
+            defer s.stop_now()
+
+            // Eager submission must NOT create LOCK/deferred-v1 (preserves downgrade compatibility).
+            let eager = r#"{"template_dialect":"Jinja","envelope_sender":"news@example.org","recipients":[{"email":"u@example.test","name":"Ada"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"Hello {{ name }}"}}"#
+            let r1 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "eager-1", body: eager }, 1_800_000_000_000)
+            assert r1.status == 200 && !std.sys.Fs.exists("/q-compat/LOCK/deferred-v1")?
+
+            // First deferred submission durably writes LOCK/deferred-v1 and persists max_message = 8192.
+            let def = r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"u@example.test","name":"Ada"}],"content":{"from":{"email":"news@example.org"},"subject":"Def {{ name }}","text_body":"Hello {{ name }}"}}"#
+            let r2 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "def-1", body: def }, 1_800_000_000_000)
+            assert r2.status == 200 && std.sys.Fs.exists("/q-compat/LOCK/deferred-v1")?
+        }
+
+        // Lowering max_message below acceptance ceiling refuses startup safely (recoverable).
+        let lower = cfg.clone()
+        lower.max_message = 4096
+        match try Server.start(move lower, "/q-compat", mta.Settings { hostname: "mx.example.org" }) {
+            .Ok((bad, _)) => { bad.stop_now(); assert false }
+            .Err(.Spool { why: .BadOption }) => {}
+            .Err(_) => { assert false }
+        }
+
+        // Tampering with LOCK/deferred-v1 (non-empty) fails closed on open.
+        std.sys.Fs.write("/q-compat/LOCK/deferred-v1", b"x")?
+        match try Server.start(cfg.clone(), "/q-compat", mta.Settings { hostname: "mx.example.org" }) {
+            .Ok((bad, _)) => { bad.stop_now(); assert false }
+            .Err(_) => {}
+        }
+        // Restoring the valid 0-byte marker and original max_message recovers cleanly.
+        std.sys.Fs.write("/q-compat/LOCK/deferred-v1", b"")?
+        let (again, _) = Server.start(cfg, "/q-compat", mta.Settings { hostname: "mx.example.org" })?
+        defer again.stop_now()
+        assert again.held() == 2
+    }
+}
+
+test "deferred admission validates DKIM identity across all formats, unsubscribe headers, header count, and reserved metadata" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = template_config(true, false)
+        // Profiled DKIM setup requiring From under news.example.org for envelope sender bounce.example.org.
+        cfg.signing = [dkim.Setup {
+            key: "k-prof", domain: "bounce.example.org", selector: "s1",
+            headers: dkim.default_headers(), oversign: ["from"],
+            identity: .Some(dkim.Identity { from_domain: "news.example.org", signing_domain: "news.example.org", platform: false }),
+        }]
+        if cfg.api is .Some(a) {
+            let login = Login { sender_domains: ["bounce.example.org", "example.org"], ..a.login }
+            cfg.api = .Some(ApiConfig { login, ..a })
+        }
+        let (s, _) = Server.start(cfg, "/q", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        // 1. SimpleText generates From: bounce.example.org which violates profiled From=news.example.org -> rejected at admission.
+        let bad_simple = r#"{"deferred_generation":true,"envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test"}],"content":{"subject":"Hi","text":"Hello"}}"#
+        let r1 = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", authorized: true, key: "id-1", body: bad_simple }, 1000)
+        assert r1.status == 422 && r1.body.contains("\"code\":\"invalid_headers\"") && s.held() == 0
+
+        // 2. Structured with non-ASCII List-Unsubscribe is rejected at deferred admission (matches eager).
+        let bad_unsub_utf8 = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"a@news.example.org"},"subject":"Hi","text_body":"ok","headers":{"List-Unsubscribe":"<https://example.org/café>"}}}"#
+        let r2 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "unsub-1", body: bad_unsub_utf8 }, 1000)
+        assert r2.status == 422 && s.held() == 0
+
+        // 3. Structured with 976-byte List-Unsubscribe-Post (21 + 2 + 976 = 999 > 998) is rejected at deferred admission.
+        let long_post = "a".repeat(976)
+        let bad_unsub_len = "{\"template_dialect\":\"Static\",\"deferred_generation\":true,\"envelope_sender\":\"b@bounce.example.org\",\"recipients\":[{\"email\":\"u@example.test\"}],\"content\":{\"from\":{\"email\":\"a@news.example.org\"},\"subject\":\"Hi\",\"text_body\":\"ok\",\"headers\":{\"List-Unsubscribe-Post\":\"$long_post\"}}}"
+        let r3 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "unsub-2", body: bad_unsub_len }, 1000)
+        assert r3.status == 422 && s.held() == 0
+
+        // 4. Raw MIME with 999 headers + generated Date & Message-ID (1001 > 1000) is rejected at deferred admission.
+        let many_hdrs = "X-H: 1\\r\\n".repeat(998)
+        let raw_1001 = "From: a@news.example.org\\r\\n$many_hdrs\\r\\nbody"
+        let req_1001 = "{\"template_dialect\":\"Static\",\"deferred_generation\":true,\"envelope_sender\":\"b@bounce.example.org\",\"recipients\":[{\"email\":\"u@example.test\"}],\"content\":\"$raw_1001\"}"
+        let r4 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "hdrs-1001", body: req_1001 }, 1000)
+        assert r4.status == 422 && s.held() == 0
+
+        // 5. Kumo recipient metadata rejects reserved system keys tracking_id and bounce_classification.
+        let bad_meta1 = r#"{"template_dialect":"Static","envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test","metadata":{"tracking_id":"spoof"}}],"content":{"from":{"email":"a@news.example.org"},"subject":"Hi","text_body":"ok"}}"#
+        let r5 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "meta-1", body: bad_meta1 }, 1000)
+        assert r5.status == 422 && s.held() == 0
+        let bad_meta2 = r#"{"template_dialect":"Static","envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test","metadata":{"bounce_classification":"Bad"}}],"content":{"from":{"email":"a@news.example.org"},"subject":"Hi","text_body":"ok"}}"#
+        let r6 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "meta-2", body: bad_meta2 }, 1000)
+        assert r6.status == 422 && s.held() == 0
+
+        // 6. Content-* and Resent-* custom headers (e.g. Content-Language, Resent-Reply-To) are rejected.
+        let bad_res = r#"{"template_dialect":"Static","envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"a@news.example.org"},"subject":"Hi","text_body":"ok","headers":{"Content-Language":"en"}}}"#
+        let r7 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "res-1", body: bad_res }, 1000)
+        assert r7.status == 422 && s.held() == 0
+
+        // 7. Valid structured deferred request matching profiled From=news.example.org succeeds.
+        let ok_prof = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"b@bounce.example.org","recipients":[{"email":"u@example.test"}],"content":{"from":{"email":"a@news.example.org"},"subject":"Hi","text_body":"ok","headers":{"List-Unsubscribe":"<https://example.org/unsub>"}}}"#
+        let r8 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "ok-prof", body: ok_prof }, 1000)
+        assert r8.status == 200 && s.held() == 1
+    }
+}
+
+priv struct DkimHeaderProbe {
+    priv saw_message_id: bool = false
+    priv saw_tracking: bool = false
+    priv calls: u64 = 0
+}
+
+priv layer DkimProbePolicy(state: std.sync.Shared<std.sync.Mutex<DkimHeaderProbe>>): policy.Policy {
+    fn active() -> policy.Active {
+        policy.Active { dkim: true }
+    }
+    fn on_rcpt(_ctx: policy.RcptContext) -> policy.RcptDecision { .Accept }
+    fn on_message(_ctx: policy.MessageContext) -> policy.MessageDecision { .Accept { mutation: policy.MessageMutation {} } }
+    fn queue_config(_ctx: policy.QueueContext, base: policy.QueueConfig) -> policy.QueueConfig { base.clone() }
+    fn select_source(_ctx: policy.SourceContext, default_source: str) -> str { default_source.clone() }
+    fn site_config(_ctx: policy.SiteContext, base: policy.SiteConfig) -> policy.SiteConfig { base }
+    fn dkim_sign(ctx: policy.DkimContext, _available: [dkim.Setup], matching: Vec<dkim.Setup>) -> Vec<dkim.Setup> {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.calls += 1
+            for h in ctx.headers {
+                if std.text.eq_ignore_ascii_case(h.name, "message-id") { st.saw_message_id = true }
+                if std.text.eq_ignore_ascii_case(h.name, "x-track-id") { st.saw_tracking = true }
+            }
+        })
+        matching.clone()
+    }
+    fn observe_log(_record: policy.LogRecord) {}
+}
+
+test "deferred and eager dkim_sign hooks observe identical pre-tracking pre-Message-ID headers" {
+    let probe = std.sync.Shared.new_mutex(DkimHeaderProbe {})
+    defer std.sync.Shared.release_mutex(move probe)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        DkimProbePolicy(probe)
+    } {
+        let cfg = template_config(true, false)
+        cfg.tracking = .Some(reports.TrackingConfig {
+            header_name: "X-Track-Id",
+            secret: Vec.filled<u8>(32, 9u8),
+            dkim_sign: true,
+        })
+        let (s, _) = Server.start(cfg, "/q-dkim-hdrs", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+
+        let eager = r#"{"template_dialect":"Static","envelope_sender":"news@example.org","recipients":[{"email":"e@example.test"}],"content":{"from":{"email":"news@example.org"},"subject":"Eager","text_body":"hello"}}"#
+        let r1 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "dh-1", body: eager }, 1_800_000_000_000)
+        assert r1.status == 200
+
+        let def = r#"{"template_dialect":"Static","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"d@example.test"}],"content":{"from":{"email":"news@example.org"},"subject":"Deferred","text_body":"hello"}}"#
+        let r2 = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "dh-2", body: def }, 1_800_000_000_000)
+        assert r2.status == 200
+
+        s.engine.advance(1_800_000_001)
+        while s.engine.unresolved() is .Some((qid, _)) {
+            s.engine.routed(qid, dns.Route { site: "example.test", hosts: [dns.Host { name: "mx.example.test", addresses: [.V4 { bits: 1 }] }] }, 1_800_000_001)
+        }
+        let .Some((site, _)) = s.engine.connect(1_800_000_001_000) else { assert false; return }
+        s.engine.connected(site)
+        let saw_deferred_signed = false
+        for _ in 0..2 {
+            match s.engine.take(site, 1_800_000_001_000) {
+                .Send { message } => s.engine.delivered(move message, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+                .Sign { job } => {
+                    let .Ok(msg) = job.sign(s.config.signing, s.config.signing_policy) else { assert false; return }
+                    let wire = std.text.from_utf8_slice(msg.bytes.view_range(msg.body_from, msg.bytes.len())) ?? ""
+                    assert wire.contains("DKIM-Signature:") && wire.contains("X-Track-Id:") && wire.contains("Message-ID:")
+                    saw_deferred_signed = true
+                    s.engine.delivered(move msg, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+                }
+                _ => { assert false }
+            }
+        }
+        s.engine.closed(site)
+        assert saw_deferred_signed
+        std.sync.Shared.with_mutex(probe, { st =>
+            assert st.calls == 2 && !st.saw_message_id && !st.saw_tracking
+        })
+    }
+}
+
+priv fn run_async_deferred_check() -> (bool, bool, u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, std.sys.Random, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, Lookup, Journal, policy.Policy } fails { std.sys.IoError, StartError } {
+    let cfg = template_config(true, false)
+    let (s, _) = Server.start(cfg, "/q-async-seal", mta.Settings { hostname: "mx.example.org" })?
+    defer s.stop_now()
+    // Enqueue a deferred message, then verify run_ready spawns background sealers
+    // (async_seals == true) alongside async policy workers even with sign_on_delivery = false.
+    let def = r#"{"template_dialect":"Jinja","deferred_generation":true,"envelope_sender":"news@example.org","recipients":[{"email":"u@example.test","name":"Ada"}],"content":{"from":{"email":"news@example.org"},"subject":"Hi {{ name }}","text_body":"Hello {{ name }}","headers":{"X-Track":"old"}}}"#
+    let ans = route_api(mut s, HttpRequest { method: "POST", path: "/api/inject/v1", authorized: true, key: "async-seal-1", body: def }, 1_800_000_000_000)
+    assert ans.status == 200 && s.held() == 1
+    let saw_async_seals = false
+    let saw_async_policy = false
+    let turns = 0u64
+    s.run_ready(5, 0, { => }, { mut srv =>
+        saw_async_seals = srv.async_seals
+        saw_async_policy = srv.async_policy
+        turns += 1
+        turns >= 2
+    })?
+    (saw_async_seals, saw_async_policy, turns)
+}
+
+test "Server.run allocates background delivery sealers for deferred templates when async_inbound is true and sign_on_delivery is false" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    let async_mode = true
+    let ed_key = [7u8; 32]
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.PoolTasks, dkim.Ed25519Signer(ed_key), NoLookups, DiscardJournal,
+        Unpinned, TestPolicy(state, async_mode)
+    } {
+        let (saw_async_seals, saw_async_policy, turns) = run_async_deferred_check()?
+        assert saw_async_seals && saw_async_policy && turns >= 2
     }
 }
