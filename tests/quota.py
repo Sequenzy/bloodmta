@@ -10,6 +10,7 @@ import smtplib
 import ssl
 import subprocess
 
+from api import ApiMta
 from auth import account, start_tls, token_pair
 import e2e as e
 
@@ -89,7 +90,7 @@ def main():
     rate = 'message_rate = "3/day"\n'
     config = tls + first + rate + second + 'message_rate = "1/day"\n' + service + rate
     with e.Receiver(e.free_port()) as sink:
-        m = e.Mta("quota", sink.server_address[1], extra=config)
+        m = ApiMta("quota", sink.server_address[1], extra=config)
         with logged_in(m, trust, "alice", alice) as c:
             status, reply = submit_smtp(c, "oversize", 4)
             assert status == 452 and reply.startswith(b"4.5.3") and b"at most 3" in reply

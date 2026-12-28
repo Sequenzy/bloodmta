@@ -19,7 +19,7 @@ pub fn outbound_reservation(max_message: u64) -> u64 {
 }
 
 priv fn can_dial(s: Server) -> bool {
-    let count = s.outbound.len() - s.free_outbound.len()
+    let count = s.outbound.len() - s.free_outbound.len() + s.delivering
     if count > 0xFF_FFFF || (s.config.max_outbound != 0 && count >= s.config.max_outbound) { return false }
     s.outbound_slot == 0 || s.config.max_outbound_bytes - s.outbound_bytes >= s.outbound_slot
 }
@@ -48,7 +48,8 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
     // The system picks our address.
     let picks = known && source.ipv4 is .None && source.ipv6 is .None
     let targets = Vec.new<Target>()
-    for h in way.route.hosts {
+    for host_index in 0..way.route.hosts.len() {
+        let h = way.route.hosts[host_index]
         for a in h.addresses {
             let address: std.sys.SocketAddr = match a {
                 .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, s.config.remote_port)
@@ -57,7 +58,7 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
             let from: Option<std.sys.IpAddr> = if address.is_v4() {
                 if source.ipv4 is .Some(own) { .Some(.V4(own)) } else { .None }
             } else if source.ipv6 is .Some(own) { .Some(.V6(own)) } else { .None }
-            if from is .Some(_) || picks { targets.push(Target { name: h.name.clone(), address, from }) }
+            if from is .Some(_) || picks { targets.push(Target { name: h.name.clone(), address, from, host_index }) }
         }
     }
     let trouble = if !known { "there is no source ${source.name}" } else if targets.is_empty() && !picks { "source ${source.name} has no address of the kind that the server has" } else { "" }
@@ -66,7 +67,7 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
     link.live = false
     let started = now_ms()
     let fresh = Outbound {
-        link, client: smtp.Client.new("", .Off, false), ehlo: source.ehlo.clone(), site, targets, at: 0, dialing: false,
+        link, client: smtp.Client.new("", .Off, false), ehlo: source.ehlo.clone(), site, targets, security: way.route.security.clone(), at: 0, dialing: false,
         ready: false, plain: false, tls: way.tls, flight: .None, carried: 0, most: way.per_connection,
         idle_timeout_ms: way.idle_timeout_ms, started_ms: started, phase_ms: started, resume_ms: 0, trouble,
     }
@@ -79,18 +80,32 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
 /// down.
 priv fn dial_next(mut s: Server, i: u64, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
     while s.outbound[i].at < s.outbound[i].targets.len() {
-        let target = s.outbound[i].targets[s.outbound[i].at].address
+        let at = s.outbound[i].at
+        let target = s.outbound[i].targets[at].address
+        if !s.outbound[i].security.is_empty() {
+            let p = s.outbound[i].security[s.outbound[i].targets[at].host_index]
+            if !p.blocked.is_empty() {
+                let result = p.failure.clone()
+                note_trouble(mut s, i, p.blocked.clone())
+                record_tls(mut s, i, result, now)
+                let host = s.outbound[i].targets[at].host_index
+                while s.outbound[i].at < s.outbound[i].targets.len() && s.outbound[i].targets[s.outbound[i].at].host_index == host {
+                    next_target(mut s, i)
+                }
+                continue
+            }
+        }
         let raw = start_dial(target, s.outbound[i].targets[s.outbound[i].at].from) catch {
             peer.CannotDial { why } => { note_trouble(mut s, i, why); next_target(mut s, i); continue }
         }
         s.serial = s.serial.wrapping_add(1)
         s.outbound[i].link = new_link(raw, s.serial, now + DIAL_MS)
         s.outbound[i].link.writing = true
-        let mode: smtp.TlsMode = match s.outbound[i].tls {
+        let mode: smtp.TlsMode = if mandatory(s.outbound[i]) { .Required } else { match s.outbound[i].tls {
             .Off => .Off
             .Opportunistic => if s.outbound[i].plain { .Off } else { .Opportunistic }
             .Required | .Verified => .Required
-        }
+        } }
         s.outbound[i].client = smtp.Client.new(s.outbound[i].ehlo, mode, false)
         // Both cases become writable at once or later, and `connect_finish` tells how it went.
         s.outbound[i].dialing = true
@@ -122,13 +137,21 @@ priv fn free_outbound(mut s: Server, i: u64) {
     if s.outbound[i].sealing { s.outbound[i].held_bytes = 0 }
     else if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
     s.outbound[i].targets = []
+    s.outbound[i].security = []
     s.outbound[i].client = smtp.Client.new("", .Off, false)
     s.free_outbound.push(i)
+}
+
+priv fn mandatory(c: Outbound) -> bool {
+    if c.security.is_empty() { return false }
+    let p = c.security[c.targets[c.at].host_index]
+    p.require_tls || p.verify
 }
 
 /// Moves on to the next server, which gets its own chance to use TLS.
 priv fn next_target(mut s: Server, i: u64) {
     s.outbound[i].at += 1
+    s.outbound[i].reported = false
     s.outbound[i].plain = false
 }
 
@@ -154,8 +177,16 @@ priv fn lose_outbound(mut s: Server, i: u64, why: str, now: u64) needs { spool.H
     if s.trace_out > 0 { trace_outbound_event(mut s, i, "Closed", why, now) }
     close_link(mut s.outbound[i].link, mut s.poller)
     if !s.outbound[i].ready {
-        note_trouble(mut s, i, why)
-        let retry_plain = s.outbound[i].client.tls_failed() && s.outbound[i].tls == .Opportunistic && !s.outbound[i].plain
+        let strict = mandatory(s.outbound[i])
+        if !s.outbound[i].security.is_empty() && (s.outbound[i].client.tls_failed() || why.contains("TLS")) {
+            record_tls(mut s, i, tls_category(why), now)
+        }
+        if strict {
+            let c = s.outbound[i]
+            let name = if c.security[c.targets[c.at].host_index].verify { "MTA-STS" } else { "DANE" }
+            note_trouble(mut s, i, "$name: $why")
+        } else { note_trouble(mut s, i, why) }
+        let retry_plain = !strict && s.outbound[i].client.tls_failed() && s.outbound[i].tls == .Opportunistic && !s.outbound[i].plain
         if retry_plain { s.outbound[i].plain = true } else { next_target(mut s, i) }
         dial_next(mut s, i, now)
         return
@@ -220,6 +251,13 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
             return
         }
         .Secured => {
+            if !s.outbound[i].security.is_empty() && s.outbound[i].link.tls is .Some(id) {
+                let status = match try secure.Tls.verdict(id) {
+                    .Ok(_) => "success"
+                    .Err(e) => tls_category(e.why)
+                }
+                record_tls(mut s, i, status, now)
+            }
             let from = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
             s.outbound[i].client.tls_started(mut s.outbound[i].link.out)
             if s.trace_out > 0 {
@@ -298,7 +336,15 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                 let name = server_name(s, i)
                 // A name that is not one cannot be asked for, and cannot be verified either.
                 let host = if dns.is_host_name(name) { name } else { "" }
-                if !secure_link(mut s.outbound[i].link, true, host, s.outbound[i].tls == .Verified) {
+                let c = s.outbound[i]
+                let verify = c.tls == .Verified
+                let policy: Option<dns.TransportPolicy> = .None
+                if !c.security.is_empty() {
+                    let p = c.security[c.targets[c.at].host_index]
+                    verify = verify || p.verify
+                    policy = .Some(p.clone())
+                }
+                if !start_secure(mut s.outbound[i].link, true, host, verify, policy) {
                     lose_outbound(mut s, i, s.outbound[i].link.problem.clone(), now)
                     return
                 }
@@ -382,12 +428,16 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
 priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Bytes) -> bool needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     let site = s.outbound[i].site
     if !s.outbound[i].ready {
+        if !s.outbound[i].security.is_empty() && s.outbound[i].link.tls is .None {
+            record_tls(mut s, i, "starttls-not-supported", now)
+        }
         s.outbound[i].ready = true
         s.outbound[i].phase_ms = now
         s.total_out_connections += 1
         s.engine.connected(site)
     }
-    let quit = s.stopping || s.outbound[i].carried >= s.outbound[i].most
+    let quit = s.stopping || s.outbound[i].carried >= s.outbound[i].most ||
+        (!s.outbound[i].security.is_empty() && !s.engine.current_policy(site, s.outbound[i].security))
     // Even with a full signer queue, let an empty site reach its idle
     // deadline instead of rearming a one-millisecond signing wait forever.
     if !quit && s.sealing >= MAX_SEALS && s.engine.has_ready(site) {

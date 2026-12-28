@@ -64,6 +64,9 @@ pub struct Settings {
 
 /// A message as it arrived.
 pub struct Incoming {
+    pub suppress_dsn: bool = false
+    pub recipient_meta: Vec<Vec<mail.Meta>> = []
+    pub routing_domain: str = ""
     pub binding: Option<spool.Binding> = .None
     pub sign_on_delivery: bool = false
     pub sender: str
@@ -103,6 +106,7 @@ pub enum Event {
     },
     AdminBounce { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
     AdminRebind { id: u64, recipient: str, why: str, meta: Vec<mail.Meta> = [] },
+    Transferred { id: u64, recipient: str, target: str, remote_id: str, xfer_id: str, reason: str, meta: Vec<mail.Meta> = [] },
     Bounced {
         id: u64, recipient: str, why: str, source: str, site: str,
         category: str = "", meta: Vec<mail.Meta> = [],
@@ -125,7 +129,7 @@ pub struct Outbound {
     priv site: u32
     pub id: u64
     pub message: smtp.Outgoing
-    priv envelope: mail.Envelope
+    pub envelope: mail.Envelope
     /// The content is `bytes[body_from..]`.
     pub bytes: std.bytes.Bytes
     pub body_from: u64
@@ -174,6 +178,8 @@ pub linear struct Engine {
     priv trace: u64
     priv recent: Vec<Option<Recent>> = []
     priv packing: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Optional shared Redis throttle handle; `.None` keeps the zero-overhead local fast path.
+    priv throttle: Option<cluster.ThrottleHandle> = .None
 }
 
 priv struct Closing {
@@ -192,7 +198,7 @@ priv struct Closing {
 
 priv struct PendingBounce { priv envelopes: Vec<mail.Envelope>, priv body: std.bytes.Bytes }
 
-priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event, priv detail: Option<DetailedEvent> = .None }
+priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv due: u32 = 0, priv event: Event, priv detail: Option<DetailedEvent> = .None }
 
 /// From where to where.
 priv struct Lane {
@@ -203,10 +209,13 @@ priv struct Lane {
     priv tenant: str = ""
     priv campaign: str = ""
     priv policy_held: bool = false
+    priv shared_throttle_key: str = ""
+    priv shared_throttle_rate: queue.Rate = queue.Rate {}
 }
 
 /// How to reach a site.
 pub struct Way {
+    pub http_delivery: Option<u64> = .None
     priv provider: Option<u64> = .None
     pub route: dns.Route
     /// The name of the source to send from, or an empty text for any address.
@@ -223,6 +232,9 @@ pub struct Way {
     pub mx_rollup: bool = true
     /// Whether queues bound to this site are currently held by policy.
     pub suspended: bool = false
+    /// Whether policy requested cluster-wide sharing of this site's effective rate limits.
+    pub shared_limits: bool = false
+    priv effective_limits: queue.Limits = queue.Limits {}
     priv shared_domains: bool = false
     priv domain: str = ""
     priv mx_hosts: Vec<str> = []
@@ -366,36 +378,55 @@ priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane needs { p
     if !active.queue && !active.source && m.pool.is_empty() {
         let (source, pool) = if settings.pools.is_empty() { ("", "") }
             else { source_and_pool(settings.pools, m.sender, pool_key(settings, id)) }
-        return Lane { source, domain, routing_domain: "", pool }
+        return Lane {
+            source,
+            domain,
+            routing_domain: m.routing_domain.clone(),
+            pool,
+            tenant: if m.tenant.is_empty() { "" } else { visible_tenant(m.tenant) },
+            campaign: m.campaign.clone(),
+        }
     }
     let chosen_pool = m.pool.clone()
     let policy_held = false
+    let shared_throttle_key = ""
+    let shared_throttle_rate = queue.Rate {}
     let vtenant = if active.queue || !m.tenant.is_empty() { visible_tenant(m.tenant) } else { "" }
     if active.queue {
         let base = policy.QueueConfig { retry: settings.retry, pool: chosen_pool.clone() }
         let cfg = policy.Policy.queue_config(policy.QueueContext {
             domain: domain.clone(), tenant: vtenant.clone(), campaign: m.campaign.clone(),
-            sender: m.sender.clone(), pool: chosen_pool.clone(),
+            sender: m.sender.clone(), meta: m.meta.clone(), pool: chosen_pool.clone(),
         }, base)
         chosen_pool = cfg.pool
         policy_held = cfg.suspended
+        if cfg.shared_throttle is .Some(st) {
+            shared_throttle_key = st.key
+            shared_throttle_rate = st.message_rate
+        }
     }
     let (source, pool) = pick_source_and_pool(settings, m, domain, id, chosen_pool)
     if active.queue && !source.is_empty() {
         let cfg = policy.Policy.queue_config(policy.QueueContext {
             domain: domain.clone(), tenant: vtenant.clone(), campaign: m.campaign.clone(),
-            sender: m.sender.clone(), pool: pool.clone(), source: source.clone(),
+            sender: m.sender.clone(), meta: m.meta.clone(), pool: pool.clone(), source: source.clone(),
         }, policy.QueueConfig { retry: settings.retry, pool: pool.clone() })
         policy_held = cfg.suspended
+        if cfg.shared_throttle is .Some(st) {
+            shared_throttle_key = st.key
+            shared_throttle_rate = st.message_rate
+        }
     }
     Lane {
         source,
         domain,
-        routing_domain: "",
+        routing_domain: m.routing_domain.clone(),
         pool,
         tenant: vtenant,
         campaign: if active.queue || !m.campaign.is_empty() { m.campaign.clone() } else { "" },
         policy_held,
+        shared_throttle_key,
+        shared_throttle_rate,
     }
 }
 
@@ -502,11 +533,21 @@ pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32
     // Clients ask for SMTPUTF8 to be safe. A message that can do without reaches more servers.
     let wide = m.utf8 && (std.bytes.find_non_ascii(body, 0, head) < head || !std.text.is_ascii(m.sender))
     let envelopes = Vec.with_capacity<mail.Envelope>(m.recipients.len())
+    if !m.recipient_meta.is_empty() && m.recipient_meta.len() != m.recipients.len() { fail .BadEnvelope }
+    if !m.routing_domain.is_empty() && !dns.is_host_name(m.routing_domain) { fail .BadEnvelope }
+    let routing_domain = if m.routing_domain.is_empty() { "" } else { dns.to_lower(m.routing_domain) }
     for recipient in m.recipients {
+        let fields = if m.recipient_meta.is_empty() { meta.clone() } else {
+            let row = m.recipient_meta[envelopes.len()]
+            if row.is_empty() { [] } else {
+                mail.normalize_meta(row.view_of()) catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
+            }
+        }
         envelopes.push(mail.Envelope {
             signing: std.mem.replace(mut signing, .None), sender: m.sender.clone(), recipient: recipient.clone(), received: now, eight_bit: m.eight_bit,
             utf8: wide || !std.text.is_ascii(recipient), tenant: m.tenant.clone(), campaign: m.campaign.clone(),
-            pool: m.pool.clone(), meta: meta.clone(),
+            suppress_dsn: m.suppress_dsn && m.protocol == "HTTP",
+            pool: m.pool.clone(), meta: fields, routing_domain: routing_domain.clone(),
         })
     }
     // Never link independent relay senders, peers, or bounces. The same
@@ -712,7 +753,9 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
         let lane = lane_of(e.settings, envelope, refs[i].id)
         let detail: Option<DetailedEvent> = if e.settings.record_details {
             let d = detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0)
-            if !tracking_id.is_empty() { d.meta.push(MetaField { key: "tracking_id", value: tracking_id.clone() }) }
+            if !tracking_id.is_empty() && !d.meta.any({ f => f.key == "tracking_id" }) {
+                d.meta.push(MetaField { key: "tracking_id", value: tracking_id.clone() })
+            }
             .Some(move d)
         } else { .None }
         e.arriving.push(Arrival {
@@ -854,7 +897,7 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
     let now_ms = if admin_on { now.to_u64() * 1000 } else { 0 }
     for a in move arriving {
         let id = lane_queue(mut e, a.queue, a.lane)
-        e.scheduler.add(id, a.ref.token(), now)
+        e.scheduler.add(id, a.ref.token(), if a.due > 0 { a.due } else { now })
         if admin_on { touch_queue(mut e, id, now_ms) }
         e.events.push(move a.event)
         if move a.detail is .Some(d) { e.detailed.push(move d) }
@@ -930,7 +973,8 @@ pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs
         if first is .Ok(_) && e.event_fault { first = .Err(.Corrupt) }
         if first is .Ok(_) && !e.closing.is_empty() { first = .Err(.BatchFull) }
     }
-    let Engine { store, .. } = move e
+    let Engine { store, throttle, .. } = move e
+    if move throttle is .Some(th) { th.release() }
     if first is .Err(why) {
         store.abandon()
         fail why
@@ -940,8 +984,19 @@ pub fn Engine.close(move e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs
 
 /// Closes without committing, as a crash would.
 pub fn Engine.abandon(move e: Engine) needs { std.sys.Fs } {
-    let Engine { store, .. } = move e
+    let Engine { store, throttle, .. } = move e
+    if move throttle is .Some(th) { th.release() }
     store.abandon()
+}
+
+/// Attaches a shared Redis throttle handle. Leave unset for zero-overhead local mode.
+pub fn Engine.use_throttle(mut e: Engine, move handle: cluster.ThrottleHandle) {
+    if std.mem.replace(mut e.throttle, .Some(move handle)) is .Some(old) { old.release() }
+}
+
+/// Wakes parked sites early after an async Redis lease grant arrives.
+pub fn Engine.unpark_throttled(mut e: Engine) {
+    e.scheduler.unpark_ready()
 }
 
 /// Whether an idle connection to this site has work to request.

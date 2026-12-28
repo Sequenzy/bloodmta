@@ -1,0 +1,391 @@
+/// Redis configuration, URL parsing, RESP2 wire codec, and atomic GCRA lease script.
+/// Pure protocol code: no sockets, never traps on untrusted input, bounded buffers.
+namespace cluster
+
+pub const MAX_REDIS_POOL: u64 = 8
+pub const DEFAULT_REDIS_POOL: u64 = 2
+pub const MIN_REDIS_TIMEOUT_MS: u64 = 100
+pub const MAX_REDIS_TIMEOUT_MS: u64 = 30_000
+pub const DEFAULT_REDIS_TIMEOUT_MS: u64 = 2_000
+pub const DEFAULT_KEY_PREFIX: str = "bloodmta:throttle:"
+pub const MAX_KEY_PREFIX: u64 = 128
+pub const MAX_THROTTLE_RULES: u64 = 128
+pub const MAX_LEASE_BATCH: u32 = 10_000
+pub const MIN_LEASE_TTL_MS: u32 = 100
+pub const MAX_LEASE_TTL_MS: u32 = 60_000
+pub const DEFAULT_LEASE_TTL_MS: u32 = 5_000
+
+/// Maximum single RESP line/bulk/array bounds to protect against hostile/corrupt peers.
+pub const MAX_RESP_BULK: u64 = 65_536
+pub const MAX_RESP_ARRAY: u64 = 1024
+pub const MAX_RESP_DEPTH: u64 = 8
+
+/// Behavior when Redis is unreachable or timing out.
+@derive(Copy, Eq, Show)
+pub enum DegradedMode {
+    /// Fall back to local per-node rate enforcement so mail continues flowing.
+    FailLocal,
+    /// Hold throttled deliveries until Redis recovers so global cluster limits are never exceeded.
+    StrictHold,
+}
+
+pub fn DegradedMode.as_str(m: DegradedMode) -> str {
+    match m {
+        .FailLocal => "fail_local"
+        .StrictHold => "strict_hold"
+    }
+}
+
+/// Parsed Redis endpoint (`redis://` or `rediss://`).
+@derive(Eq, Show)
+pub struct RedisUrl {
+    pub tls: bool
+    pub host: str
+    pub port: u16
+    pub db: u8
+    pub is_ip: bool
+}
+
+@derive(Eq, Show)
+pub struct BadUrl { pub why: str }
+
+priv fn bad_url(why: str) -> BadUrl { BadUrl { why: why.clone() } }
+
+/// Parses `redis://host[:port][/db]` or `rediss://host[:port][/db]`.
+/// Rejects embedded credentials in URLs so secrets stay in `password_env` / `password_file`.
+pub fn parse_redis_url(raw: str) -> RedisUrl fails { BadUrl } {
+    if raw.is_empty() || raw.len() > 512 { fail bad_url("URL must be 1 to 512 characters") }
+    for b in std.bytes.of_str(raw) {
+        if b < 32 || b == 127 || b == ' ' { fail bad_url("URL contains invalid control or space character") }
+    }
+    let (tls, rest): (bool, str) = if (try raw.strip_prefix("rediss://")) is .Ok(r) {
+        (true, r)
+    } else if (try raw.strip_prefix("redis://")) is .Ok(r) {
+        (false, r)
+    } else {
+        fail bad_url("scheme must be redis:// or rediss://")
+    }
+    if rest.is_empty() { fail bad_url("missing host") }
+    if rest.contains("?") || rest.contains("#") { fail bad_url("query strings and fragments are not supported") }
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash]
+    if authority.contains("@") {
+        fail bad_url("do not embed credentials in cluster.redis.url; use username and password_env or password_file")
+    }
+    let db: u8 = 0
+    if slash < rest.len() {
+        let db_str = rest[slash + 1..rest.len()]
+        if db_str.contains("/") { fail bad_url("path may contain only an optional numeric database index (0..15)") }
+        if !db_str.is_empty() {
+            let n = std.num.parse_u64(db_str) catch { _ => fail bad_url("database index must be a number from 0 to 15") }
+            if n > 15 { fail bad_url("database index must be from 0 to 15") }
+            db = n.to_u8()
+        }
+    }
+    let (host, port, is_ip) = parse_host_port(authority, 6379)?
+    RedisUrl { tls, host, port, db, is_ip }
+}
+
+/// Parses `host[:port]` including bracketed IPv6 literals `[::1]:6379`.
+pub fn parse_host_port(authority: str, default_port: u16) -> (str, u16, bool) fails { BadUrl } {
+    if authority.is_empty() { fail bad_url("missing host") }
+    let host = ""
+    let port = default_port
+    let is_ip = false
+    if authority.byte(0) == '[' {
+        let close = authority.find("]") catch { _ => fail bad_url("unterminated IPv6 literal") }
+        host = authority[1..close].clone()
+        if (try std.sys.Ipv6Addr.parse(host)) is .Err(_) { fail bad_url("invalid IPv6 address") }
+        is_ip = true
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != ':' { fail bad_url("expected ':' before port") }
+            let p_str = authority[close + 2..authority.len()]
+            port = parse_port_str(p_str)?
+        }
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        host = dns.to_lower(authority[0..colon])
+        if colon < authority.len() {
+            let p_str = authority[colon + 1..authority.len()]
+            if p_str.contains(":") { fail bad_url("IPv6 addresses must be enclosed in brackets") }
+            port = parse_port_str(p_str)?
+        }
+        if (try std.sys.Ipv4Addr.parse(host)) is .Ok(_) {
+            is_ip = true
+        } else if host != "localhost" && !dns.is_host_name(host) {
+            fail bad_url("invalid hostname \"$host\"")
+        }
+    }
+    if host.is_empty() { fail bad_url("missing host") }
+    (host, port, is_ip)
+}
+
+priv fn parse_port_str(s: str) -> u16 fails { BadUrl } {
+    if s.is_empty() || s.len() > 5 { fail bad_url("invalid port") }
+    let n = std.num.parse_u64(s) catch { _ => fail bad_url("invalid port") }
+    if n == 0 || n > 65_535 { fail bad_url("port must be from 1 to 65535") }
+    n.to_u16()
+}
+
+/// Scope of a configured `[[cluster.throttle]]` rule.
+@derive(Copy, Eq, Show)
+pub enum ThrottleScope {
+    Global,
+    Source,
+    Site,
+    Provider,
+    Domain,
+    Tenant,
+    Campaign,
+    SourceSite,
+    TenantDomain,
+}
+
+pub fn ThrottleScope.parse(s: str) -> Option<ThrottleScope> {
+    match s {
+        "global" => .Some(.Global)
+        "source" => .Some(.Source)
+        "site" => .Some(.Site)
+        "provider" => .Some(.Provider)
+        "domain" => .Some(.Domain)
+        "tenant" => .Some(.Tenant)
+        "campaign" => .Some(.Campaign)
+        "source_site" => .Some(.SourceSite)
+        "tenant_domain" => .Some(.TenantDomain)
+        _ => .None
+    }
+}
+
+pub fn ThrottleScope.as_str(sc: ThrottleScope) -> str {
+    match sc {
+        .Global => "global"
+        .Source => "source"
+        .Site => "site"
+        .Provider => "provider"
+        .Domain => "domain"
+        .Tenant => "tenant"
+        .Campaign => "campaign"
+        .SourceSite => "source_site"
+        .TenantDomain => "tenant_domain"
+    }
+}
+
+/// One configured `[[cluster.throttle]]` rule.
+@derive(Eq, Show)
+pub struct ThrottleRule {
+    pub name: str
+    pub scope: ThrottleScope
+    pub source: str = ""
+    pub site: str = ""
+    pub provider: str = ""
+    pub domain: str = ""
+    pub tenant: str = ""
+    pub campaign: str = ""
+    pub message_rate: queue.Rate = queue.Rate {}
+    pub connect_rate: queue.Rate = queue.Rate {}
+    pub lease_batch: u32 = 0
+    pub lease_ttl_ms: u32 = 0
+}
+
+/// Redis shared-throttle connection and fallback configuration.
+@derive(Eq, Show)
+pub struct RedisConfig {
+    pub url: RedisUrl
+    pub url_raw: str
+    pub username: str = ""
+    pub password: Vec<u8> = []
+    pub ca_pem: Option<Vec<u8>> = .None
+    pub pool_size: u64 = DEFAULT_REDIS_POOL
+    pub timeout_ms: u64 = DEFAULT_REDIS_TIMEOUT_MS
+    pub key_prefix: str = DEFAULT_KEY_PREFIX
+    pub degraded_mode: DegradedMode = .FailLocal
+    pub shared_site_limits: bool = true
+    pub lease_batch: u32 = 0
+    pub lease_ttl_ms: u32 = DEFAULT_LEASE_TTL_MS
+    pub rules: Vec<ThrottleRule> = []
+}
+
+/// Atomic Redis Lua script implementing a cluster-wide token bucket / GCRA lease dispenser
+/// using Redis server `TIME` (no cross-node clock skew).
+///
+/// KEYS[1]: throttle state key
+/// ARGV[1]: limit (count per period, >= 1)
+/// ARGV[2]: period_ms (>= 1)
+/// ARGV[3]: burst capacity (>= 1)
+/// ARGV[4]: requested lease batch size (>= 1)
+///
+/// Returns array: [granted_tokens, retry_after_ms, remaining_tokens_floor]
+pub const REDIS_LEASE_SCRIPT: str = "if redis.replicate_commands then redis.replicate_commands() end\nlocal t = redis.call('TIME')\nlocal now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)\nlocal limit = tonumber(ARGV[1])\nlocal period = tonumber(ARGV[2])\nlocal burst = tonumber(ARGV[3])\nlocal req = tonumber(ARGV[4])\nif not limit or limit <= 0 or not period or period <= 0 or not req or req <= 0 then return {0, 1000, 0} end\nif not burst or burst < 1 then burst = 1 end\nlocal state = redis.call('HMGET', KEYS[1], 'tokens', 'ts')\nlocal tokens = tonumber(state[1])\nlocal last_ts = tonumber(state[2])\nif not tokens or not last_ts then\n  tokens = burst\n  last_ts = now_ms\nelse\n  local elapsed = now_ms - last_ts\n  if elapsed > 0 then\n    local refill = (elapsed * limit) / period\n    tokens = tokens + refill\n    last_ts = now_ms\n  elseif elapsed < 0 then\n    last_ts = now_ms\n  end\n  if tokens > burst then tokens = burst end\nend\nlocal avail = math.floor(tokens)\nlocal granted = 0\nlocal retry_ms = 0\nif avail >= 1 then\n  granted = math.min(req, avail)\n  tokens = tokens - granted\nelse\n  local need = 1.0 - tokens\n  retry_ms = math.max(1, math.ceil((need * period) / limit))\nend\nlocal ttl = math.max(period * 2, 60000)\nredis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', tostring(last_ts))\nredis.call('PEXPIRE', KEYS[1], ttl)\nreturn {granted, retry_ms, math.floor(tokens)}\n"
+
+/// Precomputed SHA-1 hex digest of [[REDIS_LEASE_SCRIPT]] for `EVALSHA` fast path.
+/// Computed at runtime by `SCRIPT LOAD` on each connection to avoid hardcoding SHA-1.
+pub fn encode_resp_command(mut out: std.bytes.Bytes, args: [[u8]]) {
+    out.push_byte('*')
+    out.push_u64(args.len)
+    out.push_str("\r\n")
+    for arg in args {
+        out.push_byte('$')
+        out.push_u64(arg.len)
+        out.push_str("\r\n")
+        out.push_bytes(arg)
+        out.push_str("\r\n")
+    }
+}
+
+pub fn encode_resp_strs(mut out: std.bytes.Bytes, args: [str]) {
+    out.push_byte('*')
+    out.push_u64(args.len)
+    out.push_str("\r\n")
+    for arg in args {
+        out.push_byte('$')
+        out.push_u64(arg.len())
+        out.push_str("\r\n")
+        out.push_str(arg)
+        out.push_str("\r\n")
+    }
+}
+
+/// Encodes `AUTH` (ACL `username password` or legacy `password`).
+pub fn encode_auth(mut out: std.bytes.Bytes, username: str, password: [u8]) {
+    if username.is_empty() {
+        encode_resp_command(mut out, [b"AUTH", password])
+    } else {
+        encode_resp_command(mut out, [b"AUTH", std.bytes.of_str(username), password])
+    }
+}
+
+pub fn encode_select(mut out: std.bytes.Bytes, db: u8) {
+    encode_resp_strs(mut out, ["SELECT", "${db.to_u64()}"])
+}
+
+pub fn encode_ping(mut out: std.bytes.Bytes) {
+    encode_resp_strs(mut out, ["PING"])
+}
+
+pub fn encode_script_load(mut out: std.bytes.Bytes) {
+    encode_resp_strs(mut out, ["SCRIPT", "LOAD", REDIS_LEASE_SCRIPT])
+}
+
+pub fn encode_evalsha_lease(mut out: std.bytes.Bytes, sha: str, key: str, count: u32, per_ms: u32, burst: u32, requested: u32) {
+    encode_resp_strs(mut out, [
+        "EVALSHA", sha.clone(), "1", key.clone(),
+        "${count.to_u64()}", "${per_ms.to_u64()}", "${burst.to_u64()}", "${requested.to_u64()}",
+    ])
+}
+
+pub fn encode_eval_lease(mut out: std.bytes.Bytes, key: str, count: u32, per_ms: u32, burst: u32, requested: u32) {
+    encode_resp_strs(mut out, [
+        "EVAL", REDIS_LEASE_SCRIPT, "1", key.clone(),
+        "${count.to_u64()}", "${per_ms.to_u64()}", "${burst.to_u64()}", "${requested.to_u64()}",
+    ])
+}
+
+/// Decoded RESP value.
+@derive(Eq, Show)
+pub enum RespValue {
+    Simple(str),
+    Error(str),
+    Int(i64),
+    Bulk(Option<Vec<u8>>),
+    Array(Option<Vec<RespValue>>),
+}
+
+@derive(Eq, Show)
+pub enum RespParse {
+    NeedMore,
+    Value { value: RespValue, consumed: u64 },
+    Invalid { why: str },
+}
+
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if from >= data.len { return .None }
+    let i = from
+    while i + 1 < data.len {
+        if data[i] == '\r' && data[i + 1] == '\n' { return .Some(i) }
+        if i - from > MAX_RESP_BULK { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_i64_slice(slice: [u8]) -> Option<i64> {
+    if slice.len == 0 || slice.len > 21 { return .None }
+    let text = std.text.from_utf8_slice(slice) catch { _ => return .None }
+    (try std.num.parse_i64(text)).ok()
+}
+
+priv fn parse_resp_inner(data: [u8], at: u64, depth: u64) -> RespParse {
+    if depth > MAX_RESP_DEPTH { return .Invalid { why: "RESP nesting too deep" } }
+    if at >= data.len { return .NeedMore }
+    let kind = data[at]
+    let .Some(eol) = find_crlf(data, at + 1) else {
+        if data.len - at > MAX_RESP_BULK + 16 { return .Invalid { why: "RESP line too long" } }
+        return .NeedMore
+    }
+    let line = data[at + 1..eol]
+    let next = eol + 2
+    match kind {
+        '+' => {
+            let s = std.text.from_utf8_slice(line) catch { _ => return .Invalid { why: "non-UTF8 simple string" } }
+            .Value { value: .Simple(s), consumed: next - at }
+        }
+        '-' => {
+            let s = std.text.from_utf8_slice(line) catch { _ => return .Invalid { why: "non-UTF8 error string" } }
+            .Value { value: .Error(s), consumed: next - at }
+        }
+        ':' => {
+            let .Some(n) = parse_i64_slice(line) else { return .Invalid { why: "invalid RESP integer" } }
+            .Value { value: .Int(n), consumed: next - at }
+        }
+        '$' => {
+            let .Some(len) = parse_i64_slice(line) else { return .Invalid { why: "invalid RESP bulk length" } }
+            if len == -1 { return .Value { value: .Bulk(.None), consumed: next - at } }
+            if len < 0 || len.to_u64() > MAX_RESP_BULK { return .Invalid { why: "RESP bulk length out of bounds" } }
+            let ulen = len.to_u64()
+            if data.len - next < ulen + 2 { return .NeedMore }
+            if data[next + ulen] != '\r' || data[next + ulen + 1] != '\n' {
+                return .Invalid { why: "RESP bulk string missing CRLF" }
+            }
+            let out = Vec.with_capacity<u8>(ulen)
+            for b in data[next..next + ulen] { out.push(b) }
+            .Value { value: .Bulk(.Some(out)), consumed: next + ulen + 2 - at }
+        }
+        '*' => {
+            let .Some(count) = parse_i64_slice(line) else { return .Invalid { why: "invalid RESP array length" } }
+            if count == -1 { return .Value { value: .Array(.None), consumed: next - at } }
+            if count < 0 || count.to_u64() > MAX_RESP_ARRAY { return .Invalid { why: "RESP array length out of bounds" } }
+            let ucount = count.to_u64()
+            let items = Vec.with_capacity<RespValue>(ucount)
+            let pos = next
+            for _ in 0..ucount {
+                match parse_resp_inner(data, pos, depth + 1) {
+                    .NeedMore => return .NeedMore
+                    .Invalid { why } => return .Invalid { why }
+                    .Value { value, consumed } => {
+                        items.push(value)
+                        pos += consumed
+                    }
+                }
+            }
+            .Value { value: .Array(.Some(items)), consumed: pos - at }
+        }
+        _ => .Invalid { why: "unsupported RESP prefix byte" }
+    }
+}
+
+/// Parses one complete RESP2 frame from the start of `data`. Never traps.
+pub fn parse_resp(data: [u8]) -> RespParse { parse_resp_inner(data, 0, 0) }
+
+/// Extracts `(granted, retry_after_ms, remaining)` from the Lua lease script reply.
+pub fn parse_lease_reply(val: RespValue) -> Option<(u32, u64, u32)> {
+    let .Array(.Some(items)) = val else { return .None }
+    if items.len() < 2 { return .None }
+    let .Int(g) = items[0] else { return .None }
+    let .Int(r) = items[1] else { return .None }
+    let rem = if items.len() >= 3 {
+        if items[2] is .Int(x) && x > 0 { std.num.min(x.to_u64(), std.u32.MAX.to_u64()).to_u32() } else { 0u32 }
+    } else { 0u32 }
+    if g < 0 || r < 0 { return .None }
+    let granted = std.num.min(g.to_u64(), MAX_LEASE_BATCH.to_u64()).to_u32()
+    .Some((granted, r.to_u64(), rem))
+}

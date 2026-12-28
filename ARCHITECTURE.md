@@ -26,6 +26,7 @@ real sockets.
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
 | `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
 | `pkg/shaping` | KumoMTA-compatible TOML traffic shaping, bounded Thompson NFA regex, dynamic slowdown/suspension layer | `[.Fs, .Clock, .Random]` |
+| `pkg/cluster` | Redis RESP codec, bounded local-lease shared throttle state machine, and crash-safe queue transfer framing | `[.Random]` |
 | `pkg/server` | SMTP and loopback HTTP, policy workers, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random, .Scheduler, .Stdio]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
@@ -68,6 +69,19 @@ could keep the finish and lose the bounce.
 
 `spool.finish` is written after the remote server accepts the message. A crash between
 the two repeats the delivery, which is the safe direction.
+
+## Outbound transport security
+
+For [policy-aware MX delivery](docs/transport-security.md), the DNS workers
+discover STS, TLSA and reporting records. Each worker owns a client TLS
+context for verified HTTPS. The shared policy cache serializes disk access
+and keeps network operations outside the lock. Only explicitly configured
+loopback validators can supply trusted DNSSEC status. The engine includes
+the routing domain in the site binding while retaining provider limits.
+The socket loop applies the selected MX policy before STARTTLS and checks
+the current binding before reusing a connection. OpenSSL verifies TLSA
+associations during the handshake. Session results go to the JSONL journal
+for offline daily aggregation.
 
 ## Parallel smart-host relay
 
