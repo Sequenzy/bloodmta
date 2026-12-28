@@ -7,6 +7,8 @@ pub struct HttpDelivery {
     pub concurrency: u32 = 1
     pub timeout_ms: u64 = 10_000
     pub allow_loopback: bool = false
+    pub bearer: Vec<u8> = []
+    pub secret: Vec<u8> = []
 }
 
 pub fn Config.delivery_workers(c: Config) -> u64 {
@@ -15,12 +17,27 @@ pub fn Config.delivery_workers(c: Config) -> u64 {
     count
 }
 
+/// RFC 6750 b64token or empty when omitted. Validate before building any headers.
+pub fn valid_delivery_bearer(token: [u8]) -> bool {
+    if token.len > 4096 { return false }
+    let padding = false
+    for i in 0..token.len {
+        let c = token[i]
+        if c == '=' && i > 0 { padding = true; continue }
+        if padding || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/') { return false }
+    }
+    true
+}
+
 priv fn valid_delivery_routes(c: Config) -> bool {
     if c.http_delivery.len() > 32 || c.delivery_workers() > 32 { return false }
     let domains = std.Set.new<str>()
     for r in c.http_delivery {
         if !dns.is_host_name(r.domain) || dns.to_lower(r.domain) != r.domain || !domains.insert(r.domain.clone()) ||
             r.concurrency == 0 || r.concurrency > 16 || r.timeout_ms < 100 || r.timeout_ms > 120_000 ||
+            !valid_delivery_bearer(r.bearer.view_of()) || r.secret.len() > 4096 ||
+            (!r.secret.is_empty() && r.secret.len() < webhook.MIN_SECRET_BYTES) ||
             (r.url.is_loopback && !r.allow_loopback) || (!r.url.is_loopback && !r.url.https) { return false }
     }
     true
@@ -153,6 +170,28 @@ priv fn post_chunk(mut conn: WebhookConn, data: [u8], deadline: u64, stop: std.s
     } else { write_all_polled(conn.fd, data, deadline, stop)? }
 }
 
+/// Non-final chunks must have no padding. Use identical boundaries for MAC and wire.
+priv fn encoded_part(body: [u8], mut at: u64) -> str {
+    let end = std.num.min(at + 48 * 1024, body.len)
+    let encoded = std.enc.base64_str(body[at..end], .Standard)
+    at = end
+    encoded
+}
+
+priv fn delivery_signature(secret: [u8], timestamp: u64, prefix: [u8], body: [u8], deadline: u64, stop: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Clock } fails { NetProblem } {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(std.bytes.of_str("$timestamp."))
+    mac.update(prefix)
+    let at = 0u64
+    while at < body.len {
+        if std.sys.Clock.now() >= deadline || stop.load(.Acquire) { fail net_err("delivery timed out") }
+        mac.update(std.bytes.of_str(encoded_part(body, mut at)))
+    }
+    mac.update(b"\"}")
+    "sha256=${std.enc.hex_32(mac.finish())}"
+}
+
 priv fn post_message(target: HttpDelivery, message: mta.Outbound, mut cache: dns.Cache, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>) -> u16
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } fails { NetProblem } {
     let url = target.url
@@ -184,15 +223,28 @@ priv fn post_message(target: HttpDelivery, message: mta.Outbound, mut cache: dns
     let length = json.len() + (body.len + 2) / 3 * 4 + 2
     let host = url.host_header
     let path = url.target
-    let request = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nContent-Length: $length\r\nIdempotency-Key: $id\r\nConnection: close\r\n\r\n"
-    post_chunk(mut conn, std.bytes.of_str(request), deadline, stop)?
+    let request = std.bytes.Bytes.with_capacity(path.len() + host.len() + target.bearer.len() + 512)
+    defer {
+        let header = request.slice_mut(0, request.len())
+        std.mem.volatile_zero(mut header)
+    }
+    request.push_str("POST $path HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nContent-Length: $length\r\nIdempotency-Key: $id\r\n")
+    if !target.secret.is_empty() {
+        let sig = delivery_signature(target.secret.view_of(), now, json.view_of(), body, deadline, stop)?
+        request.push_str("X-BloodMTA-Timestamp: $now\r\nX-BloodMTA-Signature: $sig\r\n")
+    }
+    if !target.bearer.is_empty() {
+        request.push_str("Authorization: Bearer ")
+        request.push_bytes(target.bearer.view_of())
+        request.push_str("\r\n")
+    }
+    request.push_str("Connection: close\r\n\r\n")
+    post_chunk(mut conn, request.view_of(), deadline, stop)?
     post_chunk(mut conn, json.view_of(), deadline, stop)?
     let at = 0u64
     while at < body.len {
-        let end = std.num.min(at + 48 * 1024, body.len)
-        let encoded = std.enc.base64_str(body[at..end], .Standard)
+        let encoded = encoded_part(body, mut at)
         post_chunk(mut conn, std.bytes.of_str(encoded), deadline, stop)?
-        at = end
     }
     post_chunk(mut conn, b"\"}", deadline, stop)?
     read_http_response(mut conn, deadline, now, stop)?.status

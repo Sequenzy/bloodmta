@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise durable HTTP transport, signed MIME and shared admission on loopback."""
 import base64
+import hmac
 import http.server
 import json
 import os
@@ -8,7 +9,9 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
 import threading
+import time
 from pathlib import Path
 
 import api
@@ -22,11 +25,23 @@ class Forward(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        obj = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        timestamp = self.headers.get("X-BloodMTA-Timestamp", "")
+        expected = "sha256=" + hmac.new(self.server.secret, timestamp.encode() + b"." + raw, "sha256").hexdigest()
+        if (not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + self.server.token)
+                or not timestamp.isdigit() or abs(int(timestamp) - int(time.time())) > 300
+                or not hmac.compare_digest(self.headers.get("X-BloodMTA-Signature", ""), expected)):
+            self.server.rejected += 1
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        obj = json.loads(raw)
         assert self.path == "/forward" and self.headers["Idempotency-Key"] == obj["id"]
         assert obj["sender"] == JOB["envelope_sender"]
         assert obj["routing_domain"] == "example.org"
-        assert base64.b64decode(obj["mime_base64"], validate=True).endswith(JOB["content"].encode())
+        wire = self.server.large if obj["recipient"] == "signed@example.org" else JOB["content"]
+        assert base64.b64decode(obj["mime_base64"], validate=True).endswith(wire.encode())
         self.server.calls.append(obj)
         local = obj["recipient"].split("@")[0]
         if local == "slow":
@@ -40,6 +55,11 @@ def delivery():
     secret = secrets.token_hex(32)
     hook = webhooks.WebhookCollector(secret.encode())
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Forward) as dst, api.Receiver(0) as smtp:
+        dst.token = secrets.token_urlsafe(32)
+        signing_key = secrets.token_hex(32)
+        dst.secret = signing_key.encode()
+        dst.rejected = 0
+        dst.large = JOB["content"] + ("abcd" * 19 + "\r\n") * 1800
         dst.calls = []
         dst.release = threading.Event()
         dst.codes = {"bad": 400, "retry": 503, "limit": 429}
@@ -51,6 +71,8 @@ url = "http://127.0.0.1:{dst.server_port}/forward"
 allow_loopback = true
 concurrency = 2
 timeout_ms = 3000
+bearer_token_env = "TEST_FORWARD_TOKEN"
+secret_env = "TEST_FORWARD_SECRET"
 [[webhook]]
 name = "events"
 url = "http://127.0.0.1:{hook.port}/events"
@@ -59,7 +81,18 @@ batch_timeout_ms = 50
 '''
         try:
             m = api.ApiMta("forward", smtp.server_address[1], relay="[]", extra=extra,
-                           env={"TEST_EVENT_SECRET": secret})
+                           env={"TEST_EVENT_SECRET": secret, "TEST_FORWARD_TOKEN": dst.token,
+                                "TEST_FORWARD_SECRET": signing_key})
+            for name in ("TEST_FORWARD_TOKEN", "TEST_FORWARD_SECRET"):
+                for value in (None, "", "bad\r\nInjected: yes"):
+                    env = m.env.copy()
+                    if value is None:
+                        del env[name]
+                    else:
+                        env[name] = value
+                    check = subprocess.run([api.BIN, "check", m.config], env=env, capture_output=True, timeout=5)
+                    assert check.returncode != 0 and b"http_delivery." in check.stderr
+                    assert dst.token.encode() not in check.stderr and dst.secret not in check.stderr
             names = ["slow", "ok", "bad", "retry", "limit"]
             rows = [{"email": f"{n}@example.org", "metadata": {"n": i, "label": n, "ok": True}}
                     for i, n in enumerate(names)]
@@ -80,16 +113,24 @@ batch_timeout_ms = 50
             eventually(lambda: len(m.events("delivered")) == 4)
             # A lone recipient signs on the HTTP worker after the journal sync.
             expected["signed@example.org"] = {"part": "1"}
-            single = encode(dict(JOB, recipients=[{"email": "signed@example.org", "metadata": {"part": 1}}]))
+            single = encode(dict(JOB, content=dst.large, recipients=[{"email": "signed@example.org", "metadata": {"part": 1}}]))
             assert api.request(INJECT, single, "single")[0] == 200
             events = hook.wait_events(lambda ev: len({r["recipient"] for r in ev if r["type"] == "delivered"}) == 5)
             eventually(lambda: len(m.events("delivered")) == 5)
+            assert dst.rejected == 0
+            dst.secret = secrets.token_bytes(32)
+            expected["unauthorized@example.org"] = {}
+            refused = encode(dict(JOB, recipients=[{"email": "unauthorized@example.org"}]))
+            assert api.request(INJECT, refused, "wrong-secret")[0] == 200
+            eventually(lambda: len(m.events("bounced")) == 2)
+            assert dst.rejected == 1 and "401" in m.events("bounced")[-1]["why"]
+            assert signing_key not in m.text() and dst.token not in m.text()
             m.stop()
             m.log.close()
             for kind in ("accepted", "delivered", "bounced", "deferred"):
                 assert m.events(kind) and any(e["type"] == kind for e in events)
                 for e in m.events(kind):
-                    assert e["meta"] == expected[e["to"]]
+                    assert e.get("meta", {}) == expected[e["to"]]
             for e in events + dst.calls:
                 assert e["meta"] == expected[e["recipient"]]
             assert m.events("bounced")[0]["to"] == "bad@example.org"
@@ -103,7 +144,7 @@ batch_timeout_ms = 50
             dst.release.set()
             dst.shutdown()
             hook.close()
-    print("ok   HTTP queue, restart, retries, permanent failures, retained webhook and metadata")
+    print("ok   authenticated HTTP queue, restart, retries, permanent failures, retained webhook and metadata")
 
 
 def admission(size):

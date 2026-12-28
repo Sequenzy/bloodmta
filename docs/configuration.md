@@ -289,6 +289,8 @@ restarts. Removing it changes the transport for outstanding mail.
 [[http_delivery]]
 domain = "scan.example.org"
 url = "https://receive.example.org/mail"
+bearer_token_env = "FORWARD_TOKEN"
+secret_env = "FORWARD_SIGNING_SECRET"
 concurrency = 2
 timeout_ms = 10000
 ```
@@ -301,6 +303,20 @@ hostname. Local and special-use addresses are blocked after resolution.
 For a synthetic test with `http://127.0.0.1:8080/mail`, set
 `allow_loopback = true` explicitly. Only a loopback literal or `localhost`
 can use that exemption. Redirects are never followed.
+
+Both authentication options are optional and can be combined. Set their
+environment variables before starting the process. Missing, empty or
+multiline values fail startup. Neither value can exceed 4096 bytes.
+
+- `bearer_token_env` names an RFC 6750 bearer token. The worker sends it
+  in `Authorization` on every attempt.
+- `secret_env` names an HMAC key of at least 32 bytes. Use an independent
+  random secret per receiver. As with [webhooks](webhooks.md), verify
+  `X-BloodMTA-Signature` as `sha256=` followed by the lowercase hexadecimal
+  HMAC-SHA256 of the ASCII `X-BloodMTA-Timestamp`, a literal period and
+  the exact request body bytes. The timestamp is Unix seconds. Check its
+  freshness, compare in constant time and reject invalid requests before
+  using any supplied data. New attempts can have new signatures.
 
 Each POST carries JSON with string fields `id`, `sender`, `recipient`,
 `routing_domain` and `mime_base64`, plus the string map `meta`. Decode
