@@ -77,11 +77,17 @@ priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Inte
     prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, now), s.rounds, now, std.sys.Clock.now() / 1_000_000)?
 }
 
+priv enum PrecheckedHttp {
+    Single { message: Submission, kumo_success: Option<u64> },
+    TemplateEager { batch: EagerTemplateBatch },
+    Deferred,
+}
+
 /// Runs fast admission checks (replay, schema, suppression) before offloading
 /// Hook 2 (`on_message`) to a background worker when `async_inbound` is true.
-priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> (Submission, Option<u64>) needs { std.sys.Fs } fails { Answer } {
+priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> PrecheckedHttp needs { std.sys.Fs } fails { Answer } {
     let validate = request.path == "/v1/validate"
-    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
     if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
     if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
     let name = receipt_name(api.login.username, request.key)
@@ -92,11 +98,11 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
         if prior is .Some(result) {
             if kumo && result.status == 200 && known is .Some(receipt) {
-                let saved = kumo_request(request.body) catch {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
-                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
-                fail kumo_accepted(kumo_success_count(saved))
+                if rcpt_cnt != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(success_cnt)
             }
             fail result
         }
@@ -104,26 +110,84 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
         if s.receipt_count + s.pending_api.len() >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
     }
     let kumo_success: Option<u64> = .None
-    let message = try {
-        if kumo {
-            let job = kumo_request(request.body)?
-            kumo_success = .Some(kumo_success_count(job))
-            kumo_message(move job, api.login.sender_domains.view_of(), s.config.max_message)?
-        } else {
-            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels)?
+    if kumo && api.templates {
+        match prepare_eager_batch_for_policy(s.config, api, request.body, true, validate)? {
+            .Some(batch) => return .TemplateEager { batch: move batch }
+            .None => return .Deferred
         }
-    } catch {
-        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
     }
+    let message: Option<Submission> = .None
+    if kumo {
+        let job = kumo_request(request.body) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        kumo_success = .Some(kumo_success_count(job))
+        let msg = kumo_message(move job, api.login.sender_domains.view_of(), s.config.max_message) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
+    } else if fast_read_submission(request.body, api.login.sender_domains.view_of(), api.queue_labels) is .Some(fast) {
+        let ParsedFast { sender, recipients, content, tenant, campaign, signing_domain } = move fast
+        let (body, headers) = render(sender, move content, recipients.len(), s.config.max_message) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        message = .Some(Submission { sender, recipients, body, headers, tenant, campaign, signing_domain })
+    } else {
+        match try parse_legacy_pull(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels) {
+            .Ok(msg) => message = .Some(move msg)
+            .Err(error) => {
+                if api.templates && error.code == "invalid_schema" {
+                    match prepare_eager_batch_for_policy(s.config, api, request.body, false, validate)? {
+                        .Some(batch) => return .TemplateEager { batch: move batch }
+                        .None => return .Deferred
+                    }
+                }
+                fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+            }
+        }
+    }
+    let .Some(msg) = move message else { fail problem(422, "invalid_schema", "request", false) }
     if api.suppressed_recipients is .Some(supp) {
-        for recipient in message.recipients {
+        for recipient in msg.recipients {
             if recipient_blocked(supp, recipient) { fail problem(403, "recipient_suppressed", "recipients", false) }
         }
     }
-    if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
+    if !api.expire_campaign.is_empty() && msg.campaign == api.expire_campaign {
         fail problem(422, "reserved_campaign", "queue_campaign", false)
     }
-    (move message, kumo_success)
+    .Single { message: move msg, kumo_success }
+}
+
+/// Completes an eager template HTTP submission after an async Hook 2 worker returns.
+priv fn finish_template_after_policy(mut s: Server, request: HttpRequest, move batch: EagerTemplateBatch, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
+    let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    if !s.pending_api.is_empty() { let _ = commit_journal(mut s, at_ms) }
+    s.rounds = s.rounds.wrapping_add(1)
+    let validate = request.path == "/v1/validate"
+    let name = receipt_name(api.login.username, request.key)
+    let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
+    let hash = if validate { "" } else { fingerprint(request.body) }
+    let intent = finish_template_batch_intent(
+        s.config, s.receipt_count + s.pending_api.len(), s.quotas,
+        request, journal_lookup(s, request, ""), event_status(s),
+        move name, move path, move hash, move batch,
+        s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
+    ) catch { answer => return answer }
+    if api.journal_receipts {
+        let hash_out = intent.hash.clone()
+        let kumo_cnt = intent.kumo_success
+        let ids = stage_journal(mut s, move intent, seconds(at_ms)) catch { answer => return answer }
+        if !commit_journal(mut s, at_ms) { return unknown() }
+        if kumo_cnt is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, hash_out)
+    }
+    let saved = save_receipt(intent.path, intent.name, intent.hash, [])
+    s.receipt_error = false
+    let staged = stage_submit(mut s, move intent, saved, seconds(at_ms)) catch { answer => return answer }
+    if !commit_api(mut s, at_ms) { return unknown() }
+    let (answer, failed) = complete_receipt(staged)
+    s.receipt_error = failed
+    answer
 }
 
 /// Completes an HTTP submission after an async Hook 2 (`on_message`) worker returns.
@@ -313,7 +377,7 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
                 // counters even if policy or limits have changed since commit.
                 // A native submission can have this key and digest without
                 // satisfying the Kumo schema. Its outcome is still known.
-                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body, api.templates, api.queue_labels) catch {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
                 if rcpt_cnt != receipt.ids.len() { fail unknown() }
@@ -331,25 +395,40 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
             fail problem(503, "receipt_limit", "idempotency_key", false)
         }
     }
-    if api.templates {
-        // Keep plain raw/simple-text submissions on the existing zero-overhead fast path.
-        let use_template = kumo || fast_read_submission(request.body, api.login.sender_domains.view_of(), api.queue_labels) is .None
-        if use_template {
-            return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, kumo, round, now, ticks)?
-        }
-    }
     let kumo_success: Option<u64> = .None
-    let message = try {
-        if kumo {
-            let job = kumo_request(request.body)?
-            kumo_success = .Some(kumo_success_count(job))
-            kumo_message(move job, api.login.sender_domains.view_of(), limit)?
-        } else {
-            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels)?
+    let message: Option<Submission> = .None
+    if kumo {
+        if api.templates {
+            return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, true, round, now, ticks)?
         }
-    } catch {
-        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        let job = kumo_request(request.body) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        kumo_success = .Some(kumo_success_count(job))
+        let msg = kumo_message(move job, api.login.sender_domains.view_of(), limit) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
+    } else if fast_read_submission(request.body, api.login.sender_domains.view_of(), api.queue_labels) is .Some(fast) {
+        // Single-pass zero-overhead fast path for ordinary ASCII raw/simple-text submissions.
+        let ParsedFast { sender, recipients, content, tenant, campaign, signing_domain } = move fast
+        let (body, headers) = render(sender, move content, recipients.len(), limit) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        message = .Some(Submission { sender, recipients, body, headers, tenant, campaign, signing_domain })
+    } else {
+        // Preserve exact legacy behavior for ordinary Unicode / \u-escaped raw & simple-text submissions.
+        match try parse_legacy_pull(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels) {
+            .Ok(msg) => message = .Some(move msg)
+            .Err(error) => {
+                if api.templates && error.code == "invalid_schema" {
+                    return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, false, round, now, ticks)?
+                }
+                fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+            }
+        }
     }
+    let .Some(message) = move message else { fail problem(422, "invalid_schema", "request", false) }
     // A changed policy cannot revoke a receipt. A fresh batch is all or
     // nothing, before quota, signing, a durable intent or a provisional 202.
     if api.suppressed_recipients is .Some(supp) {
@@ -385,11 +464,11 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
         if prior is .Some(result) {
             if kumo && result.status == 200 && known is .Some(receipt) {
-                let saved = kumo_request(request.body) catch {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
-                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
-                fail kumo_accepted(kumo_success_count(saved))
+                if rcpt_cnt != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(success_cnt)
             }
             fail result
         }
