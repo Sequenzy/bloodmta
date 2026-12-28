@@ -97,19 +97,17 @@ ratios against the older build. They retain its measurements.
 From the repository root, run `python3 bench/mta/results/deferred/dkim-stack/chart_data.py`
 with `--output` pointing to an empty directory. Compare the resulting
 `benchmarks.json` and `trials.csv` with the files in [site](../../../../../site).
-The CSV contains 324 plotted trials. The 252 original trials retain their
-labels. The 72 rows marked `HTTP 201 v7` come exclusively from the
-[server v7 report](server/http-201-reserved.json), including its own 36
-KumoMTA trials. The raw file contains two full runs in chronological order.
-The CSV numbers the second run’s three rounds 4–6. The generator verifies the separate runner hash and
-requires the same KumoMTA, policy and harness helpers as the original server
-comparison. Prior builds, extra diagnostics and smoke checks are outside
-that chart.
+The CSV retains all 540 trials. The 252 original trials keep their
+labels. Each of the four server v7 series adds 36 BloodMTA and 36 KumoMTA
+trials. The [tuned report](TUNED.md) links to the earlier builds, both
+clients and individual rounds. The CSV numbers the second run’s three
+rounds 4–6 in each six-round series.
 
 Run `node bench/mta/results/deferred/dkim-stack/check_site.js` from the
-repository root to check the default server selection, links, metric values
-and bar lengths across the five server and four laptop options. Selecting
-the laptop from HTTP 201 v7 returns the chart to HTTP 201. CPU usage is
+repository root to check all 32 chart views, links, metric values and bar
+lengths. The page opens on the Linux server and SMTP default. HTTP 201
+uses the original stream client on both hosts, with the tuned v7 build
+on the server and the original v6 build on the laptop. CPU usage is
 the median of process CPU seconds divided by elapsed time and the number of
 available logical CPUs, expressed as a percentage. Use CPU time per email
 to compare work at different throughputs.

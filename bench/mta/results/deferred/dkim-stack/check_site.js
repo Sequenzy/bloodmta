@@ -37,9 +37,10 @@ const elements = Object.fromEntries(
 for (const [group, param] of [
   ['hosts', 'host'],
   ['options', 'policy'],
+  ['metrics', 'metric'],
 ]) {
   const block = html.split('<div id="' + group + '"')[1].split('</div>')[0];
-  elements[group].children = [...block.matchAll(/data-(host|policy)="([^"]+)"/g)].map(([all, key, value]) => {
+  elements[group].children = [...block.matchAll(/data-(host|policy|metric)="([^"]+)"/g)].map(([all, key, value]) => {
     assert.equal(param, key);
     const el = new Element();
     el.dataset[key] = value;
@@ -47,22 +48,14 @@ for (const [group, param] of [
   });
   assert.deepEqual(
     elements[group].children.map((button) => button.dataset[param]),
-    param === 'host' ? ['server', 'laptop'] : ['default', 'forced', 'http201', 'http202'],
+    param === 'host' ? ['server', 'laptop'] : param === 'metric' ? ['rate', 'cpu', 'us', 'peak'] : ['default', 'forced', 'http201', 'http202'],
   );
 }
 assert(html.includes('data-host="server" aria-pressed="true"'));
 assert(html.includes('data-policy="default" aria-pressed="true"'));
 const policies = ['forced', 'default', 'http201', 'http202', 'http201v7', 'http201v7framed', 'http201v7tuned', 'http201v7tunedframed'];
-function values(id) {
-  const block = html.split('<select id="' + id + '">')[1].split('</select>')[0];
-  return [...block.matchAll(/<option value="([a-z0-9]+)">/g)].map((m) => m[1]);
-}
-const builds = values('build');
-assert.deepEqual(builds, [policies[6], policies[7], policies[4], policies[5], policies[2]]);
-elements.build.value = builds[0];
-const metrics = values('metric');
-assert.deepEqual(metrics, ['rate', 'cpu', 'us', 'peak']);
-elements.metric.value = metrics[0];
+assert(!html.includes('<select') && !html.includes('Build and client'));
+assert(html.includes('data-metric="rate" aria-pressed="true"'));
 elements.method.textContent = html.split('<p id="method">')[1].split('</p>')[0];
 const document = {
   getElementById: (name) => elements[name],
@@ -82,15 +75,13 @@ function inspect(hostIndex, policyIndex, metric) {
   const host = elements.hosts.children[hostIndex].dataset.host;
   const policy = policies[policyIndex];
   const mode = policy.startsWith('http201') ? 'http201' : policy;
-  assert.equal(elements.series.hidden, host !== 'server' || mode !== 'http201');
   assert.equal(elements.comparison.hidden, mode !== 'http201');
   if (mode === 'http201') {
-    if (host === 'server') assert.equal(elements.build.value, policy);
-    const build = policyIndex >= 6 ? 'Latest experimental' : policyIndex >= 4 ? 'Earlier v7' : 'Original v6';
-    assert(elements.comparison.textContent.includes(build));
+    assert.equal(policy, host === 'server' ? 'http201v7tuned' : 'http201');
+    assert(elements.comparison.textContent.includes(host === 'server' ? 'Tuned v7' : 'Original v6'));
     const hits = data[host][policy].reduce((sum, row) => sum + row[policy].hits, 0);
     assert(elements.comparison.textContent.includes(hits + ' of ' + (policyIndex >= 4 ? 36 : 18) + ' pairs.'));
-    assert(elements.comparison.textContent.includes(policy.endsWith('framed') ? 'before timing' : 'stream client'));
+    assert(elements.comparison.textContent.includes('stream client'));
   }
   const http = policyIndex >= 2;
   const reserved = policy.startsWith('http201v7');
@@ -99,7 +90,9 @@ function inspect(hostIndex, policyIndex, metric) {
   for (const button of elements.options.children) {
     assert.equal(button['aria-pressed'], String(button.dataset.policy === mode));
   }
-  assert.equal(elements.metric.value, metric);
+  for (const button of elements.metrics.children) {
+    assert.equal(button['aria-pressed'], String(button.dataset.metric === metric));
+  }
   const report = ['', '', '/http-201-full.json', '/http-202-full.json', '/http-201-reserved.json', '/http-201-framed.json', '/http-201-tuned-stream.json', '/http-201-tuned-prebuilt.json'][policyIndex];
   assert(elements.raw.href.endsWith('/dkim-stack/' + host + report));
   assert(elements.raw.href.includes(http ? '/blob/main/' : '/tree/main/'));
@@ -112,7 +105,7 @@ function inspect(hostIndex, policyIndex, metric) {
   assert.equal(elements['smtp-setup'].hidden, http);
   assert.equal(elements['http-setup'].hidden, !http);
   assert.equal(elements['reserved-setup'].hidden, !reserved);
-  assert.equal(elements['framed-setup'].hidden, policyIndex !== 5 && policyIndex !== 7);
+  assert.equal(elements['other-runs'].hidden, !reserved);
   assert.equal(elements['tuned-setup'].hidden, policyIndex < 6);
   assert.equal(elements.confirmation.hidden, !http);
   assert.equal(elements['extra-checks'].hidden, host !== 'laptop' || policy !== 'http201');
@@ -185,31 +178,17 @@ setImmediate(() => {
     elements.hosts.children[hostIndex].onclick();
     for (const tab of elements.options.children) {
       tab.onclick();
-      const buildOptions = !elements.series.hidden ? builds : [tab.dataset.policy];
-      for (const build of buildOptions) {
-        if (!elements.series.hidden) {
-          elements.build.value = build;
-          elements.build.onchange();
-        }
-        for (const metric of metrics) {
-          elements.metric.value = metric;
-          elements.metric.onchange();
-          inspect(hostIndex, policies.indexOf(build), metric);
-        }
+      const build = hostIndex === 0 && tab.dataset.policy === 'http201' ? 'http201v7tuned' : tab.dataset.policy;
+      for (const metric of elements.metrics.children) {
+        metric.onclick();
+        inspect(hostIndex, policies.indexOf(build), metric.dataset.metric);
       }
     }
   }
   elements.options.children[2].onclick();
-  for (const build of builds) {
-    elements.build.value = build;
-    elements.build.onchange();
-    inspect(0, policies.indexOf(build), 'peak');
-    elements.hosts.children[1].onclick();
-    inspect(1, 2, 'peak');
-    elements.hosts.children[0].onclick();
-    inspect(0, policies.indexOf(build), 'peak');
-  }
-  console.log(
-    'Both hosts, server-only 201 v7, laptop transition, both HTTP clients, all 48 views, ratios, hits, bars and links passed.',
-  );
+  elements.hosts.children[1].onclick();
+  inspect(1, 2, 'peak');
+  elements.hosts.children[0].onclick();
+  inspect(0, 6, 'peak');
+  console.log('Both hosts, all 32 views, HTTP 201 stream results, CPU, peak RAM, hits, bars and links passed.');
 });
