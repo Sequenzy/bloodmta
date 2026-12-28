@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Compile the RSA signer and compare it with OpenSSL. Usage: tests/test_rsa.py [KEYS]"""
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,7 +15,9 @@ class Rsa(unittest.TestCase):
     def compiled(self, compiler, *flags):
         if not shutil.which(compiler):
             self.skipTest(f"no {compiler}")
-        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~/.cache")) as work:
+        cache = Path.home() / ".cache"
+        cache.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as work:
             program = f"{work}/rsa"
             subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", *flags, str(HERE / "rsa_fast.c"), "-lcrypto", "-lpthread", "-o", program], check=True)
             keys = KEYS if "-O2" in flags else "2"

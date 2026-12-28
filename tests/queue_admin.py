@@ -44,7 +44,7 @@ def admin(action, data=None, *, delete=False, token=ADMIN, status=200, **query):
         conn.request("DELETE" if delete else "POST" if body else "GET", path, body, headers)
         with conn.getresponse() as r:
             raw = r.read()
-            assert r.status == status, (path, status, r.status, raw)
+            assert r.status in (status if isinstance(status, tuple) else (status,)), (path, status, r.status, raw)
             assert all(secret.encode() not in raw for secret in (ADMIN, TOKEN))
             return raw.decode() if path == "/metrics" and status == 200 else json.loads(raw)
     finally:
@@ -115,6 +115,52 @@ def check_label_restore(mta, sink, old_image, old_marker):
         path.write_bytes(original)
 
 
+def other_body_limits():
+    def padded(data, size):
+        return json.dumps(data).encode().ljust(size)
+
+    limit = 16 * 1024
+    ready = {"name": READY, "reason": "test"}
+    rebind = {"domain": "target.test", "data": {"campaign": "new"}, "reason": "test"}
+    for kind, body in (("suspend-ready-q", ready), ("rebind", rebind)):
+        admin(kind, padded(body, limit + 1), status=400)
+    assert admin("suspend-ready-q") == []
+    assert admin("rebind", padded(rebind, limit)) == {"rebound": 0}
+    for kind in ("suspend-ready-q", "suspend", "bounce"):
+        body = ready if kind == "suspend-ready-q" else {"domain": "target.test", "reason": "test"}
+        uid = admin(kind, padded(body, limit))["id"]
+        admin(kind, padded({"id": uid}, limit + 1), delete=True, status=400)
+        assert [row["id"] for row in admin(kind)] == [uid]
+        admin(kind, padded({"id": uid}, limit), delete=True)
+        assert admin(kind) == []
+
+
+def large_rules():
+    domain = ".".join(["a" * 63] * 3 + ["b" * 61])
+    names = [f"{'c' * 255}:{'t' * 253}{i:02d}@{domain}" for i in range(64)]
+    assert all(len(q) == 765 for q in names)
+    payload = dict(queue_names=names, reason="x" * 512, duration="10m")
+    for kind in ("suspend", "bounce"):
+        # Leave space for the bounce counters, even before the first cancellation.
+        ids = []
+        for _ in range(24):
+            reply = admin(kind, payload, status=(200, 503))
+            if "id" not in reply:
+                assert reply["code"] == "rule_limit"
+                break
+            ids.append(reply["id"])
+        else:
+            raise AssertionError("no list budget enforced")
+        assert len(ids) >= (10 if kind == "bounce" else 20)
+        rows = admin(kind)
+        assert [row["id"] for row in rows] == ids and all(row["queue_names"] == names for row in rows)
+        resume(kind, ids.pop())
+        ids.append(admin(kind, payload)["id"])
+        for uid in ids:
+            resume(kind, uid)
+        assert admin(kind) == []
+
+
 def exercise():
     with Receiver(0) as sink:
         m = ApiMta("admin", sink.server_address[1], extra=CONFIG)
@@ -139,6 +185,8 @@ def exercise():
             admin("suspend", malformed, status=400)
         assert admin("bounce") == []
         assert admin("suspend") == []
+        other_body_limits()
+        large_rules()
         submit("forbidden", campaign="expire-fast", status=422)
         first = rule("suspend", **SELECTOR)
         second = rule("suspend", queue_names=[QUEUE])

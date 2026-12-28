@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare the native and forced scalar MIME codecs with OpenSSL."""
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Packing(unittest.TestCase):
     def compiled(self, compiler, *flags):
-        with tempfile.TemporaryDirectory() as work:
+        if not shutil.which(compiler):
+            self.skipTest(f"no {compiler}")
+        cache = Path.home() / ".cache"
+        cache.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as work:
             program = Path(work) / "packing"
             for mode in ("native", "scalar"):
                 with self.subTest(mode=mode):
