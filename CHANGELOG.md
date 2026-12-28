@@ -83,6 +83,13 @@ First experimental preview. Use only with local test mail.
 - Add bounded, filtered WebSocket live SMTP tracing on
   `/api/admin/trace-smtp-server/v1` and `/api/admin/trace-smtp-client/v1`
   with credentials always redacted and message bodies hidden by default.
+- Add optional [bounce classification, VERP, outbound tracking headers, and
+  inbound DSN/ARF report processing](docs/bounces-feedback.md): operator-editable
+  TOML rule files with a built-in IANA rule set (`rules/iana-bounces.toml`),
+  HMAC-authenticated and client-chosen VERP, AES-256-GCM tracking headers added
+  before DKIM signing, durable fsynced `oob_bounce`, `feedback` and
+  `report_unparseable` events with inbound SPF/DKIM/DMARC outcomes, and bounded
+  quarantine for unparseable mail.
 - Add [compiled policy hooks](docs/policy-hooks.md) (`pkg/policy`) covering
   SMTP recipient checks, SMTP and HTTP (including Static `/api/inject/v1`)
   message inspection/header edits/durable metadata/labels/pools/rejections,

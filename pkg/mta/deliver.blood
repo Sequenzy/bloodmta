@@ -265,6 +265,8 @@ pub fn Engine.closed(mut e: Engine, site: u32) { e.scheduler.closed(site) }
 pub struct Unsigned {
     priv message: Outbound
     priv delivery_buffer: u64
+    priv tracking: Option<reports.TrackingConfig> = .None
+    priv worker_id: u64 = 0
 }
 
 priv fn Unsigned.signing_start(job: Unsigned, policy_hash: str) -> Option<u64> {
@@ -272,6 +274,21 @@ priv fn Unsigned.signing_start(job: Unsigned, policy_hash: str) -> Option<u64> {
     let start = job.message.body_from + s.trace_bytes.to_u64()
     if s.policy != policy_hash || start >= job.message.bytes.len() { return .None }
     .Some(start)
+}
+
+priv fn build_tracking_bytes(job: Unsigned) -> std.bytes.Bytes {
+    let .Some(tcfg) = job.tracking else { return std.bytes.Bytes.new() }
+    let track = std.bytes.Bytes.new()
+    reports.push_tracking_header(mut track, tcfg, reports.TrackingPayload {
+        id: "${job.message.id}",
+        sender: job.message.envelope.sender.clone(),
+        recipient: job.message.envelope.recipient.clone(),
+        tenant: job.message.envelope.tenant.clone(),
+        campaign: job.message.envelope.campaign.clone(),
+        timestamp: job.message.envelope.received,
+        worker: job.worker_id,
+    })
+    track
 }
 
 pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
@@ -295,13 +312,36 @@ pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: 
             meta: job.message.envelope.meta.clone(),
             headers,
         }, signing.view_of(), matching)
-        if chosen.is_empty() { return .Ok(move job.message) }
+        let track = build_tracking_bytes(job)
+        if chosen.is_empty() {
+            if !track.is_empty() { return job.install_signatures(start, track) }
+            return .Ok(move job.message)
+        }
+        if !track.is_empty() {
+            let combined = std.bytes.Bytes.with_capacity(track.len() + body.len)
+            combined.push_bytes(track.view_of())
+            combined.push_bytes(body)
+            let content = dkim.body_of(combined.view_of()) catch { _ => return .Err(move job) }
+            let hasher = dkim.BodyHasher.new(.Relaxed)
+            hasher.update(content)
+            let hash = hasher.finish()
+            let .Ok(signed) = try sign_selected_setups(chosen, combined.view_of(), hash, job.message.envelope.received) else { return .Err(move job) }
+            return job.install_prefix(start, signed, track)
+        }
         let content = dkim.body_of(body) catch { _ => return .Err(move job) }
         let hasher = dkim.BodyHasher.new(.Relaxed)
         hasher.update(content)
         let hash = hasher.finish()
         let .Ok(signed) = try sign_selected_setups(chosen, body, hash, job.message.envelope.received) else { return .Err(move job) }
         return job.install_signatures(start, signed)
+    }
+    if job.tracking is .Some(_) {
+        let track = build_tracking_bytes(job)
+        let combined = std.bytes.Bytes.with_capacity(track.len() + body.len)
+        combined.push_bytes(track.view_of())
+        combined.push_bytes(body)
+        let .Ok(top) = try dkim.sign_domain(combined.view_of(), domain, signing, job.message.envelope.received) else { return .Err(move job) }
+        return job.install_prefix(start, top, track)
     }
     let .Ok(top) = try dkim.sign_domain(body, domain, signing, job.message.envelope.received) else { return .Err(move job) }
     job.install_signatures(start, top)
@@ -313,6 +353,7 @@ pub struct SignPair {
     priv job: Unsigned
     priv start: u64
     priv fields: dkim.PairFields
+    priv track: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// If the job cannot be split, return it unchanged for ordinary signing.
@@ -321,6 +362,14 @@ pub fn Unsigned.prepare_pair(move job: Unsigned, signing: Vec<dkim.Setup>, polic
     let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
     let domain = smtp.domain_of(job.message.envelope.sender)
+    if job.tracking is .Some(_) {
+        let track = build_tracking_bytes(job)
+        let combined = std.bytes.Bytes.with_capacity(track.len() + body.len)
+        combined.push_bytes(track.view_of())
+        combined.push_bytes(body)
+        let .Ok(.Some((fields, first, second))) = try dkim.prepare_pair(combined.view_of(), domain, signing, job.message.envelope.received) else { return .Err(move job) }
+        return .Ok((SignPair { job: move job, start, fields: move fields, track: move track }, move first, move second))
+    }
     let .Ok(.Some((fields, first, second))) = try dkim.prepare_pair(body, domain, signing, job.message.envelope.received) else { return .Err(move job) }
     .Ok((SignPair { job: move job, start, fields: move fields }, move first, move second))
 }
@@ -332,7 +381,25 @@ pub fn SignPair.finish(move pair: SignPair, first: Option<Vec<u8>>, second: Opti
     let .Some(b) = second else { return .Err(move pair.job) }
     if a.is_empty() || b.is_empty() { return .Err(move pair.job) }
     let top = pair.fields.finish(a, b)
+    if !pair.track.is_empty() {
+        return pair.job.install_prefix(pair.start, top, pair.track)
+    }
     pair.job.install_signatures(pair.start, top)
+}
+
+priv fn Unsigned.install_prefix(move job: Unsigned, start: u64, top: std.bytes.Bytes, track: std.bytes.Bytes) -> Result<Outbound, Unsigned> {
+    if top.is_empty() { return .Err(move job) }
+    let total_add = top.len() + track.len()
+    if job.delivery_buffer != 0 && job.message.message.size + total_add > job.delivery_buffer { return .Err(move job) }
+    let bytes = std.bytes.Bytes.with_capacity(job.message.message.size + total_add)
+    bytes.push_bytes(job.message.bytes.view_range(job.message.body_from, start))
+    bytes.push_bytes(top.view_of())
+    bytes.push_bytes(track.view_of())
+    bytes.push_bytes(job.message.bytes.view_range(start, job.message.bytes.len()))
+    job.message.bytes = move bytes
+    job.message.body_from = 0
+    job.message.message.size = job.message.bytes.len()
+    .Ok(move job.message)
 }
 
 priv fn Unsigned.install_signatures(move job: Unsigned, start: u64, top: std.bytes.Bytes) -> Result<Outbound, Unsigned> {
@@ -395,9 +462,17 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                     }
                 }
                 let Loaded { envelope, bytes, body_from } = move got
-                let message = smtp.Outgoing { sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
+                let wire_sender = if e.settings.verp is .Some(vcfg) {
+                    reports.rewrite_sender(vcfg, envelope.sender, ref.id, e.settings.worker_id, envelope.received)
+                } else { envelope.sender.clone() }
+                let message = smtp.Outgoing { sender: wire_sender, recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
                 let item = Outbound { token, queue, site, id: ref.id, message, envelope, bytes, body_from }
-                if item.envelope.signing is .Some(_) { return .Sign { job: Unsigned { message: move item, delivery_buffer: e.settings.delivery_buffer } } }
+                if item.envelope.signing is .Some(_) {
+                    return .Sign { job: Unsigned {
+                        message: move item, delivery_buffer: e.settings.delivery_buffer,
+                        tracking: e.settings.tracking.clone(), worker_id: e.settings.worker_id,
+                    } }
+                }
                 return .Send { message: move item }
             }
         }
@@ -511,6 +586,18 @@ priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, w
     close_message(mut e, ref, queue, .None, got.envelope, got.bytes.view_range(got.body_from, got.bytes.len()), "", "", 0, status, why, why, false, now)
 }
 
+priv fn classify_failure(e: Engine, code: u16, status: str, why: str) -> str {
+    let .Some(c) = e.settings.classifier else { return "" }
+    c.classify(code, status, why)
+}
+
+priv fn with_category(move detail: DetailedEvent, category: str) -> DetailedEvent {
+    if !category.is_empty() {
+        detail.meta.push(MetaField { key: "bounce_classification", value: category.clone() })
+    }
+    move detail
+}
+
 /// Schedules a message again in a minute, unless it was set aside.
 priv fn keep(mut e: Engine, ref: spool.Ref, queue: u32, now: u32) {
     if (try e.store.info(ref)) is .Ok(_) { e.scheduler.add(queue, ref.token(), now.saturating_add(60)) }
@@ -547,13 +634,15 @@ priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option
     }
     let attempts = attempts_after(e, ref)
     let (source, site) = attempt_labels(e, attempted)
+    let category = classify_failure(e, reply_code, status, why)
     if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
     let detail: Option<DetailedEvent> = if e.settings.record_details {
         let (src_name, raw_site) = raw_attempt_site(e, attempted)
-        .Some(detailed_for(e, "deferred", ref.id, envelope, now, src_name, raw_site, server, peer_addr,
-            reply_code, status, reply_text, why, attempts, due))
+        let d = detailed_for(e, "deferred", ref.id, envelope, now, src_name, raw_site, server, peer_addr,
+            reply_code, status, reply_text, why, attempts, due)
+        .Some(with_category(move d, category))
     } else { .None }
-    record_verdict_detailed(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site, meta: envelope.meta.clone() }, move detail, now)
+    record_verdict_detailed(mut e, ref, queue, .Deferred { id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(), source, site, category, meta: envelope.meta.clone() }, move detail, now)
 }
 
 /// The committed HTTP receipt covers every recipient, including eager
@@ -566,9 +655,10 @@ priv fn event_only(e: Engine, ref: spool.Ref) -> bool {
 /// headers to the return path or making retirement wait for a separate DSN.
 priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, expired: bool, now: u32) needs { policy.Policy } {
     if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
-    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), meta: envelope.meta.clone() } } else {
+    let category = classify_failure(e, if expired { 0u16 } else { reply_code }, status, why)
+    let event: Event = if expired { .Expired { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category: category.clone(), meta: envelope.meta.clone() } } else {
         let (source, site) = attempt_labels(e, attempted)
-        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site, meta: envelope.meta.clone() }
+        .Bounced { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), source, site, category: category.clone(), meta: envelope.meta.clone() }
     }
     let (src_name, raw_site) = if e.settings.record_details { raw_attempt_site(e, attempted) } else { ("", "") }
     let attempt = if e.settings.record_details {
@@ -577,8 +667,9 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
     } else { 0u16 }
     if event_only(e, ref) {
         let detail: Option<DetailedEvent> = if e.settings.record_details {
-            .Some(detailed_for(e, if expired { "expired" } else { "bounced" }, ref.id, envelope, now,
-                src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0))
+            let d = detailed_for(e, if expired { "expired" } else { "bounced" }, ref.id, envelope, now,
+                src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0)
+            .Some(with_category(move d, category))
         } else { .None }
         record_verdict_detailed(mut e, ref, queue, move event, move detail, now)
         return
@@ -589,15 +680,17 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
     }
     let .Some(bounce) = mail.bounce(envelope, content, failure) else {
         let detail: Option<DetailedEvent> = if e.settings.record_details {
-            .Some(detailed_for(e, "dropped", ref.id, envelope, now,
-                src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0))
+            let d = detailed_for(e, "dropped", ref.id, envelope, now,
+                src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0)
+            .Some(with_category(move d, category))
         } else { .None }
-        record_verdict_detailed(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), meta: envelope.meta.clone() }, move detail, now)
+        record_verdict_detailed(mut e, ref, queue, .Dropped { id: ref.id, recipient: envelope.recipient.clone(), why: why.clone(), category, meta: envelope.meta.clone() }, move detail, now)
         return
     }
     let detail: Option<DetailedEvent> = if e.settings.record_details {
-        .Some(detailed_for(e, if expired { "expired" } else { "bounced" }, ref.id, envelope, now,
-            src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0))
+        let d = detailed_for(e, if expired { "expired" } else { "bounced" }, ref.id, envelope, now,
+            src_name, raw_site, server, peer_addr, reply_code, status, reply_text, why, attempt, 0)
+        .Some(with_category(move d, category))
     } else { .None }
     let wide = mail.bounce_is_utf8(envelope)
     let back = mail.Envelope { sender: "", recipient: envelope.sender.clone(), received: now, eight_bit: wide, utf8: wide, tenant: envelope.tenant.clone(), campaign: envelope.campaign.clone() }
@@ -607,7 +700,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
 /// Keep an unstaged bounce off the delivery scheduler in event journals. When the current
 /// batch fills, retry only this staging step using the original decision.
 priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Event, move detail: Option<DetailedEvent>, move bounce: PendingBounce, decided: u32) needs { policy.Policy } {
-    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None) catch {
+    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None, "") catch {
         problem => {
             if e.settings.event_journal_bytes == 0 {
                 e.events.push(.DiskTrouble { why: "no room for the bounce of message ${ref.id}: $problem" })
