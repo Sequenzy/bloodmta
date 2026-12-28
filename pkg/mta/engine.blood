@@ -41,6 +41,8 @@ pub struct Settings {
     pub worker_id: u64 = 0
     /// Retain at most this many small messages for their first attempt.
     pub recent_slots: u64 = 0
+    /// Capture rich per-event metadata for webhook delivery (no cost when false).
+    pub record_details: bool = false
 }
 
 /// A message as it arrived.
@@ -117,6 +119,9 @@ pub linear struct Engine {
     /// again.
     priv unread: Vec<spool.Ref>
     priv events: Vec<Event>
+    priv detailed: Vec<DetailedEvent> = []
+    /// Staged verdict details held until the enclosing `Store.commit()` succeeds.
+    priv staged_detailed: Vec<DetailedEvent> = []
     /// Independent of the spool salt. Identical messages can arrive in the same second.
     priv trace: u64
     priv recent: Vec<Option<Recent>> = []
@@ -128,6 +133,7 @@ priv struct Closing {
     priv queue: u32
     /// Only legacy finishes already mirrored to the live log have no event.
     priv event: Option<Event>
+    priv detail: Option<DetailedEvent> = .None
     priv decided: u32 = 0
     /// A permanent error stops new work. Other pending decisions can
     /// still drain without reattempting this malformed record.
@@ -138,7 +144,7 @@ priv struct Closing {
 
 priv struct PendingBounce { priv envelopes: Vec<mail.Envelope>, priv body: std.bytes.Bytes }
 
-priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event }
+priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv event: Event, priv detail: Option<DetailedEvent> = .None }
 
 /// From where to where.
 priv struct Lane { priv source: str, priv domain: str }
@@ -234,6 +240,12 @@ pub fn Engine.has_pending(e: Engine) -> bool { e.store.syncing() || e.store.stag
 
 /// Takes what happened since the last call, oldest first.
 pub fn Engine.take_events(mut e: Engine) -> Vec<Event> { std.mem.replace(mut e.events, Vec.new<Event>()) }
+
+/// Takes rich event details collected when `Settings.record_details` is enabled.
+pub fn Engine.take_detailed(mut e: Engine) -> Vec<DetailedEvent> { std.mem.replace(mut e.detailed, Vec.new<DetailedEvent>()) }
+
+/// Snapshot of committed retained-journal segment watermarks for read-only consumers.
+pub fn Engine.event_marks(e: Engine) -> (str, Vec<spool.SegmentMark>) { e.store.event_marks() }
 
 priv fn lane_of(settings: Settings, m: mail.Envelope, id: u64) -> Lane {
     // Local IDs can be identical in different worker queues. Keep pool
@@ -414,9 +426,13 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
     for i in 0..refs.len() {
         let envelope = envelopes[i]
         let lane = lane_of(e.settings, envelope, refs[i].id)
+        let detail: Option<DetailedEvent> = if e.settings.record_details {
+            .Some(detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0))
+        } else { .None }
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane,
             event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone() },
+            detail: move detail,
         })
     }
 }
@@ -429,8 +445,9 @@ pub fn Engine.write_pending(mut e: Engine, now: u32) needs { spool.Hardware, std
             if why is .BadOption { fail why }
             let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
             let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
+            let staged_detailed = std.mem.replace(mut e.staged_detailed, Vec.new<DetailedEvent>())
             e.admin.staged = Intake {}
-            publish(mut e, move arriving, move closing, .Err(why), now)?
+            publish(mut e, move arriving, move closing, move staged_detailed, .Err(why), now)?
         }
     }
 }
@@ -445,7 +462,8 @@ pub fn Engine.commit(mut e: Engine, now: u32) needs { spool.Hardware, std.sys.Fs
     let intake = std.mem.replace(mut e.admin.staged, Intake {})
     let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
     let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
-    publish(mut e, move arriving, move closing, result, now)?
+    let staged_detailed = std.mem.replace(mut e.staged_detailed, Vec.new<DetailedEvent>())
+    publish(mut e, move arriving, move closing, move staged_detailed, result, now)?
     count_intake(mut e.admin, intake)
 }
 
@@ -461,6 +479,7 @@ pub linear struct Pending {
     priv sync: spool.Pending
     priv arriving: Vec<Arrival>
     priv closing: Vec<Closing>
+    priv staged_detailed: Vec<DetailedEvent>
 }
 
 /// Begin a commit with new arrivals. Do not start a second one or tidy until completion.
@@ -485,12 +504,13 @@ priv fn start_sync(mut e: Engine, now: u32, pipeline: bool) -> Pending needs { s
     let intake = std.mem.replace(mut e.admin.staged, Intake {})
     let arriving = std.mem.replace(mut e.arriving, Vec.new<Arrival>())
     let closing = std.mem.replace(mut e.closing, Vec.new<Closing>())
+    let staged_detailed = std.mem.replace(mut e.staged_detailed, Vec.new<DetailedEvent>())
     let sync = try {
         if pipeline { e.store.begin_pipeline()? } else { e.store.begin_sync()? }
     } catch {
-        why => { publish(mut e, move arriving, move closing, .Err(why), now)?; fail why }
+        why => { publish(mut e, move arriving, move closing, move staged_detailed, .Err(why), now)?; fail why }
     }
-    Pending { sync: move sync, arriving, closing, intake }
+    Pending { sync: move sync, arriving, closing, staged_detailed, intake }
 }
 
 pub fn Pending.sync(p: Pending) needs { std.sys.Fs } { p.sync.sync() }
@@ -502,7 +522,7 @@ pub fn Engine.write_tail(mut e: Engine, p: Pending) needs { spool.Hardware, std.
 }
 
 pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) needs { std.sys.Fs } fails { spool.Error } {
-    let Pending { sync, arriving, closing, intake } = move pending
+    let Pending { sync, arriving, closing, staged_detailed, intake } = move pending
     let result = try e.store.complete_sync(move sync)
     if result is .Err(.BadRef) { fail .BadRef }
     if result is .Err(_) && e.store.pipeline_failed() {
@@ -511,12 +531,13 @@ pub fn Engine.complete_sync(mut e: Engine, move pending: Pending, now: u32) need
         e.admin.staged = Intake {}
         for a in move std.mem.replace(mut e.arriving, Vec.new<Arrival>()) { arriving.push(move a) }
         for c in move std.mem.replace(mut e.closing, Vec.new<Closing>()) { closing.push(move c) }
+        for d in move std.mem.replace(mut e.staged_detailed, Vec.new<DetailedEvent>()) { staged_detailed.push(move d) }
     }
-    publish(mut e, move arriving, move closing, result, now)?
+    publish(mut e, move arriving, move closing, move staged_detailed, result, now)?
     count_intake(mut e.admin, intake)
 }
 
-priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Closing>, result: Result<(), spool.Error>, now: u32) fails { spool.Error } {
+priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Closing>, move staged_detailed: Vec<DetailedEvent>, result: Result<(), spool.Error>, now: u32) fails { spool.Error } {
     e.now = now
     if result is .Err(why) {
         e.events.push(.DiskTrouble { why: "$why" })
@@ -528,15 +549,26 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
                 e.scheduler.add(c.queue, c.ref.token(), now.saturating_add(60))
             } else { e.closing.push(move c) }
         }
+        // On non-retained spools, `Store.withdraw_prefix` keeps staged finishes/retries
+        // for the next commit; preserve their `DetailedEvent`s so they are not dropped.
+        if e.settings.event_journal_bytes == 0 && !e.store.pipeline_failed() && !staged_detailed.is_empty() {
+            let tail = std.mem.replace(mut e.staged_detailed, move staged_detailed)
+            for d in move tail { e.staged_detailed.push(move d) }
+        }
         fail why
     }
     if !e.admin.ending.is_empty() {
         for event in move std.mem.replace(mut e.admin.ending, Vec.new<Event>()) { e.events.push(move event) }
     }
+    if !e.admin.ending_detailed.is_empty() {
+        for d in move std.mem.replace(mut e.admin.ending_detailed, Vec.new<DetailedEvent>()) { e.detailed.push(move d) }
+    }
+    for d in move staged_detailed { e.detailed.push(move d) }
     for a in move arriving {
         let id = lane_queue(mut e, a.queue, a.lane)
         e.scheduler.add(id, a.ref.token(), now)
         e.events.push(move a.event)
+        if move a.detail is .Some(d) { e.detailed.push(move d) }
     }
     // This batch's bounces are safe. Resume dependent finishes and any
     // outcomes that ran out of staging space, preserving their decision times.
@@ -544,8 +576,8 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
         if c.failed { e.closing.push(move c); continue }
         let .Some(event) = move c.event else { finish(mut e, c.ref); continue }
         match move c.bounce {
-            .Some(bounce) => stage_bounce(mut e, c.ref, c.queue, move event, move bounce, c.decided)
-            .None => record_verdict(mut e, c.ref, c.queue, move event, c.decided)
+            .Some(bounce) => stage_bounce(mut e, c.ref, c.queue, move event, move c.detail, move bounce, c.decided)
+            .None => record_verdict_detailed(mut e, c.ref, c.queue, move event, move c.detail, c.decided)
         }
     }
 }

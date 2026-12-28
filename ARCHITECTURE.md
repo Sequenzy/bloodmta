@@ -27,6 +27,7 @@ real sockets.
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
 | `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer`, `dkim.Verifier` and `secure.Tls` | FFI |
+| `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs]` |
 | `pkg/mta` | engine and scheduling without sockets | `[.Fs]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
 
@@ -205,10 +206,18 @@ a segment without submissions. The oldest remaining segment identifies the neede
 archives. A crash before unlink leaves an extra copy that recovery ignores.
 No lookup or delivery relies on a stale slot without verifying the full message ID.
 
-For an unmetered API-only sender, the socket loop can hand signed submission work
-to a bounded pool. Only the loop stages mail. It keeps keys reserved while a task
-syncs the queue. The loop can still serve earlier committed mail and hand off
-independent requests. See [the operating contract](API.md#inline-receipt-journal).
+For an API-only sender, the socket loop can hand signing work to a bounded
+pool. Only the loop stages mail. It keeps keys reserved while a task syncs
+the queue and can serve previously committed mail during the sync.
+
+For a metered journal, the loop checks that every request in the working
+prefix could use the maximum recipient count before assigning work. The
+pool sees a snapshot of the allowance. Only a contiguous prefix of completed
+jobs may advance. The loop recalculates each debit against the preceding
+successful stages and charges it once, before the next stage. During sync,
+the original prefix still counts toward the next admission bound. Mixed
+SMTP and HTTP servers finish group preparation on the loop before handling
+another debit. See [the operating contract](API.md#inline-receipt-journal).
 
 ### Signing after the journal commit
 

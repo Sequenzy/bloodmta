@@ -72,6 +72,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         s.engine.tidy(seconds(now)) catch { why =>
             write_events([.DiskTrouble { why: "cleaning up: $why" }], now, s.config.worker, mut s.event_log_failed)
         }
+        reclaim_webhook_wal(mut s)
     } else if now >= s.next_trim_ms && (s.config.worker != 0 || s.config.api is .Some(api) && api.journal_receipts) {
         // At high throughput several gigabytes can pass through the spool
         // between full cleanups. Retire at most one file per short interval.
@@ -82,6 +83,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         } }
     }
     if !s.async_seals { sign_inline(mut s, now) }
+    publish_webhooks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
 }
 
@@ -142,6 +144,7 @@ priv fn parallel_width(s: Server) -> u64 needs { std.tasks.Tasks } {
     if s.config.worker != 0 || s.api_active { return 1 }
     let free = std.tasks.Tasks.carrier_limit().saturating_sub(s.reserved).saturating_sub(1)
     let busy = std.num.min(s.signers, s.preparing) + s.sealing
+    if s.pair_pending { busy += 1 }
     let cpu = std.tasks.Tasks.width().saturating_sub(busy)
     std.num.max(1, std.num.min(cpu, free))
 }
@@ -270,6 +273,7 @@ priv fn settle(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.
     if s.waiting.is_empty() && (!s.engine.has_pending() || now < s.last_commit_ms + LINGER_MS) { return }
     s.last_commit_ms = now
     let (safe, poll_error) = commit_while_busy(mut s, now)
+    if safe { publish_webhooks(mut s) }
     settle_batch(mut s, now, safe, move poll_error)?
 }
 
@@ -356,12 +360,22 @@ priv fn close_listeners(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } fails { spool.Error } {
     close_sockets(mut s)
     let now = now_ms()
-    // The first commit makes bounces safe, the second one ends the messages they are about.
-    let saved = try { s.engine.commit(seconds(now))?; s.engine.commit(seconds(now))? }
+    // The first commit makes bounces safe, the second ends the messages they are about,
+    // and any further commits drain remaining closing dependencies before publishing webhooks.
+    let saved = try {
+        s.engine.commit(seconds(now))?
+        s.engine.commit(seconds(now))?
+        while s.engine.has_pending() && s.engine.staged_bytes() > 0 {
+            s.engine.commit(seconds(now))?
+        }
+    }
     let left = s.engine.held()
+    // `e.detailed` only holds already-committed events, so publish even if a later commit failed.
+    publish_webhooks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
-    let Server { engine, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
     release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.close(seconds(now))?
@@ -372,8 +386,9 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, worker_quotas, worker_log_failure, auth_pool, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, .. } = move s
     release_auth_pool(move auth_pool)
+    match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
     match move worker_quotas { .Some(budget) => std.sync.Shared.release_mutex(move budget), .None => {} }
     engine.abandon()
@@ -387,16 +402,22 @@ priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.T
     let _ = try std.sys.Poll.close(mut s.poller)
 }
 
-/// A saturated signing queue can leave the loop sleeping while a single
-/// worker drains it. Borrow at most one waiting job between socket polls,
-/// only after a gap in commits. A persistent HTTP client needs time to
-/// return with its next POST before the loop starts a blocking signature.
+/// Borrow at most one waiting job between socket polls, only after a gap
+/// in commits. A persistent HTTP client needs time to return with its next
+/// POST before the loop starts a blocking signature.
 priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer } {
-    if crew.lanes.len() != 1 || s.sealing <= 1 || now < s.last_commit_ms + 3 || s.stopping { return }
+    let width = crew.lanes.len()
+    if s.sealing <= width || now < s.last_commit_ms + 3 || s.stopping { return }
     let .Some(api) = s.config.api else { return }
     if !api.delivery_cpus.is_empty() || api.async_submissions || !s.api_ready.is_empty() ||
         !s.arrived.is_empty() || !s.waiting.is_empty() ||
         s.engine.has_pending() && now >= s.last_commit_ms + LINGER_MS { return }
+    // With several workers, only help drain a sustained dual-key
+    // backlog. Leave short bursts and lone split jobs to the workers.
+    // Avoid starting another pair of signatures just before a commit.
+    if width > 1 && (s.config.signing.len() != 2 || s.pair_pending ||
+        s.sealing < width * 2 || crew.backlog.len() < width ||
+        s.engine.has_pending() && now + 2 >= s.last_commit_ms + LINGER_MS) { return }
     if crew.backlog.try_recv() is .Ok(job) {
         let answer = seal_work(move job, s.config.signing, s.config.signing_policy)
         finish_seal(mut s, move answer, now, true)

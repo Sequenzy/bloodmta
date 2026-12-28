@@ -40,14 +40,35 @@ priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("BloodMT
 
 /// How long connections may take to finish after a stop signal.
 priv const PATIENCE_MS: u64 = 10_000
+/// How long webhook workers get to flush final batches after mail shutdown commits.
+priv const WEBHOOK_FLUSH_MS: u64 = 2_000
 
-@inline priv fn run_server_loop(
-    mut s: server.Server,
-    reserved: u64,
-    listen: str,
-    messages: u64,
-    watcher: std.sys.SignalWatcher,
-) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
+priv linear struct WebhookWork {
+    priv hub: server.WebhookHub
+    priv ep: webhook.EndpointConfig
+    priv idx: u64
+}
+
+priv fn run_webhook_worker(inbox: std.sync.Channel<WebhookWork>, resolver: dns.ResolverConfig,
+    flush: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.NativeTls } {
+    let .Ok(WebhookWork { hub, ep, idx }) = try inbox.recv() else { return }
+    defer hub.release()
+    let ca_pem = ep.ca_pem.clone()
+    let result = try {
+        provide { SocketTransport(stop), ossl.ClientTls(move ca_pem) } {
+            server.run_webhook_endpoint(hub, ep, idx, resolver, flush, stop)
+        }
+    }
+    if result is .Err(e) {
+        say("webhook \"${ep.name}\" TLS context failed: ${e.why}")
+    }
+}
+
+/// Runs the server loop until a signal arrives at `watcher` and connections drain.
+@inline priv fn run_server_loop(mut s: server.Server, reserved: u64, listen: str, messages: u64,
+    watcher: std.sys.SignalWatcher) -> u8
+    needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
     let stop_at: u64 = 0
     let code: u8 = 0
     // Check signals at least every 200 ms when the sockets are idle.
@@ -72,18 +93,123 @@ priv const PATIENCE_MS: u64 = 10_000
     code
 }
 
+/// Runs the server loop with optional background inbound-auth workers.
+/// When `auth_on` is false, calls `run_server_loop` directly with no worker or waker overhead.
+@inline priv fn run_loop_with_auth(
+    mut s: server.Server,
+    reserved: u64,
+    listen: str,
+    messages: u64,
+    watcher: std.sys.SignalWatcher,
+    auth_on: bool,
+    auth_w: u64,
+    resolver: dns.ResolverConfig,
+    psl: mailauth.Psl,
+    stop: std.sync.Atomic<bool>,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
+    if !auth_on {
+        return run_server_loop(mut s, reserved, listen, messages, watcher)
+    }
+    let wake = match try s.waker() {
+        .Ok(w) => move w
+        .Err(std.sys.IoError { kind, .. }) => { say("cannot create auth waker: ${kind.message()}"); return 1 }
+    }
+    let auth_jobs = std.sync.Channel.new<server.AuthRequest>(AUTH_SLOTS)
+    let auth_answers = std.sync.Shared.new_mutex<Vec<server.AuthDone>>([])
+    s.use_inbound_auth(auth_jobs.sink(), auth_answers, AUTH_SLOTS)
+    let res: u8 = provide { SocketTransport(stop) } {
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..auth_w {
+                workers.push_linear(fork { auth_forever(auth_jobs, auth_answers, resolver, psl, portion(AUTH_CACHE_SIZE, i, auth_w), wake, stop) })
+            }
+            let rc = run_server_loop(mut s, reserved, listen, messages, watcher)
+            stop.store(true, .Release)
+            std.sync.Channel.close(auth_jobs)
+            std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+            rc
+        }
+    }
+    std.sync.Channel.release(move auth_jobs)
+    std.sync.Shared.release_mutex(move auth_answers)
+    wake.release()
+    res
+}
+
+priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, messages: u64,
+    watcher: std.sys.SignalWatcher, move hubs: Vec<server.WebhookHub>, move mon: Option<server.WebhookMonitor>,
+    webhook_cfgs: Vec<webhook.EndpointConfig>, resolver_cfg: dns.ResolverConfig,
+    auth_on: bool, auth_w: u64, psl: mailauth.Psl, stop: std.sync.Atomic<bool>) -> u8
+    needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
+    let wh_count = hubs.len()
+    let wh_inbox = std.sync.Channel.new<WebhookWork>(wh_count)
+    let idx = 0u64
+    for hub in move hubs {
+        let ep = webhook_cfgs[idx].clone()
+        match wh_inbox.try_send(WebhookWork { hub: move hub, ep, idx }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let WebhookWork { hub: dropped, .. } = move item
+                dropped.release()
+            }
+        }
+        idx += 1
+    }
+    let wh_flush = std.sync.Atomic.new(false)
+    let wh_stop = std.sync.Atomic.new(false)
+    let left: u64 = 0
+    let finish_failed = false
+    let code: u8 = 0
+    scope {
+        let wh_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..wh_count {
+            wh_tasks.push_linear(fork { run_webhook_worker(wh_inbox, resolver_cfg, wh_flush, wh_stop) })
+        }
+        code = run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop)
+        match try s.finish() {
+            .Ok(n) => left = n
+            .Err(why) => {
+                say("stopped, but the last results could not be saved, some mail may be sent twice: $why")
+                finish_failed = true
+            }
+        }
+        if !wh_tasks.is_empty() {
+            wh_flush.store(true, .Release)
+            if mon is .Some(ref_mon) {
+                let flush_end = std.sys.Clock.now() / 1_000_000 + WEBHOOK_FLUSH_MS
+                while !ref_mon.caught_up() && std.sys.Clock.now() / 1_000_000 < flush_end {
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+            }
+            wh_stop.store(true, .Release)
+            std.sync.Channel.close(wh_inbox)
+        }
+        std.Vec.drain_with(move wh_tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move wh_inbox) { move item =>
+        let WebhookWork { hub: dropped, .. } = move item
+        dropped.release()
+    }
+    match move mon { .Some(m) => m.release(), .None => {} }
+    if finish_failed { return 1 }
+    say("stopped, $left messages stay in the spool")
+    code
+}
+
 /// Runs until a signal arrives at `watcher`.
-priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Lookup, server.Journal } {
+priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal } {
     if settings.smart_host is .Some(_) && settings.server.api is .Some(api) && api.journal_receipts {
         settings.server.reuse_relay = true
     }
+    let webhook_cfgs = settings.server.webhooks.clone()
     let auth_on = settings.server.has_inbound_auth()
-    let (reserved, auth_w) = worker_widths(settings.smart_host is .None, auth_on)
-    let Settings { server: config, engine, spool: dir, resolver, psl, .. } = move settings
+    let (lookup_w, auth_w) = worker_widths(settings.smart_host is .None, auth_on, webhook_cfgs.len())
+    let reserved: u64 = lookup_w + auth_w + webhook_cfgs.len()
+    let Settings { server: config, engine, spool: dir, resolver: resolver_cfg, psl, .. } = move settings
     if auth_on && auth_w == 0 { say("cannot start an inbound authentication worker within the system thread limit"); return 1 }
     let listen = std.text.join(config.listen, ", ")
     if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
-    let placed = server.delivery_plan(config, reserved + auth_w)
+    let placed = server.delivery_plan(config, reserved)
     if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
         let signers = placed.len() - 1
         say("CPU ${placed[0]} for the queue, $signers more for delivery signers. Set api.delivery_cpus = [] for ordinary scheduling")
@@ -94,42 +220,21 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
     if report.receipts_uncertain { say("WARNING: journal tail damage, new API submissions blocked pending reconciliation") }
     if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
     for d in report.damage { say("spool damage: $d") }
-    let code: u8 = if auth_on {
-        let wake = match try s.waker() {
-            .Ok(w) => move w
-            .Err(std.sys.IoError { kind, .. }) => { say("cannot create auth waker: ${kind.message()}"); s.stop_now(); return 1 }
-        }
-        let auth_jobs = std.sync.Channel.new<server.AuthRequest>(AUTH_SLOTS)
-        let auth_answers = std.sync.Shared.new_mutex<Vec<server.AuthDone>>([])
-        s.use_inbound_auth(auth_jobs.sink(), auth_answers, AUTH_SLOTS)
-        let res: u8 = provide { SocketTransport(stop) } {
-            scope {
-                let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                for i in 0..auth_w {
-                    workers.push_linear(fork { auth_forever(auth_jobs, auth_answers, resolver, psl, portion(AUTH_CACHE_SIZE, i, auth_w), wake, stop) })
-                }
-                let rc = run_server_loop(mut s, reserved + auth_w, listen, report.messages, watcher)
-                stop.store(true, .Release)
-                std.sync.Channel.close(auth_jobs)
-                std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
-                rc
-            }
-        }
-        std.sync.Channel.release(move auth_jobs)
-        std.sync.Shared.release_mutex(move auth_answers)
-        wake.release()
-        res
-    } else {
-        run_server_loop(mut s, reserved, listen, report.messages, watcher)
+    let (hubs, mon) = s.take_webhook_hubs()
+    if !hubs.is_empty() {
+        return serve_with_webhooks(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, resolver_cfg, auth_on, auth_w, psl, stop)
     }
+    for hub in move hubs { hub.release() }
+    match move mon { .Some(m) => m.release(), .None => {} }
+    let code = run_loop_with_auth(mut s, reserved, listen, report.messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop)
     let left = s.finish() catch { why => { say("stopped, but the last results could not be saved, some mail may be sent twice: $why"); return 1 } }
     say("stopped, $left messages stay in the spool")
     code
 }
 
 /// Serves with MX lookups on background tasks.
-priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, server.Placement, server.Journal, std.tasks.Tasks } {
-    let (width, _) = worker_widths(true, settings.server.has_inbound_auth())
+priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal } {
+    let (width, _) = worker_widths(true, settings.server.has_inbound_auth(), settings.server.webhooks.len())
     if width == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
     // One slot covers the entire request, including time on either channel.
     // Fixed relays bypass this pool and its limit.
@@ -180,7 +285,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             say("${args[1]} is not UTF-8 text"); return 1
         }
     }
-    let settings = parse_config(source) catch {
+    let settings = parse_config_env(source, { name => std.sys.Env.var(name) }) catch {
         ConfigError { why } => {
             if json { return diagnostic(false, "config_invalid", "Invalid configuration") }
             say("${args[1]}: $why"); return 1
@@ -194,9 +299,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let stop = std.sync.Atomic.new(false)
     try {
         provide { spool.Hardware, ossl.Native, ossl.RsaSigner(move keys), ossl.DkimVerifier, ossl.NativeTls, peer.Native, peer.Live, server.NativePlacement, server.SystemPlacement, StdoutJournal, std.tasks.PoolTasks } {
+            let wh_len = settings.server.webhooks.len()
             let direct_mx = host is .None
             let auth_on = settings.server.has_inbound_auth()
-            let (lookup_w, auth_w) = worker_widths(direct_mx, auth_on)
+            let min_carriers: u64 = wh_len + 2 + (if direct_mx { 1 } else { 0 }) + (if auth_on { 1 } else { 0 })
+            if wh_len > 0 && std.tasks.Tasks.carrier_limit() < min_carriers {
+                let msg = "cannot start $wh_len webhook worker(s) within the system thread limit (need at least $min_carriers carriers)"
+                if json { return diagnostic(false, "config_invalid", msg) }
+                say(msg)
+                return 1
+            }
+            let (lookup_w, auth_w) = worker_widths(direct_mx, auth_on, wh_len)
             if direct_mx && lookup_w == 0 {
                 let msg = "cannot start an MX worker within the system thread limit"
                 if json { return diagnostic(false, "config_invalid", msg) }
@@ -209,10 +322,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                 say(msg)
                 return 1
             }
-            if server.placement_problem(settings.server.api, lookup_w + auth_w) is .Some(problem) {
+            if server.placement_problem(settings.server.api, lookup_w + auth_w + wh_len) is .Some(problem) {
                 if json { return diagnostic(false, "config_invalid", problem) }
                 say(problem)
                 return 1
+            }
+            for ep in settings.server.webhooks {
+                if ep.ca_pem is .Some(ca) {
+                    ossl.validate_ca_bundle(ca) catch {
+                        secure.Failed { why } => {
+                            if json { return diagnostic(false, "tls_identity", "Cannot load webhook CA bundle") }
+                            say("webhook \"${ep.name}\" ca_file cannot be used: $why")
+                            return 1
+                        }
+                    }
+                }
             }
             if only_check || exporting {
                 provide { ossl.Tls(move identity) } {
