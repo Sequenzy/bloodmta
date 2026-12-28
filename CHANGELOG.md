@@ -17,6 +17,9 @@ First experimental preview. Use only with local test mail.
 - Prepare concurrent journal submissions for rate-limited accounts when
   enough credit is available. Preserve ordered quota checks and durable
   acknowledgments. Add sustained delivery and restart checks to the benchmark.
+- Reduce redundant worker wakeups and overlap small v5 journal commits
+  with socket work. Size batches by connection count and prefer fast
+  cores on supported hybrid systems. See [CPU per delivery](bench/mta/results/delivery-cpu/README.md).
 - Add optional queue inspection, holds, cancellation and label changes with
   a dedicated admin token. Preserve holds and labels across restart.
 - Support static customer and platform DKIM profiles. Verified TLS to a
