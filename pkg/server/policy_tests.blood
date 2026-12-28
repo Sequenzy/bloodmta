@@ -472,3 +472,137 @@ test "plan_async_workers splits tight carrier budgets without starving policy wo
     let (smtp_sealers, smtp_pol) = plan_async_workers(false, true, true, true, 8, 10, 0, 0, 0)
     assert smtp_sealers == 0 && smtp_pol == 4
 }
+
+test "inbound_auth routes to async policy msg_pending and clears auth state on policy rejection" {
+    let state = std.sync.Shared.new_mutex(HookState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, secure.NoTls, LoopbackPeer, spool.Hardware,
+        std.tasks.Tasks.Deterministic, dkim.Ed25519Signer([7u8; 32]), NoLookups, DiscardJournal,
+        TestPolicy(state, true)
+    } {
+        let cfg = Config {
+            hostname: "mx.example.org", listen: [], relay_from: ["127.0.0.1"],
+            inbound_auth: [ListenerAuth { listener: 0, mode: .Check }],
+        }
+        let (s, _) = Server.start(move cfg, "/q-auth-pol", mta.Settings { hostname: "mx.example.org" })?
+        defer s.stop_now()
+        s.async_policy = true
+
+        let auth_jobs = std.sync.Channel.new<AuthRequest>(8)
+        let auth_answers = std.sync.Shared.new_mutex<Vec<AuthDone>>([])
+        s.use_inbound_auth(auth_jobs.sink(), auth_answers, 8)
+        defer {
+            std.sync.Channel.release(move auth_jobs)
+            std.sync.Shared.release_mutex(move auth_answers)
+        }
+
+        let client = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_replies(client)?
+        let p_jobs = std.sync.Channel.new<PolicyJob>(8)
+        let p_done = std.sync.Channel.new<PolicyDone>(8)
+        defer {
+            std.sync.Channel.release(move p_jobs)
+            std.sync.Channel.release(move p_done)
+        }
+        std.sys.Net.send(client, b"EHLO peer.example.org\r\nMAIL FROM:<a@example.org>\r\nRCPT TO:<b@example.net>\r\nDATA\r\nFrom: a@example.org\r\nX-Deny: yes\r\n\r\nhello\r\n.\r\n")?
+        assert poll_once(mut s, 0)?
+        // First, async on_rcpt pauses on rcpt_pending.
+        assert s.rcpt_pending.len() == 1 && s.authenticating == 0
+        dispatch_policy_jobs(mut s, p_jobs, 1000)
+        let .Ok(.Rcpt { client: rcpt_w, .. }) = p_jobs.try_recv() else { assert false; return }
+        assert p_done.try_send(.Rcpt { client: rcpt_w, decision: .Accept }) is .Ok(_)
+        drain_policy_done(mut s, p_done, 1000)
+        // Accepting RCPT pumps the pipelined DATA into inbound_auth first (async on_message waits).
+        assert s.authenticating == 1 && s.msg_pending.is_empty() && s.arrived.is_empty()
+
+        let .Ok(req) = auth_jobs.try_recv() else { assert false; return }
+        let res = mailauth.MessageAuth {
+            authserv_id: "mx.example.org", client_ip: "127.0.0.1", helo: "peer.example.org", mail_from: "a@example.org",
+            spf: mailauth.SpfResult { result: .Pass, domain: "example.org", identity: "mailfrom" },
+            dkim: [], dkim_overall: .None,
+            dmarc: mailauth.DmarcResult { result: .None, disposition: .None },
+        }
+        std.sync.Shared.with_mutex(auth_answers, { mut q =>
+            q.push(AuthDone { at: req.at, serial: req.serial, listener: req.listener, body: move req.body, result: move res })
+        })
+        drain_inbound_auth(mut s, 1000)
+        // Must enqueue to msg_pending (not arrived) and store auth header/result.
+        assert s.authenticating == 0 && s.arrived.is_empty() && s.msg_pending.len() == 1
+        assert !s.auth_slots[0].header.is_empty() && s.auth_slots[0].result is .Some(_)
+
+        // Now run through the async policy worker path; X-Deny triggers 554 rejection and must clear auth state.
+        dispatch_policy_jobs(mut s, p_jobs, 1000)
+        assert s.policy_in_flight == 1 && p_jobs.len() == 1
+        let .Ok(.SmtpMessage { client: w, body, orig_cap, .. }) = p_jobs.try_recv() else { assert false; return }
+        assert p_done.try_send(.SmtpMessage {
+            client: w, body: move body, orig_cap,
+            outcome: .Err(smtp.Refusal { code: 554, enhanced: "5.7.1", text: "Denied by hook" }),
+        }) is .Ok(_)
+        drain_policy_done(mut s, p_done, 1000)
+        assert s.policy_in_flight == 0 && s.arrived.is_empty()
+        assert s.auth_slots[0].header.is_empty() && s.auth_slots[0].result is .None
+        assert read_replies(client)?.contains("554 5.7.1 Denied by hook")
+    }
+}
+
+test "durable policy metadata propagates to webhook DetailedEvent and retained JournalProjector" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, spool.Hardware, policy.Default } {
+        // 1. WAL / DetailedEvent path
+        {
+            let (eng, _) = mta.Engine.open("/q-wh-wal", mta.Settings { hostname: "mx.example.org", record_details: true }, 1, 100)?
+            defer eng.abandon()
+            eng.accept(mta.Incoming {
+                sender: "a@example.org", recipients: ["b@example.net"], eight_bit: false,
+                meta: [mail.Meta { key: "env", value: "test" }, mail.Meta { key: "trace", value: "wal-1" }],
+                helo: "client.example.org", client_ip: "127.0.0.1", protocol: "ESMTP",
+            }, b"", b"From: a@example.org\r\n\r\nhi\r\n", 100)?
+            eng.commit(100)?
+            let acc = eng.take_detailed()
+            assert acc.len() == 1 && acc[0].kind == "accepted"
+            assert acc[0].meta == [mta.MetaField { key: "env", value: "test" }, mta.MetaField { key: "trace", value: "wal-1" }]
+
+            let .Some((q, _)) = eng.unresolved() else { assert false; return }
+            eng.routed(q, dns.Route { hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }], site: "mx.example.net" }, 100)
+            let .Some((site, _)) = eng.connect(100_000) else { assert false; return }
+            eng.connected(site)
+            let .Send { message } = eng.take(site, 100_000) else { assert false; return }
+            let _ = eng.delivered_buffer_from(move message, "mx.example.net", "127.0.0.1:25", smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+            eng.commit(101)?
+            let del = eng.take_detailed()
+            assert del.len() == 1 && del[0].kind == "delivered"
+            assert del[0].meta == [mta.MetaField { key: "env", value: "test" }, mta.MetaField { key: "trace", value: "wal-1" }]
+        }
+
+        // 2. Retained v8 JournalProjector path
+        {
+            let (eng, _) = mta.Engine.open("/q-wh-ret", mta.Settings {
+                hostname: "mx.example.org", journal: true, signing_policy: "a".repeat(64), event_journal_bytes: 1_048_576,
+            }, 2, 200)?
+            defer eng.abandon()
+            eng.accept(mta.Incoming {
+                binding: .Some(spool.Binding { name: "1".repeat(64), hash: "2".repeat(64) }),
+                sender: "a@example.org", recipients: ["c@example.net"], eight_bit: false,
+                meta: [mail.Meta { key: "trace", value: "ret-9" }],
+                helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP",
+            }, b"", b"From: a@example.org\r\n\r\nhi\r\n", 200)?
+            eng.commit(200)?
+            let .Some((q, _)) = eng.unresolved() else { assert false; return }
+            eng.routed(q, dns.Route { hosts: [dns.Host { name: "mx.example.net", addresses: [.V4 { bits: 0x7F00_0001 }] }], site: "mx.example.net" }, 200)
+            let .Some((site, _)) = eng.connect(200_000) else { assert false; return }
+            eng.connected(site)
+            let .Send { message } = eng.take(site, 200_000) else { assert false; return }
+            eng.delivered(move message, smtp.Reply { code: 250, enhanced: "2.0.0", lines: ["OK"] })
+            eng.commit(201)?
+
+            let (stream, marks) = eng.event_marks()
+            let proj = webhook.JournalProjector.new([], "", "")
+            let batch = proj.read_batch("/q-wh-ret", stream, marks.view_of(), 0, 0, 0, 16, 65_536, false, [])?
+            assert batch.events.len() == 2
+            assert batch.events[0].kind == "accepted" && batch.events[0].meta == [webhook.MetaField { key: "trace", value: "ret-9" }]
+            assert batch.events[1].kind == "delivered" && batch.events[1].meta == [webhook.MetaField { key: "trace", value: "ret-9" }]
+        }
+    }
+}

@@ -99,6 +99,14 @@ The SMTP and HTTP lists are independent. Set both to enforce the same
 policy on both paths. Neither changes message headers, recalls queued
 mail, filters internally generated bounces or updates from feedback.
 
+## Inbound authentication (SPF, DKIM and DMARC)
+
+Inbound SPF, DKIM and DMARC checks are off by default and configured per
+listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
+`"reject"`). See [inbound authentication](inbound-auth.md) for all settings,
+Public Suffix List setup and license notes, `Authentication-Results` handling
+and event log fields.
+
 ## SMTP memory limits
 
 Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity
@@ -262,6 +270,8 @@ Keep a new spool for each [journal format](../API.md#inline-receipt-journal).
 The [retained event formats](event-atomicity.md) require a full spool backup.
 Keep [administrative snapshots and companions](queue-admin.md#restore-controls-with-the-spool)
 with the spool. Older executables may ignore holds and cancellations.
+[Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
+files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
 Messages without policy `pool` or `meta` keep the original on-disk envelope

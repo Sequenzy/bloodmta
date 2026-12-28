@@ -1,0 +1,174 @@
+namespace server
+
+test "listener_auth_mode defaults to Off and matches by listener index" {
+    let cfg = Config {
+        listen: ["127.0.0.1:2525", "127.0.0.1:2526"],
+        relay_from: [],
+        hostname: "mx.example.org",
+        inbound_auth: [
+            ListenerAuth { listener: 1, mode: .Reject, config: mailauth.CheckConfig { authserv_id: "edge.example.org" } },
+            ListenerAuth { listener: 0, mode: .Check },
+        ],
+    }
+    assert cfg.has_inbound_auth()
+    assert listener_auth_mode(cfg, 0) == .Check
+    assert listener_auth_mode(cfg, 1) == .Reject
+    assert listener_auth_config(cfg, 1).authserv_id == "edge.example.org"
+    // Empty authserv_id in ListenerAuth falls back to Config.hostname.
+    assert listener_auth_config(cfg, 0).authserv_id == "mx.example.org"
+
+    let off_cfg = Config {
+        listen: ["127.0.0.1:2525"],
+        relay_from: [],
+        hostname: "mx.example.org",
+        inbound_auth: [ListenerAuth { listener: 0, mode: .Off }],
+    }
+    assert !off_cfg.has_inbound_auth()
+}
+
+priv fn auth_server_config(mode: InboundAuthMode) -> Config {
+    Config {
+        hostname: "mx.test",
+        listen: [],
+        relay_from: ["127.0.0.1"],
+        inbound_auth: [ListenerAuth { listener: 0, mode }],
+    }
+}
+
+priv fn sample_auth_result(dmarc: mailauth.DmarcResult) -> mailauth.MessageAuth {
+    mailauth.MessageAuth {
+        authserv_id: "mx.test",
+        client_ip: "127.0.0.1",
+        helo: "mail.example.org",
+        mail_from: "a@example.org",
+        spf: mailauth.SpfResult { result: .Fail, domain: "example.org", identity: "mailfrom" },
+        dkim: [],
+        dkim_overall: .None,
+        dmarc: dmarc.clone(),
+    }
+}
+
+test "mode off leaves auth_slots empty and synchronous 451 does not stall pipelined QUIT" {
+    provide { SigningEnv, CaptureJournal } {
+        // Explicit mode = Off must not allocate auth_slots.
+        let (off_s, _) = Server.start(auth_server_config(.Off), "/q-off", mta.Settings { hostname: "mx.test" })?
+        defer off_s.stop_now()
+        let c0 = signing_client(mut off_s)?
+        defer std.sys.Net.close_quiet(move c0)
+        assert off_s.auth_slots.is_empty()
+
+        // Synchronous 451 (when no auth pool is attached) must keep stepping pipelined QUIT and close cleanly.
+        let (s, _) = Server.start(auth_server_config(.Reject), "/q-busy", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let client = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_replies(client)?
+        std.sys.Net.send(client, b"EHLO test\r\nMAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\nFrom: a@x.test\r\n\r\nhi\r\n.\r\nQUIT\r\n")?
+        assert poll_once(mut s, 0)?
+        let reply = read_replies(client)?
+        assert reply.contains("451 4.3.0") && reply.contains("221 2.0.0")
+        assert !s.inbound[0].link.live && s.inbound_bytes == 0 && s.authenticating == 0
+    }
+}
+
+test "drain_inbound_auth handles accept, reject, malformed headers, p=none temperror, and disconnect accounting" {
+    provide { SigningEnv, CaptureJournal } {
+        let (s, _) = Server.start(auth_server_config(.Reject), "/q-auth", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let jobs = std.sync.Channel.new<AuthRequest>(8)
+        let answers = std.sync.Shared.new_mutex<Vec<AuthDone>>([])
+        s.use_inbound_auth(jobs.sink(), answers, 8)
+        defer {
+            std.sync.Channel.release(move jobs)
+            std.sync.Shared.release_mutex(move answers)
+        }
+
+        let client = signing_client(mut s)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_replies(client)?
+
+        // 1) Malformed message headers on mode=Reject -> 550 5.6.0 and pipelined next message continues cleanly.
+        std.sys.Net.send(client, b"EHLO test\r\nMAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\nFrom: a@x.test\r\nX-No-Colon\r\n\r\nhi\r\n.\r\n")?
+        assert poll_once(mut s, 0)?
+        assert s.authenticating == 1 && s.inbound[0].waiting && !s.is_idle()
+        let _ = read_replies(client)?
+        let req1 = jobs.recv()?
+        let AuthRequest { at: at1, serial: ser1, listener: l1, body: body1, .. } = move req1
+        let mal_res = sample_auth_result(mailauth.DmarcResult { result: .PermError, malformed_message: true, reason: "unreadable headers" })
+        std.sync.Shared.with_mutex(answers, { mut q => q.push(AuthDone { at: at1, serial: ser1, listener: l1, body: body1, result: mal_res }) })
+        drain_inbound_auth(mut s, 1000)
+        assert s.authenticating == 0 && !s.inbound[0].waiting
+        assert read_replies(client)?.contains("550 5.6.0")
+
+        // 2) TempError on p=none domain is NOT deferred (accepted and staged with inbound_auth_result populated).
+        std.sys.Net.send(client, b"MAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\nFrom: a@x.test\r\n\r\nhi\r\n.\r\n")?
+        assert poll_once(mut s, 0)?
+        assert s.authenticating == 1 && s.inbound[0].waiting
+        let _ = read_replies(client)?
+        let req2 = jobs.recv()?
+        let AuthRequest { at: at2, serial: ser2, listener: l2, body: body2, .. } = move req2
+        let pnone_temp = sample_auth_result(mailauth.DmarcResult {
+            result: .TempError, from_domain: "x.test", org_domain: "x.test",
+            policy: .Some(.None), published_policy: .Some(.None), disposition: .None,
+        })
+        std.sync.Shared.with_mutex(answers, { mut q => q.push(AuthDone { at: at2, serial: ser2, listener: l2, body: body2, result: pnone_temp }) })
+        drain_inbound_auth(mut s, 1000)
+        assert s.authenticating == 0 && s.arrived.len() == 1
+        assert s.inbound_auth_result(at2) is .Some(res) && res.dmarc.result == .TempError
+        // Clear arrived state so we can test disconnect-while-pending cleanly.
+        s.arrived.clear()
+        s.inbound[at2].waiting = false
+        s.inbound[at2].session.accept(mut s.inbound[at2].link.out, "Queued")
+        let _ = flush_link(mut s.inbound[at2].link, mut s.poller, INBOUND, at2)
+        let _ = read_replies(client)?
+
+        // 3) Client disconnects while auth is in flight -> drain releases inbound_bytes to 0 and server becomes idle.
+        std.sys.Net.send(client, b"MAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\nFrom: a@x.test\r\n\r\nhi\r\n.\r\n")?
+        assert poll_once(mut s, 0)?
+        assert s.authenticating == 1 && s.inbound_bytes > 0
+        let req3 = jobs.recv()?
+        close_inbound(mut s, 0)
+        assert s.authenticating == 1 && s.inbound_bytes > 0
+        let AuthRequest { at: at3, serial: ser3, listener: l3, body: body3, .. } = move req3
+        let ok_res = sample_auth_result(mailauth.DmarcResult { result: .None })
+        std.sync.Shared.with_mutex(answers, { mut q => q.push(AuthDone { at: at3, serial: ser3, listener: l3, body: body3, result: ok_res }) })
+        drain_inbound_auth(mut s, 1000)
+        assert s.authenticating == 0 && s.inbound_bytes == 0 && s.is_idle()
+    }
+}
+
+test "write_auth_event emits valid JSON with separate SPF, DKIM and DMARC fields" {
+    let auth = mailauth.MessageAuth {
+        authserv_id: "mx.example.org",
+        client_ip: "192.0.2.10",
+        helo: "mail.example.org",
+        mail_from: "ann@example.org",
+        spf: mailauth.SpfResult { result: .Pass, domain: "example.org", identity: "mailfrom" },
+        spf_helo: .Some(mailauth.SpfResult { result: .Neutral, domain: "mail.example.org", identity: "helo" }),
+        dkim: [
+            mailauth.DkimSignatureResult { result: .Pass, domain: "example.org", selector: "s1", algorithm: "rsa-sha256" },
+            mailauth.DkimSignatureResult { result: .Fail, domain: "bad.example", selector: "s2", algorithm: "ed25519-sha256" },
+        ],
+        dkim_overall: .Pass,
+        dmarc: mailauth.DmarcResult {
+            result: .Pass, from_domain: "example.org", org_domain: "example.org",
+            policy: .Some(.Reject), published_policy: .Some(.Reject),
+            disposition: .None, spf_aligned: true, dkim_aligned: true,
+        },
+    }
+    let failed = false
+    provide { CaptureJournal } {
+        write_auth_event(auth, "accept", 1735390000000, 0, mut failed)
+        let captured = JournalReader.batches()
+        assert !failed && captured.len() == 1
+        let line = captured[0]
+        assert line.contains("\"event\":\"inbound_auth\"")
+        assert line.contains("\"spf\":\"pass\"")
+        assert line.contains("\"spf_helo\":\"neutral\"")
+        assert line.contains("\"dkim\":\"pass\"")
+        assert line.contains("\"dkim_domains\":[\"example.org\"]")
+        assert line.contains("\"dmarc\":\"pass\"")
+        assert line.contains("\"dmarc_policy\":\"reject\"")
+        assert line.contains("\"action\":\"accept\"")
+    }
+}
