@@ -1,0 +1,349 @@
+/// Pure-Blood NATS Core & JetStream wire protocol codec.
+///
+/// Supports:
+/// - Incremental bounded line & payload parser (`INFO`, `PING`, `PONG`, `+OK`, `-ERR`, `MSG`, `HMSG`)
+/// - `CONNECT` with token or user/pass authentication and TLS negotiation
+/// - Core NATS `PUB` + trailing `PING`/`PONG` flush verification
+/// - JetStream `SUB _INBOX.<rand>.* 1` + `HPUB` (with `Nats-Msg-Id` dedup header) / `PUB`
+///   and JetStream JSON `PubAck` response validation
+namespace logsink
+
+pub const MAX_NATS_LINE_BYTES: u64 = 65_536
+pub const MAX_NATS_PAYLOAD_BYTES: u64 = 1_048_576
+
+@derive(Eq, Show)
+pub struct NatsInfo {
+    pub tls_required: bool = false
+    pub tls_available: bool = false
+    pub auth_required: bool = false
+    pub headers: bool = false
+    pub max_payload: u64 = 1_048_576
+}
+
+@derive(Eq, Show)
+pub enum NatsFrame {
+    Info { json: Vec<u8> },
+    Ping,
+    Pong,
+    Ok,
+    Err { message: str },
+    Msg { subject: str, sid: str, reply_to: str, headers: Vec<u8>, payload: Vec<u8> },
+}
+
+@derive(Eq, Show)
+pub enum NatsParseResult {
+    NeedMore,
+    Frame { frame: NatsFrame },
+}
+
+/// Streaming incremental NATS wire frame parser.
+pub struct NatsParser {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    priv consumed: u64 = 0
+}
+
+pub fn NatsParser.new() -> NatsParser { NatsParser {} }
+
+pub fn NatsParser.feed(mut p: NatsParser, chunk: [u8]) fails { CodecError } {
+    if p.consumed > 0 && p.consumed == p.buf.len() {
+        p.buf.clear()
+        p.consumed = 0
+    } else if p.consumed >= 4096 {
+        let rem = p.buf.len() - p.consumed
+        let next = std.bytes.Bytes.with_capacity(rem + chunk.len)
+        next.push_bytes(p.buf.view_of()[p.consumed..p.buf.len()])
+        p.buf = move next
+        p.consumed = 0
+    }
+    if p.buf.len() - p.consumed + chunk.len > MAX_NATS_PAYLOAD_BYTES + MAX_NATS_LINE_BYTES {
+        fail codec_err("NATS receive buffer exceeded maximum frame limit")
+    }
+    p.buf.push_bytes(chunk)
+}
+
+pub fn NatsParser.clear(mut p: NatsParser) {
+    p.buf.clear()
+    p.consumed = 0
+}
+
+priv fn find_crlf(data: [u8]) -> Option<u64> {
+    if data.len < 2 { return .None }
+    let i = 0u64
+    while i + 1 < data.len {
+        if data[i] == '\r' && data[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Parses the next complete NATS server frame, or returns `.NeedMore` if incomplete.
+pub fn NatsParser.next(mut p: NatsParser) -> NatsParseResult fails { CodecError } {
+    let view = p.buf.view_of()[p.consumed..p.buf.len()]
+    if view.is_empty() { return .NeedMore }
+    let .Some(eol) = find_crlf(view) else {
+        if view.len > MAX_NATS_LINE_BYTES { fail codec_err("NATS control line exceeds limit") }
+        return .NeedMore
+    }
+    if eol > MAX_NATS_LINE_BYTES { fail codec_err("NATS control line exceeds limit") }
+    let line_bytes = view[0..eol]
+    let line = std.text.from_utf8_slice(line_bytes) catch { _ => fail codec_err("invalid UTF-8 in NATS control line") }
+    let after_line = eol + 2
+
+    if line == "PING" || line == "ping" {
+        p.consumed += after_line
+        return .Frame { frame: .Ping }
+    }
+    if line == "PONG" || line == "pong" {
+        p.consumed += after_line
+        return .Frame { frame: .Pong }
+    }
+    if line == "+OK" || line == "+ok" {
+        p.consumed += after_line
+        return .Frame { frame: .Ok }
+    }
+    if line.starts_with("-ERR ") || line.starts_with("-err ") {
+        let rest = line[5..line.len()]
+        p.consumed += after_line
+        return .Frame { frame: .Err { message: rest.trim() } }
+    }
+    if line == "-ERR" || line == "-err" {
+        p.consumed += after_line
+        return .Frame { frame: .Err { message: "unknown error" } }
+    }
+    if line.starts_with("INFO ") || line.starts_with("info ") {
+        let json = Vec.with_capacity<u8>(eol - 5)
+        for i in 5..eol { json.push(line_bytes[i]) }
+        p.consumed += after_line
+        return .Frame { frame: .Info { json } }
+    }
+    if line.starts_with("MSG ") || line.starts_with("msg ") {
+        let rest = line[4..line.len()]
+        let parts = split_ws(rest)
+        if parts.len() != 3 && parts.len() != 4 { fail codec_err("malformed NATS MSG header") }
+        let subject = parts[0].clone()
+        let sid = parts[1].clone()
+        let reply_to = if parts.len() == 4 { parts[2].clone() } else { "" }
+        let len_str = if parts.len() == 4 { parts[3] } else { parts[2] }
+        let nbytes = std.num.parse_u64(len_str) catch { _ => fail codec_err("invalid NATS MSG byte count") }
+        if nbytes > MAX_NATS_PAYLOAD_BYTES { fail codec_err("NATS MSG payload exceeds limit") }
+        let need = after_line + nbytes + 2
+        if view.len < need { return .NeedMore }
+        if view[after_line + nbytes] != '\r' || view[after_line + nbytes + 1] != '\n' {
+            fail codec_err("NATS MSG payload missing CRLF terminator")
+        }
+        let payload = Vec.with_capacity<u8>(nbytes)
+        for i in 0..nbytes { payload.push(view[after_line + i]) }
+        p.consumed += need
+        return .Frame { frame: .Msg { subject, sid, reply_to, headers: [], payload } }
+    }
+    if line.starts_with("HMSG ") || line.starts_with("hmsg ") {
+        let rest = line[5..line.len()]
+        let parts = split_ws(rest)
+        if parts.len() != 4 && parts.len() != 5 { fail codec_err("malformed NATS HMSG header") }
+        let subject = parts[0].clone()
+        let sid = parts[1].clone()
+        let reply_to = if parts.len() == 5 { parts[2].clone() } else { "" }
+        let hdr_str = if parts.len() == 5 { parts[3] } else { parts[2] }
+        let tot_str = if parts.len() == 5 { parts[4] } else { parts[3] }
+        let hdr_len = std.num.parse_u64(hdr_str) catch { _ => fail codec_err("invalid NATS HMSG header length") }
+        let tot_len = std.num.parse_u64(tot_str) catch { _ => fail codec_err("invalid NATS HMSG total length") }
+        if hdr_len > tot_len || tot_len > MAX_NATS_PAYLOAD_BYTES {
+            fail codec_err("invalid NATS HMSG lengths")
+        }
+        let need = after_line + tot_len + 2
+        if view.len < need { return .NeedMore }
+        if view[after_line + tot_len] != '\r' || view[after_line + tot_len + 1] != '\n' {
+            fail codec_err("NATS HMSG payload missing CRLF terminator")
+        }
+        let headers = Vec.with_capacity<u8>(hdr_len)
+        for i in 0..hdr_len { headers.push(view[after_line + i]) }
+        let body_len = tot_len - hdr_len
+        let payload = Vec.with_capacity<u8>(body_len)
+        for i in 0..body_len { payload.push(view[after_line + hdr_len + i]) }
+        p.consumed += need
+        return .Frame { frame: .Msg { subject, sid, reply_to, headers, payload } }
+    }
+    fail codec_err("unexpected NATS server line")
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bytes: [u8] = s
+    let i = 0u64
+    while i < bytes.len {
+        while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+        if i >= bytes.len { break }
+        let start = i
+        while i < bytes.len && bytes[i] != ' ' && bytes[i] != '\t' { i += 1 }
+        out.push(s[start..i].clone())
+        if out.len() > 8 { break }
+    }
+    out
+}
+
+/// Parses key fields from a NATS `INFO {...}` JSON object.
+pub fn parse_nats_info(json: [u8]) -> NatsInfo fails { CodecError } {
+    let text = std.text.from_utf8_slice(json) catch { _ => fail codec_err("invalid UTF-8 in NATS INFO") }
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    if (try p.peek_kind()) != .Ok(.Object) { fail codec_err("NATS INFO must be a JSON object") }
+    p.enter_object() catch { _ => fail codec_err("malformed NATS INFO JSON") }
+    let info = NatsInfo {}
+    loop {
+        let .Some(key) = (p.next_field_key() catch { _ => fail codec_err("malformed NATS INFO field") }) else { break }
+        if std.json.key_eq(key, "tls_required") {
+            info.tls_required = p.read_bool() catch { _ => fail codec_err("invalid tls_required in NATS INFO") }
+        } else if std.json.key_eq(key, "tls_available") {
+            info.tls_available = p.read_bool() catch { _ => fail codec_err("invalid tls_available in NATS INFO") }
+        } else if std.json.key_eq(key, "auth_required") {
+            info.auth_required = p.read_bool() catch { _ => fail codec_err("invalid auth_required in NATS INFO") }
+        } else if std.json.key_eq(key, "headers") {
+            info.headers = p.read_bool() catch { _ => fail codec_err("invalid headers in NATS INFO") }
+        } else if std.json.key_eq(key, "max_payload") {
+            info.max_payload = p.read_u64() catch { _ => fail codec_err("invalid max_payload in NATS INFO") }
+        } else {
+            p.skip_value() catch { _ => fail codec_err("malformed value in NATS INFO") }
+        }
+    }
+    info
+}
+
+/// Encodes a NATS `CONNECT {...}\r\nPING\r\n` handshake buffer.
+/// Caller should volatile-zero the returned buffer after writing when credentials are present.
+pub fn encode_nats_connect(tls_required: bool, token: [u8], username: str, password: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + token.len + username.len() + password.len)
+    out.push_str("CONNECT {\"verbose\":false,\"pedantic\":false,\"tls_required\":")
+    out.push_str(if tls_required { "true" } else { "false" })
+    out.push_str(",\"name\":\"bloodmta\",\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":1,\"echo\":false,\"headers\":true,\"no_responders\":true")
+    if !token.is_empty() {
+        out.push_str(",\"auth_token\":")
+        let tok_str = std.text.from_utf8_slice(token) ?? ""
+        std.json.push_str(mut out, tok_str)
+    } else if !username.is_empty() {
+        out.push_str(",\"user\":")
+        std.json.push_str(mut out, username)
+        if !password.is_empty() {
+            out.push_str(",\"pass\":")
+            let pw_str = std.text.from_utf8_slice(password) ?? ""
+            std.json.push_str(mut out, pw_str)
+        }
+    }
+    out.push_str("}\r\nPING\r\n")
+    out
+}
+
+pub fn encode_nats_sub(subject: str, sid: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(10 + subject.len() + sid.len())
+    out.push_str("SUB ")
+    out.push_str(subject)
+    out.push_byte(' ')
+    out.push_str(sid)
+    out.push_str("\r\n")
+    out
+}
+
+pub fn append_nats_pub(mut out: std.bytes.Bytes, subject: str, reply_to: str, payload: [u8]) {
+    out.push_str("PUB ")
+    out.push_str(subject)
+    if !reply_to.is_empty() {
+        out.push_byte(' ')
+        out.push_str(reply_to)
+    }
+    out.push_byte(' ')
+    out.push_u64(payload.len)
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+/// Appends a NATS `HPUB` command with `Nats-Msg-Id` header for JetStream deduplication.
+pub fn append_nats_hpub(mut out: std.bytes.Bytes, subject: str, reply_to: str, msg_id: str, payload: [u8]) {
+    let hdr = std.bytes.Bytes.with_capacity(40 + msg_id.len())
+    hdr.push_str("NATS/1.0\r\n")
+    if !msg_id.is_empty() {
+        hdr.push_str("Nats-Msg-Id: ")
+        hdr.push_str(msg_id)
+        hdr.push_str("\r\n")
+    }
+    hdr.push_str("\r\n")
+    let total = hdr.len() + payload.len
+    out.push_str("HPUB ")
+    out.push_str(subject)
+    if !reply_to.is_empty() {
+        out.push_byte(' ')
+        out.push_str(reply_to)
+    }
+    out.push_byte(' ')
+    out.push_u64(hdr.len())
+    out.push_byte(' ')
+    out.push_u64(total)
+    out.push_str("\r\n")
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+@derive(Eq, Show)
+pub struct JsPubAck {
+    pub stream: str
+    pub seq: u64
+    pub duplicate: bool = false
+}
+
+/// Validates a JetStream PubAck reply (`MSG` or `HMSG`) from the server.
+/// Rejects `NATS/1.0 503` (No Responders), error payloads, or missing `stream`/`seq`.
+pub fn parse_jetstream_pub_ack(headers: [u8], payload: [u8]) -> JsPubAck fails { CodecError } {
+    if !headers.is_empty() {
+        let htext = std.text.from_utf8_slice(headers) catch { _ => fail codec_err("invalid UTF-8 in JetStream headers") }
+        let eol = htext.find("\r\n") ?? htext.len()
+        let first = htext[0..eol]
+        if (try first.strip_prefix("NATS/1.0 ")) is .Ok(status_rest) {
+            let trimmed = status_rest.trim()
+            if !trimmed.is_empty() {
+                fail codec_err("JetStream publish rejected: $trimmed")
+            }
+        }
+    }
+    let text = std.text.from_utf8_slice(payload) catch { _ => fail codec_err("invalid UTF-8 in JetStream PubAck") }
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    if (try p.peek_kind()) != .Ok(.Object) { fail codec_err("JetStream PubAck must be a JSON object") }
+    p.enter_object() catch { _ => fail codec_err("malformed JetStream PubAck JSON") }
+    let stream = ""
+    let seq = 0u64
+    let duplicate = false
+    let err_desc = ""
+    let has_error = false
+    loop {
+        let .Some(key) = (p.next_field_key() catch { _ => fail codec_err("malformed JetStream PubAck field") }) else { break }
+        if std.json.key_eq(key, "stream") {
+            stream = p.read_str() catch { _ => fail codec_err("invalid stream in JetStream PubAck") }
+        } else if std.json.key_eq(key, "seq") {
+            seq = p.read_u64() catch { _ => fail codec_err("invalid seq in JetStream PubAck") }
+        } else if std.json.key_eq(key, "duplicate") {
+            duplicate = p.read_bool() catch { _ => fail codec_err("invalid duplicate in JetStream PubAck") }
+        } else if std.json.key_eq(key, "error") {
+            has_error = true
+            if (try p.peek_kind()) == .Ok(.Object) && (try p.enter_object()) is .Ok(_) {
+                loop {
+                    let .Ok(.Some(ek)) = try p.next_field_key() else { break }
+                    if std.json.key_eq(ek, "description") {
+                        if (try p.read_str()) is .Ok(v) { err_desc = move v } else { break }
+                    } else {
+                        if (try p.skip_value()) is .Err(_) { break }
+                    }
+                }
+            } else {
+                p.skip_value() catch { _ => fail codec_err("malformed error in JetStream PubAck") }
+            }
+        } else {
+            p.skip_value() catch { _ => fail codec_err("malformed value in JetStream PubAck") }
+        }
+    }
+    if has_error {
+        let msg = if err_desc.is_empty() { "broker error" } else { err_desc }
+        fail codec_err("JetStream PubAck error: $msg")
+    }
+    if stream.is_empty() || seq == 0 {
+        fail codec_err("JetStream PubAck missing stream or seq")
+    }
+    JsPubAck { stream, seq, duplicate }
+}

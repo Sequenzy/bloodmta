@@ -4,6 +4,20 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add native [external log sinks](docs/external-log-sinks.md) (`[[log_sink]]`
+  in `pkg/logsink` and `pkg/server`) for **Kafka**, **AMQP 0-9-1**, and
+  **NATS / JetStream** with zero overhead when unconfigured: pure-Blood Kafka
+  binary producer (`ApiVersions` v0–v3, `Metadata` v1, `Produce` v3/v7
+  RecordBatch v2 with CRC32C, Murmur2 partition keying, SASL PLAIN and
+  SCRAM-SHA-256), AMQP 0-9-1 framing with `Confirm.Select` publisher confirms
+  and persistent `delivery_mode = 2` messages, and NATS Core + JetStream acked
+  `HPUB` (`Nats-Msg-Id` dedup) with TLS upgrade and token/user-pass auth;
+  non-blocking per-sink background workers, durable atomic cursor checkpoints
+  registering `sink.<name>` in `event-ack-v1` on retained journals (plus
+  dedicated checksummed WAL on non-retained spools), Vault/env/file secret
+  loading with zeroization and redaction, Prometheus metrics
+  (`blodmta_log_sink_*`), `/v1/health` sink status, and
+  `GET /api/admin/log-sinks/v1`.
 - Add opt-in [HashiCorp Vault secrets integration](docs/vault-secrets.md)
   (`pkg/vault` pure protocol/cache + OpenSSL 3 HTTPS client): supports KV v1
   and KV v2 secret reads, optional `X-Vault-Namespace`, token (`token_env` /

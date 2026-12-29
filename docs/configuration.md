@@ -70,7 +70,7 @@ before swapping any active state:
 | **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]`, `[suppression]` |
 | **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver`, `[[arc]]` (including key files), `[dmarc_reporting]` |
 | **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
-| **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[api]` spool/journal/receipt/async flags |
+| **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[[log_sink]]`, `[api]` spool/journal/receipt/async flags |
 
 ## External secrets (HashiCorp Vault)
 
@@ -78,7 +78,8 @@ Configure an optional `[vault]` section to fetch DKIM private keys
 (`[[dkim]].vault_path`), TLS private keys (`[tls].key_vault`), webhook HMAC
 secrets and authentication headers (`secret_vault`, `auth_header_vault`), HTTP
 delivery bearer/HMAC secrets (`bearer_token_vault`, `secret_vault`), SOCKS5
-proxy passwords (`socks5_proxy_password_vault`), and cluster Redis/transfer
+proxy passwords (`socks5_proxy_password_vault`), external log sink credentials
+(`[[log_sink]]` `password_vault` / `token_vault`), and cluster Redis/transfer
 credentials (`password_vault`, `xfer_token_vault`) from HashiCorp Vault KV v1
 or KV v2 over verified HTTPS using token or lease-aware AppRole authentication.
 Omitting `[vault]` incurs zero runtime overhead. See
@@ -518,6 +519,10 @@ Keep [administrative snapshots and companions](queue-admin.md#restore-controls-w
 with the spool. Older executables may ignore holds and cancellations.
 [Remote webhooks](webhooks.md) store consumer positions and optional WAL/dead-letter
 files under `<spool>/webhooks/` without altering existing spool segment layouts.
+[External log sinks](external-log-sinks.md) (`[[log_sink]]` for Kafka, AMQP 0-9-1,
+and NATS/JetStream) store durable consumer positions and optional WAL segments under
+`<spool>/log-sinks/` and register `sink.<name>` cursors in `event-ack-v1` on retained
+journals.
 
 Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
 The optional envelope fields `pool`, `meta`, `routing_domain`, `suppress_dsn`,
