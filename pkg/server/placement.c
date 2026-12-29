@@ -4,6 +4,7 @@
 #include <stdint.h>
 #ifdef __linux__
 #include <errno.h>
+#include <malloc.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -149,6 +150,23 @@ int32_t bloodmta_pin_fast(void) {
     bound = 1;
     return 1;
 }
+
+uint64_t bloodmta_heap_bytes(void) {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    struct mallinfo2 mi = mallinfo2();
+    return (uint64_t)mi.uordblks;
+#else
+    return 0;
+#endif
+}
+
+int32_t bloodmta_malloc_trim(void) {
+#if defined(__GLIBC__)
+    return malloc_trim(0);
+#else
+    return 0;
+#endif
+}
 #else
 int32_t bloodmta_unlimited(void) { return 0; }
 int32_t bloodmta_claim(void) { return 0; }
@@ -160,6 +178,8 @@ int32_t bloodmta_pin(uint32_t cpu) { (void)cpu; return 0; }
 int32_t bloodmta_unpin(void) { return 0; }
 int32_t bloodmta_fast_cores(void) { return 0; }
 int32_t bloodmta_pin_fast(void) { return 0; }
+uint64_t bloodmta_heap_bytes(void) { return 0; }
+int32_t bloodmta_malloc_trim(void) { return 0; }
 #endif
 
 #include <stdatomic.h>
