@@ -65,12 +65,24 @@ before swapping any active state:
 
 | Category | Hot-reloadable (`POST /api/admin/reload/v1` / `SIGHUP`) | Restart-only (rejected with HTTP `422` `restart_required`) |
 |---|---|---|
-| **DKIM & keys** | Inline `[[dkim]]`, external `dkim_files`, PEM rotation on disk (private keys must not be group-writable or world-accessible: use `0600` or `0640`) | — |
-| **Egress & routing** | `[[source]]` (`ipv4`, `ipv6`, `ehlo`), `[[pool]]` (names, weights, `sender_domains`, `default`), `[limits]`, `[[provider]]`, `default_providers`, `[retry]`, `outbound_tls` | `smart_host`, `smart_host_name`, `remote_port`, `[dns]` |
+| **DKIM & keys** | Inline `[[dkim]]`, external `dkim_files`, PEM rotation on disk (`0600`/`0640`), Vault-backed DKIM keys (`vault_path`/`vault_field`, invalidating Vault secret cache on reload with strict rollback on Vault outage) | — |
+| **Egress & routing** | `[[source]]` (`ipv4`, `ipv6`, `ehlo`, `socks5_proxy_*` including `socks5_proxy_password_vault`), `[[pool]]` (names, weights, `sender_domains`, `default`), `[limits]`, `[[provider]]`, `default_providers`, `[retry]`, `outbound_tls` | `smart_host`, `smart_host_name`, `remote_port`, `[dns]` |
 | **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]`, `[suppression]` |
 | **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver`, `[[arc]]` (including key files), `[dmarc_reporting]` |
 | **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
 | **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[api]` spool/journal/receipt/async flags |
+
+## External secrets (HashiCorp Vault)
+
+Configure an optional `[vault]` section to fetch DKIM private keys
+(`[[dkim]].vault_path`), TLS private keys (`[tls].key_vault`), webhook HMAC
+secrets and authentication headers (`secret_vault`, `auth_header_vault`), HTTP
+delivery bearer/HMAC secrets (`bearer_token_vault`, `secret_vault`), SOCKS5
+proxy passwords (`socks5_proxy_password_vault`), and cluster Redis/transfer
+credentials (`password_vault`, `xfer_token_vault`) from HashiCorp Vault KV v1
+or KV v2 over verified HTTPS using token or lease-aware AppRole authentication.
+Omitting `[vault]` incurs zero runtime overhead. See
+[HashiCorp Vault secrets integration](vault-secrets.md).
 
 ## Automatic traffic shaping
 
@@ -401,9 +413,11 @@ For a synthetic test with `http://127.0.0.1:8080/mail`, set
 `allow_loopback = true` explicitly. Only a loopback literal or `localhost`
 can use that exemption. Redirects are never followed.
 
-Both authentication options are optional and can be combined. Set their
-environment variables before starting the process. Missing, empty or
-multiline values fail startup. Neither value can exceed 4096 bytes.
+Both authentication options are optional and can be combined. Each can be
+supplied via an environment variable (`bearer_token_env`, `secret_env`), a
+local file (`bearer_token_file`, `secret_file`), or a HashiCorp Vault secret
+reference (`bearer_token_vault`, `secret_vault`). Missing, empty or multiline
+values fail startup. Neither value can exceed 4096 bytes.
 
 - `bearer_token_env` names an RFC 6750 bearer token. The worker sends it
   in `Authorization` on every attempt.

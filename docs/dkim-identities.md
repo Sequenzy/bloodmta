@@ -111,6 +111,28 @@ while removing a signing domain that still has queued or in-flight mail is
 rejected with HTTP `422` (`code: "dkim_in_use"`). If any key or file fails
 validation, the reload returns HTTP `422` and keeps the previous key ring active.
 
+### HashiCorp Vault-backed DKIM keys
+
+Instead of `key_file`, any inline `[[dkim]]` or external `dkim_files` entry may
+reference a secret in [HashiCorp Vault](vault-secrets.md) using `vault_path`
+(plus optional `vault_mount`, `vault_field` defaulting to `"key"`, and
+`vault_kv_version` `1` or `2`):
+
+```toml
+[[dkim]]
+domain = "example.org"
+selector = "s1"
+vault_path = "dkim/example.org/s1"
+vault_field = "private_key"
+```
+
+Triggering `POST /api/admin/reload/v1` or `SIGHUP` invalidates BloodMTA's
+in-memory Vault secret cache, fetches the rotated private key from Vault, and
+swaps the active OpenSSL key ring atomically without writing the key to disk.
+If Vault is unreachable or returns an invalid key during reload, BloodMTA
+returns HTTP `422` (`code: "vault_error"` or `"dkim_key"`) and keeps signing
+with the previously loaded key uninterrupted.
+
 ## Boundaries
 
 - Existing entries without a `profile` retain their header policy and

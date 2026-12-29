@@ -1,0 +1,261 @@
+/// Vault configuration model, lease-aware AppRole token tracker, TTL-bounded in-memory
+/// secret cache with explicit reload invalidation, and defense-in-depth secret redaction.
+namespace vault
+
+pub const MAX_CACHE_ENTRIES: u64 = 512
+pub const MAX_CACHE_BYTES: u64 = 16_777_216
+
+@derive(Copy, Eq, Show)
+pub enum AuthMethod {
+    Token,
+    AppRole,
+}
+
+pub struct VaultConfig {
+    pub url: VaultUrl
+    pub url_raw: str
+    pub allow_insecure_http: bool = false
+    pub ca_pem: Option<Vec<u8>> = .None
+    pub vault_namespace: str = ""
+    pub mount: str = DEFAULT_MOUNT
+    pub kv_version: u8 = DEFAULT_KV_VERSION
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub cache_ttl_s: u64 = DEFAULT_CACHE_TTL_S
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    pub auth_method: AuthMethod = .Token
+    pub token: Vec<u8> = []
+    pub approle_mount: str = DEFAULT_APPROLE_MOUNT
+    pub role_id: Vec<u8> = []
+    pub secret_id: Vec<u8> = []
+}
+
+/// SHA-256 fingerprint of Vault connection and auth configuration (used to detect
+/// auth/endpoint changes during live reload without storing plaintext credentials in logs).
+pub fn VaultConfig.fingerprint(c: VaultConfig) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    defer wipe_bytes(mut b)
+    b.push_str(c.url_raw); b.push_byte(0)
+    b.push_byte(if c.allow_insecure_http { 1 } else { 0 })
+    if c.ca_pem is .Some(ca) { b.push_byte(1); b.push_u64_le(ca.len()); b.push_bytes(ca) } else { b.push_byte(0) }
+    b.push_str(c.vault_namespace); b.push_byte(0)
+    b.push_str(c.mount); b.push_byte(0)
+    b.push_byte(c.kv_version)
+    b.push_u64_le(c.timeout_ms)
+    b.push_u64_le(c.cache_ttl_s)
+    b.push_u64_le(c.max_response_bytes)
+    b.push_byte(if c.auth_method == .AppRole { 2 } else { 1 })
+    b.push_u64_le(c.token.len()); b.push_bytes(c.token)
+    b.push_str(c.approle_mount); b.push_byte(0)
+    b.push_u64_le(c.role_id.len()); b.push_bytes(c.role_id)
+    b.push_u64_le(c.secret_id.len()); b.push_bytes(c.secret_id)
+    std.crypto.sha256(b.view_of())
+}
+
+/// Volatile-zeros all in-memory credential fields in [[VaultConfig]].
+pub fn VaultConfig.wipe(mut c: VaultConfig) {
+    wipe_vec(mut c.token)
+    wipe_vec(mut c.role_id)
+    wipe_vec(mut c.secret_id)
+}
+
+/// Tracks an active Vault token acquired via AppRole login and its renewal window.
+pub struct TokenLease {
+    pub token: Vec<u8> = []
+    pub obtained_at_s: u64 = 0
+    pub expires_at_s: u64 = 0
+    pub lease_duration_s: u64 = 0
+    pub renewable: bool = false
+}
+
+pub fn TokenLease.new() -> TokenLease { TokenLease {} }
+
+/// Replaces the active lease with a freshly issued or renewed [[AuthLease]], scrubbing the old token.
+pub fn TokenLease.apply(mut l: TokenLease, move auth: AuthLease, now_s: u64) {
+    wipe_vec(mut l.token)
+    l.token = move auth.token
+    l.obtained_at_s = now_s
+    l.lease_duration_s = auth.lease_duration_s
+    l.renewable = auth.renewable
+    l.expires_at_s = if auth.lease_duration_s > 0 { now_s.saturating_add(auth.lease_duration_s) } else { 0 }
+}
+
+/// True when there is no token or the lease has expired.
+pub fn TokenLease.needs_login(l: TokenLease, now_s: u64) -> bool {
+    if l.token.is_empty() { return true }
+    l.expires_at_s > 0 && now_s >= l.expires_at_s
+}
+
+/// True when the active renewable lease is within its renewal window (last 25% or <= 30s).
+pub fn TokenLease.needs_renewal(l: TokenLease, now_s: u64) -> bool {
+    if l.token.is_empty() || !l.renewable || l.expires_at_s == 0 || l.lease_duration_s == 0 { return false }
+    if now_s >= l.expires_at_s { return false }
+    let margin = std.num.max(1u64, std.num.min(30u64, l.lease_duration_s / 4))
+    now_s.saturating_add(margin) >= l.expires_at_s
+}
+
+/// Volatile-zeros the active token and resets lease metadata.
+pub fn TokenLease.wipe(mut l: TokenLease) {
+    wipe_vec(mut l.token)
+    l.obtained_at_s = 0
+    l.expires_at_s = 0
+    l.lease_duration_s = 0
+    l.renewable = false
+}
+
+priv struct CacheEntry {
+    priv value: Vec<u8>
+    priv expires_at_s: u64
+    priv inserted_at_s: u64
+    priv version: u64
+}
+
+/// TTL- and memory-bounded in-memory secret cache with volatile-zero eviction and
+/// explicit invalidation on live configuration reload.
+pub struct SecretCache {
+    priv entries: Map<str, CacheEntry> = Map.new<str, CacheEntry>()
+    priv total_bytes: u64 = 0
+}
+
+pub fn SecretCache.new() -> SecretCache { SecretCache {} }
+
+pub fn SecretCache.len(c: SecretCache) -> u64 { c.entries.len() }
+
+pub fn SecretCache.bytes(c: SecretCache) -> u64 { c.total_bytes }
+
+/// Looks up an unexpired secret. Expired entries are scrubbed and removed immediately.
+pub fn SecretCache.get(mut c: SecretCache, key: str, now_s: u64) -> Option<Vec<u8>> {
+    let expired = false
+    let hit: Option<Vec<u8>> = .None
+    if c.entries.get_view(key) is .Some(entry) {
+        if now_s < entry.expires_at_s {
+            hit = .Some(entry.value.clone())
+        } else {
+            expired = true
+        }
+    }
+    if expired {
+        remove_and_wipe(mut c, key)
+    }
+    hit
+}
+
+/// Computes effective cache TTL from configured TTL and Vault secret lease duration.
+pub fn effective_ttl(configured_ttl_s: u64, secret_lease_s: u64) -> u64 {
+    if configured_ttl_s == 0 { return 0 }
+    if secret_lease_s > 0 { std.num.min(configured_ttl_s, secret_lease_s) } else { configured_ttl_s }
+}
+
+/// Stores a secret in memory for `ttl_s` seconds, enforcing entry and byte caps.
+pub fn SecretCache.put(mut c: SecretCache, key: str, value: [u8], now_s: u64, ttl_s: u64, version: u64) {
+    if ttl_s == 0 || value.len > MAX_CACHE_BYTES { return }
+    remove_and_wipe(mut c, key)
+    evict_expired(mut c, now_s)
+    while c.entries.len() >= MAX_CACHE_ENTRIES || c.total_bytes.saturating_add(value.len) > MAX_CACHE_BYTES {
+        if !evict_oldest(mut c) { break }
+    }
+    let copied = Vec.with_capacity<u8>(value.len)
+    for b in value { copied.push(b) }
+    c.total_bytes += copied.len()
+    c.entries.insert(key.clone(), CacheEntry {
+        value: move copied,
+        expires_at_s: now_s.saturating_add(ttl_s),
+        inserted_at_s: now_s,
+        version,
+    })
+}
+
+/// Explicitly invalidates all cached secrets (called on live reload and shutdown),
+/// volatile-zeroing every cached secret byte before freeing.
+pub fn SecretCache.invalidate_all(mut c: SecretCache) {
+    let keys = Vec.with_capacity<str>(c.entries.len())
+    for k in c.entries.keys_view() { keys.push(k.clone()) }
+    for k in keys { remove_and_wipe(mut c, k) }
+    c.total_bytes = 0
+}
+
+priv fn remove_and_wipe(mut c: SecretCache, key: str) {
+    if c.entries.remove(key) is .Some(entry) {
+        c.total_bytes = c.total_bytes.saturating_sub(entry.value.len())
+        wipe_vec(mut entry.value)
+    }
+}
+
+priv fn evict_expired(mut c: SecretCache, now_s: u64) {
+    let stale = Vec.new<str>()
+    for k in c.entries.keys_view() {
+        if c.entries.get_view(k) is .Some(e) && now_s >= e.expires_at_s {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale { remove_and_wipe(mut c, k) }
+}
+
+priv fn evict_oldest(mut c: SecretCache) -> bool {
+    let oldest_key = ""
+    let oldest_exp = std.u64.MAX
+    let found = false
+    for k in c.entries.keys_view() {
+        if c.entries.get_view(k) is .Some(e) {
+            if !found || e.expires_at_s < oldest_exp {
+                oldest_exp = e.expires_at_s
+                oldest_key = k.clone()
+                found = true
+            }
+        }
+    }
+    if found { remove_and_wipe(mut c, oldest_key) }
+    found
+}
+
+/// Defense-in-depth redaction: replaces any occurrence of known secret byte strings
+/// (length >= 4), Vault token prefixes (`hvs.`, `hvb.`, `hvr.`, `s.`), or PEM private
+/// key markers in `msg` with `[REDACTED]`.
+pub fn redact(msg: str, secrets: [Vec<u8>]) -> str {
+    let out = msg.clone()
+    for sec in secrets {
+        if sec.len() < 4 { continue }
+        if (try std.text.from_utf8_slice(sec.view_of())) is .Ok(needle) {
+            if out.contains(needle) {
+                out = out.replace(needle, "[REDACTED]")
+            }
+        }
+    }
+    if out.contains("-----BEGIN ") && out.contains("PRIVATE KEY-----") {
+        out = "[REDACTED PRIVATE KEY]"
+    }
+    out = redact_token_prefix(out, "hvs.")
+    out = redact_token_prefix(out, "hvb.")
+    out = redact_token_prefix(out, "hvr.")
+    out = redact_token_prefix(out, "s.")
+    out
+}
+
+priv fn is_token_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '_' || c == '-' || c == '.'
+}
+
+priv fn redact_token_prefix(s: str, prefix: str) -> str {
+    if !s.contains(prefix) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    let pbytes: [u8] = prefix
+    let i = 0u64
+    while i < bytes.len {
+        let matched = i + pbytes.len < bytes.len && std.bytes.eq(bytes[i..i + pbytes.len], pbytes) &&
+            (i == 0 || !is_token_char(bytes[i - 1]))
+        if matched {
+            let j = i + pbytes.len
+            while j < bytes.len && is_token_char(bytes[j]) { j += 1 }
+            // Only redact token-shaped strings (at least 8 chars after prefix).
+            if j >= i + pbytes.len + 8 {
+                out.push_str("[REDACTED]")
+                i = j
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.into_str() ?? "[REDACTED]"
+}

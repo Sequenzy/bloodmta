@@ -1,0 +1,250 @@
+namespace bloodmta
+
+priv const VAULT_BASE_TOML: str = """
+hostname = "mx.example.org"
+listen = ["127.0.0.1:2525"]
+relay_from = ["127.0.0.1"]
+smart_host = "127.0.0.1"
+remote_port = 2626
+spool = "/spool"
+"""
+
+priv fn test_vault_env(name: str) -> Option<str> {
+    if name == "VT" { .Some("hvs.SuperSecretToken987654") }
+    else if name == "RID" { .Some("role-env-1") }
+    else if name == "SID" { .Some("secret-env-2") }
+    else { .None }
+}
+
+priv fn test_vault_fetch(_vc: vault.VaultConfig, _res: dns.ResolverConfig, spec: vault.SecretRef) -> Result<Vec<u8>, vault.Error> {
+    let key = spec.cache_key()
+    if key == "v2:secret:dkim/alpha#key" { return .Ok(b"pem-alpha-v1") }
+    if key == "v1:kv1:dkim/beta#pem" { return .Ok(b"pem-beta-v1") }
+    if key == "v2:secret:tls/mx#key" { return .Ok(b"tls-priv-key-v1") }
+    if key == "v2:secret:webhooks/main#hmac" { return .Ok(b"0123456789abcdef0123456789abcdef") }
+    if key == "v2:secret:webhooks/main#auth" { return .Ok(b"Bearer wh-auth-token-1") }
+    if key == "v2:secret:http/route#bearer" { return .Ok(b"delivery-bearer-token-1") }
+    if key == "v2:secret:http/route#hmac" { return .Ok(b"fedcba9876543210fedcba9876543210") }
+    if key == "v2:secret:socks/out#password" { return .Ok(b"socks-pass-v1") }
+    if key == "v1:kv1:redis/main#password" { return .Ok(b"redis-pass-v1") }
+    .Err(.NotFound { why: "missing $key" })
+}
+
+test "vault config validates HTTPS, loopback opt-in, token vs approle auth, and mutual exclusions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/vault-ca.pem", b"dummy-ca")?
+        std.sys.Fs.write("/vault-token", b"hvs.filetoken1234567890\n")?
+        std.sys.Fs.write("/role-id", b"role-1234\n")?
+        std.sys.Fs.write("/secret-id", b"secret-5678\r\n")?
+
+        // Valid HTTPS + token_env + namespace + custom mount.
+        let ok_tok = parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "https://vault.example.org:8200"
+ca_file = "/vault-ca.pem"
+namespace = "mail-prod"
+mount = "kv"
+kv_version = 2
+timeout_ms = 4000
+cache_ttl_seconds = 120
+token_env = "VT"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })?
+        assert ok_tok.vault_ca_pem == .Some(b"dummy-ca")
+
+        // Valid HTTPS + AppRole via files.
+        let _ = parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "https://vault.example.org:8200"
+approle_mount = "approle-mail"
+role_id_file = "/role-id"
+secret_id_file = "/secret-id"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })?
+
+        // Plain HTTP without allow_insecure_http is rejected even on loopback.
+        assert (try parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "http://127.0.0.1:8200"
+token_file = "/vault-token"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })) is .Err(ConfigError { vault: true, .. })
+
+        // Plain HTTP with allow_insecure_http = true on non-loopback is STILL rejected.
+        assert (try parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "http://vault.example.org:8200"
+allow_insecure_http = true
+token_file = "/vault-token"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })) is .Err(ConfigError { vault: true, .. })
+
+        // Plain HTTP with allow_insecure_http = true on loopback succeeds.
+        let _ = parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "http://127.0.0.1:8200"
+allow_insecure_http = true
+token_file = "/vault-token"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })?
+
+        // Combining token and AppRole settings is rejected.
+        assert (try parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "https://vault.example.org:8200"
+token_env = "VT"
+role_id_env = "RID"
+secret_id_env = "SID"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })) is .Err(ConfigError { vault: true, .. })
+
+        // AppRole missing secret_id is rejected.
+        assert (try parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "https://vault.example.org:8200"
+role_id_env = "RID"
+""", { n => test_vault_env(n) }, true, { _, _, _ => .Ok(b"unused") })) is .Err(ConfigError { vault: true, .. })
+    }
+}
+
+test "vault secrets plug into DKIM, TLS, webhooks, HTTP delivery, SOCKS5, and Redis with redaction" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cert.pem", b"dummy-cert")?
+        std.sys.Fs.write("/dkim-ext.toml", std.bytes.of_str("""
+[[dkim]]
+domain = "beta.example.org"
+selector = "s2"
+vault_mount = "kv1"
+vault_path = "dkim/beta"
+vault_field = "pem"
+vault_kv_version = 1
+"""))?
+
+        let cfg_text = """
+$VAULT_BASE_TOML
+dkim_files = ["/dkim-ext.toml"]
+
+[vault]
+address = "https://vault.example.org:8200"
+token_env = "VT"
+
+[tls]
+cert_file = "/cert.pem"
+key_vault = "vault:tls/mx#key"
+
+[[dkim]]
+domain = "alpha.example.org"
+selector = "s1"
+vault_path = "dkim/alpha"
+
+[[source]]
+name = "egress-1"
+ehlo = "out.example.org"
+socks5_proxy_server = "socks5://127.0.0.1:1080"
+socks5_proxy_username = "proxy-user"
+socks5_proxy_password_vault = "vault:socks/out#password"
+
+[[pool]]
+name = "main"
+sources = { egress-1 = 1 }
+
+[[webhook]]
+name = "events"
+url = "http://127.0.0.1:9000/hook"
+secret_vault = "vault:webhooks/main#hmac"
+auth_header_name = "X-API-Auth"
+auth_header_vault = "vault:webhooks/main#auth"
+
+[[http_delivery]]
+domain = "http.example.test"
+url = "http://127.0.0.1:9001/deliver"
+allow_loopback = true
+bearer_token_vault = "vault:http/route#bearer"
+secret_vault = "vault:http/route#hmac"
+
+[cluster]
+node_id = "node-1"
+
+[cluster.redis]
+url = "redis://127.0.0.1:6379/0"
+username = "default"
+password_vault = "vault:redis/main?mount=kv1&kv=1#password"
+"""
+        let s = parse_config_env_vault(cfg_text, { n => test_vault_env(n) }, true, { vc, r, sp => test_vault_fetch(vc, r, sp) })?
+        assert s.keys.len() == 2
+        assert s.server.signing.len() == 2
+        assert s.identity is .Some(id) && id.key == b"tls-priv-key-v1"
+        assert s.server.webhooks.len() == 1
+        assert s.server.webhooks[0].secret == b"0123456789abcdef0123456789abcdef"
+        assert s.server.webhooks[0].auth_header_name == "X-API-Auth"
+        assert s.server.webhooks[0].auth_header == b"Bearer wh-auth-token-1"
+        assert s.server.http_delivery.len() == 1
+        assert s.server.http_delivery[0].bearer == b"delivery-bearer-token-1"
+        assert s.server.http_delivery[0].secret == b"fedcba9876543210fedcba9876543210"
+        assert s.server.sources[0].socks5 is .Some(sx) && sx.password == b"socks-pass-v1"
+        assert s.server.cluster is .Some(cc) && cc.redis is .Some(rc) && rc.password == b"redis-pass-v1"
+
+        // Rotating DKIM key and SOCKS5 password in Vault is hot-reloadable (no restart required).
+        let rotated = parse_config_env_vault(cfg_text, { n => test_vault_env(n) }, true, { vc, res, spec =>
+            let key = spec.cache_key()
+            if key == "v2:secret:dkim/alpha#key" { return .Ok(b"pem-alpha-v2") }
+            if key == "v2:secret:socks/out#password" { return .Ok(b"socks-pass-v2") }
+            test_vault_fetch(vc, res, spec)
+        })?
+        assert check_restart_only(s.baseline, rotated.baseline) is .None
+
+        // Rotating a restart-only Vault secret (e.g. webhook auth header or Redis password) is caught cleanly.
+        let wh_changed = parse_config_env_vault(cfg_text, { n => test_vault_env(n) }, true, { vc, res, spec =>
+            if spec.cache_key() == "v2:secret:webhooks/main#auth" { return .Ok(b"Bearer wh-auth-token-2") }
+            test_vault_fetch(vc, res, spec)
+        })?
+        assert check_restart_only(s.baseline, wh_changed.baseline) is .Some(("webhook", _))
+
+        // Error messages from Vault ALWAYS redact tokens and secret values.
+        let err_res = try parse_config_env_vault(cfg_text, { n => test_vault_env(n) }, true, { _vc, _res, _spec =>
+            .Err(.AuthFailed { why: "denied for hvs.SuperSecretToken987654" })
+        })
+        let .Err(ConfigError { why, vault: is_vault, .. }) = err_res else { assert false; return }
+        assert is_vault
+        assert !why.contains("SuperSecretToken987654")
+        assert why.contains("[REDACTED]")
+
+        // Using vault_path without a [vault] section fails cleanly.
+        assert (try parse_config("""
+$VAULT_BASE_TOML
+[[dkim]]
+domain = "alpha.example.org"
+selector = "s1"
+vault_path = "dkim/alpha"
+""")) is .Err(ConfigError { vault: true, .. })
+
+        // Mutual exclusion: [[dkim]] cannot specify both key_file and vault_path.
+        std.sys.Fs.write("/k1.pem", b"dummy")?
+        assert (try parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "https://vault.example.org:8200"
+token_env = "VT"
+[[dkim]]
+domain = "alpha.example.org"
+selector = "s1"
+key_file = "/k1.pem"
+vault_path = "dkim/alpha"
+""", { n => test_vault_env(n) }, true, { vc, r, sp => test_vault_fetch(vc, r, sp) })) is .Err(_)
+
+        // Forbidden webhook auth header names (e.g. Host, X-BloodMTA-Signature) are rejected.
+        assert (try parse_config_env_vault("""
+$VAULT_BASE_TOML
+[vault]
+address = "https://vault.example.org:8200"
+token_env = "VT"
+[[webhook]]
+name = "badhdr"
+url = "http://127.0.0.1:9000/hook"
+secret_vault = "vault:webhooks/main#hmac"
+auth_header_name = "X-BloodMTA-Signature"
+auth_header_vault = "vault:webhooks/main#auth"
+""", { n => test_vault_env(n) }, true, { vc, r, sp => test_vault_fetch(vc, r, sp) })) is .Err(_)
+    }
+}
