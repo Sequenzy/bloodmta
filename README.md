@@ -100,6 +100,33 @@ steady RAM vs **1,865 MB** KumoMTA + TSA (**12× less**), and **5 / 5 ms**
 p95/max HTTP injection latency vs **45 / 1,779 ms** (**9× lower p95**) with
 zero injection errors.
 
+### Cloud 2-vCPU VM paired benchmark (Intel Xeon Platinum 8488C)
+
+Same harness (`bench/mta/compare.py`, 20,000 unique messages, 3 alternating
+rounds, `--bloodmta-workers 2`, both vCPUs available to both servers) on a
+2-vCPU cloud VM (7.5 GB RAM, NVMe, Rocky Linux 9.8).
+**Raw proof:** [`bench/mta/results/xeon-8488c-2vcpu-paired.json`](bench/mta/results/xeon-8488c-2vcpu-paired.json)
+
+| Workload (20,000 unique msgs) | KumoMTA (default) | KumoMTA (durable sync) | **BloodMTA (durable)** | Speedup (default / sync) | Peak RAM (Blood vs Kumo) | CPU / msg (Blood vs Kumo) |
+|---|---:|---:|---:|---:|---:|---:|
+| **5 KB unsigned** | 3,637 /s | 2,255 /s | **19,532 /s** | **5.37× / 8.68×** | **23 MB** vs 288 / 407 MB | **0.03 ms** vs 0.45 / 0.45 ms |
+| **50 KB unsigned** | 2,281 /s | 620 /s | **4,121 /s** | **1.80× / 6.63×** | **54 MB** vs 583 / 1,377 MB | **0.10 ms** vs 0.72 / 0.83 ms |
+| **5 KB + RSA-2048 DKIM** | 1,732 /s | 1,460 /s | **3,081 /s** | **1.80× / 2.09×** | **22 MB** vs 579 / 692 MB | **0.58 ms** vs 1.04 / 1.02 ms |
+| **50 KB + RSA-2048 DKIM** | 1,292 /s | 566 /s | **2,508 /s** | **1.94× / 4.44×** | **36 MB** vs 1,205 / 1,676 MB | **0.69 ms** vs 1.37 / 1.44 ms |
+
+### Apple M3 Pro paired benchmark (11-core ARM64 Linux VM)
+
+Same harness (`--bloodmta-workers 6`, custom 2-lane NEON RSA signer active on
+ARM64) vs `kumod 2026.09.29-b90d8bc1` arm64.
+**Raw proof:** [`bench/mta/results/m3-pro-arm64-paired.json`](bench/mta/results/m3-pro-arm64-paired.json)
+
+| Workload (20,000 unique msgs) | KumoMTA (default) | KumoMTA (durable sync) | **BloodMTA (durable)** | Speedup (default / sync) | Peak RAM (Blood vs Kumo) | CPU / msg (Blood vs Kumo) |
+|---|---:|---:|---:|---:|---:|---:|
+| **5 KB unsigned** | 3,886 /s | 4,158 /s | **47,576 /s** | **12.32× / 11.40×** | **27 MB** vs 412 / 438 MB | **0.03 ms** vs 2.23 / 1.48 ms |
+| **50 KB unsigned** | 4,085 /s | 2,564 /s | **20,300 /s** | **4.97× / 8.23×** | **54 MB** vs 755 / 870 MB | **0.11 ms** vs 2.00 / 1.23 ms |
+| **5 KB + RSA-2048 DKIM** | 3,728 /s | 3,130 /s | **13,612 /s** | **3.66× / 4.26×** | **28 MB** vs 657 / 726 MB | **0.47 ms** vs 2.26 / 2.04 ms |
+| **50 KB + RSA-2048 DKIM** | 2,861 /s | 1,473 /s | **7,787 /s** | **2.72× / 5.29×** | **51 MB** vs 1,047 / 1,182 MB | **0.62 ms** vs 2.47 / 2.51 ms |
+
 Reproduce on any Linux host:
 
 ```sh
