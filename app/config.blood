@@ -1,7 +1,10 @@
 /// Reading the configuration file.
 namespace bloodmta
 
-pub struct ConfigError { pub why: str }
+pub struct ConfigError {
+    pub why: str
+    pub dkim_key: bool = false
+}
 
 pub struct Settings {
     /// SMTP loops in this process, each with a separate durable queue.
@@ -22,8 +25,12 @@ pub struct Settings {
     pub identity: Option<ossl.Identity>
     /// Optional ordered list of KumoMTA-compatible TOML traffic shaping files.
     pub shaping_files: Vec<str> = []
+    /// Optional ordered list of external TOML files containing `[[dkim]]` identity sections.
+    pub dkim_files: Vec<str> = []
     /// Public suffix list used for DMARC organizational domain discovery.
     pub psl: mailauth.Psl = mailauth.Psl.builtin()
+    /// Restart-only baseline captured at parse time to reject unsafe live-reload mutations.
+    pub baseline: RestartBaseline = RestartBaseline {}
 }
 
 priv fn bad(why: str) -> ConfigError { ConfigError { why: why.clone() } }
@@ -60,6 +67,95 @@ priv fn texts(t: toml.Value, name: str) -> Vec<str> fails { ConfigError } {
 
 priv fn read_file(path: str, what: str) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
     std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail bad("cannot read the $what file \"$path\": ${kind.message()}") }
+}
+
+priv const MAX_DKIM_KEY_BYTES: u64 = 1_048_576
+priv const MAX_DKIM_IDENTITY_FILE_BYTES: u64 = 4_194_304
+
+/// Opens `path` once without following symlinks on the final path component,
+/// verifies regular-file metadata and size (plus POSIX permissions when requested)
+/// on the opened file descriptor via `stat_fd`, and reads all bytes from that same
+/// descriptor — eliminating any TOCTOU swap race between stat and read.
+priv fn read_regular_fd_checked(
+    path: str,
+    what: str,
+    max_bytes: u64,
+    require_private_mode: bool,
+) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    if path.is_empty() { fail bad("the $what file path must not be empty") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => fail bad("cannot read the $what file \"$path\" (must be a readable regular file, not a symlink): ${kind.message()}")
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail bad("cannot read the $what file \"$path\": ${kind.message()}")
+    }
+    if st.kind != .File { fail bad("the $what file \"$path\" must be a regular file") }
+    if require_private_mode && st.len == 0 { fail bad("the $what file \"$path\" is empty") }
+    if st.len > max_bytes { fail bad("the $what file \"$path\" exceeds the $max_bytes byte size limit") }
+    if require_private_mode && st.mode != 0u16 && (st.mode & 0o027u16) != 0u16 {
+        fail ConfigError {
+            why: "the $what file \"$path\" has unsafe permissions (must not be group-writable or world-accessible; use 0600 or 0640)",
+            dkim_key: true,
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(st.len, max_bytes))
+    let off = 0u64
+    loop {
+        let want = max_bytes + 1 - off
+        let step = std.num.min(want, 65_536)
+        let n = std.sys.Fs.read_at(fd, off, step, mut out) catch {
+            std.sys.IoError { kind, .. } => fail bad("cannot read the $what file \"$path\": ${kind.message()}")
+        }
+        if n == 0 { break }
+        off += n
+        if off > max_bytes { fail bad("the $what file \"$path\" exceeds the $max_bytes byte size limit") }
+    }
+    if require_private_mode && out.is_empty() { fail bad("the $what file \"$path\" is empty") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a DKIM private key file from a single opened descriptor after verifying it is
+/// a bounded regular file (not a symlink) without unsafe POSIX permissions (0600 or 0640).
+priv fn read_dkim_key_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    if path.is_empty() { fail bad("[[dkim]] requires a non-empty `key_file` path") }
+    read_regular_fd_checked(path, "key", MAX_DKIM_KEY_BYTES, true)?
+}
+
+priv fn load_dkim_section(
+    t: toml.Value,
+    mut keys: Vec<ossl.NamedKey>,
+    mut signing: Vec<dkim.Setup>,
+    mut hashes: Map<str, [u8; 32]>,
+) needs { std.sys.Fs } fails { ConfigError } {
+    let setup = signing_setup(t)?
+    let pem = read_dkim_key_file(text(t, "key_file", "")?)?
+    let digest = std.crypto.sha256(pem)
+    if hashes.lookup(setup.key) is .Some(known) {
+        if known != digest { fail bad("conflicting key files for one DKIM selector and signing domain") }
+    } else {
+        hashes.insert(setup.key.clone(), digest)
+        keys.push(ossl.NamedKey { name: setup.key.clone(), pem })
+    }
+    signing.push(setup)
+}
+
+priv fn load_dkim_identity_file(
+    path: str,
+    mut keys: Vec<ossl.NamedKey>,
+    mut signing: Vec<dkim.Setup>,
+    mut hashes: Map<str, [u8; 32]>,
+) needs { std.sys.Fs } fails { ConfigError } {
+    if path.is_empty() { fail bad("`dkim_files` entries must be non-empty paths") }
+    let bytes = read_regular_fd_checked(path, "`dkim_files` entry", MAX_DKIM_IDENTITY_FILE_BYTES, false)?
+    let raw = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail bad("`dkim_files` entry \"$path\" must be UTF-8 text")
+    }
+    let ext_doc = toml.parse(raw) catch { e => fail bad("`dkim_files` \"$path\" line ${e.line}: ${e.msg}") }
+    only(ext_doc, "", ["dkim"])?
+    for t in sections(ext_doc, "dkim")? {
+        load_dkim_section(t, mut keys, mut signing, mut hashes)?
+    }
 }
 
 priv fn sections(doc: toml.Value, name: str) -> Vec<toml.Value> fails { ConfigError } {
@@ -315,6 +411,9 @@ priv fn signing_setup(t: toml.Value) -> dkim.Setup fails { ConfigError } {
             fail bad("[[dkim]] requires a profile for from_domain or signing_domain")
         }
         let key = dns.to_lower("$selector._domainkey.$domain")
+        if !identity_host(domain) || !identity_host(selector) || !dns.is_host_name(key) {
+            fail bad("[[dkim]] requires valid domain and selector labels")
+        }
         return dkim.Setup { key, domain, selector, headers: dkim.default_headers(), oversign: ["from"] }
     }
     let platform = match text(t, "profile", "")? {
@@ -423,8 +522,12 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
 }
 
 pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings needs { std.sys.Fs } fails { ConfigError } {
+    parse_config_env_opts(source, get_env, true)?
+}
+
+priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, validate_shaping: bool) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
-    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "proxy_protocol", "arc", "dmarc_reporting", "suppression", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "http_delivery", "shaping_files", "cluster"])?
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "proxy_protocol", "arc", "dmarc_reporting", "suppression", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "dkim_files", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "http_delivery", "shaping_files", "cluster"])?
     let hostname = text(doc, "hostname", "")?
     if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
     let listen = texts(doc, "listen")?
@@ -499,9 +602,19 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
     }
     let smart_host_name = relay_identity(doc, smart_host.is_some(), outbound_tls)?
     let identity: Option<ossl.Identity> = .None
+    let tls_cert_file = ""
+    let tls_key_file = ""
+    let tls_cert_digest = [0u8; 32]
+    let tls_key_digest = [0u8; 32]
     if doc.get("tls") is .Some(t) {
         only(t, "tls.", ["cert_file", "key_file"])?
-        identity = .Some(ossl.Identity { chain: read_file(text(t, "cert_file", "")?, "certificate")?, key: read_file(text(t, "key_file", "")?, "key")? })
+        tls_cert_file = text(t, "cert_file", "")?
+        tls_key_file = text(t, "key_file", "")?
+        let chain = read_file(tls_cert_file, "certificate")?
+        let key = read_file(tls_key_file, "key")?
+        tls_cert_digest = std.crypto.sha256(chain)
+        tls_key_digest = std.crypto.sha256(key)
+        identity = .Some(ossl.Identity { chain, key })
     }
 
     let limits = queue.Limits {}
@@ -526,23 +639,19 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
     let signing = Vec.new<dkim.Setup>()
     let hashes = Map.new<str, [u8; 32]>()
     for t in sections(doc, "dkim")? {
-        let setup = signing_setup(t)?
-        let pem = read_file(text(t, "key_file", "")?, "key")?
-        let digest = std.crypto.sha256(pem)
-        if hashes.lookup(setup.key) is .Some(known) {
-            if known != digest { fail bad("conflicting key files for one DKIM selector and signing domain") }
-        } else {
-            hashes.insert(setup.key.clone(), digest)
-            keys.push(ossl.NamedKey { name: setup.key.clone(), pem })
-        }
-        signing.push(setup)
+        load_dkim_section(t, mut keys, mut signing, mut hashes)?
+    }
+    let dkim_files = texts(doc, "dkim_files")?
+    if dkim_files.len() > 64 { fail bad("`dkim_files` supports at most 64 files") }
+    for path in dkim_files {
+        load_dkim_identity_file(path, mut keys, mut signing, mut hashes)?
     }
     check_profiles(signing, retry.max_age)?
     let (sources, pools) = parse_sources(doc, hostname, get_env)?
     let auth = parse_logins(doc, identity is .Some(_))?
     let api = parse_api(doc, auth)?
     let http_delivery = parse_http_delivery(doc, get_env)?
-    let webhooks = parse_webhooks(doc, get_env)?
+    let (webhooks, webhook_sources) = parse_webhooks(doc, get_env)?
     let cluster_cfg = parse_cluster(doc, identity is .Some(_), auth, api, addresses, get_env)?
     if api is .Some(a) {
         for address in addresses {
@@ -581,12 +690,12 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
         deferred_signing_policy = delivery_policy(signing, hashes, track_tag)?
     }
     let shaping_files = texts(doc, "shaping_files")?
-    if !shaping_files.is_empty() {
+    if validate_shaping && !shaping_files.is_empty() {
         let _ = shaping.load_files(shaping_files) catch {
             shaping.Error { why } => fail bad("`shaping_files`: $why")
         }
     }
-    let (inbound_auth, psl) = parse_inbound_auth(doc, listen, hostname)?
+    let (inbound_auth, psl, psl_path, psl_icann_only, psl_digest) = parse_inbound_auth(doc, listen, hostname)?
     let proxy_protocol = parse_proxy_protocol(doc, listen)?
     let arc = parse_arc(doc, listen, hostname, mut keys, mut hashes)?
     let dmarc_reporting = parse_dmarc_reporting(doc)?
@@ -626,6 +735,15 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
     }
     let remote_port = number(doc, "remote_port", 25, 1, 65_535)?.to_u16()
     let smart_host_addr = if !host_text.is_empty() { "$host_text:${remote_port.to_u64()}" } else { "" }
+    let baseline = make_restart_baseline(
+        workers, hostname, listen, spool_dir, smart_host, smart_host_name, remote_port,
+        resolver.servers, allow_local, identity is .Some(_), tls_cert_file, tls_key_file,
+        tls_cert_digest, tls_key_digest,
+        max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
+        !shaping_files.is_empty(), inbound_auth.any({ a => a.mode != .Off }), psl_path, psl_icann_only, psl_digest,
+        !report_receivers.is_empty(), webhooks, webhook_sources,
+        transport, resolver.dane, http_delivery, cluster_cfg, proxy_protocol, arc, dmarc_reporting, suppression, api,
+    )
     Settings {
         workers,
         server: server.Config {
@@ -649,7 +767,7 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
             remote_port,
         },
         engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools, classifier, verp, tracking },
-        spool: spool_dir, smart_host, smart_host_name, resolver, transport, allow_local, keys, identity, shaping_files, psl,
+        spool: spool_dir, smart_host, smart_host_name, resolver, transport, allow_local, keys, identity, shaping_files, dkim_files, psl, baseline,
     }
 }
 

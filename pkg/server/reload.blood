@@ -1,0 +1,883 @@
+/// Zero-downtime live configuration reload: 2-phase prepare/commit, atomic worker snapshots,
+/// HTTP admin endpoint (`POST /api/admin/reload/v1`), structured JSONL events, and Prometheus metrics.
+namespace server
+
+/// Hot-reloadable fields inside `[api]`. Structural/spool settings (`port`, `username`,
+/// `max_receipts`, journal modes, etc.) remain restart-only.
+pub struct ReloadApiPatch {
+    pub login: Login
+    pub admin_token_sha256: Option<[u8; 32]> = .None
+    pub suppressed_recipients: Option<RecipientPolicy> = .None
+}
+
+/// Hot-reloadable subset of [[Config]] applied atomically on live reload.
+pub struct ReloadServerPatch {
+    pub signing: Vec<dkim.Setup> = []
+    pub signing_policy: str = ""
+    pub deferred_signing_policy: str = ""
+    pub sources: Vec<Source> = []
+    pub relay_from: Vec<str> = []
+    pub auth: Vec<Login> = []
+    pub smtp_suppressed_recipients: Option<RecipientPolicy> = .None
+    pub api: Option<ReloadApiPatch> = .None
+    pub inbound_auth: Vec<ListenerAuth> = []
+    pub report_receivers: Vec<ReportReceiver> = []
+    pub outbound_tls: OutboundTls = .Opportunistic
+    pub classifier: Option<reports.Classifier> = .None
+    pub verp: Option<reports.VerpConfig> = .None
+    pub tracking: Option<reports.TrackingConfig> = .None
+}
+
+/// Structured reload error returned with HTTP 422 (or 404 when reload is unconfigured)
+/// and emitted in `config_reload_failed` JSON-lines events.
+@derive(Eq, Show)
+pub struct ReloadError {
+    pub code: str
+    pub field: str
+    pub detail: str
+}
+
+/// Summary returned on successful live configuration reload.
+@derive(Eq, Show)
+pub struct ReloadSummary {
+    pub epoch: u64
+    pub reloads_total: u64
+    pub dkim_identities: u64
+    pub sources: u64
+    pub pools: u64
+    pub relay_from: u64
+    pub auth_accounts: u64
+    pub shaping_reloaded: bool
+    pub shaping_rules: u64
+    pub policy_notified: bool
+}
+
+/// Validated shaping + policy + pool migration + durable signing-policy phase-1 state ready for infallible commit.
+pub struct StagedReload {
+    priv shaping: Option<shaping.RuleSet> = .None
+    priv policy_notified: bool = false
+    priv prior_policies: Option<Vec<str>> = .None
+    priv migration: Option<mta.PoolMigration> = .None
+}
+
+priv fn dkim_generation_of(signing: [dkim.Setup]) -> u64 {
+    if signing.is_empty() { 0u64 } else { signing[0].generation }
+}
+
+priv struct WorkerSnapshot {
+    priv version: u64 = 0
+    priv generation: u64 = 0
+    priv config: Config
+    priv prior_policies: Vec<str> = []
+}
+
+priv struct LiveState {
+    priv version: u64 = 0
+    priv generation: u64 = 0
+    priv config: Config
+    priv prior_policies: Vec<str> = []
+    /// Per-worker atomic DKIM key-ring generation pins (0 = idle/exited).
+    priv worker_pins: Vec<std.sync.Shared<std.sync.Atomic<u64>>> = []
+}
+
+/// Atomic-versioned config snapshot shared with background signing, sealing, and HTTP workers.
+///
+/// Workers keep a local copy and execute lock-free atomic checks on the hot path, acquiring
+/// `state` only when `version` changes after a live reload. Each worker pins its active DKIM
+/// generation ONLY while executing a job (clearing back to 0 while idle), and split-signature
+/// pairs pin via `pair_gen`, so retired key tables and rotated private keys are promptly
+/// freed while every in-flight job is guaranteed lifetime across arbitrarily many reloads.
+priv struct LiveConfig {
+    priv version: std.sync.Shared<std.sync.Atomic<u64>>
+    priv pair_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    priv state: std.sync.Shared<std.sync.Mutex<LiveState>>
+}
+
+priv fn new_live_config(move config: Config, move prior_policies: Vec<str>) -> LiveConfig {
+    let gen = dkim_generation_of(config.signing.view_of())
+    LiveConfig {
+        version: std.sync.Shared.new_atomic(0u64),
+        pair_gen: std.sync.Shared.new_atomic(0u64),
+        state: std.sync.Shared.new_mutex(LiveState { version: 0, generation: gen, config, prior_policies, worker_pins: [] }),
+    }
+}
+
+priv fn release_live_config_val(move c: LiveConfig) {
+    let LiveConfig { version, pair_gen, state } = move c
+    std.sync.Shared.release_atomic(move version)
+    std.sync.Shared.release_atomic(move pair_gen)
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let LiveState { worker_pins, .. } = move st
+        for p in move worker_pins { std.sync.Shared.release_atomic(move p) }
+    }
+}
+
+priv fn live_version_seqcst(c: LiveConfig) -> u64 {
+    c.version.with({ v => v.load(.SeqCst) })
+}
+
+/// Registers an idle (0) atomic generation pin for a worker thread and returns its
+/// initial snapshot. Callers pin `snap.generation` only around active jobs.
+priv fn live_register_pin(c: LiveConfig) -> (std.sync.Shared<std.sync.Atomic<u64>>, WorkerSnapshot) {
+    let pin = std.sync.Shared.new_atomic(0u64)
+    let snap = std.sync.Shared.with_mutex(c.state, { mut st =>
+        st.worker_pins.push(pin.share())
+        WorkerSnapshot {
+            version: st.version,
+            generation: st.generation,
+            config: st.config.clone(),
+            prior_policies: st.prior_policies.clone(),
+        }
+    })
+    (move pin, move snap)
+}
+
+/// Pins `snap.generation` before starting a job, refreshing `snap` under `c.state` if a
+/// newer reload version was published (SeqCst pair with `live_publish` / `live_min_pinned`).
+/// Setting `pin` inside `c.state` closes the race when transitioning from generation 0.
+priv fn live_begin_job(c: LiveConfig, pin: std.sync.Shared<std.sync.Atomic<u64>>, mut snap: WorkerSnapshot) {
+    pin.with({ a => a.store(snap.generation, .SeqCst) })
+    if live_version_seqcst(c) != snap.version {
+        snap = std.sync.Shared.with_mutex(c.state, { st =>
+            let gen = st.generation
+            pin.with({ a => a.store(gen, .SeqCst) })
+            WorkerSnapshot {
+                version: st.version,
+                generation: gen,
+                config: st.config.clone(),
+                prior_policies: st.prior_policies.clone(),
+            }
+        })
+    }
+}
+
+/// Clears the worker's generation pin immediately when the job finishes so idle workers
+/// never keep retired DKIM key tables or rotated private keys alive in memory.
+priv fn live_end_job(pin: std.sync.Shared<std.sync.Atomic<u64>>) {
+    pin.with({ a => a.store(0u64, .Release) })
+}
+
+priv fn live_set_pair_pin(c: LiveConfig, gen: u64) {
+    c.pair_gen.with({ p => p.store(gen, .SeqCst) })
+}
+
+priv fn live_min_pinned(c: LiveConfig) -> u64 {
+    let min_gen = std.sync.Shared.with_mutex(c.state, { st =>
+        let m = st.generation
+        for p in st.worker_pins {
+            let g = p.with({ a => a.load(.SeqCst) })
+            if g != 0 && (m == 0 || g < m) { m = g }
+        }
+        m
+    })
+    let pg = c.pair_gen.with({ p => p.load(.SeqCst) })
+    if pg != 0 && (min_gen == 0 || pg < min_gen) { min_gen = pg }
+    min_gen
+}
+
+priv fn live_publish(c: LiveConfig, move config: Config, move prior_policies: Vec<str>) {
+    let gen = dkim_generation_of(config.signing.view_of())
+    std.sync.Shared.with_mutex(c.state, { mut st =>
+        let next = st.version.wrapping_add(1)
+        st.version = next
+        st.generation = gen
+        st.config = move config
+        st.prior_policies = move prior_policies
+        c.version.with({ v => v.store(next, .SeqCst) })
+    })
+}
+
+priv fn ensure_live_config(mut s: Server) -> LiveConfig {
+    if s.live_config is .None {
+        let old = std.mem.replace(mut s.live_config, .Some(new_live_config(s.config.clone(), s.prior_policies.clone())))
+        release_live_config(move old)
+    }
+    let .Some(lc) = s.live_config else { assert false; return new_live_config(s.config.clone(), s.prior_policies.clone()) }
+    LiveConfig { version: lc.version.share(), pair_gen: lc.pair_gen.share(), state: lc.state.share() }
+}
+
+/// Minimum DKIM key-ring generation currently pinned by the main loop, background signing
+/// workers, or an in-flight `parallel_dkim` split-signature pair (`0` when unpinned).
+pub fn Server.min_pinned_dkim_generation(s: Server) -> u64 {
+    let m = dkim_generation_of(s.config.signing.view_of())
+    if s.live_config is .Some(lc) {
+        let lm = live_min_pinned(lc)
+        if lm != 0 && (m == 0 || lm < m) { m = lm }
+    }
+    m
+}
+
+priv fn release_live_config(move lc: Option<LiveConfig>) {
+    match move lc {
+        .Some(c) => release_live_config_val(move c)
+        .None => {}
+    }
+}
+
+priv enum ReloadEvent {
+    Succeeded {
+        ms: u64
+        trigger: policy.ReloadTrigger
+        epoch: u64
+        dkim_identities: u64
+        sources: u64
+        pools: u64
+        shaping_reloaded: bool
+        policy_notified: bool
+    },
+    Failed {
+        ms: u64
+        trigger: policy.ReloadTrigger
+        epoch: u64
+        code: str
+        field: str
+        detail: str
+    },
+}
+
+priv fn trigger_label(t: policy.ReloadTrigger) -> str {
+    match t {
+        .AdminApi => "admin_api"
+        .Sighup => "sighup"
+    }
+}
+
+priv fn append_reload_event(mut out: std.bytes.Bytes, ev: ReloadEvent, worker: u64) {
+    match ev {
+        .Succeeded { ms, trigger, epoch, dkim_identities, sources, pools, shaping_reloaded, policy_notified } => {
+            out.push_str("{\"ms\":$ms")
+            field(mut out, "event", "config_reloaded")
+            field(mut out, "trigger", trigger_label(trigger))
+            out.push_str(",\"epoch\":$epoch,\"dkim_identities\":$dkim_identities,\"sources\":$sources,\"pools\":$pools,\"shaping_reloaded\":$shaping_reloaded,\"policy_notified\":$policy_notified")
+            if worker > 0 {
+                out.push_str(",\"worker\":")
+                out.push_u64(worker - 1)
+            }
+            out.push_str("}\n")
+        }
+        .Failed { ms, trigger, epoch, code, field: fld, detail } => {
+            out.push_str("{\"ms\":$ms")
+            field(mut out, "event", "config_reload_failed")
+            field(mut out, "trigger", trigger_label(trigger))
+            out.push_str(",\"epoch\":$epoch")
+            field(mut out, "code", code)
+            field(mut out, "field", fld)
+            field(mut out, "detail", detail)
+            if worker > 0 {
+                out.push_str(",\"worker\":")
+                out.push_u64(worker - 1)
+            }
+            out.push_str("}\n")
+        }
+    }
+}
+
+/// Drains buffered `config_reloaded` / `config_reload_failed` events into the JSON-lines event log.
+priv fn flush_reload_events(mut s: Server) needs { Journal } {
+    if s.reload_events.is_empty() { return }
+    let events = std.mem.replace(mut s.reload_events, Vec.new<ReloadEvent>())
+    let out = std.bytes.Bytes.with_capacity(events.len() * 192)
+    for ev in events {
+        append_reload_event(mut out, ev, s.config.worker)
+        if out.len() >= 32_768 {
+            if (try Journal.write(out.view_of())) is .Err(_) { s.event_log_failed = true }
+            out.clear()
+        }
+    }
+    if !out.is_empty() && (try Journal.write(out.view_of())) is .Err(_) { s.event_log_failed = true }
+}
+
+/// Appends Prometheus config-reload metrics once at least one reload has been attempted,
+/// keeping `/metrics` byte-compatible with strict gauge-only monitors when unused.
+priv fn append_reload_metrics(mut out: std.bytes.Bytes, s: Server) {
+    if s.reload_epoch == 0 && s.reloads_total == 0 && s.reload_errors_total == 0 { return }
+    out.push_str("# TYPE bloodmta_config_reload_epoch gauge\nbloodmta_config_reload_epoch ${s.reload_epoch}\n")
+    out.push_str("# TYPE bloodmta_config_reloads_total counter\nbloodmta_config_reloads_total ${s.reloads_total}\n")
+    out.push_str("# TYPE bloodmta_config_reload_errors_total counter\nbloodmta_config_reload_errors_total ${s.reload_errors_total}\n")
+    let ts_sec = s.last_reload_ms / 1000
+    out.push_str("# TYPE bloodmta_config_last_reload_timestamp_seconds gauge\nbloodmta_config_last_reload_timestamp_seconds $ts_sec\n")
+}
+
+priv fn socks5_eq(a: Option<Socks5Config>, b: Option<Socks5Config>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) =>
+            x.server == y.server && x.source_address == y.source_address &&
+            x.username == y.username && x.password == y.password &&
+            x.resolve_remote == y.resolve_remote && x.timeout_ms == y.timeout_ms
+        _ => false
+    }
+}
+
+priv fn source_eq(a: Source, b: Source) -> bool {
+    a.name == b.name && a.ipv4 == b.ipv4 && a.ipv6 == b.ipv6 && a.ehlo == b.ehlo && socks5_eq(a.socks5, b.socks5)
+}
+
+priv fn find_changed_sources(old_sources: Vec<Source>, new_sources: Vec<Source>) -> std.Set<str> {
+    let changed = std.Set.new<str>()
+    for old in old_sources {
+        let matched = false
+        for fresh in new_sources {
+            if fresh.name == old.name {
+                matched = true
+                if !source_eq(old, fresh) { let _ = changed.insert(old.name.clone()) }
+                break
+            }
+        }
+        if !matched { let _ = changed.insert(old.name.clone()) }
+    }
+    changed
+}
+
+priv fn outbound_tls_incompatible(conn: Outbound, new_tls: policy.TlsMode) -> bool {
+    match new_tls {
+        .Off => false
+        .Opportunistic => !conn.client.is_encrypted() && conn.tls == .Off
+        .Required => if conn.dialing { conn.tls != .Required && conn.tls != .Verified } else { !conn.client.is_encrypted() }
+        .Verified => conn.tls != .Verified || (!conn.dialing && !conn.client.is_encrypted())
+    }
+}
+
+/// Reconciles per-login rate buckets while accruing old allowances to `now_ms` and
+/// converting remaining credit cleanly when the rate period changes.
+priv fn reconcile_quotas(mut quotas: Vec<Quota>, config: Config, now_ms: u64) {
+    let desired = login_quotas(config)
+    let next = Vec.with_capacity<Quota>(desired.len())
+    for target in move desired {
+        let updated = target
+        for old in quotas {
+            if old.username == updated.username {
+                let old_count = old.rate.count.to_u64()
+                let old_period = old.rate.per_ms.to_u64()
+                let new_count = updated.rate.count.to_u64()
+                let new_period = updated.rate.per_ms.to_u64()
+                let new_cap = new_count.saturating_mul(new_period)
+                if old_count > 0 && old_period > 0 && new_period > 0 {
+                    let elapsed = std.num.min(now_ms.saturating_sub(old.at_ms), old_period)
+                    let old_cap = old_count.saturating_mul(old_period)
+                    let old_avail = std.num.min(old.credit.saturating_add(elapsed.saturating_mul(old_count)), old_cap)
+                    let whole = (old_avail / old_period).saturating_mul(new_period)
+                    let rem = old_avail % old_period
+                    let frac = if rem <= std.u64.MAX / new_period {
+                        (rem * new_period) / old_period
+                    } else {
+                        ((rem / 1000) * new_period) / std.num.max(old_period / 1000, 1)
+                    }
+                    updated.credit = std.num.min(whole.saturating_add(frac), new_cap)
+                    updated.at_ms = std.num.max(now_ms, old.at_ms)
+                } else {
+                    updated.credit = new_cap
+                    updated.at_ms = now_ms
+                }
+                break
+            }
+        }
+        next.push(updated)
+    }
+    quotas = move next
+}
+
+/// Updates the shared multi-worker login quota table on SIGHUP reload.
+pub fn LoginBudget.update(mut b: LoginBudget, config: Config, now_ms: u64) {
+    reconcile_quotas(mut b.quotas, config, now_ms)
+}
+
+/// Enables host-driven TOML + DKIM key reload handling for `POST /api/admin/reload/v1`.
+/// When enabled, `POST /api/admin/reload/v1` parks the HTTP client and signals
+/// [[Server.take_reload_request]] so the host loop runs full 2-phase reload synchronously.
+pub fn Server.enable_config_reload(mut s: Server) {
+    s.host_reload_enabled = true
+}
+
+/// Whether this server has any live reload handler active (host config reload,
+/// traffic shaping files, or a compiled policy subscribing to `on_reload`).
+pub fn Server.has_reload(s: Server) -> bool needs { policy.Policy } {
+    s.host_reload_enabled || s.shaping is .Some(_) || policy.Policy.active().reload
+}
+
+/// Returns `true` once when an admin HTTP client has requested `POST /api/admin/reload/v1`
+/// and is waiting for the host binary to perform 2-phase reload.
+pub fn Server.take_reload_request(mut s: Server) -> bool {
+    if !s.reload_requested { return false }
+    s.reload_requested = false
+    true
+}
+
+/// Phase 1 helper for multi-worker mode: validates all live queued envelopes on this
+/// worker read-only BEFORE the coordinator commits keys, quotas, or patches.
+pub fn Server.prepare_worker_migration(s: Server, pools: [mta.Pool]) -> Result<Option<mta.PoolMigration>, str> needs { std.sys.Fs } {
+    match s.engine.prepare_pool_migration(pools) {
+        .Ok(m) => .Ok(move m)
+        .Err(why) => .Err("cannot verify queued message envelopes for pool migration: $why")
+    }
+}
+
+/// Atomically installs validated server and engine patches (used in tests and single-loop reload).
+pub fn Server.apply_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    s.apply_worker_reload_with(move sp, move ep, .None)
+}
+
+/// Atomically installs validated server and engine patches using envelopes pre-validated
+/// during Phase 1 (so Phase 2 performs zero fallible disk reads on commit).
+pub fn Server.apply_worker_reload_with(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch, move migration: Option<mta.PoolMigration>) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    let changed_sources = find_changed_sources(s.config.sources, sp.sources)
+
+    s.config.signing = move sp.signing
+    s.config.signing_policy = move sp.signing_policy
+    s.config.deferred_signing_policy = move sp.deferred_signing_policy
+    s.config.sources = move sp.sources
+    s.config.relay_from = move sp.relay_from
+    s.config.auth = move sp.auth
+    s.config.smtp_suppressed_recipients = move sp.smtp_suppressed_recipients
+    if sp.api is .Some(ap) {
+        if std.mem.replace(mut s.config.api, .None) is .Some(prev_api) {
+            let updated_api = prev_api
+            updated_api.login = move ap.login
+            updated_api.admin_token_sha256 = ap.admin_token_sha256
+            updated_api.suppressed_recipients = move ap.suppressed_recipients
+            s.config.api = .Some(move updated_api)
+        }
+    }
+    s.config.inbound_auth = move sp.inbound_auth
+    s.config.report_receivers = move sp.report_receivers
+    s.config.outbound_tls = sp.outbound_tls
+    s.config.classifier = move sp.classifier
+    s.config.verp = move sp.verp
+    s.config.tracking = move sp.tracking
+
+    s.parallel_signing_ready = !policy.Policy.active().dkim && signing_keys(s.config) >= 2
+    reconcile_quotas(mut s.quotas, s.config, std.sys.Clock.now() / 1_000_000)
+
+    // Update live inbound connections' relay permission and per-listener inbound auth mode,
+    // preserving each connection's original listener index even across Off -> Check/Reject transitions.
+    let auth_enabled = s.config.has_inbound_auth()
+    for i in 0..s.inbound.len() {
+        if !s.inbound[i].link.live { continue }
+        if !is_awaiting_proxy(s, i) {
+            s.inbound[i].may_relay = is_allowed(s.config.relay_from, s.inbound[i].ip)
+        }
+        if auth_enabled {
+            while s.auth_slots.len() <= i { s.auth_slots.push(InboundAuthSlot {}) }
+            s.auth_slots[i].listener = s.inbound[i].listener
+            s.auth_slots[i].mode = listener_auth_mode(s.config, s.inbound[i].listener)
+        } else if i < s.auth_slots.len() {
+            s.auth_slots[i].listener = s.inbound[i].listener
+            s.auth_slots[i].mode = .Off
+        }
+    }
+
+    s.engine.apply_reload_with(move ep, move migration)
+
+    // Update live outbound connections' per-connection limits and persistently mark any
+    // connection whose source changed, whose site was superseded, or whose TLS mode
+    // strengthened as draining so it finishes in-flight mail cleanly and is never reused.
+    for i in 0..s.outbound.len() {
+        if !s.outbound[i].link.live { continue }
+        let site = s.outbound[i].site
+        if s.engine.site_per_connection(site) is .Some(most) {
+            s.outbound[i].most = most
+        }
+        if s.engine.site_idle_timeout_ms(site) is .Some(idle) {
+            s.outbound[i].idle_timeout_ms = idle
+        }
+        if !s.engine.site_is_active(site) {
+            s.outbound[i].draining = true
+        }
+        if !changed_sources.is_empty() && s.engine.site_source(site) is .Some(src_name) && changed_sources.contains(src_name) {
+            s.outbound[i].draining = true
+        }
+        if s.engine.site_tls(site) is .Some(new_tls) && outbound_tls_incompatible(s.outbound[i], new_tls) {
+            s.outbound[i].draining = true
+        }
+    }
+
+    if s.live_config is .Some(lc) {
+        live_publish(lc, s.config.clone(), s.prior_policies.clone())
+    }
+}
+
+priv fn record_reload_failure(mut s: Server, trigger: policy.ReloadTrigger, at_ms: u64, err: ReloadError) {
+    s.reload_errors_total = s.reload_errors_total.saturating_add(1)
+    s.reload_events.push(.Failed {
+        ms: at_ms,
+        trigger,
+        epoch: s.reload_epoch,
+        code: err.code.clone(),
+        field: err.field.clone(),
+        detail: err.detail.clone(),
+    })
+}
+
+priv fn source_names(sources: Vec<Source>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(sources.len())
+    for src in sources { out.push(src.name.clone()) }
+    out
+}
+
+priv fn pool_names_of(pools: Vec<mta.Pool>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(pools.len())
+    for p in pools { out.push(p.name.clone()) }
+    out
+}
+
+priv fn reload_ok_answer(res: ReloadSummary) -> Answer {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"reloaded\",\"epoch\":${res.epoch},\"reloads_total\":${res.reloads_total},\"dkim_identities\":${res.dkim_identities},\"sources\":${res.sources},\"pools\":${res.pools},\"relay_from\":${res.relay_from},\"auth_accounts\":${res.auth_accounts},\"shaping_reloaded\":${res.shaping_reloaded},\"shaping_rules\":${res.shaping_rules},\"policy_notified\":${res.policy_notified}}")
+    admin_reply(mut out)
+}
+
+priv fn reload_err_answer(err: ReloadError) -> Answer {
+    if err.code == "reload_not_configured" {
+        return problem(404, "reload_not_configured", "config", false)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"code\":")
+    std.json.push_str(mut out, err.code)
+    field(mut out, "field", err.field)
+    out.push_str(",\"retryable\":false")
+    field(mut out, "detail", err.detail)
+    out.push_byte('}')
+    Answer { status: 422, body: out.to_str() ?? "{}" }
+}
+
+priv fn finish_parked_reload(mut s: Server, answer: Answer) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    let .Some(w) = std.mem.replace(mut s.reload_pending_client, .None) else { return }
+    let i = w.at
+    if i >= s.api_clients.len() || !s.api_clients[i].link.live || s.api_clients[i].link.serial != w.serial { return }
+    s.api_clients[i].working = false
+    s.api_clients[i].request = .None
+    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+    reply_api(mut s, i, answer)
+}
+
+priv const MAX_DURABLE_PRIOR_POLICIES: u64 = 1024
+
+priv fn dkim_setup_compatible(old_setup: dkim.Setup, next_setups: [dkim.Setup]) -> bool {
+    for fresh in next_setups {
+        if !std.text.eq_ignore_ascii_case(fresh.domain, old_setup.domain) { continue }
+        match (old_setup.identity, fresh.identity) {
+            (.None, .None) => return true
+            (.Some(oid), .Some(nid)) => {
+                if oid.platform == nid.platform && oid.from_domain == nid.from_domain && oid.signing_domain == nid.signing_domain {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Phase 1 (server side): validates durable queue compatibility (rebind pool references,
+/// `sign_on_delivery` identity constraints and durable signing-policy history, read-only
+/// pool migration envelopes), shaping files, and finally notifies `policy.Policy.on_reload`
+/// AFTER every fallible host step has succeeded so an accepting policy hook is never
+/// followed by a host rollback.
+pub fn Server.prepare_reload_commit(
+    mut s: Server,
+    trigger: policy.ReloadTrigger,
+    config_path: str,
+    sp: ReloadServerPatch,
+    ep: mta.ReloadPatch,
+    shaping_files: Vec<str>,
+) -> Result<StagedReload, ReloadError> needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    if s.engine.has_removed_label_pool(ep.pools.view_of()) is .Some(pool_name) {
+        return .Err(ReloadError {
+            code: "pool_in_use",
+            field: "pool",
+            detail: "cannot remove egress pool \"$pool_name\" while queued messages are rebound to it",
+        })
+    }
+
+    let next_prior: Option<Vec<str>> = .None
+    let old_eff_policy = if !s.config.signing_policy.is_empty() {
+        s.config.signing_policy
+    } else {
+        s.config.deferred_signing_policy
+    }
+    let new_eff_policy = if !sp.signing_policy.is_empty() {
+        sp.signing_policy
+    } else {
+        sp.deferred_signing_policy
+    }
+    let late_signing = (s.config.api is .Some(a) && (a.sign_on_delivery || a.templates)) || s.engine.has_deferred_marker()
+    if late_signing && !old_eff_policy.is_empty() && old_eff_policy != new_eff_policy {
+        let outstanding = s.engine.held() > 0 || s.sealing > 0 || !s.seals.is_empty() || s.delivering > 0 || s.xfer_inflight > 0
+        if outstanding {
+            for old_setup in s.config.signing {
+                if !dkim_setup_compatible(old_setup, sp.signing.view_of()) {
+                    return .Err(ReloadError {
+                        code: "dkim_in_use",
+                        field: "dkim",
+                        detail: "cannot remove or incompatibly alter DKIM identity for \"${old_setup.domain}\" while delivery-signed or deferred-template messages are queued or in flight",
+                    })
+                }
+            }
+            let updated = s.prior_policies.clone()
+            if !updated.contains(old_eff_policy) {
+                if updated.len() >= MAX_DURABLE_PRIOR_POLICIES {
+                    return .Err(ReloadError {
+                        code: "dkim_in_use",
+                        field: "dkim",
+                        detail: "too many outstanding delivery signing generations; drain queued mail before reloading DKIM again",
+                    })
+                }
+                updated.push(old_eff_policy.clone())
+            }
+            next_prior = .Some(move updated)
+        } else if !s.prior_policies.is_empty() {
+            // Queue is empty: prune historical policy hashes cleanly.
+            next_prior = .Some(Vec.new<str>())
+        }
+    }
+
+    let migration = match s.engine.prepare_pool_migration(ep.pools.view_of()) {
+        .Ok(m) => move m
+        .Err(why) => return .Err(ReloadError {
+            code: "spool_io",
+            field: "pool",
+            detail: "cannot verify queued message envelopes for pool migration: $why",
+        })
+    }
+
+    let at_ms = now_ms()
+    let staged_shaping: Option<shaping.RuleSet> = if s.shaping is .Some(sh) {
+        let rules = sh.prepare_reload(shaping_files, at_ms) catch {
+            shaping.Error { why } => return .Err(ReloadError { code: "shaping_reload_failed", field: "shaping_files", detail: why })
+        }
+        .Some(move rules)
+    } else { .None }
+
+    // Persist generation-bound signing-policy compatibility snapshot (with pre-reload fallback)
+    // BEFORE notifying compiled policy so an accepting policy hook is never followed by a host
+    // failure, and even an interrupted rejection/SyncDir fault preserves exact recovery for the
+    // prior config while rejecting unrelated startup configs.
+    if next_prior is .Some(pp) {
+        s.engine.persist_signing_policy_state(new_eff_policy, pp.clone(), old_eff_policy, s.prior_policies.clone()) catch {
+            std.sys.IoError { kind, .. } => return .Err(ReloadError {
+                code: "spool_io",
+                field: "dkim",
+                detail: "cannot persist durable signing policy history: ${kind.message()}",
+            })
+        }
+    }
+
+    let has_policy = policy.Policy.active().reload
+    if has_policy {
+        let ctx = policy.ReloadContext {
+            epoch: s.reload_epoch.saturating_add(1),
+            trigger,
+            ms: at_ms,
+            config_path: config_path.clone(),
+            dkim_setups: sp.signing.clone(),
+            sources: source_names(sp.sources),
+            pools: pool_names_of(ep.pools),
+        }
+        if policy.Policy.on_reload(ctx) is .Reject { why } {
+            if next_prior is .Some(_) {
+                let _ = try s.engine.persist_signing_policy_state(old_eff_policy, s.prior_policies.clone(), "", [])
+            }
+            let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
+            return .Err(ReloadError { code: "policy_rejected", field: "policy", detail })
+        }
+    }
+
+    .Ok(StagedReload {
+        shaping: move staged_shaping,
+        policy_notified: has_policy,
+        prior_policies: move next_prior,
+        migration: move migration,
+    })
+}
+
+/// Phase 2a (host commit): atomically commits shaping + server/engine patches, bumps metrics,
+/// emits `config_reloaded`, and sends HTTP 200 if triggered by `POST /api/admin/reload/v1`.
+pub fn Server.commit_host_reload(
+    mut s: Server,
+    trigger: policy.ReloadTrigger,
+    move sp: ReloadServerPatch,
+    move ep: mta.ReloadPatch,
+    move staged: StagedReload,
+) -> ReloadSummary needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
+    let at_ms = now_ms()
+    let StagedReload { shaping: staged_shaping, policy_notified, prior_policies, migration } = move staged
+    let shaping_reloaded = false
+    let shaping_rules = 0u64
+    if move staged_shaping is .Some(rules) && s.shaping is .Some(sh) {
+        let res = sh.commit_reload(move rules, at_ms)
+        s.shaping_version = sh.version()
+        shaping_reloaded = true
+        shaping_rules = res.loaded_rules
+    }
+    if move prior_policies is .Some(pp) {
+        s.engine.set_prior_policies(pp.clone())
+        s.prior_policies = move pp
+    }
+    s.apply_worker_reload_with(move sp, move ep, move migration)
+    s.reload_epoch = s.reload_epoch.saturating_add(1)
+    s.reloads_total = s.reloads_total.saturating_add(1)
+    s.last_reload_ms = at_ms
+    let summary = ReloadSummary {
+        epoch: s.reload_epoch,
+        reloads_total: s.reloads_total,
+        dkim_identities: s.config.signing.len(),
+        sources: s.config.sources.len(),
+        pools: s.engine.pool_names().len(),
+        relay_from: s.config.relay_from.len(),
+        auth_accounts: s.config.auth.len(),
+        shaping_reloaded,
+        shaping_rules,
+        policy_notified,
+    }
+    s.reload_events.push(.Succeeded {
+        ms: at_ms,
+        trigger,
+        epoch: summary.epoch,
+        dkim_identities: summary.dkim_identities,
+        sources: summary.sources,
+        pools: summary.pools,
+        shaping_reloaded: summary.shaping_reloaded,
+        policy_notified: summary.policy_notified,
+    })
+    flush_reload_events(mut s)
+    if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    if trigger == .AdminApi {
+        finish_parked_reload(mut s, reload_ok_answer(summary))
+    }
+    summary
+}
+
+/// Phase 2b (host rollback): records reload failure, emits `config_reload_failed`,
+/// and sends HTTP 422 if triggered by `POST /api/admin/reload/v1`.
+pub fn Server.abort_host_reload(
+    mut s: Server,
+    trigger: policy.ReloadTrigger,
+    err: ReloadError,
+) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal } {
+    let at_ms = now_ms()
+    record_reload_failure(mut s, trigger, at_ms, err)
+    flush_reload_events(mut s)
+    if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    if trigger == .AdminApi {
+        finish_parked_reload(mut s, reload_err_answer(err))
+    }
+}
+
+/// Runs a shaping + `policy.Policy.on_reload` reload directly on `Server` (used by
+/// programmatic / external-policy binaries that do not use `app`'s TOML config reloader).
+pub fn Server.reload_config(mut s: Server) -> Result<ReloadSummary, ReloadError> needs { std.sys.Fs, std.sys.Clock, Journal, policy.Policy } {
+    let res = reload_in_process_at(mut s, .Sighup, now_ms())
+    flush_reload_events(mut s)
+    if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    res
+}
+
+priv fn reload_in_process_at(mut s: Server, trigger: policy.ReloadTrigger, at_ms: u64) -> Result<ReloadSummary, ReloadError> needs { std.sys.Fs, policy.Policy } {
+    let has_shaping = s.shaping is .Some(_)
+    let has_policy = policy.Policy.active().reload
+    if !has_shaping && !has_policy {
+        return .Err(ReloadError { code: "reload_not_configured", field: "config", detail: "live configuration reload is not configured" })
+    }
+    let staged_shaping: Option<shaping.RuleSet> = if s.shaping is .Some(sh) {
+        let rules = sh.prepare_reload([], at_ms) catch {
+            shaping.Error { why } => {
+                let err = ReloadError { code: "shaping_reload_failed", field: "shaping_files", detail: why }
+                record_reload_failure(mut s, trigger, at_ms, err)
+                return .Err(err)
+            }
+        }
+        .Some(move rules)
+    } else { .None }
+
+    if has_policy {
+        let ctx = policy.ReloadContext {
+            epoch: s.reload_epoch.saturating_add(1),
+            trigger,
+            ms: at_ms,
+            config_path: "",
+            dkim_setups: s.config.signing.clone(),
+            sources: source_names(s.config.sources),
+            pools: s.engine.pool_names(),
+        }
+        if policy.Policy.on_reload(ctx) is .Reject { why } {
+            let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
+            let err = ReloadError { code: "policy_rejected", field: "policy", detail }
+            record_reload_failure(mut s, trigger, at_ms, err)
+            return .Err(err)
+        }
+    }
+
+    let shaping_reloaded = false
+    let shaping_rules = 0u64
+    if move staged_shaping is .Some(rules) && s.shaping is .Some(sh) {
+        let res = sh.commit_reload(move rules, at_ms)
+        s.shaping_version = sh.version()
+        shaping_reloaded = true
+        shaping_rules = res.loaded_rules
+    }
+    s.refresh_site_policies()
+    s.reload_epoch = s.reload_epoch.saturating_add(1)
+    s.reloads_total = s.reloads_total.saturating_add(1)
+    s.last_reload_ms = at_ms
+
+    let summary = ReloadSummary {
+        epoch: s.reload_epoch,
+        reloads_total: s.reloads_total,
+        dkim_identities: s.config.signing.len(),
+        sources: s.config.sources.len(),
+        pools: s.engine.pool_names().len(),
+        relay_from: s.config.relay_from.len(),
+        auth_accounts: s.config.auth.len(),
+        shaping_reloaded,
+        shaping_rules,
+        policy_notified: has_policy,
+    }
+    s.reload_events.push(.Succeeded {
+        ms: at_ms,
+        trigger,
+        epoch: summary.epoch,
+        dkim_identities: summary.dkim_identities,
+        sources: summary.sources,
+        pools: summary.pools,
+        shaping_reloaded: summary.shaping_reloaded,
+        policy_notified: summary.policy_notified,
+    })
+    .Ok(summary)
+}
+
+/// Checks whether an admin HTTP request should be parked for host-level 2-phase reload.
+/// Returns `true` if parked (caller must NOT reply yet), `false` for normal routing.
+priv fn try_park_host_reload(mut s: Server, w: Waiting, request: HttpRequest) -> bool needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+    if !s.host_reload_enabled || !request.authorized { return false }
+    let .Some(api) = s.config.api else { return false }
+    if api.admin_token_sha256 is .None { return false }
+    let mark = request.path.find("?") ?? request.path.len()
+    let path = request.path[0..mark]
+    if path != "/api/admin/reload/v1" { return false }
+    if !request.key.is_empty() || mark < request.path.len() || request.method != "POST" { return false }
+    let trimmed = request.body.trim()
+    if !trimmed.is_empty() && trimmed != "{}" { return false }
+    if s.reload_pending_client is .Some(_) {
+        s.api_clients[w.at].request = .None
+        s.api_clients[w.at].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+        reply_api(mut s, w.at, problem(503, "reload_in_progress", "config", true))
+        return true
+    }
+    s.api_clients[w.at].working = true
+    s.api_clients[w.at].request = .None
+    s.reload_pending_client = .Some(w)
+    s.reload_requested = true
+    true
+}
+
+priv fn config_reload_http(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, policy.Policy } {
+    if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+    let trimmed = request.body.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        return problem(400, "invalid_admin_request", "request", false)
+    }
+    match reload_in_process_at(mut s, .AdminApi, at_ms) {
+        .Ok(res) => reload_ok_answer(res)
+        .Err(err) => reload_err_answer(err)
+    }
+}

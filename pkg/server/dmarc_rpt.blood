@@ -54,6 +54,7 @@ priv struct DmarcReportState {
     priv seq: u64 = 0
     priv buckets: std.SecureMap<str, DmarcAggEntry>
     priv domains: std.SecureMap<str, DmarcDomainInfo>
+    priv group_idx: std.SecureMap<str, u64>
     priv ruf_rates: std.SecureMap<str, RufRateState>
     priv agg_files: u64 = 0
     priv ruf_files: u64 = 0
@@ -89,6 +90,7 @@ priv fn open_dmarc_report_state(spool_dir: str, cfg: DmarcReportingConfig, now_s
         window_start: aligned_start,
         buckets: std.SecureMap.new<str, DmarcAggEntry>()?,
         domains: std.SecureMap.new<str, DmarcDomainInfo>()?,
+        group_idx: std.SecureMap.new<str, u64>()?,
         ruf_rates: std.SecureMap.new<str, RufRateState>()?,
         agg_files,
         ruf_files,
@@ -343,13 +345,22 @@ priv fn flush_dmarc_aggregates_inner(mut st: DmarcReportState, now_s: u32, clamp
     let reporter_dom = mailauth.normalize_domain(smtp.domain_of(st.config.email))
     let rep_label = if reporter_dom.is_empty() { "localhost" } else { reporter_dom }
 
-    // Group rows by policy_domain in a single O(B) pass.
-    let grouped = Map.new<str, Vec<mailauth.DmarcAggregateRow>>()
+    // Group rows by policy_domain in a single O(B) pass using a HashDoS-safe index map
+    // and in-place Vec pushes (no per-row Vec cloning).
+    st.group_idx.clear()
+    let groups = Vec.new<Vec<mailauth.DmarcAggregateRow>>()
     for bk in st.buckets.keys_view() {
         let .Ok(entry) = try st.buckets.get(bk) else { continue }
-        let rows = grouped.lookup(entry.policy_domain) ?? Vec.new<mailauth.DmarcAggregateRow>()
-        rows.push(entry.row.clone())
-        grouped.insert(entry.policy_domain.clone(), rows)
+        match try st.group_idx.get(entry.policy_domain) {
+            .Ok(idx) => groups[idx].push(entry.row.clone())
+            .Err(_) => {
+                let idx = groups.len()
+                st.group_idx.insert(entry.policy_domain.clone(), idx)
+                let v = Vec.new<mailauth.DmarcAggregateRow>()
+                v.push(entry.row.clone())
+                groups.push(move v)
+            }
+        }
     }
 
     let domain_keys = Vec.new<str>()
@@ -360,8 +371,9 @@ priv fn flush_dmarc_aggregates_inner(mut st: DmarcReportState, now_s: u32, clamp
             break
         }
         let .Ok(info) = try st.domains.get(pol_dom) else { continue }
-        let .Some(rows) = grouped.lookup(pol_dom) else { continue }
-        if rows.is_empty() { continue }
+        let .Ok(gidx) = try st.group_idx.get(pol_dom) else { continue }
+        if groups[gidx].is_empty() { continue }
+        let rows = groups[gidx].view_of()
         st.seq = st.seq.wrapping_add(1)
         let id_hash = std.enc.hex_32(std.crypto.sha256("${st.config.email}:$pol_dom:$begin_s:$end_s:${st.seq}"))
         let report_id = "$begin_s-${id_hash[0..24]}"
@@ -373,7 +385,7 @@ priv fn flush_dmarc_aggregates_inner(mut st: DmarcReportState, now_s: u32, clamp
             begin: begin_s,
             end: end_s,
         }
-        let xml = mailauth.render_dmarc_aggregate_xml(meta, info.published, rows.view_of())
+        let xml = mailauth.render_dmarc_aggregate_xml(meta, info.published, rows)
         let fname = "${safe_filename_component(rep_label)}!${safe_filename_component(pol_dom)}!$begin_s!$end_s-${st.seq}.xml"
         let path = std.path.join(st.agg_dir, fname)
         if write_atomic_file_ordered(path, xml.view_of()) {
@@ -388,12 +400,13 @@ priv fn flush_dmarc_aggregates_inner(mut st: DmarcReportState, now_s: u32, clamp
                 field(mut extra_events, "report_id", report_id)
                 field(mut extra_events, "file", fname)
                 extra_events.push_str(",\"records\":")
-                extra_events.push_u64(rows.len())
+                extra_events.push_u64(rows.len)
                 push_str_array(mut extra_events, "rua", info.rua)
                 extra_events.push_str("}\n")
             } else { log_failed = true }
         }
     }
+    st.group_idx.clear()
     st.buckets.clear()
     st.domains.clear()
     st.window_start = (now_s / win) * win
