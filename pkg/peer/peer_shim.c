@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Writes the remote IP address of `fd` as text, without a final NUL. An IPv4 client of an IPv6
@@ -78,6 +79,53 @@ failed:
     saved = errno;
     if (fd >= 0) close(fd);
     int n = snprintf((char *)why, cap, "%s: %s", step, strerror(saved));
+    if (n < 0 || cap == 0) return -1;
+    return -1 - (int64_t)((size_t)n < cap ? (size_t)n : cap - 1);
+}
+
+/* Starts a non-blocking Unix domain stream socket connection to `path` (must be an absolute
+ * filesystem path without embedded NULs, shorter than sun_path). Returns the new socket fd, or a
+ * negative number encoding the error message length in `why` as `-1 - len`. */
+int64_t blodmta_dial_unix(const uint8_t *path, size_t path_len, uint8_t *why, size_t cap) {
+    struct sockaddr_un to;
+    const char *step = "invalid unix socket path";
+    int saved = EINVAL;
+    int fd = -1;
+    memset(&to, 0, sizeof to);
+    if (path_len == 0 || path_len >= sizeof(to.sun_path) || path[0] != '/' ||
+        memchr(path, 0, path_len) != NULL) {
+        goto failed;
+    }
+    to.sun_family = AF_UNIX;
+    memcpy(to.sun_path, path, path_len);
+    to.sun_path[path_len] = '\0';
+    step = "cannot make a unix socket";
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) { saved = errno; goto failed; }
+    step = "cannot connect unix socket";
+    socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len + 1);
+    if (connect(fd, (struct sockaddr *)&to, len) != 0 && errno != EINPROGRESS) {
+        saved = errno;
+        goto failed;
+    }
+    return fd;
+failed:
+    if (fd >= 0) close(fd);
+    int n = snprintf((char *)why, cap, "%s: %s", step, strerror(saved));
+    if (n < 0 || cap == 0) return -1;
+    return -1 - (int64_t)((size_t)n < cap ? (size_t)n : cap - 1);
+}
+
+/* Checks SO_ERROR on a non-blocking socket (including AF_UNIX where TCP options do not apply).
+ * Returns 0 on success, or -1 - len with an error explanation written to `why`. */
+int64_t blodmta_socket_error(int32_t fd, uint8_t *why, size_t cap) {
+    int err = 0;
+    socklen_t len = sizeof err;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        err = errno;
+    }
+    if (err == 0) return 0;
+    int n = snprintf((char *)why, cap, "cannot connect unix socket: %s", strerror(err));
     if (n < 0 || cap == 0) return -1;
     return -1 - (int64_t)((size_t)n < cap ? (size_t)n : cap - 1);
 }

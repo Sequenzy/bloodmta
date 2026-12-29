@@ -43,12 +43,128 @@ priv fn valid_delivery_routes(c: Config) -> bool {
     true
 }
 
-priv struct DeliveryJob { priv site: u32, priv index: u64, priv item: mta.Next }
+priv struct DeliveryJob { priv worker: u64 = 0, priv site: u32, priv index: u64, priv item: mta.Next }
 priv struct DeliveryDone { priv job: DeliveryJob, priv status: u16 }
 
 priv linear struct DeliveryPool {
     priv jobs: std.sync.Sink<DeliveryJob>
     priv answers: std.sync.Shared<std.sync.Mutex<Vec<DeliveryDone>>>
+}
+
+/// Shared multi-worker HTTP delivery thread pool routing completions back to the owning worker.
+pub struct SharedDeliveryHub {
+    pub width: u64
+    priv jobs: std.sync.Channel<DeliveryJob>
+    priv answers: Vec<std.sync.Shared<std.sync.Mutex<Vec<DeliveryDone>>>>
+    priv wakers: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>>
+    priv routes: Vec<HttpDelivery>
+    priv live: LiveConfig
+}
+
+pub fn SharedDeliveryHub.new(config: Config, prior_policies: Vec<str>, worker_count: u64) -> SharedDeliveryHub {
+    let width = config.delivery_workers()
+    let cap = std.num.max(width.saturating_mul(std.num.max(worker_count, 1)).saturating_mul(2), 16)
+    let jobs = std.sync.Channel.new<DeliveryJob>(cap)
+    let answers = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Vec<DeliveryDone>>>>()
+    for _ in 0..worker_count {
+        answers.push_linear(std.sync.Shared.new_mutex<Vec<DeliveryDone>>([]))
+    }
+    let live = new_live_config(config.clone(), prior_policies.clone())
+    SharedDeliveryHub {
+        width,
+        jobs,
+        answers: move answers,
+        wakers: std.sync.Shared.new_mutex(Vec.new_linear<std.sys.Waker>()),
+        routes: config.http_delivery.clone(),
+        live: move live,
+    }
+}
+
+pub linear struct DeliveryWorkerAttach {
+    priv worker_idx: u64
+    priv pool: DeliveryPool
+}
+
+pub fn release_delivery_attach(move attach: DeliveryWorkerAttach) {
+    let DeliveryWorkerAttach { pool, .. } = move attach
+    release_delivery_pool(.Some(move pool))
+}
+
+pub fn SharedDeliveryHub.worker_attach(hub: SharedDeliveryHub, worker_idx: u64) -> DeliveryWorkerAttach {
+    DeliveryWorkerAttach {
+        worker_idx,
+        pool: DeliveryPool { jobs: hub.jobs.sink(), answers: hub.answers[worker_idx].share() },
+    }
+}
+
+pub fn SharedDeliveryHub.set_wakers(hub: SharedDeliveryHub, move wakers: Vec<std.sys.Waker>) {
+    std.sync.Shared.with_mutex(hub.wakers, { mut slot =>
+        let old = std.mem.replace(mut slot, move wakers)
+        std.Vec.drain_with(move old) { move w => w.release() }
+    })
+}
+
+pub fn Server.use_shared_delivery(mut s: Server, move attach: DeliveryWorkerAttach) {
+    let DeliveryWorkerAttach { worker_idx, pool } = move attach
+    s.delivery_worker_idx = worker_idx
+    release_delivery_pool(std.mem.replace(mut s.delivery_pool, .Some(move pool)))
+}
+
+pub fn SharedDeliveryHub.publish_config(hub: SharedDeliveryHub, config: Config, prior_policies: Vec<str>) {
+    live_publish(hub.live, config.clone(), prior_policies.clone())
+}
+
+pub fn SharedDeliveryHub.min_pinned_dkim_generation(hub: SharedDeliveryHub) -> u64 {
+    live_min_pinned(hub.live)
+}
+
+pub fn SharedDeliveryHub.stop(hub: SharedDeliveryHub) { std.sync.Channel.close(hub.jobs) }
+
+pub fn SharedDeliveryHub.release(move hub: SharedDeliveryHub) {
+    let SharedDeliveryHub { jobs, answers, wakers, live, .. } = move hub
+    release_live_config_val(move live)
+    std.sync.Channel.release(move jobs)
+    std.Vec.drain_with(move answers) { move a => std.sync.Shared.release_mutex(move a) }
+    std.sync.Shared.release_mutex_with(move wakers) { move list =>
+        std.Vec.drain_with(move list) { move w => w.release() }
+    }
+}
+
+pub fn SharedDeliveryHub.run_worker(hub: SharedDeliveryHub, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { dkim.Signer, policy.Policy, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } {
+    let (pin, snap) = live_register_pin(hub.live)
+    defer {
+        live_end_job(pin)
+        std.sync.Shared.release_atomic(move pin)
+    }
+    while !stop.load(.Acquire) {
+        let job = hub.jobs.recv() catch { _ => return }
+        if stop.load(.Acquire) { return }
+        let widx = job.worker
+        let status: u16 = 0
+        job.item = match std.mem.replace(mut job.item, .Empty) {
+            .Sign { job: unsigned } => {
+                live_begin_job(hub.live, pin, mut snap)
+                let res = match unsigned.sign_allowing(snap.config.signing, snap.config.signing_policy, snap.prior_policies.view_of()) {
+                    .Ok(message) => mta.Next.Send { message }
+                    .Err(original) => mta.Next.Sign { job: original }
+                }
+                live_end_job(pin)
+                move res
+            }
+            other => move other
+        }
+        if job.item is .Send { message } && (try dns.Cache.new(8)) is .Ok(fresh) {
+            let c = fresh
+            status = post_message(hub.routes[job.index], message, mut c, resolver, stop) catch { _ => 0 }
+        }
+        if widx < hub.answers.len() {
+            std.sync.Shared.with_mutex(hub.answers[widx], { mut answers => answers.push(DeliveryDone { job, status }) })
+        }
+        std.sync.Shared.with_mutex(hub.wakers, { list =>
+            if widx < list.len() { list[widx].wake() }
+        })
+    }
 }
 
 priv fn release_delivery_pool(move pool: Option<DeliveryPool>) {
@@ -144,7 +260,7 @@ priv fn start_delivery(mut s: Server, site: u32, index: u64, now: u64) needs { s
             }
         }
     }
-    if pool.jobs.try_send(DeliveryJob { site, index, item }) is .Err(_) {
+    if pool.jobs.try_send(DeliveryJob { worker: s.delivery_worker_idx, site, index, item }) is .Err(_) {
         fail std.sys.io(.Invalid, "HTTP delivery worker queue")
     }
     s.outbound_bytes += s.outbound_slot

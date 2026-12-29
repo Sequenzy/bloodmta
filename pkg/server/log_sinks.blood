@@ -338,10 +338,98 @@ priv fn sync_log_sink_acks(mut s: Server) needs { std.sys.Fs } {
     }
 }
 
-/// Takes per-sink worker hubs and a flush monitor (call once after `Server.start`).
-pub fn Server.take_log_sink_hubs(mut s: Server) -> (Vec<LogSinkHub>, Option<LogSinkMonitor>) needs { std.sys.Fs } {
+/// Opens WAL-backed log sink state at `dir` without requiring a single-writer spool engine
+/// (used by multi-worker coordinator mode so all workers share one WAL and one worker per sink).
+priv fn start_log_sinks_wal_only(config: Config, dir: str) -> LogSinkState needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StartError } {
+    if config.log_sinks.is_empty() { fail .Spool { why: .BadOption } }
+    let sources = source_addresses(config.sources.view_of())
+    logsink.ensure_sink_dirs(dir) catch {
+        std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+    }
+    let seed_bytes = std.sys.Random.bytes(32) catch { _ => fail .Listen { kind: .Invalid } }
+    let seed = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_bytes[i] }
+    let (writer, snap) = webhook.WalWriter.open_in(logsink.wal_dir(dir), seed) catch {
+        std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+    }
+    let stream = snap.stream.clone()
+    let wm = LogSinkWatermark {
+        journal_mode: false, stream: snap.stream, total_events: snap.total_events,
+        total_bytes: snap.total_bytes, wal_segments: snap.segments,
+    }
+    let wal: Option<webhook.WalWriter> = .Some(move writer)
+    errdefer { match move wal { .Some(w) => w.close(), .None => {} } }
+    let metrics_vec = Vec.with_capacity<LogSinkMetrics>(config.log_sinks.len())
+    let wakes = Vec.new_linear<std.sync.Sink<u8>>()
+    errdefer { for s in move wakes { std.sync.Sink.release(move s) } }
+    let receivers = Vec.new_linear<std.sync.Channel<u8>>()
+    errdefer { for ch in move receivers { std.sync.Channel.release(move ch) } }
+    let sinks = Vec.with_capacity<str>(config.log_sinks.len())
+    let now = now_ms()
+    for sc in config.log_sinks {
+        let loaded = logsink.load_consumer_position(dir, sc.name) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        let pos = match loaded {
+            .Some(existing) => {
+                if existing.source != logsink.SOURCE_WAL { fail .Spool { why: .Corrupt } }
+                if !existing.stream.is_empty() && !stream.is_empty() && existing.stream != stream {
+                    fail .Spool { why: .Corrupt }
+                }
+                existing
+            }
+            .None => {
+                let init = logsink.ConsumerPosition {
+                    sink: sc.name.clone(),
+                    consumer: logsink.consumer_name(sc.name),
+                    source: logsink.SOURCE_WAL.clone(),
+                    stream: stream.clone(),
+                    acknowledged_cursor: 0,
+                    acknowledged_event_seq: 0,
+                    updated_ms: now,
+                }
+                logsink.save_consumer_position(dir, init) catch {
+                    std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+                }
+                init
+            }
+        }
+        metrics_vec.push(LogSinkMetrics {
+            name: sc.name.clone(),
+            kind: sc.kind,
+            acked_segment: pos.acknowledged_segment,
+            acked_offset: pos.acknowledged_offset,
+            acked_cursor: pos.acknowledged_cursor,
+            acked_source_events: pos.acknowledged_event_seq,
+        })
+        let ch = std.sync.Channel.new<u8>(1)
+        wakes.push_linear(ch.sink())
+        receivers.push_linear(move ch)
+        sinks.push(sc.name.clone())
+    }
+    LogSinkState {
+        spool_dir: dir.clone(),
+        journal_mode: false,
+        wal: move wal,
+        sources,
+        smart_host_name: config.smart_host_name.clone(),
+        smart_host_addr: config.smart_host_addr.clone(),
+        watermark: std.sync.Shared.new_mutex<LogSinkWatermark>(move wm),
+        metrics: std.sync.Shared.new_mutex<Vec<LogSinkMetrics>>(move metrics_vec),
+        pending_acks: std.sync.Shared.new_mutex<Vec<webhook.ConsumerAckEvent>>([]),
+        wakes: move wakes,
+        receivers: move receivers,
+        sinks,
+        initial_acks: [],
+        stream_registered: !stream.is_empty(),
+        journal_events: 0,
+        journal_bytes: 0,
+        admin_len: 0,
+    }
+}
+
+priv fn take_log_sink_hubs_from(mut ls: LogSinkState) -> (Vec<LogSinkHub>, Option<LogSinkMonitor>) {
     let hubs = Vec.new_linear<LogSinkHub>()
-    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return (move hubs, .None) }
     let recs = std.mem.replace(mut ls.receivers, Vec.new_linear<std.sync.Channel<u8>>())
     for ch in move recs {
         hubs.push_linear(LogSinkHub {
@@ -362,32 +450,55 @@ pub fn Server.take_log_sink_hubs(mut s: Server) -> (Vec<LogSinkHub>, Option<LogS
         watermark: ls.watermark.share(),
         metrics: ls.metrics.share(),
     }
+    (move hubs, .Some(move mon))
+}
+
+/// Takes per-sink worker hubs and a flush monitor (call once after `Server.start`).
+pub fn Server.take_log_sink_hubs(mut s: Server) -> (Vec<LogSinkHub>, Option<LogSinkMonitor>) needs { std.sys.Fs } {
+    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return (Vec.new_linear<LogSinkHub>(), .None) }
+    let (hubs, mon) = take_log_sink_hubs_from(mut ls)
     let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
     match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
-    (move hubs, .Some(move mon))
+    (move hubs, move mon)
 }
 
 /// Shared non-blocking publisher for both `[[webhook]]` and `[[log_sink]]` consumers.
 /// Takes `engine.take_detailed()` once when at least one consumer is configured.
-/// Strictly zero-cost (two option checks) when neither webhooks nor log sinks are configured.
+/// Strictly zero-cost (option checks) when neither webhooks nor log sinks are configured.
 priv fn publish_event_consumers(mut s: Server) needs { std.sys.Fs } {
-    if s.webhooks is .None && s.log_sinks is .None {
+    let has_wh = s.webhooks is .Some(_) || s.shared_webhooks is .Some(_)
+    let has_ls = s.log_sinks is .Some(_) || s.shared_log_sinks is .Some(_)
+    if !has_wh && !has_ls {
         s.extra_webhook_events.clear()
         return
     }
     let extra = std.mem.replace(mut s.extra_webhook_events, Vec.new<webhook.Event>())
     let details = s.engine.take_detailed()
-    let has_wh = s.webhooks is .Some(_)
-    let has_ls = s.log_sinks is .Some(_)
     if has_wh && has_ls {
         let extra_copy = extra.clone()
         let details_copy = details.clone()
-        publish_webhooks_with(mut s, move extra, move details)
-        publish_log_sinks_with(mut s, move extra_copy, move details_copy, true)
+        if s.shared_webhooks is .Some(sw) {
+            if sw.publish(move extra, move details) { s.disk_error = true }
+        } else {
+            publish_webhooks_with(mut s, move extra, move details)
+        }
+        if s.shared_log_sinks is .Some(sl) {
+            if sl.publish(move extra_copy, move details_copy) { s.disk_error = true }
+        } else {
+            publish_log_sinks_with(mut s, move extra_copy, move details_copy, true)
+        }
     } else if has_wh {
-        publish_webhooks_with(mut s, move extra, move details)
+        if s.shared_webhooks is .Some(sw) {
+            if sw.publish(move extra, move details) { s.disk_error = true }
+        } else {
+            publish_webhooks_with(mut s, move extra, move details)
+        }
     } else {
-        publish_log_sinks_with(mut s, move extra, move details, false)
+        if s.shared_log_sinks is .Some(sl) {
+            if sl.publish(move extra, move details) { s.disk_error = true }
+        } else {
+            publish_log_sinks_with(mut s, move extra, move details, false)
+        }
     }
 }
 
@@ -519,14 +630,47 @@ priv fn publish_log_sinks_with(mut s: Server, move extra: Vec<webhook.Event>, mo
     }
 }
 
-/// Reclaims old internal log-sink WAL segments acknowledged by every sink (non-journal mode only).
-priv fn reclaim_log_sink_wal(mut s: Server) needs { std.sys.Fs } {
-    if s.log_sinks is .None { return }
-    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return }
-    defer {
-        let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
-        match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+priv fn publish_log_sink_wal_state(mut ls: LogSinkState, move extra: Vec<webhook.Event>, move details: Vec<mta.DetailedEvent>) -> bool needs { std.sys.Fs } {
+    for ev in move extra {
+        if ls.wal_retry.len() < 4096 { ls.wal_retry.push(move ev) }
     }
+    if details.is_empty() && ls.wal_retry.is_empty() { return false }
+    let converted = std.mem.replace(mut ls.wal_retry, Vec.new<webhook.Event>())
+    for d in move details { converted.push(convert_detail(move d, ls.sources.view_of())) }
+    let snap_opt: Option<webhook.WalSnapshot> = .None
+    let disk_err = false
+    if std.mem.replace(mut ls.wal, .None) is .Some(writer) {
+        match try writer.append_batch(converted.view_of(), true) {
+            .Ok(snap) => {
+                ls.wal_failed = false
+                snap_opt = .Some(move snap)
+            }
+            .Err(_) => {
+                ls.wal_errors = ls.wal_errors.saturating_add(1)
+                if !ls.wal_failed {
+                    ls.wal_failed = true
+                    disk_err = true
+                }
+                let keep = std.num.min(converted.len(), 4096)
+                for i in 0..keep { ls.wal_retry.push(converted[i].clone()) }
+            }
+        }
+        let prev = std.mem.replace(mut ls.wal, .Some(move writer))
+        match move prev { .Some(old) => old.close(), .None => {} }
+    }
+    if move snap_opt is .Some(snap) {
+        std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+            wm.stream = snap.stream
+            wm.total_events = snap.total_events
+            wm.total_bytes = snap.total_bytes
+            wm.wal_segments = snap.segments
+        })
+        for sink in ls.wakes { let _ = sink.try_send(1u8) }
+    }
+    disk_err
+}
+
+priv fn reclaim_log_sink_wal_state(mut ls: LogSinkState) needs { std.sys.Fs } {
     if ls.journal_mode { return }
     let min_seg = std.sync.Shared.with_mutex(ls.metrics, { mut list =>
         let floor = std.u64.MAX
@@ -546,12 +690,29 @@ priv fn reclaim_log_sink_wal(mut s: Server) needs { std.sys.Fs } {
     }
 }
 
+/// Reclaims old internal log-sink WAL segments acknowledged by every sink (non-journal mode only).
+priv fn reclaim_log_sink_wal(mut s: Server) needs { std.sys.Fs } {
+    if s.shared_log_sinks is .Some(sl) { sl.reclaim(); return }
+    if s.log_sinks is .None { return }
+    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return }
+    defer {
+        let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
+        match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+    }
+    reclaim_log_sink_wal_state(mut ls)
+}
+
 // ---------------------------------------------------------------------------
 // Prometheus metrics, /v1/health section, and /api/admin/log-sinks/v1 endpoint
 // ---------------------------------------------------------------------------
 
 priv fn append_log_sink_metrics(mut out: std.bytes.Bytes, s: Server) {
+    if s.shared_log_sinks is .Some(sl) { sl.append_metrics(mut out); return }
     let .Some(ls) = s.log_sinks else { return }
+    append_log_sink_metrics_state(mut out, ls)
+}
+
+priv fn append_log_sink_metrics_state(mut out: std.bytes.Bytes, ls: LogSinkState) {
     let (total_events, journal_mode, j_marks, w_segs) = std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
         (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone())
     })
@@ -597,7 +758,12 @@ priv fn append_log_sink_metrics(mut out: std.bytes.Bytes, s: Server) {
 }
 
 priv fn append_log_sink_health_json(mut out: std.bytes.Bytes, s: Server) {
+    if s.shared_log_sinks is .Some(sl) { sl.append_health_json(mut out); return }
     let .Some(ls) = s.log_sinks else { return }
+    append_log_sink_health_state(mut out, ls)
+}
+
+priv fn append_log_sink_health_state(mut out: std.bytes.Bytes, ls: LogSinkState) {
     let total_events = std.sync.Shared.with_mutex(ls.watermark, { mut wm => wm.total_events })
     let rows = std.sync.Shared.with_mutex(ls.metrics, { mut list => list.clone() })
     out.push_str(",\"log_sinks\":[")
@@ -615,31 +781,35 @@ priv fn append_log_sink_health_json(mut out: std.bytes.Bytes, s: Server) {
 }
 
 priv fn admin_log_sinks_status(s: Server) -> Answer {
+    if s.shared_log_sinks is .Some(sl) { return sl.admin_status() }
+    if s.log_sinks is .Some(ls) { return admin_log_sinks_status_state(ls) }
+    Answer { status: 200, body: "{\"sinks\":[]}" }
+}
+
+priv fn admin_log_sinks_status_state(ls: LogSinkState) -> Answer {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"sinks\":[")
-    if s.log_sinks is .Some(ls) {
-        let (total_events, journal_mode, j_marks, w_segs) = std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
-            (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone())
-        })
-        let rows = std.sync.Shared.with_mutex(ls.metrics, { mut list => list.clone() })
-        for i in 0..rows.len() {
-            let r = rows[i]
-            let lag_events = total_events.saturating_sub(r.acked_source_events)
-            let lag_bytes = if journal_mode {
-                webhook.journal_backlog_bytes(j_marks.view_of(), r.acked_segment, r.acked_offset)
-            } else {
-                let snap = webhook.WalSnapshot { stream: "", total_events, total_bytes: 0, segments: w_segs.clone() }
-                webhook.wal_backlog_bytes(snap, r.acked_segment, r.acked_offset)
-            }
-            if i > 0 { out.push_byte(',') }
-            out.push_str("{\"name\":")
-            std.json.push_str(mut out, r.name)
-            out.push_str(",\"kind\":")
-            std.json.push_str(mut out, r.kind.as_str())
-            out.push_str(",\"consumer\":")
-            std.json.push_str(mut out, logsink.consumer_name(r.name))
-            out.push_str(",\"connected\":${r.connected},\"lag_events\":$lag_events,\"lag_bytes\":$lag_bytes,\"sent\":${r.events_sent},\"failed\":${r.batches_failed},\"retried\":${r.retries},\"acknowledged_segment\":${r.acked_segment},\"acknowledged_cursor\":${r.acked_cursor}}")
+    let (total_events, journal_mode, j_marks, w_segs) = std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+        (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone())
+    })
+    let rows = std.sync.Shared.with_mutex(ls.metrics, { mut list => list.clone() })
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let lag_events = total_events.saturating_sub(r.acked_source_events)
+        let lag_bytes = if journal_mode {
+            webhook.journal_backlog_bytes(j_marks.view_of(), r.acked_segment, r.acked_offset)
+        } else {
+            let snap = webhook.WalSnapshot { stream: "", total_events, total_bytes: 0, segments: w_segs.clone() }
+            webhook.wal_backlog_bytes(snap, r.acked_segment, r.acked_offset)
         }
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, r.name)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, r.kind.as_str())
+        out.push_str(",\"consumer\":")
+        std.json.push_str(mut out, logsink.consumer_name(r.name))
+        out.push_str(",\"connected\":${r.connected},\"lag_events\":$lag_events,\"lag_bytes\":$lag_bytes,\"sent\":${r.events_sent},\"failed\":${r.batches_failed},\"retried\":${r.retries},\"acknowledged_segment\":${r.acked_segment},\"acknowledged_cursor\":${r.acked_cursor}}")
     }
     out.push_str("]}")
     Answer { status: 200, body: out.to_str() ?? "{\"sinks\":[]}" }

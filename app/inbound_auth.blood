@@ -141,3 +141,79 @@ priv fn auth_forever(
         wake.wake()
     }
 }
+
+/// Shareable waker table for multi-worker background pools.
+priv struct SharedWakers {
+    priv list: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>>
+}
+
+priv fn new_shared_wakers(move wakers: Vec<std.sys.Waker>) -> SharedWakers {
+    SharedWakers { list: std.sync.Shared.new_mutex(move wakers) }
+}
+
+priv fn set_shared_wakers(w: SharedWakers, move wakers: Vec<std.sys.Waker>) {
+    std.sync.Shared.with_mutex(w.list, { mut slot =>
+        let old = std.mem.replace(mut slot, move wakers)
+        std.Vec.drain_with(move old) { move wk => wk.release() }
+    })
+}
+
+priv fn wake_shared_worker(w: SharedWakers, idx: u64) {
+    std.sync.Shared.with_mutex(w.list, { list =>
+        if idx < list.len() { list[idx].wake() }
+    })
+}
+
+priv fn release_shared_wakers(move w: SharedWakers) {
+    let SharedWakers { list } = move w
+    std.sync.Shared.release_mutex_with(move list) { move wakers =>
+        std.Vec.drain_with(move wakers) { move wk => wk.release() }
+    }
+}
+
+/// Runs inbound SPF, DKIM and DMARC checks for a multi-worker cluster (`workers > 1`),
+/// routing each completed result back to the originating worker's answer queue and waker.
+priv fn auth_workers_forever(
+    jobs: std.sync.Channel<server.AuthRequest>,
+    answers: Vec<std.sync.Shared<std.sync.Mutex<Vec<server.AuthDone>>>>,
+    resolver: dns.ResolverConfig,
+    psl: mailauth.Psl,
+    cache_size: u64,
+    wakers: SharedWakers,
+    stop: std.sync.Atomic<bool>,
+) needs { dns.Transport, dkim.Verifier, std.sys.Random } {
+    let cache = dns.Cache.new(cache_size) catch {
+        std.sys.IoError { .. } => {
+            while !stop.load(.Acquire) {
+                let req = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+                if stop.load(.Acquire) { return }
+                let server.AuthRequest { worker, at, serial, listener, mode, config, ctx, body, .. } = move req
+                let fail_res = mailauth.MessageAuth {
+                    authserv_id: config.authserv_id,
+                    client_ip: ctx.client_ip,
+                    helo: ctx.helo,
+                    mail_from: ctx.mail_from,
+                    spf: mailauth.SpfResult { result: .TempError, domain: "", identity: "mailfrom", reason: "no random numbers" },
+                    dkim: [],
+                    dkim_overall: .TempError,
+                    dmarc: mailauth.DmarcResult { result: .TempError, reason: "no random numbers" },
+                }
+                if worker < answers.len() {
+                    std.sync.Shared.with_mutex(answers[worker], { mut q => q.push(server.AuthDone { at, serial, listener, mode, body, result: fail_res }) })
+                }
+                wake_shared_worker(wakers, worker)
+            }
+            return
+        }
+    }
+    while !stop.load(.Acquire) {
+        let req = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if stop.load(.Acquire) { return }
+        let worker = req.worker
+        let done = server.run_auth_request(mut cache, resolver, psl, move req)
+        if worker < answers.len() {
+            std.sync.Shared.with_mutex(answers[worker], { mut q => q.push(move done) })
+        }
+        wake_shared_worker(wakers, worker)
+    }
+}

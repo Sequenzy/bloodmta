@@ -1,0 +1,1561 @@
+/// Multi-worker coordinator HTTP API and admin control plane (`workers > 1`).
+///
+/// Owns the single `[api]` loopback listener (`127.0.0.1:<port>`), routes
+/// submissions and receipt queries deterministically by `Idempotency-Key` shard,
+/// aggregates `/metrics` and `/v1/health` across all workers, fans out queue
+/// admin mutations to every worker, and serves shared subsystems (shaping,
+/// suppression, DMARC reporting, webhooks, log sinks, Redis cluster, memory).
+namespace server
+
+pub struct CoordinatorReloadStats {
+    pub epoch: u64 = 0
+    pub reloads_total: u64 = 0
+    pub reload_errors_total: u64 = 0
+    pub last_reload_ms: u64 = 0
+}
+
+pub linear struct CoordinatorReloadReq {
+    pub reply: std.sync.Sink<(i32, str)>
+}
+
+pub fn release_coord_reload_req(move req: CoordinatorReloadReq) {
+    let CoordinatorReloadReq { reply } = move req
+    std.sync.Sink.release(move reply)
+}
+
+pub fn CoordinatorReloadReq.respond(move req: CoordinatorReloadReq, status: i32, body: str) {
+    let CoordinatorReloadReq { reply } = move req
+    let _ = reply.try_send((status, body.clone()))
+    std.sync.Sink.release(move reply)
+}
+
+pub linear struct CoordinatorApi {
+    priv config: Config
+    priv live_api: std.sync.Shared<std.sync.Mutex<ApiConfig>>
+    priv started_ms: u64
+    priv workers: u64
+    priv rpc_sinks: Vec<std.sync.Sink<WorkerRpc>>
+    priv wakers: Vec<std.sys.Waker>
+    priv shaping: Option<shaping.Handle>
+    priv suppression: Option<SuppressionHandle>
+    priv dmarc: Option<SharedDmarcReports>
+    priv webhooks: Option<SharedWebhookBus>
+    priv log_sinks: Option<SharedLogSinkBus>
+    priv throttle: Option<cluster.ThrottleHandle>
+    priv memory_pool: Option<SharedMemoryPool>
+    priv reload_tx: Option<std.sync.Sink<CoordinatorReloadReq>>
+    priv reload_stats: std.sync.Shared<std.sync.Mutex<CoordinatorReloadStats>>
+    priv rr: u64 = 0
+    priv rule_seq: u64 = 0
+    priv proxy_accepted: u64 = 0
+    priv proxy_rejected_untrusted: u64 = 0
+    priv proxy_rejected_invalid: u64 = 0
+    priv proxy_rejected_timeout: u64 = 0
+    priv inbound_bytes: u64 = 0
+}
+
+pub fn CoordinatorApi.new(
+    config: Config,
+    live_api: std.sync.Shared<std.sync.Mutex<ApiConfig>>,
+    workers: u64,
+    move rpc_sinks: Vec<std.sync.Sink<WorkerRpc>>,
+    move wakers: Vec<std.sys.Waker>,
+    move shaping: Option<shaping.Handle>,
+    move suppression: Option<SuppressionHandle>,
+    move dmarc: Option<SharedDmarcReports>,
+    move webhooks: Option<SharedWebhookBus>,
+    move log_sinks: Option<SharedLogSinkBus>,
+    move throttle: Option<cluster.ThrottleHandle>,
+    move memory_pool: Option<SharedMemoryPool>,
+    move reload_tx: Option<std.sync.Sink<CoordinatorReloadReq>>,
+    reload_stats: std.sync.Shared<std.sync.Mutex<CoordinatorReloadStats>>,
+) -> CoordinatorApi needs { std.sys.Clock, std.sys.Random } {
+    let seed_vec: Vec<u8> = std.sys.Random.bytes(8) catch { _ => Vec.filled<u8>(8, 0) }
+    CoordinatorApi {
+        config: config.clone(),
+        live_api: live_api.share(),
+        started_ms: now_ms(),
+        workers,
+        rpc_sinks: move rpc_sinks,
+        wakers: move wakers,
+        shaping: move shaping,
+        suppression: move suppression,
+        dmarc: move dmarc,
+        webhooks: move webhooks,
+        log_sinks: move log_sinks,
+        throttle: move throttle,
+        memory_pool: move memory_pool,
+        reload_tx: move reload_tx,
+        reload_stats: reload_stats.share(),
+        rule_seq: std.bytes.load_u64_le(seed_vec, 0),
+    }
+}
+
+pub fn CoordinatorApi.release(move c: CoordinatorApi) needs { std.sys.Fs } {
+    let CoordinatorApi {
+        live_api, rpc_sinks, wakers, shaping, suppression, dmarc, webhooks,
+        log_sinks, throttle, memory_pool, reload_tx, reload_stats, ..
+    } = move c
+    std.sync.Shared.release_mutex(move live_api)
+    std.Vec.drain_with(move rpc_sinks) { move sk => std.sync.Sink.release(move sk) }
+    std.Vec.drain_with(move wakers) { move w => w.release() }
+    if move shaping is .Some(sh) { sh.release() }
+    if move suppression is .Some(sp) { sp.release() }
+    if move dmarc is .Some(dm) { dm.release() }
+    if move webhooks is .Some(wh) { wh.release() }
+    if move log_sinks is .Some(ls) { ls.release() }
+    if move throttle is .Some(th) { th.release() }
+    if move memory_pool is .Some(mp) { mp.release() }
+    if move reload_tx is .Some(tx) { std.sync.Sink.release(move tx) }
+    std.sync.Shared.release_mutex(move reload_stats)
+}
+
+/// Runs the coordinator HTTP API listener until `stop` becomes true.
+pub fn CoordinatorApi.serve(mut c: CoordinatorApi, listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, peer.Peers, Journal } {
+    let poller = std.sys.Poll.open() catch { _ => return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let lfd = listener.borrow().raw_fd()
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return }
+    if (try std.sys.Poll.register(mut poller, lfd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))) is .Err(_) { return }
+
+    let clients = Vec.new<ApiClient>()
+    let events = Vec.new<std.sys.PollEvent>()
+    let serial: u32 = 1
+
+    while !stop.load(.Acquire) {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000)) catch { _ => continue }
+        let now = now_ms()
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == 0 {
+                coord_accept(mut c, listener, mut poller, mut clients, mut serial, now)
+                continue
+            }
+            let idx = (tok >> 32) & 0xFF_FFFF
+            let ser = (tok & 0xFFFF_FFFF).to_u32()
+            if idx >= clients.len() || !clients[idx].link.live || clients[idx].link.serial != ser { continue }
+            coord_client_event(mut c, mut poller, mut clients, idx, ev, now, stop)
+        }
+        // Expire idle/stalled API connections.
+        for i in 0..clients.len() {
+            if clients[i].link.live && now >= clients[i].link.deadline_ms {
+                if clients[i].awaiting_proxy { c.proxy_rejected_timeout += 1 }
+                coord_close_client(mut c, mut poller, mut clients[i])
+            }
+        }
+    }
+    for i in 0..clients.len() {
+        if clients[i].link.live { coord_close_client(mut c, mut poller, mut clients[i]) }
+    }
+}
+
+priv fn coord_token(idx: u64, serial: u32) -> std.sys.Token {
+    std.sys.Token { raw: (1u64 << 56) | (idx << 32) | serial.to_u64() }
+}
+
+priv fn coord_release_upload(mut c: CoordinatorApi, mut cl: ApiClient) {
+    if cl.reserved > 0 {
+        c.inbound_bytes = c.inbound_bytes.saturating_sub(cl.reserved)
+        cl.reserved = 0
+    }
+}
+
+priv fn coord_close_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut cl: ApiClient) needs { std.sys.Net, std.sys.Poll } {
+    if !cl.link.live { return }
+    coord_release_upload(mut c, mut cl)
+    let _ = try std.sys.Poll.deregister(mut poller, cl.link.fd)
+    std.sys.Net.close_quiet(std.os.from_raw(cl.link.fd))
+    cl.link.fd = -1
+    cl.link.live = false
+    clear_input(mut cl)
+    cl.link.out.clear()
+    cl.request = .None
+    cl.sending = false
+    cl.reuse = false
+    cl.awaiting_proxy = false
+    cl.client_ip = ""
+    cl.client_port = 0
+    cl.proxy_ip = ""
+}
+
+priv fn coord_flush_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut cl: ApiClient, idx: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+    let healthy = send_some(cl.link.fd, mut cl.link.out, mut cl.link.sent)
+    if !healthy { coord_close_client(mut c, mut poller, mut cl); return }
+    if !cl.link.out.is_empty() {
+        // Only poll for Writable while draining a response (error/hangup still fire);
+        // keeping Readable armed causes a 100% CPU busy-spin if the client pipelines bytes.
+        let interest = std.sys.Interest.of(.Writable)
+        if (try std.sys.Poll.modify(mut poller, cl.link.fd, coord_token(idx, cl.link.serial), interest)) is .Err(_) {
+            coord_close_client(mut c, mut poller, mut cl)
+        }
+        return
+    }
+    if !cl.reuse || stop.load(.Acquire) {
+        coord_close_client(mut c, mut poller, mut cl)
+        return
+    }
+    cl.sending = false
+    cl.reuse = false
+    cl.link.closing = false
+    if (try std.sys.Poll.modify(mut poller, cl.link.fd, coord_token(idx, cl.link.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
+        coord_close_client(mut c, mut poller, mut cl)
+        return
+    }
+    if cl.input.cap() < READ_SIZE { cl.input = std.bytes.Bytes.with_capacity(READ_SIZE) }
+}
+
+priv fn coord_reply_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut cl: ApiClient, idx: u64, answer: Answer, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+    coord_release_upload(mut c, mut cl)
+    let phrase = match answer.status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
+        410 => "Gone", 411 => "Length Required", 413 => "Content Too Large", 415 => "Unsupported Media Type",
+        417 => "Expectation Failed", 422 => "Unprocessable Content", 426 => "Upgrade Required", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 503 => "Service Unavailable", _ => "Error"
+    }
+    let status = answer.status
+    let size = answer.body.len()
+    let media = answer.media
+    if stop.load(.Acquire) || answer.status >= 400 { cl.reuse = false }
+    let connection = if cl.reuse { "keep-alive" } else { "close" }
+    cl.link.out.clear()
+    cl.link.sent = 0
+    cl.link.out.reserve(size + 256)
+    cl.link.out.push_str("HTTP/1.1 $status $phrase\r\nConnection: $connection\r\nCache-Control: no-store\r\n")
+    if status == 401 { cl.link.out.push_str("WWW-Authenticate: Bearer\r\n") }
+    if status == 405 { cl.link.out.push_str("Allow: GET, POST, DELETE\r\n") }
+    if answer.retry_after > 0 { cl.link.out.push_str("Retry-After: ${answer.retry_after}\r\n") }
+    cl.link.out.push_str("Content-Type: $media\r\nContent-Length: $size\r\n\r\n")
+    cl.link.out.push_str(answer.body)
+    cl.sending = true
+    cl.link.closing = !cl.reuse || stop.load(.Acquire)
+    coord_flush_client(mut c, mut poller, mut cl, idx, stop)
+}
+
+priv fn coord_accept(mut c: CoordinatorApi, listener: std.os.Fd, mut poller: std.sys.Poller, mut clients: Vec<ApiClient>, mut serial: u32, now: u64) needs { std.sys.Net, std.sys.Poll, peer.Peers } {
+    let api_pp: Option<ApiProxyProtocol> = std.sync.Shared.with_mutex(c.live_api, { a => a.proxy_protocol.clone() })
+    for _ in 0..API_CONNECTIONS {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { return }
+        let raw = std.os.into_raw(move fd)
+        let awaiting_proxy = false
+        let proxy_ip = ""
+        let deadline_ms = now + API_TIMEOUT_MS
+        if api_pp is .Some(pp) {
+            let peer_ip = peer.Peers.address(raw)
+            if !is_trusted_proxy(pp.trusted_proxies.view_of(), peer_ip) {
+                c.proxy_rejected_untrusted += 1
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                continue
+            }
+            awaiting_proxy = true
+            proxy_ip = peer_ip
+            deadline_ms = now + pp.timeout_ms
+        }
+        let i: u64 = 0
+        while i < clients.len() && clients[i].link.live { i += 1 }
+        if i >= API_CONNECTIONS { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
+        serial = serial.wrapping_add(1)
+        if serial == 0 { serial = 1 }
+        let cl = ApiClient {
+            awaiting_proxy,
+            client_ip: proxy_ip.clone(),
+            proxy_ip,
+            link: new_link(raw, serial, deadline_ms),
+            input: std.bytes.Bytes.with_capacity(READ_SIZE),
+        }
+        if i == clients.len() { clients.push(cl) } else { clients[i] = cl }
+        if (try std.sys.Poll.register(mut poller, raw, coord_token(i, serial), std.sys.Interest.of(.Readable))) is .Err(_) {
+            coord_close_client(mut c, mut poller, mut clients[i])
+        }
+    }
+}
+
+priv fn receive_coord(mut cl: ApiClient, limit: u64) -> Got needs { std.sys.Net } {
+    receive_upto(cl.link, mut cl.input, limit)
+}
+
+priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut clients: Vec<ApiClient>, i: u64, ev: std.sys.PollEvent, now: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } {
+    if clients[i].sending || clients[i].link.closing {
+        if ev.error || ev.hangup { coord_close_client(mut c, mut poller, mut clients[i]) }
+        else if ev.writable { coord_flush_client(mut c, mut poller, mut clients[i], i, stop) }
+        else if ev.readable {
+            let _ = try std.sys.Poll.modify(mut poller, clients[i].link.fd, coord_token(i, clients[i].link.serial), std.sys.Interest.of(.Writable))
+        }
+        return
+    }
+    if (ev.error || ev.hangup) && !ev.readable {
+        if clients[i].awaiting_proxy { c.proxy_rejected_invalid += 1 }
+        coord_close_client(mut c, mut poller, mut clients[i])
+        return
+    }
+    if !ev.readable { return }
+    let api_cfg = std.sync.Shared.with_mutex(c.live_api, { a => a.clone() })
+    let req_opt: Option<HttpRequest> = loop (again: bool = true) {
+        let spare = clients[i].input.cap().saturating_sub(clients[i].input.len())
+        let limit = if spare > 0 { std.num.min(spare, READ_SIZE) } else { READ_SIZE }
+        match receive_coord(mut clients[i], limit) {
+            .Bytes => {}
+            .Nothing => return
+            _ => {
+                if clients[i].awaiting_proxy { c.proxy_rejected_invalid += 1 }
+                coord_close_client(mut c, mut poller, mut clients[i])
+                return
+            }
+        }
+        if clients[i].awaiting_proxy {
+            match parse_proxy_header(clients[i].input.view_of()) {
+                .NeedMore => {
+                    if clients[i].input.len() > MAX_PROXY_HEADER_BYTES {
+                        c.proxy_rejected_invalid += 1
+                        coord_close_client(mut c, mut poller, mut clients[i])
+                    }
+                    return
+                }
+                .Invalid { .. } => {
+                    c.proxy_rejected_invalid += 1
+                    coord_close_client(mut c, mut poller, mut clients[i])
+                    return
+                }
+                .Complete { info, consumed } => {
+                    c.proxy_accepted += 1
+                    clients[i].awaiting_proxy = false
+                    if info.proxied {
+                        clients[i].client_ip = info.client_ip.clone()
+                        clients[i].client_port = info.client_port
+                    }
+                    clients[i].link.deadline_ms = now + API_TIMEOUT_MS
+                    let old_len = clients[i].input.len()
+                    let fresh = std.bytes.Bytes.with_capacity(READ_SIZE)
+                    if consumed < old_len {
+                        fresh.push_bytes(clients[i].input.view_range(consumed, old_len))
+                    }
+                    let old_raw = clients[i].input.slice_mut(0, old_len)
+                    std.mem.volatile_zero(mut old_raw)
+                    clients[i].input = move fresh
+                    if clients[i].input.is_empty() {
+                        if again { continue(false) }
+                        return
+                    }
+                }
+            }
+        }
+        let parsed = parse_api_input(mut clients[i], .Some(api_cfg.clone()), c.config.cluster, c.config.max_message) catch {
+            error => {
+                clear_input(mut clients[i])
+                coord_reply_client(mut c, mut poller, mut clients[i], i, problem(error.status, error.code, "request", false), stop)
+                return
+            }
+        }
+        let length = clients[i].parser.length
+        if length > 0 && clients[i].reserved == 0 {
+            let cost = length.saturating_mul(6)
+            if cost > c.config.max_inbound_bytes.saturating_sub(c.inbound_bytes) {
+                clear_input(mut clients[i])
+                coord_reply_client(mut c, mut poller, mut clients[i], i, problem(503, "inbound_busy", "request", true), stop)
+                return
+            }
+            c.inbound_bytes = c.inbound_bytes.saturating_add(cost)
+            clients[i].reserved = cost
+            if length > HTTP_BODY_LIMIT && clients[i].input.cap() < clients[i].parser.start + length {
+                let total = clients[i].parser.start + length
+                let buffer = std.bytes.Bytes.with_capacity(total)
+                buffer.push_bytes(clients[i].input.view_of())
+                let old_raw = clients[i].input.slice_mut(0, clients[i].input.len())
+                std.mem.volatile_zero(mut old_raw)
+                clients[i].input = move buffer
+            }
+        }
+        if parsed is .Some(_) { break move parsed }
+        if !again || clients[i].parser.start == 0 { return }
+        continue(false)
+    }
+    let .Some(req) = move req_opt else { return }
+    if !clients[i].proxy_ip.is_empty() {
+        req.client_ip = clients[i].client_ip.clone()
+        req.client_port = clients[i].client_port
+        req.proxy_ip = clients[i].proxy_ip.clone()
+    }
+    clients[i].reuse = api_cfg.keep_alive && !req.close && !stop.load(.Acquire)
+    clients[i].link.deadline_ms = now + API_TIMEOUT_MS
+    clear_input(mut clients[i])
+    let ans = coord_route(mut c, api_cfg, move req, now)
+    coord_reply_client(mut c, mut poller, mut clients[i], i, ans, stop)
+}
+
+// ---------------------------------------------------------------------------
+// Worker RPC helpers (single-worker & parallel fan-out)
+// ---------------------------------------------------------------------------
+
+priv fn coord_call_worker(c: CoordinatorApi, worker: u64, move op: WorkerOp) -> Option<WorkerReply> {
+    if worker >= c.rpc_sinks.len() { return .None }
+    let ch = std.sync.Channel.new<WorkerReply>(1)
+    let rpc = WorkerRpc { op: move op, reply: ch.sink() }
+    match c.rpc_sinks[worker].send(move rpc) {
+        .Ok(_) => c.wakers[worker].wake()
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            release_worker_rpc(move item)
+            std.sync.Channel.close(ch)
+            std.sync.Channel.release(move ch)
+            return .None
+        }
+    }
+    let res = (try ch.recv()).ok()
+    std.sync.Channel.close(ch)
+    std.sync.Channel.release(move ch)
+    res
+}
+
+priv fn coord_fanout(c: CoordinatorApi, make_op: |u64| -> WorkerOp) -> Vec<Option<WorkerReply>> {
+    let n = c.rpc_sinks.len()
+    let channels = Vec.new_linear<std.sync.Channel<WorkerReply>>()
+    for i in 0..n {
+        let ch = std.sync.Channel.new<WorkerReply>(1)
+        let rpc = WorkerRpc { op: make_op(i), reply: ch.sink() }
+        match c.rpc_sinks[i].send(move rpc) {
+            .Ok(_) => c.wakers[i].wake()
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                release_worker_rpc(move item)
+                std.sync.Channel.close(ch)
+            }
+        }
+        channels.push_linear(move ch)
+    }
+    let out = Vec.with_capacity<Option<WorkerReply>>(n)
+    std.Vec.drain_with(move channels) { move ch =>
+        let r = (try ch.recv()).ok()
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+        out.push(move r)
+    }
+    out
+}
+
+priv fn coord_collect_metrics(c: CoordinatorApi, now: u64) -> Option<Vec<WorkerMetrics>> {
+    let replies = coord_fanout(c, { _ => .Metrics { now } })
+    let out = Vec.with_capacity<WorkerMetrics>(replies.len())
+    for r in move replies {
+        let .Some(.Metrics { snapshot }) = move r else { return .None }
+        out.push(move snapshot)
+    }
+    .Some(move out)
+}
+
+priv fn coord_rule_id(mut c: CoordinatorApi, ms: u64) -> str {
+    c.rule_seq = c.rule_seq.wrapping_add(1)
+    let hex = fingerprint("queue\n${c.rule_seq}\n$ms")
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+// ---------------------------------------------------------------------------
+// Request routing & aggregation
+// ---------------------------------------------------------------------------
+
+priv fn coord_route(mut c: CoordinatorApi, api: ApiConfig, move request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, std.sys.Clock, Journal } {
+    if !request.authorized { return problem(401, "unauthorized", "authorization", false) }
+    if is_admin_path(request.path) {
+        if api.admin_token_sha256 is .None { return problem(404, "not_found", "path", false) }
+        return coord_route_admin(mut c, api, request, at_ms)
+    }
+    if request.method == "POST" && request.path == "/v1/receipts/lookup" {
+        if !api.journal_receipts { return problem(404, "not_found", "path", false) }
+        return coord_lookup_receipts(c, request, api.login.username)
+    }
+    if request.method == "GET" {
+        if request.path == "/v1/capabilities" {
+            let limit = c.config.max_message
+            let max_rcpt = recipient_limit(api.login.message_rate.count)
+            let lookup = if api.journal_receipts { MAX_LOOKUP_KEYS } else { 0 }
+            let kumo = if api.kumo_static && api.journal_receipts { ",\"kumo_static\":true" } else { "" }
+            let tpls = if api.templates { ",\"templates\":true" } else { "" }
+            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":${api.max_request_bytes},\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo$tpls}" }
+        }
+        if request.path == "/v1/health" {
+            return coord_health(c, at_ms)
+        }
+        if request.path == "/v1/metrics" {
+            return coord_metrics(c, api, at_ms, false)
+        }
+        if (try request.path.strip_prefix("/v1/submissions/")) is .Ok(rest) {
+            let key = rest.strip_suffix("/queue") ?? rest
+            if !valid_key(key) { return problem(400, "invalid_key", "idempotency_key", false) }
+            let shard = worker_shard_for_key(api.login.username, key, c.workers)
+            return match coord_call_worker(c, shard, .HttpRoute { request, at_ms }) {
+                .Some(.Http { answer }) => answer
+                _ => problem(503, "shutting_down", "request", true)
+            }
+        }
+        return problem(404, "not_found", "path", false)
+    }
+    if request.path == "/v1/validate" && request.method == "POST" {
+        let shard = c.rr % c.workers
+        c.rr = c.rr.wrapping_add(1)
+        return match coord_call_worker(c, shard, .HttpRoute { request, at_ms }) {
+            .Some(.Http { answer }) => answer
+            _ => problem(503, "shutting_down", "request", true)
+        }
+    }
+    let shard = if !request.key.is_empty() {
+        worker_shard_for_key(api.login.username, request.key, c.workers)
+    } else { 0u64 }
+    match coord_call_worker(c, shard, .HttpRoute { request, at_ms }) {
+        .Some(.Http { answer }) => answer
+        _ => problem(503, "shutting_down", "request", true)
+    }
+}
+
+priv fn coord_lookup_receipts(c: CoordinatorApi, request: HttpRequest, username: str) -> Answer {
+    if !request.key.is_empty() { return problem(400, "unexpected_key", "idempotency_key", false) }
+    let keys = lookup_keys(request.body) catch {
+        std.json.Bad { .. } => return problem(422, "invalid_json", "request", false)
+        answer => return answer
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + 176 * keys.len())
+    out.push_str("{\"receipts\":[")
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if i > 0 { out.push_byte(',') }
+        let shard = worker_shard_for_key(username, key, c.workers)
+        let sub_req = HttpRequest {
+            method: "GET",
+            path: "/v1/submissions/$key",
+            body: "",
+            key: "",
+            authorized: true,
+            close: true,
+            prefer_async: false,
+        }
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out, key)
+        out.push_str(",\"receipt\":")
+        match coord_call_worker(c, shard, .HttpRoute { request: sub_req, at_ms: 0 }) {
+            .Some(.Http { answer }) => {
+                if answer.status == 200 { out.push_str(answer.body) }
+                else if answer.status == 404 { out.push_str("null") }
+                else { return answer }
+            }
+            _ => return unknown()
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    Answer { status: 200, body: out.to_str() ?? { return unknown() } }
+}
+
+priv fn coord_route_admin(mut c: CoordinatorApi, api: ApiConfig, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, std.sys.Clock, Journal } {
+    if !request.key.is_empty() { return problem(400, "unexpected_key", "idempotency_key", false) }
+    let mark = request.path.find("?") ?? request.path.len()
+    let path = request.path[0..mark]
+    if path == "/api/check-liveness/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let ok = coord_all_ready(c, at_ms)
+        return Answer { status: if ok { 200 } else { 503 }, media: "text/plain; charset=utf-8", body: if ok { "OK" } else { "service is not currently available" } }
+    }
+    if path == "/api/machine-info" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let nid = if c.config.cluster is .Some(cl) && !cl.node_id.is_empty() { cl.node_id.clone() } else { "" }
+        let info = MachineInfo { online_since: admin_stamp(c.started_ms), node_id: nid }
+        return Answer { status: 200, body: std.json.encode(info) }
+    }
+    if path == "/metrics" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return coord_metrics(c, api, at_ms, true)
+    }
+    if path == "/api/admin/shaping/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return shaping_inspect_opt(c.shaping, at_ms)
+    }
+    if path == "/api/admin/shaping/reload/v1" {
+        if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let trimmed = request.body.trim()
+        if !trimmed.is_empty() && trimmed != "{}" { return problem(400, "invalid_admin_request", "request", false) }
+        let .Some(handle) = c.shaping else { return problem(404, "shaping_not_configured", "shaping_files", false) }
+        match try handle.reload(at_ms) {
+            .Ok(res) => {
+                let _ = coord_fanout(c, { _ => .RefreshShaping })
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"status\":\"reloaded\",\"files\":")
+                out.push_str(std.json.encode(res.files))
+                out.push_str(",\"loaded_rules\":${res.loaded_rules},\"reloads_total\":${res.reloads_total}}")
+                return admin_reply(mut out)
+            }
+            .Err(shaping.Error { why }) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"code\":\"shaping_reload_failed\",\"field\":\"shaping_files\",\"retryable\":false,\"detail\":")
+                std.json.push_str(mut out, why)
+                out.push_byte('}')
+                return Answer { status: 422, body: out.to_str() ?? "{}" }
+            }
+        }
+    }
+    if path == "/api/admin/suppression/v1" {
+        return coord_suppression(c, request, at_ms)
+    }
+    if path == "/api/admin/dmarc-reports/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        if c.dmarc is .Some(dm) { return dm.status_answer() }
+        return Answer { status: 200, body: "{\"enabled\":false,\"pending_buckets\":0,\"aggregate_exported\":0,\"forensic_generated\":0,\"forensic_rate_limited\":0}" }
+    }
+    if path == "/api/admin/dmarc-reports/flush/v1" {
+        if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let .Some(dm) = c.dmarc else { return problem(404, "dmarc_reporting_disabled", "dmarc_reporting", false) }
+        let (ans, extra) = dm.flush_answer(request.body, at_ms)
+        if !extra.is_empty() { let _ = try Journal.write(extra.view_of()) }
+        return ans
+    }
+    if path == "/api/admin/log-sinks/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        if c.log_sinks is .Some(ls) { return ls.admin_status() }
+        return Answer { status: 200, body: "{\"sinks\":[]}" }
+    }
+    if path == "/api/admin/cluster/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return coord_cluster_inspect(c)
+    }
+    if path == "/api/admin/memory/stats" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return coord_memory_stats(c, at_ms)
+    }
+    if path == "/api/admin/reload/v1" {
+        if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let trimmed = request.body.trim()
+        if !trimmed.is_empty() && trimmed != "{}" { return problem(400, "invalid_admin_request", "request", false) }
+        let .Some(tx) = c.reload_tx else { return problem(404, "reload_not_configured", "config", false) }
+        let ch = std.sync.Channel.new<(i32, str)>(1)
+        match tx.send(CoordinatorReloadReq { reply: ch.sink() }) {
+            .Ok(_) => {}
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                release_coord_reload_req(move item)
+                std.sync.Channel.close(ch)
+                std.sync.Channel.release(move ch)
+                return problem(503, "reload_unavailable", "config", true)
+            }
+        }
+        let ans = match try ch.recv() {
+            .Ok((status, body)) => Answer { status, body }
+            .Err(_) => problem(503, "reload_unavailable", "config", true)
+        }
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+        return ans
+    }
+    if path == "/api/admin/cancel/v1" {
+        if request.method != "POST" { return problem(405, "method_not_allowed", "method", false) }
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        return coord_admin_cancel(c, request.body, at_ms)
+    }
+    if path == "/api/admin/ready-q-states/v1" || path == "/api/admin/inspect-message/v1" ||
+        path == "/api/admin/inspect-sched-q/v1" || path == "/api/admin/inspect-ready-q/v1" {
+        if request.method != "GET" { return problem(405, "method_not_allowed", "method", false) }
+        return coord_admin_read(c, path, request.path, at_ms)
+    }
+    let action: Option<mta.Directive> = match request.path {
+        "/api/admin/suspend/v1" => .Some(.Suspend)
+        "/api/admin/suspend-ready-q/v1" => .Some(.Ready)
+        "/api/admin/bounce/v1" => .Some(.Bounce)
+        "/api/admin/rebind/v1" => .None
+        _ => return problem(404, "not_found", "path", false)
+    }
+    if request.method == "GET" && action is .Some(kind) {
+        return coord_admin_list(c, kind, at_ms)
+    }
+    let delete = request.method == "DELETE"
+    if request.method != "POST" && !(delete && action is .Some(_)) {
+        return problem(405, "method_not_allowed", "method", false)
+    }
+    let input = admin_input(request.body, action, delete, at_ms) catch {
+        std.json.Bad { .. } => return problem(400, "invalid_admin_request", "request", false)
+        BadAdmin { code, field: fld } => return problem(400, code, fld, false)
+    }
+    if action is .Some(kind) {
+        if delete {
+            let replies = coord_fanout(c, { _ => .AdminRuleDelete { kind, id: input.id.clone(), at_ms } })
+            let removed_any = false
+            for r in move replies {
+                match move r {
+                    .Some(.RuleDeleted { removed, error }) => {
+                        if error is .Some(ans) { return ans.clone() }
+                        if removed { removed_any = true }
+                    }
+                    _ => return admin_error()
+                }
+            }
+            if !removed_any { return problem(404, "not_found", "id", false) }
+            return Answer { status: 200, body: "{}" }
+        }
+        let id = coord_rule_id(mut c, at_ms)
+        let rule = mta.Rule {
+            id: id.clone(), action: kind, selector: input.selector,
+            reason: input.reason, expires_ms: input.expires, suppress_logging: input.suppress_logging,
+        }
+        let replies = coord_fanout(c, { _ => .AdminRuleRegister { rule: rule.clone(), at_ms } })
+        let failed_ans: Option<Answer> = .None
+        for r in move replies {
+            match move r {
+                .Some(.RuleRegistered { ok, error }) => {
+                    if error is .Some(ans) { failed_ans = .Some(ans); break }
+                    if !ok { failed_ans = .Some(problem(503, "rule_limit", "request", false)); break }
+                }
+                _ => { failed_ans = .Some(admin_error()); break }
+            }
+        }
+        if failed_ans is .Some(ans) {
+            let _ = coord_fanout(c, { _ => .AdminRuleDelete { kind, id: id.clone(), at_ms } })
+            return ans
+        }
+        if kind == .Bounce {
+            return Answer { status: 200, body: "{\"id\":\"$id\",\"bounced\":{},\"total_bounced\":0}" }
+        }
+        return Answer { status: 200, body: "{\"id\":\"$id\"}" }
+    }
+    // Rebind / expire_campaign
+    let is_expire = !api.expire_campaign.is_empty() && input.campaign == api.expire_campaign
+    if is_expire {
+        if input.suppress_logging { return problem(400, "unsupported_field", "suppress_logging", false) }
+        if !input.tenant.is_empty() || !input.egress_pool.is_empty() || !input.routing_domain.is_empty() ||
+            input.selector.campaign.is_empty() || input.selector.tenant.is_empty() || input.selector.domain.is_empty() {
+            return problem(400, "exact_queue_required", "request", false)
+        }
+    }
+    let sel = input.selector.clone()
+    let upd = mta.RebindUpdate {
+        campaign: input.campaign, tenant: input.tenant, egress_pool: input.egress_pool,
+        routing_domain: input.routing_domain, reason: input.reason,
+        flush: input.flush, suppress_logging: input.suppress_logging,
+    }
+    let replies = coord_fanout(c, { _ => .AdminRebind { selector: sel.clone(), update: upd.clone(), expire: is_expire, at_ms } })
+    let total = 0u64
+    for r in move replies {
+        match move r {
+            .Some(.Rebound { count, error }) => {
+                if error is .Some(ans) { return ans.clone() }
+                total = total.saturating_add(count)
+            }
+            _ => return problem(503, "queue_state_unknown", "queue", false)
+        }
+    }
+    Answer { status: 200, body: "{\"rebound\":$total}" }
+}
+
+priv fn coord_admin_list(c: CoordinatorApi, kind: mta.Directive, at_ms: u64) -> Answer {
+    let replies = coord_fanout(c, { _ => .AdminRuleList { kind, at_ms } })
+    let by_id = Map.new<str, mta.Rule>()
+    let order = Vec.new<str>()
+    for r in move replies {
+        let .Some(.Rules { rules }) = move r else { return admin_error() }
+        for rule in move rules {
+            if rule.failed { return admin_error() }
+            if by_id.index_of_opt(rule.id) is .Some(i) {
+                if kind == .Bounce {
+                    by_id.with_value_mut(i) { mut existing =>
+                        existing.total = existing.total.saturating_add(rule.total)
+                        for qk in rule.bounced.keys_view() {
+                            let add = rule.bounced.get(qk) ?? 0
+                            let prev = existing.bounced.get(qk) ?? 0
+                            existing.bounced.insert(qk.clone(), prev.saturating_add(add))
+                        }
+                    }
+                }
+            } else {
+                order.push(rule.id.clone())
+                by_id.insert(rule.id.clone(), move rule)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for idx in 0..order.len() {
+        let .Some(rule) = by_id.lookup(order[idx]) else { continue }
+        if idx > 0 { out.push_byte(',') }
+        rule_start(mut out, rule, at_ms)
+        let sel = rule.selector
+        if !sel.name.is_empty() { field(mut out, "name", sel.name) }
+        if !sel.campaign.is_empty() { field(mut out, "campaign", sel.campaign) }
+        if !sel.tenant.is_empty() { field(mut out, "tenant", sel.tenant) }
+        if !sel.domain.is_empty() { field(mut out, "domain", sel.domain) }
+        if !sel.routing_domain.is_empty() { field(mut out, "routing_domain", sel.routing_domain) }
+        if !sel.recipient.is_empty() { field(mut out, "recipient", sel.recipient) }
+        if !sel.recipients.is_empty() {
+            out.push_str(",\"recipients\":")
+            out.push_str(std.json.encode(sel.recipients))
+        }
+        if !sel.queue_names.is_empty() {
+            out.push_str(",\"queue_names\":")
+            out.push_str(std.json.encode(sel.queue_names))
+        }
+        if kind == .Bounce {
+            out.push_str(",\"total_bounced\":${rule.total},\"bounced\":{")
+            let first = true
+            for key in rule.bounced.keys_view() {
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, key)
+                let n = rule.bounced.get(key) ?? 0
+                out.push_str(":$n")
+            }
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    admin_reply(mut out)
+}
+
+priv fn coord_admin_cancel(c: CoordinatorApi, body: str, at_ms: u64) -> Answer {
+    let input = cancel_input(body) catch {
+        std.json.Bad { .. } => return problem(400, "invalid_admin_request", "request", false)
+        BadAdmin { code, field: fld } => return problem(400, code, fld, false)
+    }
+    let replies = coord_fanout(c, { _ => .AdminCancel {
+        selector: input.selector.clone(),
+        reason: input.reason.clone(),
+        suppress_logging: input.suppress_logging,
+        at_ms,
+    } })
+    let ids = Vec.new<str>()
+    let by_queue = Map.new<str, u64>()
+    let truncated = false
+    for w in 0..replies.len() {
+        match replies[w] {
+            .Some(.Cancelled { result, error }) => {
+                if error is .Some(ans) { return ans.clone() }
+                let .Some(res) = result else { return problem(503, "queue_state_unknown", "queue", false) }
+                if res.truncated { truncated = true }
+                for id in res.ids {
+                    if ids.len() < 10_000 { ids.push("w$w:$id") } else { truncated = true }
+                }
+                for key in res.by_queue.keys_view() {
+                    let add = res.by_queue.get(key) ?? 0
+                    let prev = by_queue.get(key) ?? 0
+                    by_queue.insert(key.clone(), prev.saturating_add(add))
+                }
+            }
+            _ => return problem(503, "queue_state_unknown", "queue", false)
+        }
+    }
+    let total = 0u64
+    for key in by_queue.keys_view() { total = total.saturating_add(by_queue.get(key) ?? 0) }
+    let out = std.bytes.Bytes.with_capacity(128 + ids.len() * 24)
+    out.push_str("{\"cancelled\":$total,\"ids\":[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, ids[i])
+    }
+    out.push_str("],\"by_queue\":{")
+    let first = true
+    for key in by_queue.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, key)
+        let n = by_queue.get(key) ?? 0
+        out.push_str(":$n")
+    }
+    out.push_str("},\"truncated\":$truncated}")
+    admin_reply(mut out)
+}
+
+/// Parses an optional `w<idx>:<id>` worker-qualified ID in `/api/admin/inspect-message/v1`,
+/// returning `.Ok(.Some((worker_idx, rewritten_path)))` for targeted routing, `.Ok(.None)` for
+/// bare numeric IDs (fan-out fallback), or `.Err(answer)` for malformed/out-of-range prefixes.
+priv fn parse_worker_qualified_inspect_msg(full_path: str, workers: u64) -> Result<Option<(u64, str)>, Answer> {
+    let mark = full_path.find("?") ?? { return .Ok(.None) }
+    let base = full_path[0..mark]
+    let query = full_path[mark + 1..full_path.len()].clone()
+    let parts = query.split("&")
+    let target_worker: Option<u64> = .None
+    let rebuilt = std.bytes.Bytes.with_capacity(full_path.len())
+    rebuilt.push_str(base)
+    rebuilt.push_byte('?')
+    for i in 0..parts.len() {
+        if i > 0 { rebuilt.push_byte('&') }
+        let part = parts[i]
+        if part.starts_with("id=") {
+            let raw_val = part[3..part.len()]
+            let decoded = ""
+            if (try std.url.decode_component(raw_val.clone().replace("+", " "), mut decoded)) is .Err(_) {
+                return .Err(problem(400, "invalid_field", "id", false))
+            }
+            if decoded.starts_with("w") {
+                let .Ok(colon) = try decoded.find(":") else {
+                    return .Err(problem(400, "invalid_field", "id", false))
+                }
+                let idx_str = decoded[1..colon]
+                let id_str = decoded[colon + 1..decoded.len()]
+                let widx = std.num.parse_u64(idx_str) ?? {
+                    return .Err(problem(400, "invalid_field", "id", false))
+                }
+                let _ = std.num.parse_u64(id_str) ?? {
+                    return .Err(problem(400, "invalid_field", "id", false))
+                }
+                if widx >= workers {
+                    return .Err(problem(404, "not_found", "id", false))
+                }
+                target_worker = .Some(widx)
+                rebuilt.push_str("id=")
+                rebuilt.push_str(id_str)
+                continue
+            }
+        }
+        rebuilt.push_str(part)
+    }
+    match target_worker {
+        .Some(widx) => .Ok(.Some((widx, rebuilt.into_str() ?? full_path.clone())))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn coord_admin_read(c: CoordinatorApi, base: str, full_path: str, at_ms: u64) -> Answer {
+    if base == "/api/admin/ready-q-states/v1" {
+        return coord_admin_ready_states(c, full_path, at_ms)
+    }
+    if base == "/api/admin/inspect-sched-q/v1" || base == "/api/admin/inspect-ready-q/v1" {
+        return coord_admin_queue_inspect(c, full_path, base == "/api/admin/inspect-ready-q/v1", at_ms)
+    }
+    if base == "/api/admin/inspect-message/v1" {
+        match parse_worker_qualified_inspect_msg(full_path, c.workers) {
+            .Err(ans) => return ans
+            .Ok(.Some((widx, rewritten))) => {
+                return match coord_call_worker(c, widx, .AdminRead { path: rewritten, at_ms }) {
+                    .Some(.Http { answer }) => answer
+                    _ => admin_error()
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+    let replies = coord_fanout(c, { _ => .AdminRead { path: full_path.clone(), at_ms } })
+    let last_err: Option<Answer> = .None
+    for r in move replies {
+        if move r is .Some(.Http { answer }) {
+            if answer.status == 200 { return answer }
+            if answer.status != 404 { last_err = .Some(answer) }
+        }
+    }
+    last_err ?? problem(404, "not_found", "id", false)
+}
+
+priv fn coord_admin_ready_states(c: CoordinatorApi, full_path: str, at_ms: u64) -> Answer {
+    let replies = coord_fanout(c, { _ => .AdminReadyStates { path: full_path.clone(), at_ms } })
+    let states = Map.new<str, queue.DialLimits>()
+    for r in move replies {
+        let .Some(.ReadyStates { entries, error }) = move r else { return admin_error() }
+        if error is .Some(ans) { return ans }
+        for (label, lim) in entries {
+            let merged = states.get(label) ?? queue.DialLimits {}
+            if lim.connections is .Some(at) { merged.connections = .Some(std.num.min(at, merged.connections ?? at)) }
+            if lim.rate is .Some(at) { merged.rate = .Some(std.num.min(at, merged.rate ?? at)) }
+            states.insert(label.clone(), merged)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"states_by_ready_queue\":{")
+    let first = true
+    for name in states.keys_view() {
+        let .Ok(limits) = try states.get(name) else { return admin_error() }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, name)
+        out.push_str(":{")
+        if limits.connections is .Some(start) {
+            out.push_str("\"connection_limited\":{\"context\":\"site or provider connection limit\"")
+            field(mut out, "since", admin_stamp(start))
+            out.push_byte('}')
+        }
+        if limits.rate is .Some(start) {
+            if limits.connections is .Some(_) { out.push_byte(',') }
+            out.push_str("\"connection_rate_throttled\":{\"context\":\"site or provider connection rate\"")
+            field(mut out, "since", admin_stamp(start))
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+    }
+    out.push_str("}}")
+    admin_reply(mut out)
+}
+
+priv fn coord_admin_queue_inspect(c: CoordinatorApi, full_path: str, ready: bool, at_ms: u64) -> Answer {
+    let replies = coord_fanout(c, { _ => .AdminQueueInspect { path: full_path.clone(), ready, at_ms } })
+    let found_any = false
+    let queue_name = ""
+    let now_clock = at_ms
+    let last_changed = 0u64
+    let count = 0u64
+    let delayed = 0u64
+    let held = 0u64
+    let connections = 0u64
+    let limit = 0u64
+    let include_queues = false
+    let retry = queue.RetryPolicy {}
+    let detail_opt: Option<mta.ReadyDetail> = .None
+    let suspended_opt: Option<mta.Rule> = .None
+    let dial_merged = queue.DialLimits {}
+    let max_conns_sum = 0u32
+    let sched_set = std.Set.new<str>()
+    let sched_list = Vec.new<str>()
+    let merged_msgs = Vec.new<(u64, mta.Inspection)>()
+
+    for r in move replies {
+        let .Some(.QueueInspect { snap, error }) = move r else { return admin_error() }
+        if error is .Some(ans) { return ans }
+        let .Some(sp) = move snap else { return admin_error() }
+        if !sp.found { continue }
+        if !found_any {
+            found_any = true
+            queue_name = sp.queue_name.clone()
+            now_clock = sp.now_ms
+            retry = sp.retry
+            limit = sp.limit
+            include_queues = sp.include_queues
+        }
+        count = count.saturating_add(sp.count)
+        delayed = delayed.saturating_add(sp.delayed)
+        held = held.saturating_add(sp.held)
+        connections = connections.saturating_add(sp.connections)
+        if sp.last_changed > last_changed { last_changed = sp.last_changed }
+        if sp.suspended_rule is .Some(rule) && suspended_opt is .None { suspended_opt = .Some(rule.clone()) }
+        if sp.detail is .Some(d) {
+            if detail_opt is .None { detail_opt = .Some(d.clone()) }
+            max_conns_sum = max_conns_sum.saturating_add(d.limits.max_connections)
+            if d.dial_limits.connections is .Some(at) {
+                dial_merged.connections = .Some(std.num.min(at, dial_merged.connections ?? at))
+            }
+            if d.dial_limits.rate is .Some(at) {
+                dial_merged.rate = .Some(std.num.min(at, dial_merged.rate ?? at))
+            }
+        }
+        for sq in sp.scheduled_queues {
+            if sched_set.insert(sq.clone()) && sched_list.len() < 2048 { sched_list.push(sq.clone()) }
+        }
+        for m in sp.messages {
+            if limit == 0 || merged_msgs.len() < limit {
+                merged_msgs.push((sp.worker_idx, m.clone()))
+            }
+        }
+    }
+    if !found_any { return problem(404, "not_found", "queue_name", false) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"queue_name\":")
+    std.json.push_str(mut out, queue_name)
+    field(mut out, "now", admin_stamp(now_clock))
+    if ready {
+        let source_end = queue_name.find("->") ?? queue_name.len()
+        let pool_name = if detail_opt is .Some(d) { d.egress_pool.clone() } else { "" }
+        let proto = if queue_name.ends_with("@http_delivery") { "http_delivery" }
+            else if queue_name.ends_with("@lmtp_client") { "lmtp_client" }
+            else { "smtp_client" }
+        field(mut out, "egress_pool", pool_name)
+        field(mut out, "egress_source", queue_name[0..source_end].clone())
+        field(mut out, "protocol", proto)
+        out.push_str(",\"state\":{\"ready_count\":$count,\"connection_count\":$connections,\"suspended\":")
+        if suspended_opt is .Some(rule) {
+            rule_start(mut out, rule, now_clock)
+            field(mut out, "name", rule.selector.name)
+            out.push_byte('}')
+        } else { out.push_str("null") }
+        push_dial_state(mut out, "connection_limited", "site or provider connection limit", dial_merged.connections)
+        push_dial_state(mut out, "connection_rate_throttled", "site or provider connection rate", dial_merged.rate)
+        field(mut out, "watchdog_threshold", "${ACCEPT_MS / 1000}s")
+        out.push_byte('}')
+        let tls_str = match c.config.outbound_tls {
+            .Off => "Disabled"
+            .Opportunistic => "Opportunistic"
+            .Required => "RequiredInsecure"
+            .Verified => "Required"
+        }
+        let per_conn = if detail_opt is .Some(d) { d.per_connection } else { 100 }
+        out.push_str(",\"path_config\":{\"connection_limit\":$max_conns_sum,\"max_deliveries_per_connection\":$per_conn")
+        field(mut out, "enable_tls", tls_str)
+        out.push_str("},\"constraints\":{")
+        push_constraint(mut out, "max_concurrent_dispatchers", max_conns_sum.to_f64(), "$max_conns_sum", "primary")
+        out.push_str("},\"connections\":[]")
+        if include_queues {
+            out.push_str(",\"scheduled_queue_names\":[")
+            for i in 0..sched_list.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, sched_list[i])
+            }
+            out.push_byte(']')
+        }
+        out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held,\"queue_config\":{},\"messages\":[")
+    } else {
+        let changed_at = if last_changed > 0 { last_changed } else { now_clock }
+        field(mut out, "last_changed", admin_stamp(changed_at))
+        out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held")
+        out.push_str(",\"queue_config\":{\"retry_interval\":\"${retry.first}s\",\"max_retry_interval\":\"${retry.longest}s\",\"max_age\":\"${retry.max_age}s\"},\"messages\":[")
+    }
+    for i in 0..merged_msgs.len() {
+        if i > 0 { out.push_byte(',') }
+        let (widx, m) = merged_msgs[i]
+        out.push_str("{\"id\":\"w$widx:${m.id}\",\"message\":{\"num_attempts\":${m.attempts}")
+        field(mut out, "recipient", m.recipient)
+        field(mut out, "sender", m.sender)
+        field(mut out, "due", admin_stamp(m.due.to_u64() * 1000))
+        out.push_str(",\"meta\":{\"campaign\":")
+        std.json.push_str(mut out, m.campaign)
+        field(mut out, "tenant", m.tenant)
+        if !m.egress_pool.is_empty() { field(mut out, "egress_pool", m.egress_pool) }
+        if !m.routing_domain.is_empty() { field(mut out, "routing_domain", m.routing_domain) }
+        out.push_str("}}}")
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "limit", false) }
+    }
+    out.push_str("]}")
+    admin_reply(mut out)
+}
+
+priv fn coord_suppression(c: CoordinatorApi, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, Journal } {
+    if request.method == "GET" {
+        let (rcpt_opt, lim_opt) = parse_suppression_query(request.path, true) catch { ans => return ans }
+        if rcpt_opt is .Some(raw_rcpt) {
+            let email = canonical_mailbox(raw_rcpt, "recipient") catch {
+                _ => return problem(400, "invalid_recipient", "recipient", false)
+            }
+            let .Some(supp) = c.suppression else {
+                return Answer { status: 200, body: "{\"enabled\":false,\"suppressed\":false,\"entry\":null}" }
+            }
+            let out = std.bytes.Bytes.with_capacity(256)
+            match supp.check(email, at_ms) {
+                .Some(entry) => {
+                    out.push_str("{\"enabled\":true,\"suppressed\":true,\"entry\":")
+                    push_suppression_entry(mut out, entry)
+                    out.push_byte('}')
+                }
+                .None => out.push_str("{\"enabled\":true,\"suppressed\":false,\"entry\":null}")
+            }
+            return Answer { status: 200, body: out.into_str() ?? "{}" }
+        }
+        let .Some(supp) = c.suppression else {
+            return Answer { status: 200, body: "{\"enabled\":false,\"count\":0,\"max_entries\":0,\"entries\":[]}" }
+        }
+        let limit = lim_opt ?? 100u64
+        let (items, total, cap) = supp.list(limit, at_ms)
+        let out = std.bytes.Bytes.with_capacity(128 + items.len() * 192)
+        out.push_str("{\"enabled\":true,\"count\":$total,\"max_entries\":$cap,\"entries\":[")
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            push_suppression_entry(mut out, items[i])
+            if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "limit", false) }
+        }
+        out.push_str("]}")
+        return admin_reply(mut out)
+    }
+    if request.method == "POST" {
+        let mark = request.path.find("?") ?? request.path.len()
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let .Some(supp) = c.suppression else { return problem(503, "suppression_disabled", "suppression", false) }
+        let (recipient, reason, source, detail, ttl_opt) = parse_suppression_post(request.body) catch { ans => return ans }
+        let entry = supp.add(recipient, reason, source, detail, ttl_opt, at_ms) catch {
+            SuppressionError.InvalidRecipient => return problem(400, "invalid_recipient", "recipient", false)
+            SuppressionError.Full => return problem(503, "suppression_limit", "request", false)
+            SuppressionError.Io { .. } => return problem(503, "suppression_io_error", "request", true)
+        }
+        let ev_line = std.bytes.Bytes.with_capacity(192)
+        ev_line.push_str("{\"ms\":")
+        ev_line.push_u64(at_ms)
+        field(mut ev_line, "event", "suppression_added")
+        field(mut ev_line, "recipient", entry.recipient)
+        field(mut ev_line, "reason", entry.reason)
+        field(mut ev_line, "source", entry.source)
+        if !entry.detail.is_empty() { field(mut ev_line, "detail", entry.detail) }
+        ev_line.push_str(",\"expires_ms\":")
+        ev_line.push_u64(entry.expires_ms)
+        ev_line.push_str("}\n")
+        let _ = try Journal.write(ev_line.view_of())
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"suppressed\":true,\"entry\":")
+        push_suppression_entry(mut out, entry)
+        out.push_byte('}')
+        return Answer { status: 200, body: out.into_str() ?? "{}" }
+    }
+    if request.method == "DELETE" {
+        let (rcpt, _) = parse_suppression_query(request.path, false) catch { ans => return ans }
+        if rcpt is .Some(_) && !request.body.trim().is_empty() { return problem(400, "invalid_query", "request", false) }
+        let .Some(supp) = c.suppression else { return problem(503, "suppression_disabled", "suppression", false) }
+        let target = match rcpt {
+            .Some(r) => r
+            .None => parse_suppression_delete(request.body) catch { ans => return ans }
+        }
+        let removed = supp.remove(target, at_ms) catch {
+            SuppressionError.InvalidRecipient => return problem(400, "invalid_recipient", "recipient", false)
+            SuppressionError.Io { .. } => return problem(503, "suppression_io_error", "request", true)
+            SuppressionError.Full => return admin_error()
+        }
+        let .Some(canon_key) = removed else { return problem(404, "not_found", "recipient", false) }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"removed\":true")
+        field(mut out, "recipient", canon_key)
+        out.push_byte('}')
+        return Answer { status: 200, body: out.into_str() ?? "{}" }
+    }
+    problem(405, "method_not_allowed", "method", false)
+}
+
+priv fn coord_cluster_inspect(c: CoordinatorApi) -> Answer {
+    let .Some(cc) = c.config.cluster else {
+        return Answer { status: 200, body: "{\"enabled\":false,\"node_id\":\"\",\"draining\":false,\"redis\":{\"enabled\":false},\"xfer\":{\"enabled\":false,\"active_jobs\":0}}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"enabled\":true,\"node_id\":")
+    std.json.push_str(mut out, cc.node_id)
+    out.push_str(",\"draining\":false,\"redis\":")
+    if c.throttle is .Some(th) {
+        let snap = th.snapshot(64)
+        let m = snap.metrics
+        out.push_str("{\"enabled\":true,\"connected\":${m.redis_connected},\"degraded\":${m.redis_degraded},\"degraded_mode\":")
+        std.json.push_str(mut out, m.degraded_mode.as_str())
+        out.push_str(",\"pool_size\":${m.pool_size},\"pool_active\":${m.pool_active},\"active_keys\":${m.active_keys},\"leases_granted_total\":${m.leases_granted_total},\"tokens_leased_total\":${m.tokens_leased_total},\"local_hits_total\":${m.local_hits_total},\"throttled_total\":${m.throttled_total},\"redis_errors_total\":${m.redis_errors_total}}")
+    } else {
+        out.push_str("{\"enabled\":false}")
+    }
+    out.push_str(",\"xfer\":{\"enabled\":false,\"active_jobs\":0}}")
+    Answer { status: 200, body: out.to_str() ?? "{}" }
+}
+
+priv fn coord_memory_stats(c: CoordinatorApi, at_ms: u64) -> Answer needs { std.sys.Fs } {
+    let _ = coord_collect_metrics(c, at_ms)
+    let cfg = c.config.memory
+    let agg = if c.memory_pool is .Some(mp) { mp.aggregate() } else { WorkerMemSample {} }
+    let (rss, vmdata) = read_proc_memory()
+    let tracked = agg.tracked()
+    let eff = if cfg.use_rss && rss > tracked { rss } else { tracked }
+    let state = if cfg.hard_limit > 0 && eff >= cfg.hard_limit { "hard" }
+        else if cfg.soft_limit > 0 && eff >= cfg.soft_limit { "soft" }
+        else { "normal" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, state)
+    out.push_str(",\"rss_bytes\":$rss,\"heap_bytes\":$vmdata,\"tracked_bytes\":$tracked")
+    out.push_str(",\"inbound_bytes\":${agg.inbound_bytes},\"outbound_bytes\":${agg.outbound_bytes},\"tls_bytes\":${agg.tls_bytes}")
+    out.push_str(",\"queue_index_bytes\":${agg.queue_index_bytes},\"recent_cache_bytes\":${agg.recent_cache_bytes}")
+    out.push_str(",\"soft_limit_bytes\":${cfg.soft_limit},\"hard_limit_bytes\":${cfg.hard_limit}")
+    out.push_str(",\"low_thresh_bytes\":${if cfg.enabled() { cfg.effective_low_thresh() } else { 0u64 }}")
+    out.push_str(",\"soft_evictions\":${agg.soft_evictions},\"hard_rejections\":${agg.hard_rejections}}")
+    Answer { status: 200, body: out.to_str() ?? "{}" }
+}
+
+priv fn coord_all_ready(c: CoordinatorApi, now: u64) -> bool {
+    let .Some(snaps) = coord_collect_metrics(c, now) else { return false }
+    if snaps.is_empty() { return false }
+    for m in snaps { if !m.ready { return false } }
+    if c.throttle is .Some(th) && th.is_degraded() && th.degraded_mode() == .StrictHold { return false }
+    true
+}
+
+priv fn coord_health(c: CoordinatorApi, now: u64) -> Answer needs { std.sys.Fs } {
+    let ready = coord_all_ready(c, now)
+    if c.config.cluster is .None && c.log_sinks is .None && !c.config.memory.enabled() {
+        return Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready,\"workers\":${c.workers}}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"live\":true,\"ready\":$ready,\"workers\":${c.workers}")
+    if c.config.cluster is .Some(_) {
+        out.push_str(",\"draining\":false")
+        if c.throttle is .Some(th) {
+            let conn = th.is_connected()
+            let deg = th.is_degraded()
+            let mode = th.degraded_mode().as_str()
+            out.push_str(",\"redis\":{\"connected\":$conn,\"degraded\":$deg,\"mode\":\"$mode\"}")
+        }
+    }
+    if c.log_sinks is .Some(ls) { ls.append_health_json(mut out) }
+    if c.config.memory.enabled() {
+        let cfg = c.config.memory
+        let agg = if c.memory_pool is .Some(mp) { mp.aggregate() } else { WorkerMemSample {} }
+        let (rss, _) = read_proc_memory()
+        let tracked = agg.tracked()
+        let eff = if cfg.use_rss && rss > tracked { rss } else { tracked }
+        let state = if cfg.hard_limit > 0 && eff >= cfg.hard_limit { "hard" }
+            else if cfg.soft_limit > 0 && eff >= cfg.soft_limit { "soft" }
+            else { "normal" }
+        out.push_str(",\"memory\":{\"state\":")
+        std.json.push_str(mut out, state)
+        out.push_str(",\"tracked_bytes\":$tracked,\"rss_bytes\":$rss,\"soft_limit_bytes\":${cfg.soft_limit},\"hard_limit_bytes\":${cfg.hard_limit}}")
+    }
+    out.push_byte('}')
+    Answer { status: if ready { 200 } else { 503 }, body: out.to_str() ?? "{\"live\":true,\"ready\":false}" }
+}
+
+priv fn coord_metrics(c: CoordinatorApi, api: ApiConfig, now: u64, full_kumo: bool) -> Answer needs { std.sys.Fs } {
+    let .Some(snaps) = coord_collect_metrics(c, now) else { return admin_error() }
+    let held = 0u64
+    let in_conns = 0u64
+    let out_conns = 0u64
+    let lmtp_active = 0u64
+    let total_in = 0u64
+    let total_out = 0u64
+    let lmtp_conns_total = 0u64
+    let lmtp_del = 0u64
+    let lmtp_tmp = 0u64
+    let lmtp_fail = 0u64
+    let in_bytes = 0u64
+    let in_limit = 0u64
+    let out_bytes = 0u64
+    let out_lim_conns = 0u64
+    let out_lim_bytes = 0u64
+    let rcpt_count = 0u64
+    let rcpt_limit = 0u64
+    let rcpt_expired = 0u64
+    let rcpt_oldest = 0u32
+    let rcpt_retention = 0u32
+    let log_failed = 0u64
+    let traffic = mta.Traffic {}
+    let proxy_acc = c.proxy_accepted
+    let proxy_untr = c.proxy_rejected_untrusted
+    let proxy_inv = c.proxy_rejected_invalid
+    let proxy_to = c.proxy_rejected_timeout
+    let socks_ok = 0u64
+    let socks_fail = 0u64
+    let arc_m = ArcMetrics {}
+    let scheduled = 0u64
+    let ready = 0u64
+    let queues = BoundedGauge {}
+    let sites = BoundedGauge {}
+    let providers = BoundedGauge {}
+    let connections = BoundedGauge {}
+    let by_provider = BoundedGauge {}
+    let tenant_map = Map.new<str, mta.TenantSnapshot>()
+    let min_bytes = 0u64
+
+    for m in snaps {
+        held = held.saturating_add(m.queued)
+        in_conns = in_conns.saturating_add(m.inbound_conns)
+        out_conns = out_conns.saturating_add(m.outbound_conns)
+        lmtp_active = lmtp_active.saturating_add(m.lmtp_active_conns)
+        total_in = total_in.saturating_add(m.total_in_conns)
+        total_out = total_out.saturating_add(m.total_out_conns)
+        lmtp_conns_total = lmtp_conns_total.saturating_add(m.lmtp_conns_total)
+        lmtp_del = lmtp_del.saturating_add(m.lmtp_delivered)
+        lmtp_tmp = lmtp_tmp.saturating_add(m.lmtp_transfailed)
+        lmtp_fail = lmtp_fail.saturating_add(m.lmtp_failed)
+        in_bytes = in_bytes.saturating_add(m.inbound_bytes)
+        in_limit = in_limit.saturating_add(m.inbound_limit)
+        out_bytes = out_bytes.saturating_add(m.outbound_bytes)
+        out_lim_conns = out_lim_conns.saturating_add(m.outbound_limit_conns)
+        out_lim_bytes = out_lim_bytes.saturating_add(m.outbound_limit_bytes)
+        rcpt_count = rcpt_count.saturating_add(m.receipt_count)
+        rcpt_limit = rcpt_limit.saturating_add(m.receipt_limit)
+        rcpt_expired = rcpt_expired.saturating_add(m.expired_receipts)
+        if m.oldest_receipt_time > 0 && (rcpt_oldest == 0 || m.oldest_receipt_time < rcpt_oldest) {
+            rcpt_oldest = m.oldest_receipt_time
+        }
+        if m.receipt_retention > rcpt_retention { rcpt_retention = m.receipt_retention }
+        if m.event_log_failed { log_failed = 1 }
+        traffic.smtp = traffic.smtp.saturating_add(m.traffic.smtp)
+        traffic.http = traffic.http.saturating_add(m.traffic.http)
+        traffic.delivered = traffic.delivered.saturating_add(m.traffic.delivered)
+        traffic.temporary = traffic.temporary.saturating_add(m.traffic.temporary)
+        traffic.permanent = traffic.permanent.saturating_add(m.traffic.permanent)
+        proxy_acc = proxy_acc.saturating_add(m.proxy_accepted)
+        proxy_untr = proxy_untr.saturating_add(m.proxy_rejected_untrusted)
+        proxy_inv = proxy_inv.saturating_add(m.proxy_rejected_invalid)
+        proxy_to = proxy_to.saturating_add(m.proxy_rejected_timeout)
+        socks_ok = socks_ok.saturating_add(m.socks5_connected)
+        socks_fail = socks_fail.saturating_add(m.socks5_failed)
+        arc_m.verified_pass = arc_m.verified_pass.saturating_add(m.arc_metrics.verified_pass)
+        arc_m.verified_fail = arc_m.verified_fail.saturating_add(m.arc_metrics.verified_fail)
+        arc_m.verified_none = arc_m.verified_none.saturating_add(m.arc_metrics.verified_none)
+        arc_m.dmarc_overrides = arc_m.dmarc_overrides.saturating_add(m.arc_metrics.dmarc_overrides)
+        arc_m.sealed_none = arc_m.sealed_none.saturating_add(m.arc_metrics.sealed_none)
+        arc_m.sealed_pass = arc_m.sealed_pass.saturating_add(m.arc_metrics.sealed_pass)
+        arc_m.sealed_fail = arc_m.sealed_fail.saturating_add(m.arc_metrics.sealed_fail)
+        scheduled = scheduled.saturating_add(m.scheduled_total)
+        ready = ready.saturating_add(m.ready_total)
+        for (k, v) in m.queues { add_gauge(mut queues, k, v, mut min_bytes) }
+        for (k, v) in m.sites { add_gauge(mut sites, k, v, mut min_bytes) }
+        for (k, v) in m.providers { add_gauge(mut providers, k, v, mut min_bytes) }
+        for (k, v) in m.site_conns { add_gauge(mut connections, k, v, mut min_bytes) }
+        for (k, v) in m.provider_conns { add_gauge(mut by_provider, k, v, mut min_bytes) }
+        for t in m.tenant_rows {
+            if tenant_map.index_of_opt(t.name) is .Some(idx) {
+                tenant_map.with_value_mut(idx) { mut cur =>
+                    cur.queued_messages = cur.queued_messages.saturating_add(t.queued_messages)
+                    cur.queued_bytes = cur.queued_bytes.saturating_add(t.queued_bytes)
+                    cur.ready_messages = cur.ready_messages.saturating_add(t.ready_messages)
+                    cur.active_connections = cur.active_connections.saturating_add(t.active_connections)
+                    cur.rejected_queue = cur.rejected_queue.saturating_add(t.rejected_queue)
+                    cur.rejected_bytes = cur.rejected_bytes.saturating_add(t.rejected_bytes)
+                }
+            } else if tenant_map.len() < MAX_METRIC_LABELS {
+                tenant_map.insert(t.name.clone(), t.clone())
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("# TYPE blodmta_workers gauge\nblodmta_workers ${c.workers}\n")
+    out.push_str("# TYPE blodmta_queued_messages gauge\nblodmta_queued_messages $held\n")
+    out.push_str("# TYPE blodmta_smtp_connections gauge\nblodmta_smtp_connections{direction=\"in\"} $in_conns\nblodmta_smtp_connections{direction=\"out\"} $out_conns\n")
+    out.push_str("# TYPE blodmta_smtp_buffer_bytes gauge\nblodmta_smtp_buffer_bytes $in_bytes\n")
+    out.push_str("# TYPE blodmta_smtp_buffer_limit_bytes gauge\nblodmta_smtp_buffer_limit_bytes $in_limit\n")
+    out.push_str("# TYPE blodmta_outbound_connection_limit gauge\nblodmta_outbound_connection_limit $out_lim_conns\n")
+    out.push_str("# TYPE blodmta_outbound_buffer_limit_bytes gauge\nblodmta_outbound_buffer_limit_bytes $out_lim_bytes\n")
+    out.push_str("# TYPE blodmta_outbound_reserved_bytes gauge\nblodmta_outbound_reserved_bytes $out_bytes\n")
+    out.push_str("# TYPE blodmta_receipts gauge\nblodmta_receipts $rcpt_count\n")
+    out.push_str("# TYPE blodmta_event_log_failed gauge\nblodmta_event_log_failed $log_failed\n")
+    let remaining = rcpt_limit.saturating_sub(rcpt_count)
+    out.push_str("# TYPE blodmta_receipt_limit gauge\nblodmta_receipt_limit $rcpt_limit\n")
+    out.push_str("# TYPE blodmta_receipts_remaining gauge\nblodmta_receipts_remaining $remaining\n")
+    out.push_str("# TYPE blodmta_receipts_expired gauge\nblodmta_receipts_expired $rcpt_expired\n")
+    out.push_str("# TYPE blodmta_receipt_oldest_seconds gauge\nblodmta_receipt_oldest_seconds $rcpt_oldest\n")
+    out.push_str("# TYPE blodmta_receipt_retention_seconds gauge\nblodmta_receipt_retention_seconds $rcpt_retention\n")
+
+    if c.webhooks is .Some(wh) { wh.append_metrics(mut out, now) }
+    if c.log_sinks is .Some(ls) { ls.append_metrics(mut out) }
+    append_shaping_metrics_opt(mut out, c.shaping, now)
+    if c.throttle is .Some(th) {
+        let m = th.snapshot(0).metrics
+        out.push_str("# TYPE blodmta_cluster_redis_connected gauge\nblodmta_cluster_redis_connected ${if m.redis_connected { 1u64 } else { 0u64 }}\n")
+        out.push_str("# TYPE blodmta_cluster_redis_degraded gauge\nblodmta_cluster_redis_degraded ${if m.redis_degraded { 1u64 } else { 0u64 }}\n")
+        out.push_str("# TYPE blodmta_cluster_redis_leases_granted_total counter\nblodmta_cluster_redis_leases_granted_total ${m.leases_granted_total}\n")
+        out.push_str("# TYPE blodmta_cluster_redis_errors_total counter\nblodmta_cluster_redis_errors_total ${m.redis_errors_total}\n")
+    }
+    if !c.config.proxy_protocol.is_empty() || api.proxy_protocol is .Some(_) {
+        out.push_str("# TYPE blodmta_proxy_protocol_accepted_total counter\nblodmta_proxy_protocol_accepted_total $proxy_acc\n")
+        out.push_str("# TYPE blodmta_proxy_protocol_rejected_untrusted_total counter\nblodmta_proxy_protocol_rejected_untrusted_total $proxy_untr\n")
+        out.push_str("# TYPE blodmta_proxy_protocol_rejected_invalid_total counter\nblodmta_proxy_protocol_rejected_invalid_total $proxy_inv\n")
+        out.push_str("# TYPE blodmta_proxy_protocol_rejected_timeout_total counter\nblodmta_proxy_protocol_rejected_timeout_total $proxy_to\n")
+    }
+    if c.config.sources.any({ src => src.socks5 is .Some(_) }) {
+        out.push_str("# TYPE blodmta_socks5_connected_total counter\nblodmta_socks5_connected_total $socks_ok\n")
+        out.push_str("# TYPE blodmta_socks5_failed_total counter\nblodmta_socks5_failed_total $socks_fail\n")
+    }
+    if c.config.memory.enabled() {
+        let cfg = c.config.memory
+        let agg = if c.memory_pool is .Some(mp) { mp.aggregate() } else { WorkerMemSample {} }
+        let (rss, vmdata) = read_proc_memory()
+        let tracked = agg.tracked()
+        let eff = if cfg.use_rss && rss > tracked { rss } else { tracked }
+        let level: u64 = if cfg.hard_limit > 0 && eff >= cfg.hard_limit { 2 }
+            else if cfg.soft_limit > 0 && eff >= cfg.soft_limit { 1 }
+            else { 0 }
+        let low = cfg.effective_low_thresh()
+        out.push_str("# TYPE blodmta_memory_pressure_state gauge\nblodmta_memory_pressure_state $level\n")
+        out.push_str("# TYPE blodmta_memory_rss_bytes gauge\nblodmta_memory_rss_bytes $rss\n")
+        out.push_str("# TYPE blodmta_memory_heap_bytes gauge\nblodmta_memory_heap_bytes $vmdata\n")
+        out.push_str("# TYPE blodmta_memory_tracked_bytes gauge\nblodmta_memory_tracked_bytes $tracked\n")
+        out.push_str("# TYPE blodmta_memory_inbound_bytes gauge\nblodmta_memory_inbound_bytes ${agg.inbound_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_outbound_bytes gauge\nblodmta_memory_outbound_bytes ${agg.outbound_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_tls_bytes gauge\nblodmta_memory_tls_bytes ${agg.tls_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_queue_index_bytes gauge\nblodmta_memory_queue_index_bytes ${agg.queue_index_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_recent_cache_bytes gauge\nblodmta_memory_recent_cache_bytes ${agg.recent_cache_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_soft_limit_bytes gauge\nblodmta_memory_soft_limit_bytes ${cfg.soft_limit}\n")
+        out.push_str("# TYPE blodmta_memory_hard_limit_bytes gauge\nblodmta_memory_hard_limit_bytes ${cfg.hard_limit}\n")
+        out.push_str("# TYPE blodmta_memory_low_thresh_bytes gauge\nblodmta_memory_low_thresh_bytes $low\n")
+        out.push_str("# TYPE blodmta_memory_soft_evictions_total counter\nblodmta_memory_soft_evictions_total ${agg.soft_evictions}\n")
+        out.push_str("# TYPE blodmta_memory_hard_rejections_total counter\nblodmta_memory_hard_rejections_total ${agg.hard_rejections}\n")
+    }
+    if !tenant_map.is_empty() {
+        out.push_str("# TYPE blodmta_tenant_queued_messages gauge\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_queued_messages{tenant=\"$lbl\"} ${t.queued_messages}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_queued_bytes gauge\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_queued_bytes{tenant=\"$lbl\"} ${t.queued_bytes}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_ready_messages gauge\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_ready_messages{tenant=\"$lbl\"} ${t.ready_messages}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_active_connections gauge\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_active_connections{tenant=\"$lbl\"} ${t.active_connections}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_rejected_total counter\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_rejected_total{tenant=\"$lbl\",reason=\"max_queued\"} ${t.rejected_queue}\n")
+                out.push_str("blodmta_tenant_rejected_total{tenant=\"$lbl\",reason=\"max_queued_bytes\"} ${t.rejected_bytes}\n")
+            }
+        }
+    }
+    if c.config.has_inbound_auth() {
+        out.push_str("# TYPE blodmta_arc_verified_total counter\n")
+        out.push_str("blodmta_arc_verified_total{status=\"pass\"} ${arc_m.verified_pass}\n")
+        out.push_str("blodmta_arc_verified_total{status=\"fail\"} ${arc_m.verified_fail}\n")
+        out.push_str("blodmta_arc_verified_total{status=\"none\"} ${arc_m.verified_none}\n")
+        out.push_str("# TYPE blodmta_dmarc_arc_overrides_total counter\nblodmta_dmarc_arc_overrides_total ${arc_m.dmarc_overrides}\n")
+    }
+    if !c.config.arc.is_empty() {
+        out.push_str("# TYPE blodmta_arc_sealed_total counter\n")
+        out.push_str("blodmta_arc_sealed_total{cv=\"none\"} ${arc_m.sealed_none}\n")
+        out.push_str("blodmta_arc_sealed_total{cv=\"pass\"} ${arc_m.sealed_pass}\n")
+        out.push_str("blodmta_arc_sealed_total{cv=\"fail\"} ${arc_m.sealed_fail}\n")
+    }
+    if c.dmarc is .Some(dm) { dm.append_metrics(mut out) }
+    if c.suppression is .Some(supp) {
+        let sm = supp.metrics(now)
+        out.push_str("# TYPE blodmta_suppression_entries gauge\nblodmta_suppression_entries ${sm.active_entries}\n")
+        out.push_str("# TYPE blodmta_suppressed_total counter\n")
+        out.push_str("blodmta_suppressed_total{stage=\"smtp_intake\"} ${sm.suppressed_smtp}\n")
+        out.push_str("blodmta_suppressed_total{stage=\"http_intake\"} ${sm.suppressed_http}\n")
+        out.push_str("blodmta_suppressed_total{stage=\"delivery\"} ${sm.suppressed_delivery}\n")
+        out.push_str("# TYPE blodmta_suppression_added_total counter\n")
+        out.push_str("blodmta_suppression_added_total{source=\"fbl_complaint\"} ${sm.added_complaint}\n")
+        out.push_str("blodmta_suppression_added_total{source=\"hard_bounce\"} ${sm.added_bounce}\n")
+        out.push_str("blodmta_suppression_added_total{source=\"admin_api\"} ${sm.added_admin}\n")
+    }
+    let lmtp_on = has_lmtp_configured(c.config)
+    if lmtp_on {
+        out.push_str("# TYPE blodmta_lmtp_connections gauge\nblodmta_lmtp_connections $lmtp_active\n")
+        out.push_str("# TYPE blodmta_lmtp_connections_total counter\nblodmta_lmtp_connections_total $lmtp_conns_total\n")
+        out.push_str("# TYPE blodmta_lmtp_deliveries_total counter\n")
+        out.push_str("blodmta_lmtp_deliveries_total{outcome=\"delivered\"} $lmtp_del\n")
+        out.push_str("blodmta_lmtp_deliveries_total{outcome=\"deferred\"} $lmtp_tmp\n")
+        out.push_str("blodmta_lmtp_deliveries_total{outcome=\"bounced\"} $lmtp_fail\n")
+    }
+    let rs = std.sync.Shared.with_mutex(c.reload_stats, { s => s })
+    if rs.reloads_total > 0 || rs.reload_errors_total > 0 {
+        out.push_str("# TYPE bloodmta_config_reload_epoch gauge\nbloodmta_config_reload_epoch ${rs.epoch}\n")
+        out.push_str("# TYPE bloodmta_config_reloads_total counter\nbloodmta_config_reloads_total ${rs.reloads_total}\n")
+        out.push_str("# TYPE bloodmta_config_reload_errors_total counter\nbloodmta_config_reload_errors_total ${rs.reload_errors_total}\n")
+        out.push_str("# TYPE bloodmta_config_last_reload_timestamp_seconds gauge\nbloodmta_config_last_reload_timestamp_seconds ${rs.last_reload_ms / 1000}\n")
+    }
+
+    if full_kumo {
+        out.push_str("# TYPE blodmta_metrics_label_limit gauge\nblodmta_metrics_label_limit $MAX_METRIC_LABELS\n")
+        traffic_metrics_full(mut out, traffic, lmtp_on, lmtp_del, lmtp_tmp, lmtp_fail)
+        let smtp_active = out_conns.saturating_sub(lmtp_active)
+        out.push_str("# TYPE scheduled_count_total gauge\nscheduled_count_total $scheduled\n")
+        out.push_str("# TYPE scheduled_count gauge\n")
+        gauge_rows(mut out, "scheduled_count", "queue", "", queues)
+        out.push_str("# TYPE ready_count gauge\nready_count{service=\"smtp_client\"} $ready\n")
+        gauge_rows(mut out, "ready_count", "service", "smtp_client:", sites)
+        out.push_str("# TYPE connection_count gauge\nconnection_count{service=\"esmtp_listener\"} $in_conns\n")
+        out.push_str("connection_count{service=\"smtp_client\"} $smtp_active\n")
+        if lmtp_on { out.push_str("connection_count{service=\"lmtp_client\"} $lmtp_active\n") }
+        gauge_rows(mut out, "connection_count", "service", "smtp_client:", connections)
+        out.push_str("# TYPE total_connection_count counter\n")
+        out.push_str("total_connection_count{service=\"esmtp_listener\"} $total_in\n")
+        out.push_str("total_connection_count{service=\"smtp_client\"} $total_out\n")
+        if lmtp_on { out.push_str("total_connection_count{service=\"lmtp_client\"} $lmtp_conns_total\n") }
+        out.push_str("# TYPE queued_count_by_provider gauge\n")
+        gauge_rows(mut out, "queued_count_by_provider", "provider", "", providers)
+        out.push_str("# TYPE connection_count_by_provider gauge\n")
+        gauge_rows(mut out, "connection_count_by_provider", "provider", "", by_provider)
+    }
+    Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }
+}

@@ -3,6 +3,91 @@ namespace bloodmta
 
 priv struct Job { priv queue: u32, priv domain: str }
 
+priv struct WorkerJob { priv worker: u64, priv queue: u32, priv domain: str }
+
+/// Multi-worker shared DNS lookup layer sending queries into one shared worker pool
+/// and draining replies from this worker's private answer channel.
+priv layer SharedBackgroundLookup(worker: u64, jobs: std.sync.Channel<WorkerJob>, answers: std.sync.Channel<server.Found>): server.Lookup {
+    let refused: std.sync.Shared<std.sync.Mutex<Vec<server.Found>>> = std.sync.Shared.new_mutex<Vec<server.Found>>([])
+    fn start(queue: u32, domain: str) {
+        if jobs.try_send(WorkerJob { worker, queue, domain: domain.clone() }) is .Err(_) {
+            std.sync.Shared.with_mutex(refused, { mut pending =>
+                pending.push(server.Found { queue, result: .Err(.Temporary { why: "DNS worker unavailable" }) })
+            })
+        }
+    }
+    fn finished() -> Vec<server.Found> {
+        let out = Vec.new<server.Found>()
+        std.sync.Shared.with_mutex(refused, { mut pending => out = std.mem.replace(mut pending, Vec.new<server.Found>()) })
+        let _ = std.sync.Channel.drain(answers, mut out)
+        out
+    }
+}
+
+priv fn look_up_workers_forever(
+    jobs: std.sync.Channel<WorkerJob>,
+    answers: Vec<std.sync.Channel<server.Found>>,
+    config: dns.ResolverConfig,
+    allow_local: bool,
+    cache_size: u64,
+    options: server.TransportConfig,
+    shared: std.sync.Shared<std.sync.Mutex<server.PolicyCache>>,
+    stop: std.sync.Atomic<bool>,
+) needs { dns.Transport, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, ossl.NativeTls } {
+    let use_policy = options.sts || options.rpt || config.dane != .Off
+    let cache_res = try dns.Cache.new(cache_size)
+    let .Ok(cache) = move cache_res else {
+        while (try jobs.recv()) is .Ok(job) {
+            if job.worker < answers.len() {
+                let _ = answers[job.worker].send(server.Found { queue: job.queue, result: .Err(.Temporary { why: "no random numbers" }) })
+            }
+        }
+        return
+    }
+    let random = std.hash.mix64(std.sys.Clock.now())
+    if use_policy {
+        let tls_res = try {
+            provide { ossl.ClientTls(.None) } {
+                loop {
+                    let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+                    random = std.hash.mix64(random)
+                    let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
+                    let events = std.bytes.Bytes.new()
+                    let outcome = try {
+                        let route = dns.delivery_route(mut cache, config, job.domain, random, now, allow_local)?
+                        server.secure_route(mut route, mut events, config, options, job.domain, shared, now, stop)?
+                        route
+                    }
+                    let found = server.Found { queue: job.queue, result: outcome, policy_events: events }
+                    if options.rpt && found.result is .Err(.Temporary { why }) && why.starts_with("DNSSEC") {
+                        found.policy_events = server.dns_failure_event(config, job.domain, now)
+                    }
+                    if job.worker < answers.len() {
+                        if answers[job.worker].send(move found) is .Err(_) { break }
+                    }
+                }
+            }
+        }
+        if tls_res is .Err(_) {
+            while (try jobs.recv()) is .Ok(job) {
+                if job.worker < answers.len() {
+                    let _ = answers[job.worker].send(server.Found { queue: job.queue, result: .Err(.Temporary { why: "policy TLS context unavailable" }) })
+                }
+            }
+        }
+        return
+    }
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        random = std.hash.mix64(random)
+        let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
+        let found = server.Found { queue: job.queue, result: try dns.delivery_route(mut cache, config, job.domain, random, now, allow_local) }
+        if job.worker < answers.len() {
+            if answers[job.worker].send(move found) is .Err(_) { return }
+        }
+    }
+}
+
 /// How many domains are looked up at the same time. Each lookup can take 15 seconds when name
 /// servers do not answer.
 priv const LOOKUPS: u64 = 16

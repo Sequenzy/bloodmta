@@ -1,4 +1,4 @@
-/// Many independent SMTP loops, one dispatcher and one spool root.
+/// Many independent SMTP loops, one dispatcher, one coordinator API, and one spool root.
 namespace bloodmta
 
 /// Serialize whole JSON batches even when stdout is a pipe with a small buffer.
@@ -20,21 +20,235 @@ priv fn portion(total: u64, index: u64, workers: u64) -> u64 {
     total / workers + (if index < total % workers { 1 } else { 0 })
 }
 
+priv fn portion_min1(total: u64, index: u64, workers: u64) -> u64 {
+    if total == 0 { return 0 }
+    std.num.max(1u64, portion(total, index, workers))
+}
+
+/// Partitions a `queue.Rate` across `workers` loops without ever collapsing a
+/// finite rate into `count == 0` (which means unlimited in `pkg/queue`).
+priv fn portion_rate(rate: queue.Rate, index: u64, workers: u64) -> queue.Rate {
+    if rate.count == 0 || workers <= 1 { return rate }
+    if rate.count.to_u64() >= workers {
+        return queue.Rate { count: portion(rate.count.to_u64(), index, workers).to_u32(), per_ms: rate.per_ms }
+    }
+    let scaled = (rate.per_ms.to_u64() * workers + rate.count.to_u64() - 1) / rate.count.to_u64()
+    queue.Rate {
+        count: 1,
+        per_ms: std.num.min(u32.MAX.to_u64(), std.num.max(1u64, scaled)).to_u32(),
+    }
+}
+
+priv fn partition_limits(mut lim: queue.Limits, index: u64, count: u64) {
+    lim.max_connections = portion_min1(lim.max_connections.to_u64(), index, count).to_u32()
+    lim.message_rate = portion_rate(lim.message_rate, index, count)
+    lim.connect_rate = portion_rate(lim.connect_rate, index, count)
+}
+
+priv fn partition_tenant_limits(mut lim: mta.TenantLimits, index: u64, count: u64) {
+    lim.max_queued = portion_min1(lim.max_queued, index, count)
+    lim.max_queued_bytes = portion_min1(lim.max_queued_bytes, index, count)
+    lim.scheduler.max_ready = portion_min1(lim.scheduler.max_ready.to_u64(), index, count).to_u32()
+    lim.scheduler.max_connections = portion_min1(lim.scheduler.max_connections.to_u64(), index, count).to_u32()
+    lim.scheduler.message_rate = portion_rate(lim.scheduler.message_rate, index, count)
+    lim.intake_rate = portion_rate(lim.intake_rate, index, count)
+}
+
+priv fn partition_engine(mut engine: mta.Settings, index: u64, count: u64) {
+    partition_limits(mut engine.limits, index, count)
+    for i in 0..engine.providers.len() {
+        partition_limits(mut engine.providers[i].limits, index, count)
+    }
+    if engine.tenants.enabled {
+        partition_tenant_limits(mut engine.tenants.defaults, index, count)
+        for i in 0..engine.tenants.tenants.len() {
+            partition_tenant_limits(mut engine.tenants.tenants[i].limits, index, count)
+        }
+    }
+}
+
+priv fn partition_reload_patch(mut ep: mta.ReloadPatch, index: u64, count: u64) {
+    partition_limits(mut ep.limits, index, count)
+    for i in 0..ep.providers.len() {
+        partition_limits(mut ep.providers[i].limits, index, count)
+    }
+}
+
 priv linear struct Inbox {
-    priv clients: std.sync.Sink<std.os.Fd>
+    priv worker_idx: u64
+    priv clients: std.sync.Sink<server.AdoptedClient>
+    priv rpc: Option<std.sync.Sink<server.WorkerRpc>>
     priv wake: std.sys.Waker
+    priv api_wake: Option<std.sys.Waker>
+    priv delivery_wake: Option<std.sys.Waker>
+    priv auth_wake: Option<std.sys.Waker>
+    priv redis_wake: Option<std.sys.Waker>
     priv limit: u64
     priv released: std.sync.Shared<std.sync.Atomic<u64>>
+    priv prior_policies: Vec<str> = []
 }
 
 priv fn release_inbox(move inbox: Inbox) {
-    let Inbox { clients, wake, released, .. } = move inbox
+    let Inbox { clients, rpc, wake, api_wake, delivery_wake, auth_wake, redis_wake, released, .. } = move inbox
     std.sync.Sink.release(move clients)
+    if move rpc is .Some(r) { std.sync.Sink.release(move r) }
     std.sync.Shared.release_atomic(move released)
     wake.release()
+    if move api_wake is .Some(w) { w.release() }
+    if move delivery_wake is .Some(w) { w.release() }
+    if move auth_wake is .Some(w) { w.release() }
+    if move redis_wake is .Some(w) { w.release() }
 }
 
-priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, index: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, failed: std.sync.Shared<std.sync.Atomic<bool>>, reload_bus: WorkerReloadBus) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Lookup, server.Journal, policy.Policy } {
+priv linear struct WorkerHandles {
+    priv index: u64
+    priv shaping: Option<shaping.Handle>
+    priv suppression: Option<server.SuppressionHandle>
+    priv reports: Option<server.SharedReportStore>
+    priv dmarc: Option<server.SharedDmarcReports>
+    priv webhooks: Option<server.SharedWebhookBus>
+    priv log_sinks: Option<server.SharedLogSinkBus>
+    priv memory: Option<server.SharedMemoryPool>
+    priv throttle: Option<cluster.ThrottleHandle>
+    priv redis_wake: Option<std.sync.Sink<u8>>
+    priv delivery: Option<server.DeliveryWorkerAttach>
+    priv auth_jobs: Option<std.sync.Sink<server.AuthRequest>>
+    priv auth_answers: Option<std.sync.Shared<std.sync.Mutex<Vec<server.AuthDone>>>>
+}
+
+priv fn release_worker_handles(move h: WorkerHandles) needs { std.sys.Fs } {
+    let WorkerHandles {
+        index: _,
+        shaping, suppression, reports, dmarc, webhooks, log_sinks,
+        memory, throttle, redis_wake, delivery, auth_jobs, auth_answers,
+    } = move h
+    if move shaping is .Some(sh) { sh.release() }
+    if move suppression is .Some(sp) { sp.release() }
+    if move reports is .Some(rp) { rp.release() }
+    if move dmarc is .Some(dm) { dm.release() }
+    if move webhooks is .Some(wh) { wh.release() }
+    if move log_sinks is .Some(ls) { ls.release() }
+    if move memory is .Some(mp) { mp.release() }
+    if move throttle is .Some(th) { th.release() }
+    if move redis_wake is .Some(rw) { std.sync.Sink.release(move rw) }
+    if move delivery is .Some(dv) { server.release_delivery_attach(move dv) }
+    if move auth_jobs is .Some(aj) { std.sync.Sink.release(move aj) }
+    if move auth_answers is .Some(aa) { std.sync.Shared.release_mutex(move aa) }
+}
+
+priv linear struct CoordApiWork {
+    priv api: server.CoordinatorApi
+    priv listener: std.os.Fd
+}
+
+priv fn release_coord_api_work(move w: CoordApiWork) needs { std.sys.Fs, std.sys.Net } {
+    let CoordApiWork { api, listener } = move w
+    api.release()
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn run_coord_api_worker(
+    inbox: std.sync.Channel<CoordApiWork>,
+    journal: std.sync.Shared<std.sync.Mutex<u8>>,
+    failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, peer.Peers } {
+    let .Ok(CoordApiWork { api, listener }) = try inbox.recv() else { return }
+    defer {
+        api.release()
+        std.sys.Net.close_quiet(move listener)
+    }
+    provide { WorkerJournal(journal, failed) } {
+        api.serve(listener, stop)
+    }
+}
+
+priv fn run_shared_auth_worker(
+    auth_jobs: std.sync.Channel<server.AuthRequest>,
+    auth_answers: Vec<std.sync.Shared<std.sync.Mutex<Vec<server.AuthDone>>>>,
+    resolver: dns.ResolverConfig,
+    psl: mailauth.Psl,
+    cache_size: u64,
+    sw: SharedWakers,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dkim.Verifier } {
+    provide { SocketTransport(stop) } {
+        auth_workers_forever(auth_jobs, auth_answers, resolver, psl, cache_size, sw, stop)
+    }
+}
+
+priv fn run_shared_lookup_worker(
+    lookup_jobs: std.sync.Channel<WorkerJob>,
+    lookup_answers: Vec<std.sync.Channel<server.Found>>,
+    resolver: dns.ResolverConfig,
+    allow_local: bool,
+    cache_size: u64,
+    transport_opt: server.TransportConfig,
+    policies: std.sync.Shared<std.sync.Mutex<server.PolicyCache>>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls } {
+    provide { SocketTransport(stop) } {
+        look_up_workers_forever(lookup_jobs, lookup_answers, resolver, allow_local, cache_size, transport_opt, policies, stop)
+    }
+}
+
+priv fn run_shared_delivery_worker(
+    hub_opt: Option<server.SharedDeliveryHub>,
+    resolver: dns.ResolverConfig,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls, dkim.Signer, policy.Policy } {
+    let .Some(hub) = hub_opt else { return }
+    provide { SocketTransport(stop) } {
+        let result = try {
+            provide { ossl.ClientTls(.None) } { hub.run_worker(resolver, stop) }
+        }
+        if result is .Err(_) {
+            provide { secure.NoTls } { hub.run_worker(resolver, stop) }
+        }
+    }
+}
+
+priv fn worker_loop(
+    settings: Settings,
+    budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>,
+    index: u64,
+    move handles: WorkerHandles,
+    ready: std.sync.Channel<Inbox>,
+    start: std.sync.Channel<bool>,
+    stop: std.sync.Atomic<bool>,
+    failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    reload_bus: WorkerReloadBus,
+    reserved_bg: u64,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, secure.Tls, server.Lookup, server.Journal, policy.Policy } {
+    let WorkerHandles {
+        index: _,
+        shaping: opt_shaping,
+        suppression: opt_suppression,
+        reports: opt_reports,
+        dmarc: opt_dmarc,
+        webhooks: opt_webhooks,
+        log_sinks: opt_log_sinks,
+        memory: opt_memory,
+        throttle: opt_throttle,
+        redis_wake: opt_redis_wake,
+        delivery: opt_delivery,
+        auth_jobs: opt_auth_jobs,
+        auth_answers: opt_auth_answers,
+    } = move handles
+    defer {
+        if move opt_shaping is .Some(sh) { sh.release() }
+        if move opt_suppression is .Some(sp) { sp.release() }
+        if move opt_reports is .Some(rp) { rp.release() }
+        if move opt_dmarc is .Some(dm) { dm.release() }
+        if move opt_webhooks is .Some(wh) { wh.release() }
+        if move opt_log_sinks is .Some(ls) { ls.release() }
+        if move opt_memory is .Some(mp) { mp.release() }
+        if move opt_throttle is .Some(th) { th.release() }
+        if move opt_redis_wake is .Some(rw) { std.sync.Sink.release(move rw) }
+        if move opt_delivery is .Some(dv) { server.release_delivery_attach(move dv) }
+        if move opt_auth_jobs is .Some(aj) { std.sync.Sink.release(move aj) }
+        if move opt_auth_answers is .Some(aa) { std.sync.Shared.release_mutex(move aa) }
+    }
     let count = settings.workers
     let config = settings.server.clone()
     config.listen.clear()
@@ -42,7 +256,25 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
     config.max_inbound = portion(config.max_inbound, index, count)
     let limit = config.max_inbound
     config.max_inbound_bytes = portion(config.max_inbound_bytes, index, count)
-    let spare = std.tasks.Tasks.carrier_limit().saturating_sub(count * 2 + 1)
+    config.max_outbound = portion_min1(config.max_outbound, index, count)
+    config.max_outbound_bytes = portion_min1(config.max_outbound_bytes, index, count)
+    for i in 0..config.lmtp_delivery.len() {
+        config.lmtp_delivery[i].max_connections = portion_min1(config.lmtp_delivery[i].max_connections.to_u64(), index, count).to_u32()
+        config.lmtp_delivery[i].message_rate = portion_rate(config.lmtp_delivery[i].message_rate, index, count)
+        config.lmtp_delivery[i].connect_rate = portion_rate(config.lmtp_delivery[i].connect_rate, index, count)
+    }
+    for i in 0..config.http_delivery.len() {
+        config.http_delivery[i].concurrency = portion_min1(config.http_delivery[i].concurrency.to_u64(), index, count).to_u32()
+    }
+    if std.mem.replace(mut config.api, .None) is .Some(a) {
+        let adj = a
+        adj.max_receipts = portion_min1(adj.max_receipts, index, count)
+        config.api = .Some(move adj)
+    }
+    if settings.smart_host is .None {
+        config.lookup_slots = portion_min1(LOOKUP_SLOTS, index, count)
+    }
+    let spare = std.tasks.Tasks.carrier_limit().saturating_sub(count * 2 + 1 + reserved_bg)
     let active = policy.Policy.active()
     let want_policy = active.async_inbound && (active.rcpt || active.message)
     let want_signers = !config.signing.is_empty()
@@ -54,28 +286,113 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
     } else if want_policy {
         config.worker_policy = portion(std.num.min(count * 8, spare), index, count)
     } else if want_signers {
-        // Leave one carrier for the dispatcher and two for each socket loop
-        // and its disk task. Workers with no spare signer prepare inline.
         config.worker_signers = portion(std.num.min(std.tasks.Tasks.width(), spare), index, count)
     }
     let engine = settings.engine.clone()
     engine.worker = true
-    engine.recent_slots = std.num.min(2048 / count, config.max_inbound_bytes / 65_536)
+    engine.recent_slots = std.num.min(2048 / count, std.num.max(1u64, config.max_inbound_bytes / 65_536))
     engine.pack_bodies = true
-    engine.limits.max_connections = portion(engine.limits.max_connections.to_u64(), index, count).to_u32()
+    partition_engine(mut engine, index, count)
     let dir = std.path.join(settings.spool, "worker-$index")
     let (s, report) = server.Server.start(move config, dir, move engine) catch {
         why => { say("cannot start worker $index: $why"); return 1 }
     }
     s.use_login_budget(budget)
     s.use_worker_log_failure(failed)
+    if std.mem.replace(mut opt_shaping, .None) is .Some(sh) { s.use_shaping(move sh) }
+    if std.mem.replace(mut opt_suppression, .None) is .Some(sp) { s.use_suppression(move sp) }
+    if std.mem.replace(mut opt_reports, .None) is .Some(rp) { s.use_shared_report_store(move rp) }
+    if std.mem.replace(mut opt_dmarc, .None) is .Some(dm) { s.use_shared_dmarc_reports(move dm) }
+    if std.mem.replace(mut opt_webhooks, .None) is .Some(wh) { s.use_shared_webhooks(move wh) }
+    if std.mem.replace(mut opt_log_sinks, .None) is .Some(ls) { s.use_shared_log_sinks(move ls) }
+    if std.mem.replace(mut opt_memory, .None) is .Some(mp) { s.use_shared_memory(move mp) }
+    if std.mem.replace(mut opt_throttle, .None) is .Some(th) {
+        if std.mem.replace(mut opt_redis_wake, .None) is .Some(rw) {
+            s.use_cluster_throttle(move th, move rw)
+        } else { th.release() }
+    }
+    let has_delivery = false
+    if std.mem.replace(mut opt_delivery, .None) is .Some(dv) {
+        has_delivery = true
+        s.use_shared_delivery(move dv)
+    }
+    let has_auth = false
+    if std.mem.replace(mut opt_auth_jobs, .None) is .Some(aj) {
+        if std.mem.replace(mut opt_auth_answers, .None) is .Some(aa) {
+            has_auth = true
+            s.use_inbound_auth(move aj, aa, portion_min1(AUTH_SLOTS, index, count))
+            std.sync.Shared.release_mutex(move aa)
+        } else { std.sync.Sink.release(move aj) }
+    }
+    let has_redis = settings.server.cluster is .Some(cc) && cc.redis is .Some(_)
     for damage in report.damage { say("worker $index spool damage: $damage") }
+
     let wake = s.waker() catch { std.sys.IoError { kind, .. } => { say("cannot wake worker $index: ${kind.message()}"); s.stop_now(); return 1 } }
-    let incoming = std.sync.Channel.new<std.os.Fd>(64)
-    defer std.sync.Channel.close_drain(move incoming) { move fd => std.sys.Net.close_quiet(move fd) }
+    let api_wake: Option<std.sys.Waker> = if settings.server.api is .Some(_) {
+        match try s.waker() {
+            .Ok(w) => .Some(move w)
+            .Err(std.sys.IoError { kind, .. }) => { say("cannot wake worker $index for API: ${kind.message()}"); wake.release(); s.stop_now(); return 1 }
+        }
+    } else { .None }
+    let delivery_wake: Option<std.sys.Waker> = if has_delivery {
+        match try s.waker() {
+            .Ok(w) => .Some(move w)
+            .Err(std.sys.IoError { kind, .. }) => {
+                say("cannot wake worker $index for HTTP delivery: ${kind.message()}")
+                wake.release()
+                if move api_wake is .Some(w) { w.release() }
+                s.stop_now()
+                return 1
+            }
+        }
+    } else { .None }
+    let auth_wake: Option<std.sys.Waker> = if has_auth {
+        match try s.waker() {
+            .Ok(w) => .Some(move w)
+            .Err(std.sys.IoError { kind, .. }) => {
+                say("cannot wake worker $index for inbound auth: ${kind.message()}")
+                wake.release()
+                if move api_wake is .Some(w) { w.release() }
+                if move delivery_wake is .Some(w) { w.release() }
+                s.stop_now()
+                return 1
+            }
+        }
+    } else { .None }
+    let redis_wake: Option<std.sys.Waker> = if has_redis {
+        match try s.waker() {
+            .Ok(w) => .Some(move w)
+            .Err(std.sys.IoError { kind, .. }) => {
+                say("cannot wake worker $index for Redis: ${kind.message()}")
+                wake.release()
+                if move api_wake is .Some(w) { w.release() }
+                if move delivery_wake is .Some(w) { w.release() }
+                if move auth_wake is .Some(w) { w.release() }
+                s.stop_now()
+                return 1
+            }
+        }
+    } else { .None }
+
+    let incoming = std.sync.Channel.new<server.AdoptedClient>(64)
+    defer std.sync.Channel.close_drain(move incoming) { move cl => server.release_adopted_client(move cl) }
+    let rpc = std.sync.Channel.new<server.WorkerRpc>(64)
+    defer std.sync.Channel.close_drain(move rpc) { move req => server.release_worker_rpc(move req) }
     let released = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move released)
-    match ready.send(Inbox { clients: incoming.sink(), wake: move wake, limit, released: released.share() }) {
+    match ready.send(Inbox {
+        worker_idx: index,
+        clients: incoming.sink(),
+        rpc: .Some(rpc.sink()),
+        wake: move wake,
+        api_wake: move api_wake,
+        delivery_wake: move delivery_wake,
+        auth_wake: move auth_wake,
+        redis_wake: move redis_wake,
+        limit,
+        released: released.share(),
+        prior_policies: s.prior_signing_policies(),
+    }) {
         .Ok(_) => {}
         .Err(.Full { item }) | .Err(.Closed { item }) => { release_inbox(move item); s.stop_now(); return 1 }
     }
@@ -84,7 +401,7 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
     let deadline: u64 = 0
     let last = 0u64
     let seen_prepare = 0u64
-    s.run_dispatch(incoming, { mut server =>
+    s.run_dispatch_multi(incoming, rpc, { mut server =>
         let closed = server.released_clients()
         if closed != last {
             released.with({ total => total.store(closed, .Release) })
@@ -93,30 +410,46 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
         let prep_gen = bus_prepare_current(reload_bus)
         if prep_gen != seen_prepare {
             seen_prepare = prep_gen
-            let staged_mig: Option<mta.PoolMigration> = .None
-            let prep_err = ""
-            if bus_take_candidate(reload_bus, prep_gen) is .Some((_, cand_ep)) {
-                match server.prepare_worker_migration(cand_ep.pools.view_of()) {
-                    .Ok(m) => staged_mig = move m
-                    .Err(why) => prep_err = why
+            let staged_worker: Option<server.StagedWorkerReload> = .None
+            let prep_err: Option<server.ReloadError> = .None
+            let eff_priors = server.prior_signing_policies()
+            if bus_take_candidate(reload_bus, prep_gen) is .Some((cand_sp, cand_ep)) {
+                match server.prepare_worker_reload(cand_sp, cand_ep) {
+                    .Ok(st) => {
+                        eff_priors = st.effective_priors(eff_priors)
+                        staged_worker = .Some(move st)
+                    }
+                    .Err(e) => prep_err = .Some(e)
                 }
+                wipe_sources_secrets(mut cand_sp.sources)
             }
-            bus_report_prepare(reload_bus, index, prep_gen, prep_err, server.min_pinned_dkim_generation())
+            bus_report_prepare(reload_bus, index, prep_gen, prep_err, server.min_pinned_dkim_generation(), eff_priors)
             // Hold at the prepare barrier until coordinator commits or aborts so no worker
             // admits new traffic against mixed shared keys/quotas and local config.
             loop {
                 match bus_decision(reload_bus, prep_gen) {
                     .Pending => {
-                        if stop.load(.Acquire) { break }
+                        if stop.load(.Acquire) {
+                            if std.mem.replace(mut staged_worker, .None) is .Some(st) { server.abort_worker_reload(st) }
+                            break
+                        }
                         std.sys.Clock.sleep(std.time.millis(2))
                     }
                     .Commit { epoch: ep_ver, sp, ep } => {
-                        ep.limits.max_connections = portion(ep.limits.max_connections.to_u64(), index, count).to_u32()
-                        server.apply_worker_reload_with(move sp, move ep, move staged_mig)
+                        partition_reload_patch(mut ep, index, count)
+                        if std.mem.replace(mut staged_worker, .None) is .Some(st) {
+                            server.commit_worker_reload(move sp, move ep, move st)
+                        } else {
+                            server.apply_worker_reload_with(move sp, move ep, .None)
+                        }
+                        if server.has_shaping() { server.refresh_site_policies() }
                         bus_ack_commit(reload_bus, index, ep_ver)
                         break
                     }
-                    .Abort => break
+                    .Abort => {
+                        if std.mem.replace(mut staged_worker, .None) is .Some(st) { server.abort_worker_reload(st) }
+                        break
+                    }
                 }
             }
         }
@@ -136,7 +469,8 @@ priv fn worker_loop(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<s
 /// Count both live sessions and descriptors still in transit. Prefer a worker
 /// with room. If all appear full, let a worker check its current count and
 /// send the usual SMTP 421 response if the limit still applies.
-priv fn hand_off(move client: std.os.Fd, inboxes: Vec<Inbox>, mut sent: Vec<u64>, mut next: u64) needs { std.sys.Net } {
+priv fn hand_off(move client: std.os.Fd, listener: u64, inboxes: Vec<Inbox>, mut sent: Vec<u64>, mut next: u64) needs { std.sys.Net } {
+    let wrapped = server.AdoptedClient.new(move client, listener)
     for attempt in 0..(2 * inboxes.len()) {
         let at = next
         next = (next + 1) % inboxes.len()
@@ -144,12 +478,12 @@ priv fn hand_off(move client: std.os.Fd, inboxes: Vec<Inbox>, mut sent: Vec<u64>
             let closed = inboxes[at].released.with({ total => total.load(.Acquire) })
             if sent[at] - closed >= inboxes[at].limit { continue }
         }
-        match inboxes[at].clients.try_send(move client) {
+        match inboxes[at].clients.try_send(move wrapped) {
             .Ok(_) => { sent[at] += 1; inboxes[at].wake.wake(); return }
-            .Err(.Full { item }) | .Err(.Closed { item }) => client = move item
+            .Err(.Full { item }) | .Err(.Closed { item }) => wrapped = move item
         }
     }
-    std.sys.Net.close_quiet(move client)
+    server.release_adopted_client(move wrapped)
 }
 
 priv fn write_worker_reload_line(journal: std.sync.Shared<std.sync.Mutex<u8>>, failed: std.sync.Shared<std.sync.Atomic<bool>>, line: [u8]) needs { std.sys.Stdio } {
@@ -159,6 +493,24 @@ priv fn write_worker_reload_line(journal: std.sync.Shared<std.sync.Mutex<u8>>, f
         res
     })
     if sent is .Err(_) { report_log_failure() }
+}
+
+priv fn reply_coord_reload(move reply: Option<server.CoordinatorReloadReq>, status: i32, body: str) {
+    if move reply is .Some(req) {
+        req.respond(status, body)
+    }
+}
+
+priv fn reload_error_json(code: str, field: str, detail: str, retryable: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + detail.len())
+    out.push_str("{\"code\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"field\":")
+    std.json.push_str(mut out, field)
+    out.push_str(",\"retryable\":$retryable,\"detail\":")
+    std.json.push_str(mut out, detail)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
 }
 
 priv fn reload_multi_worker(
@@ -173,14 +525,24 @@ priv fn reload_multi_worker(
     failed: std.sync.Shared<std.sync.Atomic<bool>>,
     mut epoch: u64,
     base_server: server.Config,
+    shaping_opt: Option<shaping.Handle>,
+    live_api: Option<std.sync.Shared<std.sync.Mutex<server.ApiConfig>>>,
+    delivery_hub: Option<server.SharedDeliveryHub>,
+    reload_stats: std.sync.Shared<std.sync.Mutex<server.CoordinatorReloadStats>>,
+    trigger: policy.ReloadTrigger,
+    move reply: Option<server.CoordinatorReloadReq>,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.Native, ossl.NativeTls, policy.Policy } {
+    let trigger_str = match trigger { .Sighup => "sighup", .AdminApi => "api" }
     let ms = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
     let staged = load_and_stage(config_path, baseline, ring, vault_rt, stop) catch {
         err => {
+            std.sync.Shared.with_mutex(reload_stats, { mut st => st.reload_errors_total += 1 })
             say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
             let out = std.bytes.Bytes.new()
-            out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"code\":")
+            out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":")
+            std.json.push_str(mut out, trigger_str)
+            out.push_str(",\"epoch\":$epoch,\"code\":")
             std.json.push_str(mut out, err.code)
             out.push_str(",\"field\":")
             std.json.push_str(mut out, err.field)
@@ -188,36 +550,65 @@ priv fn reload_multi_worker(
             std.json.push_str(mut out, err.detail)
             out.push_str("}\n")
             write_worker_reload_line(journal, failed, out.view_of())
+            reply_coord_reload(move reply, 422, reload_error_json(err.code, err.field, err.detail, false))
             return
         }
     }
-    let StagedHostReload { server_patch: sp, engine_patch: ep, keys: staged_keys, .. } = move staged
+    let StagedHostReload { server_patch: sp, engine_patch: ep, shaping_files, keys: staged_keys } = move staged
+    let staged_shaping: Option<shaping.RuleSet> = .None
+    if shaping_opt is .Some(sh) {
+        match try sh.prepare_reload(shaping_files, ms) {
+            .Ok(rs) => staged_shaping = .Some(move rs)
+            .Err(shaping.Error { why }) => {
+                staged_keys.abort()
+                wipe_sources_secrets(mut sp.sources)
+                std.sync.Shared.with_mutex(reload_stats, { mut st => st.reload_errors_total += 1 })
+                say("configuration reload failed (shaping_reload_failed on shaping_files, keeping previous config): $why")
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":")
+                std.json.push_str(mut out, trigger_str)
+                out.push_str(",\"epoch\":$epoch,\"code\":\"shaping_reload_failed\",\"field\":\"shaping_files\",\"detail\":")
+                std.json.push_str(mut out, why)
+                out.push_str("}\n")
+                write_worker_reload_line(journal, failed, out.view_of())
+                reply_coord_reload(move reply, 422, reload_error_json("shaping_reload_failed", "shaping_files", why, false))
+                return
+            }
+        }
+    }
     // Phase 1 prepare barrier: send candidate patches to every worker, require each worker
     // to validate its queued envelopes read-only and pause at the barrier BEFORE committing
-    // keys, quotas, or policy state.
+    // keys, quotas, shaping, or policy state.
     let prep_gen = bus_begin_prepare(reload_bus, sp, ep)
     for inbox in inboxes { inbox.wake.wake() }
     let prep_deadline = std.sys.Clock.now() / 1_000_000 + 5_000
-    let (prep_ready, prep_err, min_pin) = bus_prepared_status(reload_bus, prep_gen)
+    let (prep_ready, prep_err, min_pin, merged_priors) = bus_prepared_status(reload_bus, prep_gen)
     while prep_ready < inboxes.len() && !stop.load(.Acquire) && std.sys.Clock.now() / 1_000_000 < prep_deadline {
         std.sys.Clock.sleep(std.time.millis(5))
         for inbox in inboxes { inbox.wake.wake() }
-        let (r, e, p) = bus_prepared_status(reload_bus, prep_gen)
+        let (r, e, p, mp) = bus_prepared_status(reload_bus, prep_gen)
         prep_ready = r
         prep_err = e
         min_pin = p
+        merged_priors = mp
     }
-    if prep_ready < inboxes.len() || !prep_err.is_empty() {
+    if prep_ready < inboxes.len() || prep_err is .Some(_) {
         bus_abort(reload_bus, prep_gen)
         staged_keys.abort()
-        let (code, fld, detail) = if !prep_err.is_empty() {
-            ("spool_io", "pool", prep_err)
-        } else {
-            ("worker_timeout", "workers", "timed out waiting for workers to prepare reload ($prep_ready/${inboxes.len()} ready, keeping previous config)")
+        wipe_sources_secrets(mut sp.sources)
+        std.sync.Shared.with_mutex(reload_stats, { mut st => st.reload_errors_total += 1 })
+        let (status_code, retryable, code, fld, detail) = match prep_err {
+            .Some(re) => {
+                let st_c: i32 = if re.code == "spool_io" { 503 } else { 422 }
+                (st_c, re.code == "spool_io", re.code, re.field, re.detail)
+            }
+            .None => (503i32, true, "worker_timeout", "workers", "timed out waiting for workers to prepare reload ($prep_ready/${inboxes.len()} ready, keeping previous config)")
         }
         say("configuration reload failed ($code on $fld): $detail")
         let out = std.bytes.Bytes.new()
-        out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"code\":")
+        out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":")
+        std.json.push_str(mut out, trigger_str)
+        out.push_str(",\"epoch\":$epoch,\"code\":")
         std.json.push_str(mut out, code)
         out.push_str(",\"field\":")
         std.json.push_str(mut out, fld)
@@ -225,6 +616,7 @@ priv fn reload_multi_worker(
         std.json.push_str(mut out, detail)
         out.push_str("}\n")
         write_worker_reload_line(journal, failed, out.view_of())
+        reply_coord_reload(move reply, status_code, reload_error_json(code, fld, detail, retryable))
         return
     }
     let policy_notified = policy.Policy.active().reload
@@ -235,7 +627,7 @@ priv fn reload_multi_worker(
         for p in ep.pools { pool_names.push(p.name.clone()) }
         if policy.Policy.on_reload(policy.ReloadContext {
             epoch: epoch + 1,
-            trigger: .Sighup,
+            trigger,
             ms,
             config_path: config_path.clone(),
             dkim_setups: sp.signing.clone(),
@@ -244,27 +636,67 @@ priv fn reload_multi_worker(
         }) is .Reject { why } {
             bus_abort(reload_bus, prep_gen)
             staged_keys.abort()
+            wipe_sources_secrets(mut sp.sources)
+            std.sync.Shared.with_mutex(reload_stats, { mut st => st.reload_errors_total += 1 })
             let detail = if why.is_empty() { "reload rejected by compiled policy" } else { why }
             say("configuration reload failed (policy_rejected on policy, keeping previous config): $detail")
             let out = std.bytes.Bytes.new()
-            out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"code\":\"policy_rejected\",\"field\":\"policy\",\"detail\":")
+            out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":")
+            std.json.push_str(mut out, trigger_str)
+            out.push_str(",\"epoch\":$epoch,\"code\":\"policy_rejected\",\"field\":\"policy\",\"detail\":")
             std.json.push_str(mut out, detail)
             out.push_str("}\n")
             write_worker_reload_line(journal, failed, out.view_of())
+            reply_coord_reload(move reply, 422, reload_error_json("policy_rejected", "policy", detail, false))
             return
         }
     }
-    // Phase 2: all workers are paused at the barrier and validated; commit keys + shared
-    // quotas atomically and release every worker onto the new generation together.
+    // Phase 2: all workers are paused at the barrier and validated; commit keys, shaping,
+    // shared API credentials, HTTP delivery signing config, and shared quotas atomically,
+    // then release every worker onto the new generation together.
     let dkim_n = sp.signing.len()
     let src_n = sp.sources.len()
     let pool_n = ep.pools.len()
     let quota_cfg = base_server.clone()
     quota_cfg.auth = sp.auth.clone()
+    if sp.api is .Some(ap) {
+        if std.mem.replace(mut quota_cfg.api, .None) is .Some(prev_api) {
+            let updated_api = prev_api
+            updated_api.login = ap.login.clone()
+            quota_cfg.api = .Some(move updated_api)
+        }
+    }
+    if delivery_hub is .Some(dh) {
+        let dh_pin = dh.min_pinned_dkim_generation()
+        if dh_pin != 0 && (min_pin == 0 || dh_pin < min_pin) { min_pin = dh_pin }
+    }
     let _ = ring.commit_pinned(move staged_keys, min_pin)
     stamp_dkim_generation(mut sp.signing, ring.generation())
     let mono_ms = std.sys.Clock.now() / 1_000_000
     std.sync.Shared.with_mutex(budget, { mut b => b.update(quota_cfg, mono_ms) })
+    let shaping_reloaded = false
+    let shaping_rules = 0u64
+    if shaping_opt is .Some(sh) {
+        if move staged_shaping is .Some(rs) {
+            let sres = sh.commit_reload(move rs, ms)
+            shaping_reloaded = true
+            shaping_rules = sres.loaded_rules
+        }
+    }
+    if live_api is .Some(la) && sp.api is .Some(ap) {
+        std.sync.Shared.with_mutex(la, { mut a =>
+            a.login = ap.login.clone()
+            a.admin_token_sha256 = ap.admin_token_sha256
+            a.suppressed_recipients = ap.suppressed_recipients.clone()
+        })
+    }
+    if delivery_hub is .Some(dh) {
+        let next_cfg = base_server.clone()
+        next_cfg.signing = sp.signing.clone()
+        next_cfg.signing_policy = sp.signing_policy.clone()
+        next_cfg.deferred_signing_policy = sp.deferred_signing_policy.clone()
+        dh.publish_config(next_cfg, merged_priors)
+    }
     epoch = bus_commit(reload_bus, prep_gen, move sp, move ep)
     let commit_deadline = std.sys.Clock.now() / 1_000_000 + 5_000
     while bus_applied_count(reload_bus, epoch) < inboxes.len() && !stop.load(.Acquire) && std.sys.Clock.now() / 1_000_000 < commit_deadline {
@@ -272,19 +704,32 @@ priv fn reload_multi_worker(
     }
     let applied_n = bus_applied_count(reload_bus, epoch)
     if applied_n < inboxes.len() {
+        std.sync.Shared.with_mutex(reload_stats, { mut st => st.reload_errors_total += 1 })
         let detail = "workers did not finish applying committed reload epoch $epoch before deadline ($applied_n/${inboxes.len()} applied)"
         say("configuration reload incomplete (worker_timeout on workers): $detail")
         let out = std.bytes.Bytes.new()
-        out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"code\":\"worker_timeout\",\"field\":\"workers\",\"detail\":")
+        out.push_str("{\"ms\":$ms,\"event\":\"config_reload_failed\",\"trigger\":")
+        std.json.push_str(mut out, trigger_str)
+        out.push_str(",\"epoch\":$epoch,\"code\":\"worker_timeout\",\"field\":\"workers\",\"detail\":")
         std.json.push_str(mut out, detail)
         out.push_str("}\n")
         write_worker_reload_line(journal, failed, out.view_of())
+        reply_coord_reload(move reply, 503, reload_error_json("worker_timeout", "workers", detail, true))
         return
     }
+    std.sync.Shared.with_mutex(reload_stats, { mut st =>
+        st.epoch = epoch
+        st.reloads_total += 1
+        st.last_reload_ms = ms
+    })
     say("reloaded configuration across ${inboxes.len()} workers (epoch $epoch, $dkim_n DKIM identities, $src_n sources, $pool_n pools)")
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"ms\":$ms,\"event\":\"config_reloaded\",\"trigger\":\"sighup\",\"epoch\":$epoch,\"dkim_identities\":$dkim_n,\"sources\":$src_n,\"pools\":$pool_n,\"shaping_reloaded\":false,\"policy_notified\":$policy_notified}\n")
+    out.push_str("{\"ms\":$ms,\"event\":\"config_reloaded\",\"trigger\":")
+    std.json.push_str(mut out, trigger_str)
+    out.push_str(",\"epoch\":$epoch,\"dkim_identities\":$dkim_n,\"sources\":$src_n,\"pools\":$pool_n,\"shaping_reloaded\":$shaping_reloaded,\"policy_notified\":$policy_notified}\n")
     write_worker_reload_line(journal, failed, out.view_of())
+    let body = "{\"status\":\"reloaded\",\"epoch\":$epoch,\"dkim_identities\":$dkim_n,\"sources\":$src_n,\"pools\":$pool_n,\"shaping_reloaded\":$shaping_reloaded,\"shaping_rules\":$shaping_rules,\"policy_notified\":$policy_notified}"
+    reply_coord_reload(move reply, 200, body)
 }
 
 priv fn dispatch(
@@ -302,20 +747,32 @@ priv fn dispatch(
     journal: std.sync.Shared<std.sync.Mutex<u8>>,
     failed: std.sync.Shared<std.sync.Atomic<bool>>,
     base_server: server.Config,
+    shaping_opt: Option<shaping.Handle>,
+    live_api: Option<std.sync.Shared<std.sync.Mutex<server.ApiConfig>>>,
+    delivery_hub: Option<server.SharedDeliveryHub>,
+    reload_rx: Option<std.sync.Channel<server.CoordinatorReloadReq>>,
+    reload_stats: std.sync.Shared<std.sync.Mutex<server.CoordinatorReloadStats>>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.Native, ossl.NativeTls, policy.Policy } fails { std.sys.IoError } {
     let next: u64 = 0
     let epoch: u64 = 0
     let sent = Vec.filled<u64>(inboxes.len(), 0)
     let events = Vec.new<std.sys.PollEvent>()
+    let wait_ns: u64 = if reload_rx is .Some(_) { 50_000_000 } else { 200_000_000 }
     while !stop.load(.Acquire) {
+        if reload_rx is .Some(rx) {
+            if rx.try_recv() is .Ok(req) {
+                reload_multi_worker(config_path, baseline, ring, vault_rt, budget, reload_bus, inboxes, journal, failed, mut epoch, base_server, shaping_opt, live_api, delivery_hub, reload_stats, .AdminApi, .Some(move req), stop)
+                continue
+            }
+        }
         if std.sys.Signals.try_recv(watcher)? is .Some(sig) {
             if sig == .Hup {
-                reload_multi_worker(config_path, baseline, ring, vault_rt, budget, reload_bus, inboxes, journal, failed, mut epoch, base_server, stop)
+                reload_multi_worker(config_path, baseline, ring, vault_rt, budget, reload_bus, inboxes, journal, failed, mut epoch, base_server, shaping_opt, live_api, delivery_hub, reload_stats, .Sighup, .None, stop)
                 continue
             }
             break
         }
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000)) catch { why => {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) catch { why => {
             if why.kind.is_interrupted() { continue }
             fail why.clone()
         } }
@@ -340,7 +797,7 @@ priv fn dispatch(
                     retry = true
                     break
                 } }
-                hand_off(move client, inboxes, mut sent, mut next)
+                hand_off(move client, at, inboxes, mut sent, mut next)
             }
         }
         // Back off once per poll under descriptor pressure.
@@ -364,6 +821,11 @@ priv fn listen_workers(
     reload_bus: WorkerReloadBus,
     journal: std.sync.Shared<std.sync.Mutex<u8>>,
     failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    shaping_opt: Option<shaping.Handle>,
+    live_api: Option<std.sync.Shared<std.sync.Mutex<server.ApiConfig>>>,
+    delivery_hub: Option<server.SharedDeliveryHub>,
+    reload_rx: Option<std.sync.Channel<server.CoordinatorReloadReq>>,
+    reload_stats: std.sync.Shared<std.sync.Mutex<server.CoordinatorReloadStats>>,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.Native, ossl.NativeTls, policy.Policy } {
     let count = settings.workers
     let listeners = Vec.new_linear<std.os.Fd>()
@@ -381,32 +843,256 @@ priv fn listen_workers(
         } catch { std.sys.IoError { kind, .. } => { say("cannot register listener $endpoint: ${kind.message()}"); return 1 } }
     }
     let endpoints = std.text.join(settings.server.listen, ", ")
+    if settings.server.api is .Some(a) { endpoints.push(", HTTP 127.0.0.1:${a.port}") }
     say("listening on $endpoints with $count workers")
     for _ in 0..count { let _ = start.send(true) }
-    dispatch(listeners, mut poller, inboxes, watcher, stop, config_path, baseline, ring, vault_rt, budget, reload_bus, journal, failed, settings.server) catch {
+    dispatch(listeners, mut poller, inboxes, watcher, stop, config_path, baseline, ring, vault_rt, budget, reload_bus, journal, failed, settings.server, shaping_opt, live_api, delivery_hub, reload_rx, reload_stats) catch {
         std.sys.IoError { kind, .. } => { say("listener failed: ${kind.message()}"); return 1 }
     }
     0
 }
 
-priv fn serve_workers(move settings: Settings, config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing, vault_rt: VaultRuntime, address: dns.Address, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.Native, ossl.NativeTls, policy.Policy } {
+priv fn serve_workers(
+    move settings: Settings,
+    config_path: str,
+    baseline: RestartBaseline,
+    ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
+    host: Option<dns.Address>,
+    watcher: std.sys.SignalWatcher,
+    stop: std.sync.Atomic<bool>,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, peer.Peers, ossl.Native, ossl.NativeTls, policy.Policy } {
     defer {
         let id = std.mem.replace(mut settings.identity, .None)
         wipe_identity_secret(move id)
+        wipe_log_sinks_secrets(mut settings.server.log_sinks)
     }
     let count = settings.workers
-    if std.tasks.Tasks.carrier_limit() <= count * 2 || std.tasks.Tasks.width() < 2 { say("insufficient threads for $count SMTP workers"); return 1 }
-    let lock = spool.lock_workers(settings.spool, count) catch { why => { say("cannot open spool for $count workers: $why"); return 1 } }
+    let has_api = settings.server.api is .Some(_)
+    let direct_mx = host is .None
+    let auth_on = settings.server.has_inbound_auth()
+    let webhook_cfgs = settings.server.webhooks.clone()
+    let log_sink_cfgs = settings.server.log_sinks.clone()
+    defer wipe_log_sinks_secrets(mut log_sink_cfgs)
+    let deliv_w = settings.server.delivery_workers()
+    let redis_cfg: Option<cluster.RedisConfig> = if settings.server.cluster is .Some(cc) { cc.redis.clone() } else { .None }
+    let has_redis = redis_cfg is .Some(_)
+    let fixed_bg = (if has_api { 1u64 } else { 0u64 }) + webhook_cfgs.len() + log_sink_cfgs.len() + deliv_w + (if has_redis { 1u64 } else { 0u64 })
+    let base_reserved = count * 2 + 1 + fixed_bg
+    let (lookup_w, auth_w) = worker_widths(direct_mx, auth_on, fixed_bg + count * 2 - 1)
+    let min_needed = base_reserved + (if direct_mx { 1 } else { 0 }) + (if auth_on { 1 } else { 0 })
+    if std.tasks.Tasks.carrier_limit() < min_needed || std.tasks.Tasks.width() < 2 {
+        say("insufficient threads for $count SMTP workers (need at least $min_needed carriers)")
+        return 1
+    }
+    if direct_mx && lookup_w == 0 { say("cannot start an MX worker within the system thread limit"); return 1 }
+    if auth_on && auth_w == 0 { say("cannot start an inbound authentication worker within the system thread limit"); return 1 }
+    let reserved_bg = fixed_bg + lookup_w + auth_w
+
+    let lock = try {
+        if settings.server.api is .Some(a) && a.journal_receipts {
+            spool.lock_workers_journal(settings.spool, count, a.sign_on_delivery, a.receipt_retention_seconds != 0)?
+        } else {
+            spool.lock_workers(settings.spool, count)?
+        }
+    } catch { why => { say("cannot open spool for $count workers: $why"); return 1 } }
     defer std.sys.close_quiet(move lock)
+
+    // Bind the coordinator HTTP API listener early so port conflicts fail before spawning workers.
+    let api_listener: Option<std.os.Fd> = if settings.server.api is .Some(a) {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, a.port)
+        let lfd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 }) catch {
+            std.sys.IoError { kind, .. } => { say("cannot listen on HTTP 127.0.0.1:${a.port}: ${kind.message()}"); return 1 }
+        }
+        .Some(move lfd)
+    } else { .None }
+    defer { if move api_listener is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+
+    // Open optional root-level shared services ONLY when explicitly configured so a clean
+    // multi-worker spool root keeps only `LOCK` and `worker-0..worker-(N-1)`.
+    let now_wall_ms = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+    let now_wall_s = (now_wall_ms / 1_000).to_u32()
+
+    let shaping_handle: Option<shaping.Handle> = if !settings.shaping_files.is_empty() {
+        let sh = shaping.Handle.from_files(settings.shaping_files) catch {
+            shaping.Error { why } => { say("cannot load shaping files: $why"); return 1 }
+        }
+        .Some(move sh)
+    } else { .None }
+    defer { if move shaping_handle is .Some(sh) { sh.release() } }
+
+    let suppression_handle: Option<server.SuppressionHandle> = if settings.server.suppression is .Some(scfg) {
+        let sh = server.SuppressionHandle.open(settings.spool, scfg, now_wall_ms) catch {
+            std.sys.IoError { kind, .. } => { say("cannot open shared suppression store: ${kind.message()}"); return 1 }
+        }
+        .Some(move sh)
+    } else { .None }
+    defer { if move suppression_handle is .Some(sh) { sh.release() } }
+
+    let report_store: Option<server.SharedReportStore> = if !settings.server.report_receivers.is_empty() {
+        let rs = server.SharedReportStore.open(settings.spool) catch {
+            std.sys.IoError { kind, .. } => { say("cannot open shared report store: ${kind.message()}"); return 1 }
+        }
+        .Some(move rs)
+    } else { .None }
+    defer { if move report_store is .Some(rs) { rs.release() } }
+
+    let dmarc_reports: Option<server.SharedDmarcReports> = if settings.server.dmarc_reporting is .Some(dcfg) {
+        let dm = server.SharedDmarcReports.open(settings.spool, dcfg, now_wall_s) catch {
+            std.sys.IoError { kind, .. } => { say("cannot open shared DMARC report store: ${kind.message()}"); return 1 }
+        }
+        .Some(move dm)
+    } else { .None }
+    defer { if move dmarc_reports is .Some(dm) { dm.release() } }
+
+    let (webhook_bus, wh_hubs, wh_mon): (Option<server.SharedWebhookBus>, Vec<server.WebhookHub>, Option<server.WebhookMonitor>) = if !webhook_cfgs.is_empty() {
+        let (wb, hubs, mon) = server.SharedWebhookBus.open(settings.server, settings.spool) catch {
+            why => { say("cannot open shared webhook store: $why"); return 1 }
+        }
+        (.Some(move wb), move hubs, move mon)
+    } else {
+        (.None, Vec.new_linear<server.WebhookHub>(), .None)
+    }
+    defer {
+        if move webhook_bus is .Some(wb) { wb.release() }
+        if move wh_mon is .Some(m) { m.release() }
+    }
+    let wh_count = wh_hubs.len()
+    let wh_inbox = std.sync.Channel.new<WebhookWork>(std.num.max(wh_count, 1))
+    defer std.sync.Channel.close_drain(move wh_inbox) { move item =>
+        let WebhookWork { hub: dropped, .. } = move item
+        dropped.release()
+    }
+    let widx = 0u64
+    for hub in move wh_hubs {
+        let ep = webhook_cfgs[widx].clone()
+        match wh_inbox.try_send(WebhookWork { hub: move hub, ep, idx: widx }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let WebhookWork { hub: dropped, .. } = move item
+                dropped.release()
+            }
+        }
+        widx += 1
+    }
+
+    let (log_sink_bus, ls_hubs, ls_mon): (Option<server.SharedLogSinkBus>, Vec<server.LogSinkHub>, Option<server.LogSinkMonitor>) = if !log_sink_cfgs.is_empty() {
+        let (lb, hubs, mon) = server.SharedLogSinkBus.open(settings.server, settings.spool) catch {
+            why => { say("cannot open shared log sink store: $why"); return 1 }
+        }
+        (.Some(move lb), move hubs, move mon)
+    } else {
+        (.None, Vec.new_linear<server.LogSinkHub>(), .None)
+    }
+    defer {
+        if move log_sink_bus is .Some(lb) { lb.release() }
+        if move ls_mon is .Some(m) { m.release() }
+    }
+    let ls_count = ls_hubs.len()
+    let ls_inbox = std.sync.Channel.new<LogSinkWork>(std.num.max(ls_count, 1))
+    defer std.sync.Channel.close_drain(move ls_inbox) { move item =>
+        let LogSinkWork { hub: dropped, cfg: dropped_cfg, .. } = move item
+        vault.wipe_vec(mut dropped_cfg.password)
+        vault.wipe_vec(mut dropped_cfg.token)
+        dropped.release()
+    }
+    let lidx = 0u64
+    for shub in move ls_hubs {
+        let sc = log_sink_cfgs[lidx].clone()
+        match ls_inbox.try_send(LogSinkWork { hub: move shub, cfg: sc, idx: lidx }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let LogSinkWork { hub: dropped, cfg: dropped_cfg, .. } = move item
+                vault.wipe_vec(mut dropped_cfg.password)
+                vault.wipe_vec(mut dropped_cfg.token)
+                dropped.release()
+            }
+        }
+        lidx += 1
+    }
+    wipe_log_sinks_secrets(mut settings.server.log_sinks)
+
+    let memory_pool: Option<server.SharedMemoryPool> = if settings.server.memory.enabled() {
+        .Some(server.SharedMemoryPool.new(count))
+    } else { .None }
+    defer { if move memory_pool is .Some(mp) { mp.release() } }
+
+    let (shared_throttle, redis_ch): (Option<cluster.ThrottleHandle>, Option<std.sync.Channel<u8>>) = if redis_cfg is .Some(rcfg) {
+        let th = cluster.ThrottleHandle.new(rcfg) catch {
+            std.sys.IoError { kind, .. } => { say("cannot initialize shared Redis throttle: ${kind.message()}"); return 1 }
+        }
+        (.Some(move th), .Some(std.sync.Channel.new<u8>(1)))
+    } else {
+        (.None, .None)
+    }
+    defer {
+        if move shared_throttle is .Some(th) { th.release() }
+        if move redis_ch is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    }
+
+    let delivery_hub: Option<server.SharedDeliveryHub> = if deliv_w > 0 {
+        .Some(server.SharedDeliveryHub.new(settings.server, [], count))
+    } else { .None }
+    defer { if move delivery_hub is .Some(dh) { dh.release() } }
+
+    let lookup_jobs = std.sync.Channel.new<WorkerJob>(LOOKUP_SLOTS)
+    defer std.sync.Channel.release(move lookup_jobs)
+    let lookup_answers = Vec.new<std.sync.Channel<server.Found>>()
+    if direct_mx {
+        for _ in 0..count {
+            lookup_answers.push(std.sync.Channel.new<server.Found>(LOOKUP_SLOTS))
+        }
+    }
+    defer {
+        std.Vec.drain_with(move lookup_answers) { move ch =>
+            std.sync.Channel.close(ch)
+            std.sync.Channel.release(move ch)
+        }
+    }
+
+    let auth_jobs = std.sync.Channel.new<server.AuthRequest>(AUTH_SLOTS)
+    defer std.sync.Channel.release(move auth_jobs)
+    let auth_answers = Vec.new<std.sync.Shared<std.sync.Mutex<Vec<server.AuthDone>>>>()
+    if auth_on {
+        for _ in 0..count {
+            auth_answers.push(std.sync.Shared.new_mutex<Vec<server.AuthDone>>([]))
+        }
+    }
+    defer {
+        std.Vec.drain_with(move auth_answers) { move a => std.sync.Shared.release_mutex(move a) }
+    }
+
+    let live_api: Option<std.sync.Shared<std.sync.Mutex<server.ApiConfig>>> = if settings.server.api is .Some(a) {
+        .Some(std.sync.Shared.new_mutex(a.clone()))
+    } else { .None }
+    defer { if move live_api is .Some(la) { std.sync.Shared.release_mutex(move la) } }
+
+    let reload_stats = std.sync.Shared.new_mutex(server.CoordinatorReloadStats {})
+    defer std.sync.Shared.release_mutex(move reload_stats)
+
+    let reload_ch: Option<std.sync.Channel<server.CoordinatorReloadReq>> = if has_api {
+        .Some(std.sync.Channel.new<server.CoordinatorReloadReq>(4))
+    } else { .None }
+    defer {
+        if move reload_ch is .Some(ch) {
+            std.sync.Channel.close_drain(move ch) { move req => server.release_coord_reload_req(move req) }
+        }
+    }
+
     let ready = std.sync.Channel.new<Inbox>(count)
+    defer std.sync.Channel.close_drain(move ready) { move inbox => release_inbox(move inbox) }
     let start = std.sync.Channel.new<bool>(0)
+    defer std.sync.Channel.release(move start)
     let journal = std.sync.Shared.new_mutex<u8>(0)
+    defer std.sync.Shared.release_mutex(move journal)
     let failed = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move failed)
     let budget = std.sync.Shared.new_mutex(server.LoginBudget.new(settings.server))
     defer std.sync.Shared.release_mutex(move budget)
     let reload_bus = new_worker_reload_bus(settings.workers)
     defer release_worker_reload_bus(move reload_bus)
+    let auth_wakers = new_shared_wakers(Vec.new_linear<std.sys.Waker>())
+    defer release_shared_wakers(move auth_wakers)
     let parent_id = std.sync.Shared.new_mutex(std.mem.replace(mut settings.identity, .None))
     defer {
         std.sync.Shared.with_mutex(parent_id, { mut slot =>
@@ -415,46 +1101,304 @@ priv fn serve_workers(move settings: Settings, config_path: str, baseline: Resta
         })
         std.sync.Shared.release_mutex(move parent_id)
     }
+
+    // Prepare per-worker linear handles in a channel so every forked worker claims its own.
+    let init_ch = std.sync.Channel.new<WorkerHandles>(count)
+    defer std.sync.Channel.close_drain(move init_ch) { move h => release_worker_handles(move h) }
+    for i in 0..count {
+        let h = WorkerHandles {
+            index: i,
+            shaping: if shaping_handle is .Some(sh) { .Some(sh.share()) } else { .None },
+            suppression: if suppression_handle is .Some(sp) { .Some(sp.share()) } else { .None },
+            reports: if report_store is .Some(rp) { .Some(rp.share()) } else { .None },
+            dmarc: if dmarc_reports is .Some(dm) { .Some(dm.share()) } else { .None },
+            webhooks: if webhook_bus is .Some(wb) { .Some(wb.share()) } else { .None },
+            log_sinks: if log_sink_bus is .Some(lb) { .Some(lb.share()) } else { .None },
+            memory: if memory_pool is .Some(mp) { .Some(mp.share()) } else { .None },
+            throttle: if shared_throttle is .Some(th) { .Some(th.share()) } else { .None },
+            redis_wake: if redis_ch is .Some(rch) { .Some(rch.sink()) } else { .None },
+            delivery: if delivery_hub is .Some(dh) { .Some(dh.worker_attach(i)) } else { .None },
+            auth_jobs: if auth_on { .Some(auth_jobs.sink()) } else { .None },
+            auth_answers: if auth_on { .Some(auth_answers[i].share()) } else { .None },
+        }
+        match init_ch.try_send(move h) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { release_worker_handles(move item); return 1 }
+        }
+    }
+
+    let redis_inbox = std.sync.Channel.new<RedisWork>(1)
+    defer std.sync.Channel.close_drain(move redis_inbox) { move item =>
+        let RedisWork { hub: dropped, .. } = move item
+        dropped.release()
+    }
+    let api_inbox = std.sync.Channel.new<CoordApiWork>(1)
+    defer std.sync.Channel.close_drain(move api_inbox) { move item => release_coord_api_work(move item) }
+
+    let policies = std.sync.Shared.new_mutex<server.PolicyCache>(server.PolicyCache.new())
+    defer std.sync.Shared.release_mutex(move policies)
+
+    let wh_flush = std.sync.Atomic.new(false)
+    let bg_stop = std.sync.Atomic.new(false)
+    let api_stop = std.sync.Atomic.new(false)
+    let resolver_cfg = settings.resolver.clone()
+    let allow_local = settings.allow_local
+    let transport_opt = settings.transport.clone()
+    let psl = settings.psl.clone()
     let code: u8 = 0
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
-        for i in 0..count {
+        for _ in 0..count {
             tasks.push_linear(fork {
-                run_worker(settings, parent_id, budget, address, i, ready, start, stop, journal, failed, reload_bus)
+                run_worker(settings, parent_id, budget, host, init_ch, lookup_jobs, lookup_answers, ready, start, stop, journal, failed, reload_bus, reserved_bg)
             })
         }
-        let inboxes = Vec.new_linear<Inbox>()
+        let raw_inboxes = Vec.new_linear<Option<Inbox>>()
+        for _ in 0..count { raw_inboxes.push_linear(.None) }
         for _ in 0..count {
             let inbox = ready.recv() catch { std.sync.ChannelClosed { .. } => { code = 1; break } }
-            inboxes.push_linear(move inbox)
+            let slot_idx = inbox.worker_idx
+            if slot_idx < count {
+                let prev = std.mem.replace(mut raw_inboxes[slot_idx], .Some(move inbox))
+                if move prev is .Some(old) { release_inbox(move old) }
+            } else {
+                release_inbox(move inbox)
+                code = 1
+                break
+            }
+        }
+        let inboxes = Vec.new_linear<Inbox>()
+        std.Vec.drain_with(move raw_inboxes) { move slot =>
+            if move slot is .Some(ib) { inboxes.push_linear(move ib) } else { code = 1 }
         }
         // Every worker has loaded its private OpenSSL TLS context; wipe the shared copy.
         std.sync.Shared.with_mutex(parent_id, { mut slot =>
             let done_id = std.mem.replace(mut slot, .None)
             wipe_identity_secret(move done_id)
         })
-        if code == 0 {
-            code = listen_workers(settings, inboxes, start, watcher, stop, config_path, baseline, ring, vault_rt, budget, reload_bus, journal, failed)
+
+        let bg_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let api_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
+        if code == 0 && inboxes.len() == count {
+            // Wire wakers from ready workers into shared background services.
+            if delivery_hub is .Some(dh) {
+                let startup_priors = Vec.new<str>()
+                let dw = Vec.new_linear<std.sys.Waker>()
+                for i in 0..inboxes.len() {
+                    for h in inboxes[i].prior_policies {
+                        if !startup_priors.contains(h) { startup_priors.push(h.clone()) }
+                    }
+                    if std.mem.replace(mut inboxes[i].delivery_wake, .None) is .Some(w) { dw.push_linear(move w) }
+                }
+                if !startup_priors.is_empty() {
+                    dh.publish_config(settings.server, startup_priors)
+                }
+                dh.set_wakers(move dw)
+                for _ in 0..dh.width {
+                    bg_tasks.push_linear(fork { run_shared_delivery_worker(delivery_hub, resolver_cfg, bg_stop) })
+                }
+            }
+            if auth_on {
+                let aw = Vec.new_linear<std.sys.Waker>()
+                for i in 0..inboxes.len() {
+                    if std.mem.replace(mut inboxes[i].auth_wake, .None) is .Some(w) { aw.push_linear(move w) }
+                }
+                set_shared_wakers(auth_wakers, move aw)
+                for i in 0..auth_w {
+                    bg_tasks.push_linear(fork {
+                        run_shared_auth_worker(auth_jobs, auth_answers, resolver_cfg, psl, portion(AUTH_CACHE_SIZE, i, auth_w), auth_wakers, bg_stop)
+                    })
+                }
+            }
+            if direct_mx {
+                for i in 0..lookup_w {
+                    bg_tasks.push_linear(fork {
+                        run_shared_lookup_worker(lookup_jobs, lookup_answers, resolver_cfg, allow_local, portion(CACHE_SIZE, i, lookup_w), transport_opt, policies, bg_stop)
+                    })
+                }
+            }
+            for _ in 0..wh_count {
+                bg_tasks.push_linear(fork { run_webhook_worker(wh_inbox, resolver_cfg, wh_flush, bg_stop) })
+            }
+            for _ in 0..ls_count {
+                bg_tasks.push_linear(fork { run_log_sink_worker(ls_inbox, resolver_cfg, wh_flush, bg_stop) })
+            }
+            if has_redis {
+                if redis_cfg is .Some(rcfg) {
+                    if shared_throttle is .Some(th) {
+                        if std.mem.replace(mut redis_ch, .None) is .Some(rch) {
+                            let rw = Vec.new_linear<std.sys.Waker>()
+                            for i in 0..inboxes.len() {
+                                if std.mem.replace(mut inboxes[i].redis_wake, .None) is .Some(w) { rw.push_linear(move w) }
+                            }
+                            if (try rw.pop_linear()) is .Ok(primary) {
+                                let rhub = server.RedisHub.new_multi(th.share(), move rch, move primary, move rw)
+                                match redis_inbox.try_send(RedisWork { hub: move rhub, cfg: rcfg.clone() }) {
+                                    .Ok(_) => bg_tasks.push_linear(fork { run_cluster_redis_worker(redis_inbox, resolver_cfg, bg_stop) })
+                                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                        let RedisWork { hub: dropped, .. } = move item
+                                        dropped.release()
+                                    }
+                                }
+                            } else {
+                                std.Vec.drain_with(move rw) { move w => w.release() }
+                                std.sync.Channel.close(rch)
+                                std.sync.Channel.release(move rch)
+                            }
+                        }
+                    }
+                }
+            }
+            if has_api {
+                if std.mem.replace(mut api_listener, .None) is .Some(lfd) {
+                    if live_api is .Some(la) {
+                        let rpc_sinks = Vec.new_linear<std.sync.Sink<server.WorkerRpc>>()
+                        let api_wakers = Vec.new_linear<std.sys.Waker>()
+                        for i in 0..inboxes.len() {
+                            if std.mem.replace(mut inboxes[i].rpc, .None) is .Some(r) { rpc_sinks.push_linear(move r) }
+                            if std.mem.replace(mut inboxes[i].api_wake, .None) is .Some(w) { api_wakers.push_linear(move w) }
+                        }
+                        let coord_api = server.CoordinatorApi.new(
+                            settings.server,
+                            la,
+                            count,
+                            move rpc_sinks,
+                            move api_wakers,
+                            if shaping_handle is .Some(sh) { .Some(sh.share()) } else { .None },
+                            if suppression_handle is .Some(sp) { .Some(sp.share()) } else { .None },
+                            if dmarc_reports is .Some(dm) { .Some(dm.share()) } else { .None },
+                            if webhook_bus is .Some(wb) { .Some(wb.share()) } else { .None },
+                            if log_sink_bus is .Some(lb) { .Some(lb.share()) } else { .None },
+                            if shared_throttle is .Some(th) { .Some(th.share()) } else { .None },
+                            if memory_pool is .Some(mp) { .Some(mp.share()) } else { .None },
+                            if reload_ch is .Some(rc) { .Some(rc.sink()) } else { .None },
+                            reload_stats,
+                        )
+                        match api_inbox.try_send(CoordApiWork { api: move coord_api, listener: move lfd }) {
+                            .Ok(_) => api_tasks.push_linear(fork { run_coord_api_worker(api_inbox, journal, failed, api_stop) })
+                            .Err(.Full { item }) | .Err(.Closed { item }) => release_coord_api_work(move item)
+                        }
+                    } else { std.sys.Net.close_quiet(move lfd) }
+                }
+            }
+
+            code = listen_workers(
+                settings, inboxes, start, watcher, stop, config_path, baseline, ring, vault_rt,
+                budget, reload_bus, journal, failed,
+                shaping_handle,
+                live_api,
+                delivery_hub,
+                reload_ch,
+                reload_stats,
+            )
         }
+
+        // Shutdown sequence: fail-close and drain any queued reload requests BEFORE joining
+        // the coordinator API task (preventing a reload-vs-SIGTERM shutdown deadlock), then
+        // drain mail workers, flush DMARC/webhooks/log sinks, and stop background pools.
+        api_stop.store(true, .Release)
+        if reload_ch is .Some(rch) {
+            std.sync.Channel.close(rch)
+            while rch.try_recv() is .Ok(req) {
+                req.respond(503, reload_error_json("reload_unavailable", "config", "server is shutting down", true))
+            }
+        }
+        std.sync.Channel.close(api_inbox)
+        std.Vec.drain_with(move api_tasks) { move t => std.tasks.Task.join_ok(move t) }
+
         std.sync.Channel.close(start)
         stop.store(true, .Release)
         for inbox in inboxes { inbox.wake.wake() }
         std.Vec.drain_with(move tasks) { move task => if std.tasks.Task.join_ok(move task) != 0 { code = 1 } }
         std.Vec.drain_with(move inboxes) { move inbox => release_inbox(move inbox) }
+
+        if dmarc_reports is .Some(dm) {
+            let flush_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
+            let extra = dm.flush_on_shutdown(flush_s)
+            if !extra.is_empty() { write_worker_reload_line(journal, failed, extra.view_of()) }
+        }
+        if wh_count > 0 || ls_count > 0 {
+            wh_flush.store(true, .Release)
+            let flush_end = std.sys.Clock.now() / 1_000_000 + WEBHOOK_FLUSH_MS
+            while std.sys.Clock.now() / 1_000_000 < flush_end {
+                let wh_ok = if wh_mon is .Some(ref_mon) { ref_mon.caught_up() } else { true }
+                let ls_ok = if ls_mon is .Some(ref_smon) { ref_smon.caught_up() } else { true }
+                if wh_ok && ls_ok { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+        bg_stop.store(true, .Release)
+        std.sync.Channel.close(lookup_jobs)
+        for ch in lookup_answers { std.sync.Channel.close(ch) }
+        std.sync.Channel.close(auth_jobs)
+        std.sync.Channel.close(wh_inbox)
+        std.sync.Channel.close(ls_inbox)
+        std.sync.Channel.close(redis_inbox)
+        if delivery_hub is .Some(dh) { dh.stop() }
+        std.Vec.drain_with(move bg_tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
-    std.sync.Channel.release(move start)
-    std.sync.Shared.release_mutex(move journal)
-    std.sync.Channel.close_drain(move ready) { move inbox => release_inbox(move inbox) }
     code
 }
 
-priv fn run_worker(settings: Settings, shared_id: std.sync.Shared<std.sync.Mutex<Option<ossl.Identity>>>, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, address: dns.Address, i: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, journal: std.sync.Shared<std.sync.Mutex<u8>>, failed: std.sync.Shared<std.sync.Atomic<bool>>, reload_bus: WorkerReloadBus) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.NativeTls, policy.Policy } {
+priv fn run_worker(
+    settings: Settings,
+    shared_id: std.sync.Shared<std.sync.Mutex<Option<ossl.Identity>>>,
+    budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>,
+    host: Option<dns.Address>,
+    init_ch: std.sync.Channel<WorkerHandles>,
+    lookup_jobs: std.sync.Channel<WorkerJob>,
+    lookup_answers: Vec<std.sync.Channel<server.Found>>,
+    ready: std.sync.Channel<Inbox>,
+    start: std.sync.Channel<bool>,
+    stop: std.sync.Atomic<bool>,
+    journal: std.sync.Shared<std.sync.Mutex<u8>>,
+    failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    reload_bus: WorkerReloadBus,
+    reserved_bg: u64,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.NativeTls, policy.Policy } {
+    let handles = init_ch.recv() catch { std.sync.ChannelClosed { .. } => { std.sync.Channel.close(ready); return 1 } }
+    let i = handles.index
+    let shaping_layer_handle: Option<shaping.Handle> = if handles.shaping is .Some(sh) { .Some(sh.share()) } else { .None }
+    defer { if move shaping_layer_handle is .Some(sh) { sh.release() } }
+    let handles_slot: Option<WorkerHandles> = .Some(move handles)
+    defer { if move handles_slot is .Some(rem) { release_worker_handles(move rem) } }
     let result: u8 = try {
         // Build private client and server contexts for this loop before
         // announcing readiness. No TLS session crosses worker boundaries.
         let worker_id = std.sync.Shared.with_mutex(shared_id, { slot => slot.clone() })
-        provide { ossl.Tls(move worker_id), SmartHost(address, settings.smart_host_name), WorkerJournal(journal, failed) } {
-            worker_loop(settings, budget, i, ready, start, stop, failed, reload_bus)
+        match host {
+            .Some(address) => {
+                if shaping_layer_handle is .Some(sh) {
+                    provide { ossl.Tls(move worker_id), shaping.Layer(sh), SmartHost(address, settings.smart_host_name), WorkerJournal(journal, failed) } {
+                        let .Some(h) = std.mem.replace(mut handles_slot, .None) else { return 1 }
+                        worker_loop(settings, budget, i, move h, ready, start, stop, failed, reload_bus, reserved_bg)
+                    }
+                } else {
+                    provide { ossl.Tls(move worker_id), SmartHost(address, settings.smart_host_name), WorkerJournal(journal, failed) } {
+                        let .Some(h) = std.mem.replace(mut handles_slot, .None) else { return 1 }
+                        worker_loop(settings, budget, i, move h, ready, start, stop, failed, reload_bus, reserved_bg)
+                    }
+                }
+            }
+            .None => {
+                if i >= lookup_answers.len() {
+                    say("worker $i missing DNS answer channel")
+                    return 1
+                }
+                let ans_ch = lookup_answers[i]
+                if shaping_layer_handle is .Some(sh) {
+                    provide { ossl.Tls(move worker_id), shaping.Layer(sh), SharedBackgroundLookup(i, lookup_jobs, ans_ch), WorkerJournal(journal, failed) } {
+                        let .Some(h) = std.mem.replace(mut handles_slot, .None) else { return 1 }
+                        worker_loop(settings, budget, i, move h, ready, start, stop, failed, reload_bus, reserved_bg)
+                    }
+                } else {
+                    provide { ossl.Tls(move worker_id), SharedBackgroundLookup(i, lookup_jobs, ans_ch), WorkerJournal(journal, failed) } {
+                        let .Some(h) = std.mem.replace(mut handles_slot, .None) else { return 1 }
+                        worker_loop(settings, budget, i, move h, ready, start, stop, failed, reload_bus, reserved_bg)
+                    }
+                }
+            }
         }
     } catch { secure.Failed { why } => { say("cannot start worker $i TLS: $why"); 1 } }
     if result != 0 { std.sync.Channel.close(ready) }

@@ -403,6 +403,121 @@ pub fn Server.take_reload_request(mut s: Server) -> bool {
     true
 }
 
+/// Per-worker staged Phase 1 reload state (validated pools, DKIM compatibility, and
+/// durable signing-policy compatibility snapshot with rollback on abort).
+pub struct StagedWorkerReload {
+    priv migration: Option<mta.PoolMigration> = .None
+    priv next_prior: Option<Vec<str>> = .None
+    priv old_eff_policy: str = ""
+    priv persisted_prior: bool = false
+}
+
+/// Phase 1 helper for multi-worker mode: runs full per-worker validation (`has_removed_label_pool`,
+/// `dkim_setup_compatible` for `sign_on_delivery`/deferred-template mail, durable signing-policy
+/// history persistence, and read-only pool migration validation) BEFORE the coordinator commits.
+pub fn Server.prepare_worker_reload(mut s: Server, sp: ReloadServerPatch, ep: mta.ReloadPatch) -> Result<StagedWorkerReload, ReloadError> needs { std.sys.Fs } {
+    if s.engine.has_removed_label_pool(ep.pools.view_of()) is .Some(pool_name) {
+        return .Err(ReloadError {
+            code: "pool_in_use",
+            field: "pool",
+            detail: "cannot remove egress pool \"$pool_name\" while queued messages are rebound to it",
+        })
+    }
+    let next_prior: Option<Vec<str>> = .None
+    let old_eff_policy = if !s.config.signing_policy.is_empty() {
+        s.config.signing_policy
+    } else {
+        s.config.deferred_signing_policy
+    }
+    let new_eff_policy = if !sp.signing_policy.is_empty() {
+        sp.signing_policy
+    } else {
+        sp.deferred_signing_policy
+    }
+    let late_signing = (s.config.api is .Some(a) && (a.sign_on_delivery || a.templates)) || s.engine.has_deferred_marker()
+    if late_signing && !old_eff_policy.is_empty() && old_eff_policy != new_eff_policy {
+        let outstanding = s.engine.held() > 0 || s.sealing > 0 || !s.seals.is_empty() || s.delivering > 0 || s.xfer_inflight > 0
+        if outstanding {
+            for old_setup in s.config.signing {
+                if !dkim_setup_compatible(old_setup, sp.signing.view_of()) {
+                    return .Err(ReloadError {
+                        code: "dkim_in_use",
+                        field: "dkim",
+                        detail: "cannot remove or incompatibly alter DKIM identity for \"${old_setup.domain}\" while delivery-signed or deferred-template messages are queued or in flight",
+                    })
+                }
+            }
+            let updated = s.prior_policies.clone()
+            if !updated.contains(old_eff_policy) {
+                if updated.len() >= MAX_DURABLE_PRIOR_POLICIES {
+                    return .Err(ReloadError {
+                        code: "dkim_in_use",
+                        field: "dkim",
+                        detail: "too many outstanding delivery signing generations; drain queued mail before reloading DKIM again",
+                    })
+                }
+                updated.push(old_eff_policy.clone())
+            }
+            next_prior = .Some(move updated)
+        } else if !s.prior_policies.is_empty() {
+            next_prior = .Some(Vec.new<str>())
+        }
+    }
+    let migration = match s.engine.prepare_pool_migration(ep.pools.view_of()) {
+        .Ok(m) => move m
+        .Err(why) => return .Err(ReloadError {
+            code: "spool_io",
+            field: "pool",
+            detail: "cannot verify queued message envelopes for pool migration: $why",
+        })
+    }
+    let persisted_prior = false
+    if next_prior is .Some(pp) {
+        s.engine.persist_signing_policy_state(new_eff_policy, pp.clone(), old_eff_policy, s.prior_policies.clone()) catch {
+            std.sys.IoError { kind, .. } => return .Err(ReloadError {
+                code: "spool_io",
+                field: "dkim",
+                detail: "cannot persist durable signing policy history: ${kind.message()}",
+            })
+        }
+        persisted_prior = true
+    }
+    .Ok(StagedWorkerReload {
+        migration: move migration,
+        next_prior: move next_prior,
+        old_eff_policy: old_eff_policy.clone(),
+        persisted_prior,
+    })
+}
+
+pub fn StagedWorkerReload.effective_priors(st: StagedWorkerReload, fallback: Vec<str>) -> Vec<str> {
+    match st.next_prior {
+        .Some(pp) => pp.clone()
+        .None => fallback
+    }
+}
+
+pub fn Server.prior_signing_policies(s: Server) -> Vec<str> { s.prior_policies.clone() }
+
+/// Rolls back any durable signing-policy snapshot written during Phase 1 on abort.
+pub fn Server.abort_worker_reload(mut s: Server, staged: StagedWorkerReload) needs { std.sys.Fs } {
+    if staged.persisted_prior {
+        let _ = try s.engine.persist_signing_policy_state(staged.old_eff_policy, s.prior_policies.clone(), "", [])
+    }
+}
+
+/// Phase 2 commit for a worker: commits `prior_policies` and installs validated patches.
+pub fn Server.commit_worker_reload(mut s: Server, move sp: ReloadServerPatch, move ep: mta.ReloadPatch, move staged: StagedWorkerReload) needs { std.sys.Fs, std.sys.Clock, policy.Policy } {
+    let StagedWorkerReload { migration, next_prior, .. } = move staged
+    if move next_prior is .Some(pp) {
+        s.prior_policies = move pp
+        s.engine.set_prior_policies(s.prior_policies.clone())
+        let eff_policy = if !sp.signing_policy.is_empty() { sp.signing_policy } else { sp.deferred_signing_policy }
+        let _ = try s.engine.persist_signing_policy_state(eff_policy, s.prior_policies.clone(), "", [])
+    }
+    s.apply_worker_reload_with(move sp, move ep, move migration)
+}
+
 /// Phase 1 helper for multi-worker mode: validates all live queued envelopes on this
 /// worker read-only BEFORE the coordinator commits keys, quotas, or patches.
 pub fn Server.prepare_worker_migration(s: Server, pools: [mta.Pool]) -> Result<Option<mta.PoolMigration>, str> needs { std.sys.Fs } {

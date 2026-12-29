@@ -1,0 +1,163 @@
+/// RFC 2033 LMTP client state machine unit tests.
+namespace smtp
+
+priv fn lmtp_play(tls: TlsMode, encrypted: bool, lines: str, batches: Vec<LmtpOutgoing>, body: [u8]) -> (str, str) {
+    let script = lines.split("|")
+    let c = Client.new_lmtp("me.example", tls, encrypted)
+    let out = std.bytes.Bytes.new()
+    let events = ""
+    let next: u64 = 0
+    let batch_idx: u64 = 0
+    for _ in 0..300 {
+        match c.step(mut out) {
+            .NeedInput => {
+                if next == script.len() { events.push("waiting"); break }
+                c.feed(std.bytes.of_str("${script[next].replace(";", "\r\n")}\r\n"))
+                next += 1
+            }
+            .StartTls => { events.push("tls "); out.push_str("<tls>"); c.tls_started(mut out) }
+            .Ready => {
+                if batch_idx >= batches.len() { events.push("ready"); break }
+                let b = batches[batch_idx].clone()
+                batch_idx += 1
+                c.send_lmtp(move b, mut out)
+            }
+            .SendBody => c.push_body(body, mut out)
+            .Delivered { reply } => events.push("del:${reply.code.to_u64()} ")
+            .Refused { reply } => events.push("ref:${reply.code.to_u64()} ")
+            .RecipientDelivered { index, reply } => events.push("rdel:$index:${reply.code.to_u64()} ")
+            .RecipientRefused { index, reply } => events.push("rref:$index:${reply.code.to_u64()} ")
+            .Down { why } => { events.push("down:$why"); break }
+        }
+    }
+    (events, out.to_str() ?? "?")
+}
+
+test "LMTP sends LHLO and never falls back to HELO" {
+    let batch: Vec<LmtpOutgoing> = [LmtpOutgoing { sender: "a@example.org", recipients: ["u1@local.example"], size: 4, eight_bit: false }]
+    let (ev, sent) = lmtp_play(.Off, false, "220 lmtp.example|250-lmtp.example;250 ENHANCEDSTATUSCODES|250 ok|250 ok|354 go|250 2.0.0 ok", batch, b"hi\r\n")
+    assert ev == "rdel:0:250 ready"
+    assert sent == "LHLO me.example\r\nMAIL FROM:<a@example.org>\r\nRCPT TO:<u1@local.example>\r\nDATA\r\nhi\r\n.\r\n"
+
+    // 500/502 to LHLO must close connection, never send HELO.
+    let (ev2, sent2) = lmtp_play(.Off, false, "220 smtp.example|502 unknown command", [], b"hi\r\n")
+    assert ev2.starts_with("down:") && !sent2.contains("HELO") && sent2 == "LHLO me.example\r\n"
+}
+
+test "LMTP STARTTLS re-greets with LHLO and implicit TLS skips STARTTLS" {
+    let batch: Vec<LmtpOutgoing> = [LmtpOutgoing { sender: "a@example.org", recipients: ["u1@local.example"], size: 4, eight_bit: false }]
+    let (ev, sent) = lmtp_play(.Required, false, "220 lmtp|250-lmtp;250 STARTTLS|220 go|250-lmtp;250 PIPELINING|250 ok;250 ok;354 go|250 ok", batch.clone(), b"hi\r\n")
+    assert ev == "tls rdel:0:250 ready"
+    assert sent.starts_with("LHLO me.example\r\nSTARTTLS\r\n<tls>LHLO me.example\r\n")
+
+    // Implicit TLS (`lmtps://`): already encrypted, does not send STARTTLS.
+    let (ev2, sent2) = lmtp_play(.Required, true, "220 lmtps|250-lmtps;250 STARTTLS|250 ok|250 ok|354 go|250 ok", batch, b"hi\r\n")
+    assert ev2 == "rdel:0:250 ready"
+    assert !sent2.contains("STARTTLS") && sent2.starts_with("LHLO me.example\r\nMAIL FROM:")
+}
+
+test "LMTP multi-recipient post-DATA mixed 250/450/550 replies in exact order and connection reuse" {
+    let b1 = LmtpOutgoing {
+        sender: "sender@example.org",
+        recipients: ["ok@local.example", "temp@local.example", "bad@local.example"],
+        size: 4, eight_bit: false,
+    }
+    let b2 = LmtpOutgoing {
+        sender: "sender@example.org",
+        recipients: ["next@local.example"],
+        size: 4, eight_bit: false,
+    }
+    // All 3 per-recipient final replies delivered in one TCP burst, then reuse connection for b2.
+    let script = "220 lmtp|250-lmtp;250-PIPELINING;250 ENHANCEDSTATUSCODES|250 ok;250 ok;250 ok;250 ok;354 go|250 2.0.0 ok;451 4.2.0 quota;550 5.1.1 unknown|250 ok;250 ok;354 go|250 2.0.0 next"
+    let (ev, sent) = lmtp_play(.Off, false, script, [b1, b2], b"hi\r\n")
+    assert ev == "rdel:0:250 rref:1:451 rref:2:550 rdel:0:250 ready"
+    assert sent.contains("RCPT TO:<ok@local.example>\r\nRCPT TO:<temp@local.example>\r\nRCPT TO:<bad@local.example>\r\nDATA\r\nhi\r\n.\r\n")
+    assert sent.contains("MAIL FROM:<sender@example.org>\r\nRCPT TO:<next@local.example>\r\nDATA\r\nhi\r\n.\r\n")
+}
+
+test "LMTP mixed RCPT refusals only read DATA replies for accepted recipients" {
+    let b = LmtpOutgoing {
+        sender: "sender@example.org",
+        recipients: ["bad0@local.example", "ok1@local.example", "temp2@local.example", "ok3@local.example"],
+        size: 4, eight_bit: false,
+    }
+    // With pipelining: RCPT 0 -> 550, RCPT 1 -> 250, RCPT 2 -> 452, RCPT 3 -> 251, DATA -> 354,
+    // then ONLY 2 post-DATA replies for indices 1 and 3!
+    let script = "220 lmtp|250-lmtp;250 PIPELINING|250 ok;550 5.1.1 no0;250 ok1;452 4.2.2 full2;251 ok3;354 go|250 2.0.0 ok1;450 4.2.0 busy3"
+    let (ev, _) = lmtp_play(.Off, false, script, [b.clone()], b"hi\r\n")
+    assert ev == "rref:0:550 rref:2:452 rdel:1:250 rref:3:450 ready"
+
+    // Without pipelining: lockstep RCPT commands, same exact verdicts.
+    let lockstep = "220 lmtp|250 lmtp|250 ok|550 5.1.1 no0|250 ok1|452 4.2.2 full2|251 ok3|354 go|250 2.0.0 ok1;450 4.2.0 busy3"
+    let (ev2, _) = lmtp_play(.Off, false, lockstep, [b], b"hi\r\n")
+    assert ev2 == "rref:0:550 rref:2:452 rdel:1:250 rref:3:450 ready"
+}
+
+test "LMTP all recipients refused at RCPT or MAIL or DATA resets cleanly and reuses connection" {
+    let b1 = LmtpOutgoing { sender: "s@example.org", recipients: ["a@local.example", "b@local.example"], size: 4, eight_bit: false }
+    let b2 = LmtpOutgoing { sender: "s@example.org", recipients: ["c@local.example"], size: 4, eight_bit: false }
+
+    // All RCPTs refused (pipelined): DATA gets 503, then RSET -> 250, then b2 succeeds!
+    let (ev1, sent1) = lmtp_play(.Off, false, "220 lmtp|250-lmtp;250 PIPELINING|250 ok;550 no a;451 temp b;503 no valid rcpts|250 rset ok|250 ok;250 ok;354 go|250 ok c", [b1.clone(), b2.clone()], b"hi\r\n")
+    assert ev1 == "rref:0:550 rref:1:451 rdel:0:250 ready"
+    assert sent1.contains("DATA\r\nRSET\r\nMAIL FROM:")
+
+    // MAIL FROM refused (pipelined): drains RCPT + DATA replies, sends RSET, reuses connection!
+    let (ev2, _) = lmtp_play(.Off, false, "220 lmtp|250-lmtp;250 PIPELINING|550 bad sender;503 no mail;503 no mail;503 no data|250 rset ok|250 ok;250 ok;354 go|250 ok c", [b1.clone(), b2.clone()], b"hi\r\n")
+    assert ev2 == "rref:0:550 rref:1:550 rdel:0:250 ready"
+
+    // DATA refused (451): both accepted recipients get 451, RSET, then b2 succeeds!
+    let (ev3, _) = lmtp_play(.Off, false, "220 lmtp|250-lmtp;250 PIPELINING|250 ok;250 ok;250 ok;451 disk full|250 rset ok|250 ok;250 ok;354 go|250 ok c", [b1, b2], b"hi\r\n")
+    assert ev3 == "rref:0:451 rref:1:451 rdel:0:250 ready"
+}
+
+test "LMTP BDAT CHUNKING multi-recipient per-recipient replies" {
+    let b = LmtpOutgoing {
+        sender: "s@example.org",
+        recipients: ["u0@local.example", "u1@local.example"],
+        size: 4, eight_bit: false,
+    }
+    let (ev, sent) = lmtp_play(.Off, false, "220 lmtp|250-lmtp;250-PIPELINING;250 CHUNKING|250 ok;250 ok;250 ok|250 2.0.0 u0;550 5.2.2 u1", [b], b"hi\r\n")
+    assert ev == "rdel:0:250 rref:1:550 ready"
+    assert sent.contains("BDAT 4 LAST\r\nhi\r\n") && !sent.contains("DATA\r\n")
+}
+
+priv fn feed_lmtp_bytes(mut cli: Client, mut out: std.bytes.Bytes, text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let evs = ""
+    for i in 0..raw.len() {
+        cli.feed(raw.view_range(i, i + 1))
+        loop {
+            match cli.step(mut out) {
+                .NeedInput => break
+                .Ready => { evs.push("ready "); break }
+                .SendBody => cli.push_body(b"hi\r\n", mut out)
+                .RecipientDelivered { index, reply } => evs.push("rdel:$index:${reply.code.to_u64()} ")
+                .RecipientRefused { index, reply } => evs.push("rref:$index:${reply.code.to_u64()} ")
+                .Down { .. } => { evs.push("down "); break }
+                _ => break
+            }
+        }
+    }
+    evs
+}
+
+test "LMTP byte-by-byte partial reads and 421 mid-replies preserve delivered verdicts" {
+    let c = Client.new_lmtp("me.example", .Off, false)
+    let out = std.bytes.Bytes.new()
+    assert feed_lmtp_bytes(mut c, mut out, "220 lmtp\r\n250-lmtp\r\n250 PIPELINING\r\n") == "ready "
+    c.send_lmtp(LmtpOutgoing {
+        sender: "s@example.org",
+        recipients: ["a@local.example", "b@local.example", "c@local.example"],
+        size: 4, eight_bit: false,
+    }, mut out)
+    // Recipient 0 delivered (250), recipient 1 bounced (550), then 421 before recipient 2!
+    let evs = feed_lmtp_bytes(mut c, mut out, "250 ok\r\n250 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n250-line1\r\n250 2.0.0 ok0\r\n550 5.1.1 no1\r\n421 4.4.2 shutting down\r\n")
+    assert evs == "rdel:0:250 rref:1:550 down "
+}
+
+test "LMTP rejects premature post-DATA reply before body is sent" {
+    let b = LmtpOutgoing { sender: "s@example.org", recipients: ["a@local.example"], size: 4, eight_bit: false }
+    let (ev, sent) = lmtp_play(.Off, false, "220 lmtp|250-lmtp;250 PIPELINING|250 ok;250 ok;354 go;250 early", [b], b"hi\r\n")
+    assert ev.starts_with("down:") && !sent.contains("hi\r\n")
+}

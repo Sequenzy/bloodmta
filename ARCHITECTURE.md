@@ -87,24 +87,42 @@ the current binding before reusing a connection. OpenSSL verifies TLSA
 associations during the handshake. Session results go to the JSONL journal
 for offline daily aggregation.
 
-## Parallel smart-host relay
+## Outbound LMTP delivery (RFC 2033)
 
-A dispatcher hands accepted sockets from all SMTP listeners to bounded worker
-inboxes in round-robin order. It counts handoffs minus published releases to skip
-full workers. The worker enforces its own share of the connection cap. All queues
-recover before the dispatcher binds any listener. A bind failure closes every
-listener. Shutdown also closes the listeners before draining the workers.
-Each worker owns one poller, its client and server TLS contexts, a scheduler and
-a spool. Source selection includes the worker number and local message ID so that
-equal local IDs can take different routes while retries keep the same route. Its disk
-task syncs one written batch at a time and wakes the poller. The socket loop can
-read the next messages and deliver previously committed mail during that sync.
-Once the write returns, the loop reuses its buffer to stage a second batch.
-Each batch has its own list of senders. Only the completed batch receives replies
-and becomes eligible for delivery. If a sync fails, its senders receive 452 and
-the loop prepends pending retry and finish records to the next batch. It leaves
-a clean boundary between batches when compaction is due. On shutdown or a poll
-error it resolves both batches while the client sockets are still open.
+`pkg/smtp` extends `Client` with an opt-in `.Lmtp` protocol mode (`Client.new_lmtp`)
+that sends `LHLO` (never falling back to `HELO`), supports `STARTTLS` and implicit
+TLS (`lmtps://`), batches multiple accepted `RCPT TO` recipients on one `DATA` or
+`BDAT LAST` transaction, and emits one `RecipientDelivered` or `RecipientRefused`
+event per accepted recipient in exact RFC 2033 reply order. `pkg/peer` provides
+non-blocking `AF_UNIX` stream socket dialing (`dial_unix` / `finish_unix`) for
+`lmtp+unix://` targets. In `pkg/server/outbound.blood`, LMTP connections claim
+matching same-sender/same-body recipients via `Engine.take_lmtp_matching`, retire
+mixed `250`/`4xx`/`5xx` verdicts independently, and requeue only unconfirmed
+recipients on mid-reply disconnect or `421`. Standard SMTP connections never touch
+LMTP flight slots or metrics.
+
+## Multi-worker loops and coordinator API (`workers = 2..8`)
+
+A dispatcher hands accepted `(fd, listener_index)` pairs (`AdoptedClient`) from
+all SMTP listeners to bounded worker inboxes in round-robin order, preserving
+listener identity for `[[proxy_protocol]]`, `[[inbound_auth]]`, `[[report_receiver]]`,
+and `[[arc]]`. It counts handoffs minus published releases to skip full workers.
+Each worker owns one poller, its client and server TLS contexts, a scheduler, and
+an isolated spool shard (`worker-0`..`worker-(N-1)`).
+
+When `[api]` is configured with `workers > 1`, a dedicated `CoordinatorApi` loop
+owns the single `127.0.0.1:<port>` listener, hashes `(username, idempotency_key)`
+deterministically onto the owning worker shard via `WorkerRpc`, aggregates
+`/metrics`, `/v1/metrics`, and `/v1/health`, fans out queue admin mutations in
+parallel, and proxies `POST /api/admin/reload/v1` through the two-phase
+coordinator reload barrier alongside `SIGHUP`. Process-wide subsystems
+(`shaping_files`, `[suppression]`, `[[webhook]]`, `[[log_sink]]`, `[[report_receiver]]`,
+`[dmarc_reporting]`, `[memory]`, `[cluster.redis]`, direct MX DNS, `[[inbound_auth]]`,
+and `[[http_delivery]]`) share a single root-level handle or background pool so
+events never double-fire and roots without optional shared services stay clean
+(`LOCK` + `worker-0..worker-(N-1)`). All queues recover before the dispatcher
+binds any listener, and shutdown closes listeners and stops the coordinator API
+before draining mail workers and flushing shared sinks.
 
 Workers keep an idle smart-host connection for up to 50 ms across brief gaps.
 When the peer advertises PIPELINING on a plaintext connection and there is a
