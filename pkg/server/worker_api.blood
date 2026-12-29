@@ -834,52 +834,194 @@ priv fn coord_admin_cancel(c: CoordinatorApi, body: str, at_ms: u64) -> Answer {
 }
 
 priv fn coord_admin_read(c: CoordinatorApi, base: str, full_path: str, at_ms: u64) -> Answer {
-    let replies = coord_fanout(c, { _ => .AdminRead { path: full_path.clone(), at_ms } })
-    if base == "/api/admin/inspect-message/v1" {
-        let last_err: Option<Answer> = .None
-        for r in move replies {
-            if move r is .Some(.Http { answer }) {
-                if answer.status == 200 { return answer }
-                if answer.status != 404 { last_err = .Some(answer) }
-            }
-        }
-        return last_err ?? problem(404, "not_found", "id", false)
-    }
-    // For queue inspections and ready-q-states, return first 200 or merged worker array.
-    let first_ok: Option<Answer> = .None
-    let all_bodies = Vec.new<str>()
-    for r in move replies {
-        let .Some(.Http { answer }) = move r else { return admin_error() }
-        if answer.status != 200 { return answer }
-        if first_ok is .None { first_ok = .Some(answer.clone()) }
-        all_bodies.push(answer.body)
-    }
-    if all_bodies.len() <= 1 { return first_ok ?? admin_error() }
     if base == "/api/admin/ready-q-states/v1" {
-        // Each worker returns {"states_by_ready_queue":{...}}; merge top-level objects or return first non-empty.
-        let merged = std.bytes.Bytes.with_capacity(512)
-        merged.push_str("{\"states_by_ready_queue\":{")
-        let seen = Set.new<str>()
-        let first_entry = true
-        for body in all_bodies {
-            let .Ok(start) = try body.find("\"states_by_ready_queue\":{") else { continue }
-            let inner = body[start + 25..body.len()]
-            if inner.ends_with("}}") {
-                let content = inner[0..inner.len() - 2]
-                if content.is_empty() { continue }
-                if !first_entry { merged.push_byte(',') }
-                first_entry = false
-                merged.push_str(content)
-            }
-        }
-        let _ = seen
-        merged.push_str("}}")
-        return admin_reply(mut merged)
+        return coord_admin_ready_states(c, full_path, at_ms)
     }
-    first_ok ?? admin_error()
+    if base == "/api/admin/inspect-sched-q/v1" || base == "/api/admin/inspect-ready-q/v1" {
+        return coord_admin_queue_inspect(c, full_path, base == "/api/admin/inspect-ready-q/v1", at_ms)
+    }
+    let replies = coord_fanout(c, { _ => .AdminRead { path: full_path.clone(), at_ms } })
+    let last_err: Option<Answer> = .None
+    for r in move replies {
+        if move r is .Some(.Http { answer }) {
+            if answer.status == 200 { return answer }
+            if answer.status != 404 { last_err = .Some(answer) }
+        }
+    }
+    last_err ?? problem(404, "not_found", "id", false)
 }
 
-priv fn coord_suppression(c: CoordinatorApi, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs } {
+priv fn coord_admin_ready_states(c: CoordinatorApi, full_path: str, at_ms: u64) -> Answer {
+    let replies = coord_fanout(c, { _ => .AdminReadyStates { path: full_path.clone(), at_ms } })
+    let states = Map.new<str, queue.DialLimits>()
+    for r in move replies {
+        let .Some(.ReadyStates { entries, error }) = move r else { return admin_error() }
+        if error is .Some(ans) { return ans }
+        for (label, lim) in entries {
+            let merged = states.get(label) ?? queue.DialLimits {}
+            if lim.connections is .Some(at) { merged.connections = .Some(std.num.min(at, merged.connections ?? at)) }
+            if lim.rate is .Some(at) { merged.rate = .Some(std.num.min(at, merged.rate ?? at)) }
+            states.insert(label.clone(), merged)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"states_by_ready_queue\":{")
+    let first = true
+    for name in states.keys_view() {
+        let .Ok(limits) = try states.get(name) else { return admin_error() }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, name)
+        out.push_str(":{")
+        if limits.connections is .Some(start) {
+            out.push_str("\"connection_limited\":{\"context\":\"site or provider connection limit\"")
+            field(mut out, "since", admin_stamp(start))
+            out.push_byte('}')
+        }
+        if limits.rate is .Some(start) {
+            if limits.connections is .Some(_) { out.push_byte(',') }
+            out.push_str("\"connection_rate_throttled\":{\"context\":\"site or provider connection rate\"")
+            field(mut out, "since", admin_stamp(start))
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "queue", false) }
+    }
+    out.push_str("}}")
+    admin_reply(mut out)
+}
+
+priv fn coord_admin_queue_inspect(c: CoordinatorApi, full_path: str, ready: bool, at_ms: u64) -> Answer {
+    let replies = coord_fanout(c, { _ => .AdminQueueInspect { path: full_path.clone(), ready, at_ms } })
+    let found_any = false
+    let queue_name = ""
+    let now_clock = at_ms
+    let last_changed = 0u64
+    let count = 0u64
+    let delayed = 0u64
+    let held = 0u64
+    let connections = 0u64
+    let limit = 0u64
+    let include_queues = false
+    let retry = queue.RetryPolicy {}
+    let detail_opt: Option<mta.ReadyDetail> = .None
+    let suspended_opt: Option<mta.Rule> = .None
+    let dial_merged = queue.DialLimits {}
+    let max_conns_sum = 0u32
+    let sched_set = std.Set.new<str>()
+    let sched_list = Vec.new<str>()
+    let merged_msgs = Vec.new<(u64, mta.Inspection)>()
+
+    for r in move replies {
+        let .Some(.QueueInspect { snap, error }) = move r else { return admin_error() }
+        if error is .Some(ans) { return ans }
+        let .Some(sp) = move snap else { return admin_error() }
+        if !sp.found { continue }
+        if !found_any {
+            found_any = true
+            queue_name = sp.queue_name.clone()
+            now_clock = sp.now_ms
+            retry = sp.retry
+            limit = sp.limit
+            include_queues = sp.include_queues
+        }
+        count = count.saturating_add(sp.count)
+        delayed = delayed.saturating_add(sp.delayed)
+        held = held.saturating_add(sp.held)
+        connections = connections.saturating_add(sp.connections)
+        if sp.last_changed > last_changed { last_changed = sp.last_changed }
+        if sp.suspended_rule is .Some(rule) && suspended_opt is .None { suspended_opt = .Some(rule.clone()) }
+        if sp.detail is .Some(d) {
+            if detail_opt is .None { detail_opt = .Some(d.clone()) }
+            max_conns_sum = max_conns_sum.saturating_add(d.limits.max_connections)
+            if d.dial_limits.connections is .Some(at) {
+                dial_merged.connections = .Some(std.num.min(at, dial_merged.connections ?? at))
+            }
+            if d.dial_limits.rate is .Some(at) {
+                dial_merged.rate = .Some(std.num.min(at, dial_merged.rate ?? at))
+            }
+        }
+        for sq in sp.scheduled_queues {
+            if sched_set.insert(sq.clone()) && sched_list.len() < 2048 { sched_list.push(sq.clone()) }
+        }
+        for m in sp.messages {
+            if limit == 0 || merged_msgs.len() < limit {
+                merged_msgs.push((sp.worker_idx, m.clone()))
+            }
+        }
+    }
+    if !found_any { return problem(404, "not_found", "queue_name", false) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"queue_name\":")
+    std.json.push_str(mut out, queue_name)
+    field(mut out, "now", admin_stamp(now_clock))
+    if ready {
+        let source_end = queue_name.find("->") ?? queue_name.len()
+        let pool_name = if detail_opt is .Some(d) { d.egress_pool.clone() } else { "" }
+        let proto = if queue_name.ends_with("@http_delivery") { "http_delivery" }
+            else if queue_name.ends_with("@lmtp_client") { "lmtp_client" }
+            else { "smtp_client" }
+        field(mut out, "egress_pool", pool_name)
+        field(mut out, "egress_source", queue_name[0..source_end].clone())
+        field(mut out, "protocol", proto)
+        out.push_str(",\"state\":{\"ready_count\":$count,\"connection_count\":$connections,\"suspended\":")
+        if suspended_opt is .Some(rule) {
+            rule_start(mut out, rule, now_clock)
+            field(mut out, "name", rule.selector.name)
+            out.push_byte('}')
+        } else { out.push_str("null") }
+        push_dial_state(mut out, "connection_limited", "site or provider connection limit", dial_merged.connections)
+        push_dial_state(mut out, "connection_rate_throttled", "site or provider connection rate", dial_merged.rate)
+        field(mut out, "watchdog_threshold", "${ACCEPT_MS / 1000}s")
+        out.push_byte('}')
+        let tls_str = match c.config.outbound_tls {
+            .Off => "Disabled"
+            .Opportunistic => "Opportunistic"
+            .Required => "RequiredInsecure"
+            .Verified => "Required"
+        }
+        let per_conn = if detail_opt is .Some(d) { d.per_connection } else { 100 }
+        out.push_str(",\"path_config\":{\"connection_limit\":$max_conns_sum,\"max_deliveries_per_connection\":$per_conn")
+        field(mut out, "enable_tls", tls_str)
+        out.push_str("},\"constraints\":{")
+        push_constraint(mut out, "max_concurrent_dispatchers", max_conns_sum.to_f64(), "$max_conns_sum", "primary")
+        out.push_str("},\"connections\":[]")
+        if include_queues {
+            out.push_str(",\"scheduled_queue_names\":[")
+            for i in 0..sched_list.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, sched_list[i])
+            }
+            out.push_byte(']')
+        }
+        out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held,\"queue_config\":{},\"messages\":[")
+    } else {
+        let changed_at = if last_changed > 0 { last_changed } else { now_clock }
+        field(mut out, "last_changed", admin_stamp(changed_at))
+        out.push_str(",\"num_scheduled\":$count,\"delayed_metric\":$delayed,\"held\":$held")
+        out.push_str(",\"queue_config\":{\"retry_interval\":\"${retry.first}s\",\"max_retry_interval\":\"${retry.longest}s\",\"max_age\":\"${retry.max_age}s\"},\"messages\":[")
+    }
+    for i in 0..merged_msgs.len() {
+        if i > 0 { out.push_byte(',') }
+        let (widx, m) = merged_msgs[i]
+        out.push_str("{\"id\":\"w$widx:${m.id}\",\"message\":{\"num_attempts\":${m.attempts}")
+        field(mut out, "recipient", m.recipient)
+        field(mut out, "sender", m.sender)
+        field(mut out, "due", admin_stamp(m.due.to_u64() * 1000))
+        out.push_str(",\"meta\":{\"campaign\":")
+        std.json.push_str(mut out, m.campaign)
+        field(mut out, "tenant", m.tenant)
+        if !m.egress_pool.is_empty() { field(mut out, "egress_pool", m.egress_pool) }
+        if !m.routing_domain.is_empty() { field(mut out, "routing_domain", m.routing_domain) }
+        out.push_str("}}}")
+        if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "limit", false) }
+    }
+    out.push_str("]}")
+    admin_reply(mut out)
+}
+
+priv fn coord_suppression(c: CoordinatorApi, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs, Journal } {
     if request.method == "GET" {
         let (rcpt_opt, lim_opt) = parse_suppression_query(request.path, true) catch { ans => return ans }
         if rcpt_opt is .Some(raw_rcpt) {
@@ -925,6 +1067,18 @@ priv fn coord_suppression(c: CoordinatorApi, request: HttpRequest, at_ms: u64) -
             SuppressionError.Full => return problem(503, "suppression_limit", "request", false)
             SuppressionError.Io { .. } => return problem(503, "suppression_io_error", "request", true)
         }
+        let ev_line = std.bytes.Bytes.with_capacity(192)
+        ev_line.push_str("{\"ms\":")
+        ev_line.push_u64(at_ms)
+        field(mut ev_line, "event", "suppression_added")
+        field(mut ev_line, "recipient", entry.recipient)
+        field(mut ev_line, "reason", entry.reason)
+        field(mut ev_line, "source", entry.source)
+        if !entry.detail.is_empty() { field(mut ev_line, "detail", entry.detail) }
+        ev_line.push_str(",\"expires_ms\":")
+        ev_line.push_u64(entry.expires_ms)
+        ev_line.push_str("}\n")
+        let _ = try Journal.write(ev_line.view_of())
         let out = std.bytes.Bytes.with_capacity(256)
         out.push_str("{\"suppressed\":true,\"entry\":")
         push_suppression_entry(mut out, entry)
@@ -1174,15 +1328,13 @@ priv fn coord_metrics(c: CoordinatorApi, api: ApiConfig, now: u64, full_kumo: bo
     }
     if !c.config.proxy_protocol.is_empty() || api.proxy_protocol is .Some(_) {
         out.push_str("# TYPE blodmta_proxy_protocol_accepted_total counter\nblodmta_proxy_protocol_accepted_total $proxy_acc\n")
-        out.push_str("# TYPE blodmta_proxy_protocol_rejected_total counter\n")
-        out.push_str("blodmta_proxy_protocol_rejected_total{reason=\"untrusted\"} $proxy_untr\n")
-        out.push_str("blodmta_proxy_protocol_rejected_total{reason=\"invalid\"} $proxy_inv\n")
-        out.push_str("blodmta_proxy_protocol_rejected_total{reason=\"timeout\"} $proxy_to\n")
+        out.push_str("# TYPE blodmta_proxy_protocol_rejected_untrusted_total counter\nblodmta_proxy_protocol_rejected_untrusted_total $proxy_untr\n")
+        out.push_str("# TYPE blodmta_proxy_protocol_rejected_invalid_total counter\nblodmta_proxy_protocol_rejected_invalid_total $proxy_inv\n")
+        out.push_str("# TYPE blodmta_proxy_protocol_rejected_timeout_total counter\nblodmta_proxy_protocol_rejected_timeout_total $proxy_to\n")
     }
     if c.config.sources.any({ src => src.socks5 is .Some(_) }) {
-        out.push_str("# TYPE blodmta_socks5_connections_total counter\n")
-        out.push_str("blodmta_socks5_connections_total{outcome=\"connected\"} $socks_ok\n")
-        out.push_str("blodmta_socks5_connections_total{outcome=\"failed\"} $socks_fail\n")
+        out.push_str("# TYPE blodmta_socks5_connected_total counter\nblodmta_socks5_connected_total $socks_ok\n")
+        out.push_str("# TYPE blodmta_socks5_failed_total counter\nblodmta_socks5_failed_total $socks_fail\n")
     }
     if c.config.memory.enabled() {
         let cfg = c.config.memory
@@ -1193,10 +1345,19 @@ priv fn coord_metrics(c: CoordinatorApi, api: ApiConfig, now: u64, full_kumo: bo
         let level: u64 = if cfg.hard_limit > 0 && eff >= cfg.hard_limit { 2 }
             else if cfg.soft_limit > 0 && eff >= cfg.soft_limit { 1 }
             else { 0 }
+        let low = cfg.effective_low_thresh()
         out.push_str("# TYPE blodmta_memory_pressure_state gauge\nblodmta_memory_pressure_state $level\n")
         out.push_str("# TYPE blodmta_memory_rss_bytes gauge\nblodmta_memory_rss_bytes $rss\n")
         out.push_str("# TYPE blodmta_memory_heap_bytes gauge\nblodmta_memory_heap_bytes $vmdata\n")
         out.push_str("# TYPE blodmta_memory_tracked_bytes gauge\nblodmta_memory_tracked_bytes $tracked\n")
+        out.push_str("# TYPE blodmta_memory_inbound_bytes gauge\nblodmta_memory_inbound_bytes ${agg.inbound_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_outbound_bytes gauge\nblodmta_memory_outbound_bytes ${agg.outbound_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_tls_bytes gauge\nblodmta_memory_tls_bytes ${agg.tls_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_queue_index_bytes gauge\nblodmta_memory_queue_index_bytes ${agg.queue_index_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_recent_cache_bytes gauge\nblodmta_memory_recent_cache_bytes ${agg.recent_cache_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_soft_limit_bytes gauge\nblodmta_memory_soft_limit_bytes ${cfg.soft_limit}\n")
+        out.push_str("# TYPE blodmta_memory_hard_limit_bytes gauge\nblodmta_memory_hard_limit_bytes ${cfg.hard_limit}\n")
+        out.push_str("# TYPE blodmta_memory_low_thresh_bytes gauge\nblodmta_memory_low_thresh_bytes $low\n")
         out.push_str("# TYPE blodmta_memory_soft_evictions_total counter\nblodmta_memory_soft_evictions_total ${agg.soft_evictions}\n")
         out.push_str("# TYPE blodmta_memory_hard_rejections_total counter\nblodmta_memory_hard_rejections_total ${agg.hard_rejections}\n")
     }
@@ -1213,6 +1374,28 @@ priv fn coord_metrics(c: CoordinatorApi, api: ApiConfig, now: u64, full_kumo: bo
             if tenant_map.get_view(k) is .Some(t) {
                 let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
                 out.push_str("blodmta_tenant_queued_bytes{tenant=\"$lbl\"} ${t.queued_bytes}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_ready_messages gauge\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_ready_messages{tenant=\"$lbl\"} ${t.ready_messages}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_active_connections gauge\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_active_connections{tenant=\"$lbl\"} ${t.active_connections}\n")
+            }
+        }
+        out.push_str("# TYPE blodmta_tenant_rejected_total counter\n")
+        for k in tenant_map.keys_view() {
+            if tenant_map.get_view(k) is .Some(t) {
+                let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                out.push_str("blodmta_tenant_rejected_total{tenant=\"$lbl\",reason=\"max_queued\"} ${t.rejected_queue}\n")
+                out.push_str("blodmta_tenant_rejected_total{tenant=\"$lbl\",reason=\"max_queued_bytes\"} ${t.rejected_bytes}\n")
             }
         }
     }
@@ -1252,10 +1435,12 @@ priv fn coord_metrics(c: CoordinatorApi, api: ApiConfig, now: u64, full_kumo: bo
         out.push_str("blodmta_lmtp_deliveries_total{outcome=\"bounced\"} $lmtp_fail\n")
     }
     let rs = std.sync.Shared.with_mutex(c.reload_stats, { s => s })
-    out.push_str("# TYPE blodmta_config_reload_epoch gauge\nblodmta_config_reload_epoch ${rs.epoch}\n")
-    out.push_str("# TYPE blodmta_config_reloads_total counter\nblodmta_config_reloads_total ${rs.reloads_total}\n")
-    out.push_str("# TYPE blodmta_config_reload_errors_total counter\nblodmta_config_reload_errors_total ${rs.reload_errors_total}\n")
-    out.push_str("# TYPE blodmta_config_last_reload_timestamp_seconds gauge\nblodmta_config_last_reload_timestamp_seconds ${rs.last_reload_ms / 1000}\n")
+    if rs.reloads_total > 0 || rs.reload_errors_total > 0 {
+        out.push_str("# TYPE bloodmta_config_reload_epoch gauge\nbloodmta_config_reload_epoch ${rs.epoch}\n")
+        out.push_str("# TYPE bloodmta_config_reloads_total counter\nbloodmta_config_reloads_total ${rs.reloads_total}\n")
+        out.push_str("# TYPE bloodmta_config_reload_errors_total counter\nbloodmta_config_reload_errors_total ${rs.reload_errors_total}\n")
+        out.push_str("# TYPE bloodmta_config_last_reload_timestamp_seconds gauge\nbloodmta_config_last_reload_timestamp_seconds ${rs.last_reload_ms / 1000}\n")
+    }
 
     if full_kumo {
         out.push_str("# TYPE blodmta_metrics_label_limit gauge\nblodmta_metrics_label_limit $MAX_METRIC_LABELS\n")

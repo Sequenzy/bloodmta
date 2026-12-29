@@ -264,6 +264,8 @@ priv fn free_outbound(mut s: Server, i: u64) {
     s.outbound[i].targets = []
     s.outbound[i].security = []
     s.outbound[i].lmtp_flight.clear()
+    s.outbound[i].lmtp_body = std.bytes.Bytes.new()
+    s.outbound[i].lmtp_body_from = 0
     s.outbound[i].protocol = .Smtp
     s.outbound[i].client = smtp.Client.new("", .Off, false)
     s.free_outbound.push(i)
@@ -292,8 +294,12 @@ priv fn server_name(s: Server, i: u64) -> str {
     if c.at < c.targets.len() { c.targets[c.at].name.clone() } else { "" }
 }
 
+priv fn has_event_consumers(s: Server) -> bool {
+    s.webhooks is .Some(_) || s.log_sinks is .Some(_) || s.shared_webhooks is .Some(_) || s.shared_log_sinks is .Some(_)
+}
+
 priv fn peer_address(s: Server, i: u64) -> str {
-    if s.webhooks is .None && s.log_sinks is .None { return "" }
+    if !has_event_consumers(s) { return "" }
     let c = s.outbound[i]
     if c.at < c.targets.len() {
         if !c.targets[c.at].unix_path.is_empty() { return c.targets[c.at].unix_path.clone() }
@@ -353,10 +359,14 @@ priv fn lose_outbound(mut s: Server, i: u64, why: str, now: u64) needs { spool.H
         let srv = server_name(s, i)
         let paddr = peer_address(s, i)
         let reason = "$srv: $why"
+        let lmtp_body = std.mem.replace(mut s.outbound[i].lmtp_body, std.bytes.Bytes.new())
+        let lmtp_from = s.outbound[i].lmtp_body_from
+        s.outbound[i].lmtp_body_from = 0
+        let body_slice = lmtp_body.view_range(lmtp_from, lmtp_body.len())
         let left = std.mem.replace(mut s.outbound[i].lmtp_flight, Vec.new<Option<mta.Outbound>>())
         for slot in move left {
             if move slot is .Some(m) {
-                s.engine.interrupted_from(move m, srv, paddr, reason, seconds(now))
+                s.engine.interrupted_from_body(move m, body_slice, srv, paddr, reason, seconds(now))
             }
         }
     }
@@ -385,7 +395,7 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
             }
         }
         if !problem.is_empty() {
-            if !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
+            if !is_unix && !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
                 s.socks5_failed += 1
                 fail_socks5_outbound(mut s, i, "SOCKS5 proxy: $problem", true, now)
                 return
@@ -553,30 +563,34 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
             .Ready => if !next_message(mut s, i, now, std.mem.replace(mut spare, std.bytes.Bytes.new())) { break }
             .SendBody => {
                 if s.outbound[i].protocol == .Lmtp {
-                    let body_idx: Option<u64> = .None
-                    for k in 0..s.outbound[i].lmtp_flight.len() {
-                        if s.outbound[i].lmtp_flight[k] is .Some(_) { body_idx = .Some(k); break }
+                    if s.outbound[i].lmtp_body.len() < s.outbound[i].lmtp_body_from {
+                        lose_outbound(mut s, i, "no LMTP message to send", now)
+                        return
                     }
-                    let .Some(bidx) = body_idx else { lose_outbound(mut s, i, "no LMTP message to send", now); return }
-                    let .Some(m) = s.outbound[i].lmtp_flight[bidx] else { lose_outbound(mut s, i, "no LMTP message to send", now); return }
                     if s.trace_out > 0 && !s.outbound[i].body_traced {
                         s.outbound[i].body_traced = true
-                        let total_len = m.bytes.len() - m.body_from
+                        let bfrom = s.outbound[i].lmtp_body_from
+                        let total_len = s.outbound[i].lmtp_body.len() - bfrom
                         let preview = std.bytes.Bytes.new()
                         if has_outbound_body_tracer(s) && total_len > 0 {
                             let take = std.num.min(total_len, TRACE_BODY_PREVIEW)
-                            preview.push_bytes(m.bytes.view_range(m.body_from, m.body_from + take))
+                            preview.push_bytes(s.outbound[i].lmtp_body.view_range(bfrom, bfrom + take))
                         }
                         trace_outbound_body(mut s, i, preview.view_of(), total_len, now)
                     }
-                    let body = m.bytes.view_range(m.body_from, m.bytes.len())
-                    let blocked = if s.outbound[i].link.tls is .None && is_flushed(s.outbound[i].link) {
-                        let fd = s.outbound[i].link.fd
-                        s.outbound[i].client.write_plain_body(body, mut s.outbound[i].link.out, { a, b => send_plain(fd, a, b) })
-                    } else {
-                        s.outbound[i].client.push_body(body, mut s.outbound[i].link.out)
-                        false
+                    let bfrom = s.outbound[i].lmtp_body_from
+                    let lmtp_raw = std.mem.replace(mut s.outbound[i].lmtp_body, std.bytes.Bytes.new())
+                    let blocked = {
+                        let body = lmtp_raw.view_range(bfrom, lmtp_raw.len())
+                        if s.outbound[i].link.tls is .None && is_flushed(s.outbound[i].link) {
+                            let fd = s.outbound[i].link.fd
+                            s.outbound[i].client.write_plain_body(body, mut s.outbound[i].link.out, { a, b => send_plain(fd, a, b) })
+                        } else {
+                            s.outbound[i].client.push_body(body, mut s.outbound[i].link.out)
+                            false
+                        }
                     }
+                    s.outbound[i].lmtp_body = move lmtp_raw
                     parts += 1
                     if blocked || (parts >= BODY_PARTS && s.outbound[i].client.needs_body()) {
                         if !resuming || parts > 1 || !is_flushed(s.outbound[i].link) {
@@ -649,7 +663,7 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                 s.outbound[i].delivered += 1
                 s.outbound[i].phase_ms = now
                 if take_verdict(mut s.outbound[i]) is .Some(m) {
-                    if s.webhooks is .None && s.log_sinks is .None { spare = s.engine.delivered_buffer(move m, reply) }
+                    if !has_event_consumers(s) { spare = s.engine.delivered_buffer(move m, reply) }
                     else { spare = s.engine.delivered_buffer_from(move m, server_name(s, i), peer_address(s, i), reply) }
                 }
             }
@@ -664,8 +678,8 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                 s.outbound[i].phase_ms = now
                 if index < s.outbound[i].lmtp_flight.len() {
                     if std.mem.replace(mut s.outbound[i].lmtp_flight[index], .None) is .Some(m) {
-                        if s.webhooks is .None && s.log_sinks is .None { spare = s.engine.delivered_buffer(move m, reply) }
-                        else { spare = s.engine.delivered_buffer_from(move m, server_name(s, i), peer_address(s, i), reply) }
+                        if !has_event_consumers(s) { let _ = s.engine.delivered_buffer(move m, reply) }
+                        else { let _ = s.engine.delivered_buffer_from(move m, server_name(s, i), peer_address(s, i), reply) }
                     }
                 }
             }
@@ -680,7 +694,8 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                 s.outbound[i].phase_ms = now
                 if index < s.outbound[i].lmtp_flight.len() {
                     if std.mem.replace(mut s.outbound[i].lmtp_flight[index], .None) is .Some(m) {
-                        s.engine.refused_from(move m, server_name(s, i), peer_address(s, i), reply, seconds(now))
+                        let body_slice = s.outbound[i].lmtp_body.view_range(s.outbound[i].lmtp_body_from, s.outbound[i].lmtp_body.len())
+                        s.engine.refused_from_body(move m, body_slice, server_name(s, i), peer_address(s, i), reply, seconds(now))
                     }
                 }
             }
@@ -697,6 +712,12 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
 /// Gives an idle connection its next message, or ends it. Returns false when there is nothing to
 /// do now.
 priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Bytes) -> bool needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
+    if s.outbound[i].protocol == .Lmtp && !s.outbound[i].lmtp_body.is_empty() {
+        s.outbound[i].lmtp_body = std.bytes.Bytes.new()
+        s.outbound[i].lmtp_body_from = 0
+        s.outbound[i].lmtp_flight.clear()
+        if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
+    }
     let site = s.outbound[i].site
     if !s.outbound[i].ready {
         if !s.outbound[i].security.is_empty() && s.outbound[i].link.tls is .None {
@@ -827,7 +848,11 @@ priv fn send_envelope(mut s: Server, i: u64, move message: mta.Outbound, now: u6
 }
 
 priv fn send_lmtp_batch(mut s: Server, i: u64, move first: mta.Outbound, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, policy.Policy } {
-    if s.outbound_slot != 0 { charge_outbound(mut s, i, first.bytes.cap()) }
+    // Retain only ONE copy of the shared wire body across all batched LMTP recipients so
+    // multi-recipient transactions never amplify RAM or bypass `max_outbound_bytes`.
+    let shared_body = std.mem.replace(mut first.bytes, std.bytes.Bytes.new())
+    let shared_from = first.body_from
+    first.body_from = 0
     s.outbound[i].idle_until_ms = 0
     s.outbound[i].body_traced = false
     let site = s.outbound[i].site
@@ -844,10 +869,12 @@ priv fn send_lmtp_batch(mut s: Server, i: u64, move first: mta.Outbound, now: u6
     let target_cap = std.num.min(max_rcpts, std.num.max(room, 1)).to_u64()
     let check_supp = s.suppression is .Some(_) && s.config.suppression_check_on_delivery()
     let suppressed = 0u64
+    let body_view = shared_body.view_range(shared_from, shared_body.len())
     while batch.len() < target_cap && suppressed < MAX_DELIVERY_SUPPRESS_BATCH {
-        let .Some(ref_m0) = batch[0] else { break }
-        let body_view = ref_m0.bytes.view_range(ref_m0.body_from, ref_m0.bytes.len())
         let .Some(extra) = s.engine.take_lmtp_matching(site, now, sender, body_view, eight_bit, utf8) else { break }
+        // Drop the duplicate body buffer immediately; `s.outbound[i].lmtp_body` holds the shared wire bytes.
+        extra.bytes = std.bytes.Bytes.new()
+        extra.body_from = 0
         if check_supp {
             if s.suppression is .Some(supp) && supp.check(extra.message.recipient, now) is .Some(entry) {
                 supp.record_hit("delivery")
@@ -859,11 +886,22 @@ priv fn send_lmtp_batch(mut s: Server, i: u64, move first: mta.Outbound, now: u6
         recipients.push(extra.message.recipient.clone())
         batch.push(.Some(move extra))
     }
-    let count = batch.len().to_u32()
+    let shared_cap = shared_body.cap()
+    let batch_len = batch.len()
+    s.outbound[i].lmtp_body = move shared_body
+    s.outbound[i].lmtp_body_from = shared_from
+    if s.outbound_slot != 0 {
+        // Charge the single shared body buffer plus modest per-recipient envelope metadata.
+        charge_outbound(mut s, i, shared_cap.saturating_add(batch_len.saturating_mul(256)))
+    }
+    let count = batch_len.to_u32()
     s.outbound[i].lmtp_flight = move batch
     s.outbound[i].carried = s.outbound[i].carried.saturating_add(count)
     let trace_from = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
-    s.outbound[i].client.send_lmtp(smtp.LmtpOutgoing { sender, recipients, size, eight_bit, utf8 }, mut s.outbound[i].link.out)
+    let lmtp_out = smtp.LmtpOutgoing { sender, recipients, size, eight_bit, utf8 }
+    let wire_out = std.mem.replace(mut s.outbound[i].link.out, std.bytes.Bytes.new())
+    s.outbound[i].client.send_lmtp(move lmtp_out, mut wire_out)
+    s.outbound[i].link.out = move wire_out
     if s.trace_out > 0 && s.outbound[i].link.out.len() > trace_from {
         let sent = std.bytes.Bytes.new()
         sent.push_bytes(s.outbound[i].link.out.view_range(trace_from, s.outbound[i].link.out.len()))

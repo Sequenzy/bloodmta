@@ -219,7 +219,7 @@ priv fn inspect_admin(s: Server, path: str, message: bool, ready: bool, at_ms: u
             let pool_name = if detail is .Some(d) { d.egress_pool.clone() } else { "" }
             field(mut out, "egress_pool", pool_name)
             field(mut out, "egress_source", q.name[0..source_end].clone())
-            field(mut out, "protocol", if q.name.ends_with("@http_delivery") { "http_delivery" } else { "smtp_client" })
+            field(mut out, "protocol", if q.name.ends_with("@http_delivery") { "http_delivery" } else if q.name.ends_with("@lmtp_client") { "lmtp_client" } else { "smtp_client" })
             out.push_str(",\"state\":{\"ready_count\":$count,\"connection_count\":$connections,\"suspended\":")
             for rule in s.engine.admin_rules() {
                 if rule.action == .Ready && rule.selector.name == q.name {
@@ -384,4 +384,97 @@ priv fn ready_states(s: Server, path: str, ms: u64) -> Answer {
     }
     out.push_str("}}")
     admin_reply(mut out)
+}
+
+/// Structured per-worker ready-queue dial state collector for multi-worker merging.
+priv fn collect_ready_states_worker(s: Server, path: str, ms: u64) -> Result<Vec<(str, queue.DialLimits)>, Answer> {
+    let names = parse_ready_states_query(path) catch { answer => return .Err(answer) }
+    let states = Map.new<str, queue.DialLimits>()
+    let count = 0u64
+    s.engine.visit_dial_limits(ms) { label, limits =>
+        if names.len() == 0 || names.contains(label) {
+            let merged = states.get(label) ?? queue.DialLimits {}
+            if merged.connections is .None && merged.rate is .None { count += 1 }
+            if limits.connections is .Some(at) { merged.connections = .Some(std.num.min(at, merged.connections ?? at)) }
+            if limits.rate is .Some(at) { merged.rate = .Some(std.num.min(at, merged.rate ?? at)) }
+            states.insert(label.clone(), merged)
+        }
+        count < 2048
+    }
+    let out = Vec.with_capacity<(str, queue.DialLimits)>(states.len())
+    for name in states.keys_view() {
+        if (try states.get(name)) is .Ok(lim) { out.push((name.clone(), lim)) }
+    }
+    .Ok(move out)
+}
+
+/// Structured per-worker queue inspection snapshot for multi-worker merging.
+priv fn collect_queue_inspect_worker(s: Server, path: str, ready: bool, at_ms: u64) -> Result<QueueInspectSnap, Answer> needs { std.sys.Fs } {
+    let q = inspect_query(path, false, ready) catch {
+        BadAdmin { code, field: fld } => return .Err(problem(400, code, fld, false))
+    }
+    let count: u64 = 0
+    let delayed: u64 = 0
+    let held: u64 = 0
+    let last_changed: u64 = 0
+    let sites = std.Set.new<u32>()
+    let connections: u64 = 0
+    let names = std.Set.new<str>()
+    let sched_list = Vec.new<str>()
+    s.engine.visit_counts(ready) { row =>
+        if (ready && row.ready_name != q.name) || (!ready && row.name != q.name) { return true }
+        let n = if ready { row.ready } else { row.count }
+        count += n
+        if !ready {
+            delayed += row.delayed
+            last_changed = std.num.max(last_changed, row.last_changed_ms)
+        }
+        if row.held { held += n }
+        if ready && sites.insert(row.site) { connections += row.connections.to_u64() }
+        if n > 0 && q.include_queues == .Some(true) && names.insert(row.name.clone()) && sched_list.len() < 1024 {
+            sched_list.push(row.name.clone())
+        }
+        true
+    }
+    let suspended_rule: Option<mta.Rule> = .None
+    if ready {
+        let live_conns: u64 = 0
+        s.engine.visit_connections() { name, _provider, n =>
+            if name == q.name { live_conns += n }
+            true
+        }
+        if live_conns > connections { connections = live_conns }
+        for rule in s.engine.admin_rules() {
+            if rule.action == .Ready && rule.selector.name == q.name {
+                suspended_rule = .Some(rule.clone())
+                break
+            }
+        }
+    }
+    let found = if ready { count > 0 || connections > 0 || suspended_rule is .Some(_) } else { count > 0 }
+    if !found {
+        return .Ok(QueueInspectSnap { worker_idx: s.config.worker.saturating_sub(1), found: false, queue_name: q.name, limit: q.limit, include_queues: q.include_queues == .Some(true) })
+    }
+    let .Ok(sample) = try s.engine.admin_sample(q.name, ready, q.limit) else { return .Err(admin_error()) }
+    let ms = s.engine.admin_clock_ms()
+    let detail: Option<mta.ReadyDetail> = if ready { s.engine.admin_ready_detail(q.name, at_ms) } else { .None }
+    let retry = s.engine.default_retry()
+    .Ok(QueueInspectSnap {
+        worker_idx: s.config.worker.saturating_sub(1),
+        found: true,
+        queue_name: q.name,
+        now_ms: ms,
+        last_changed,
+        count,
+        delayed,
+        held,
+        connections,
+        scheduled_queues: move sched_list,
+        messages: move sample,
+        retry,
+        detail,
+        suspended_rule,
+        limit: q.limit,
+        include_queues: q.include_queues == .Some(true),
+    })
 }

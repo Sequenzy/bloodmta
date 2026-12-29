@@ -259,6 +259,11 @@ priv fn worker_loop(
     config.max_outbound_bytes = portion_min1(config.max_outbound_bytes, index, count)
     for i in 0..config.lmtp_delivery.len() {
         config.lmtp_delivery[i].max_connections = portion_min1(config.lmtp_delivery[i].max_connections.to_u64(), index, count).to_u32()
+        config.lmtp_delivery[i].message_rate = portion_rate(config.lmtp_delivery[i].message_rate, index, count)
+        config.lmtp_delivery[i].connect_rate = portion_rate(config.lmtp_delivery[i].connect_rate, index, count)
+    }
+    for i in 0..config.http_delivery.len() {
+        config.http_delivery[i].concurrency = portion_min1(config.http_delivery[i].concurrency.to_u64(), index, count).to_u32()
     }
     if std.mem.replace(mut config.api, .None) is .Some(a) {
         let adj = a
@@ -403,31 +408,45 @@ priv fn worker_loop(
         let prep_gen = bus_prepare_current(reload_bus)
         if prep_gen != seen_prepare {
             seen_prepare = prep_gen
-            let staged_mig: Option<mta.PoolMigration> = .None
-            let prep_err = ""
-            if bus_take_candidate(reload_bus, prep_gen) is .Some((_, cand_ep)) {
-                match server.prepare_worker_migration(cand_ep.pools.view_of()) {
-                    .Ok(m) => staged_mig = move m
-                    .Err(why) => prep_err = why
+            let staged_worker: Option<server.StagedWorkerReload> = .None
+            let prep_err: Option<server.ReloadError> = .None
+            let eff_priors = server.prior_signing_policies()
+            if bus_take_candidate(reload_bus, prep_gen) is .Some((cand_sp, cand_ep)) {
+                match server.prepare_worker_reload(cand_sp, cand_ep) {
+                    .Ok(st) => {
+                        eff_priors = st.effective_priors(eff_priors)
+                        staged_worker = .Some(move st)
+                    }
+                    .Err(e) => prep_err = .Some(e)
                 }
             }
-            bus_report_prepare(reload_bus, index, prep_gen, prep_err, server.min_pinned_dkim_generation())
+            bus_report_prepare(reload_bus, index, prep_gen, prep_err, server.min_pinned_dkim_generation(), eff_priors)
             // Hold at the prepare barrier until coordinator commits or aborts so no worker
             // admits new traffic against mixed shared keys/quotas and local config.
             loop {
                 match bus_decision(reload_bus, prep_gen) {
                     .Pending => {
-                        if stop.load(.Acquire) { break }
+                        if stop.load(.Acquire) {
+                            if std.mem.replace(mut staged_worker, .None) is .Some(st) { server.abort_worker_reload(st) }
+                            break
+                        }
                         std.sys.Clock.sleep(std.time.millis(2))
                     }
                     .Commit { epoch: ep_ver, sp, ep } => {
                         partition_reload_patch(mut ep, index, count)
-                        server.apply_worker_reload_with(move sp, move ep, move staged_mig)
+                        if std.mem.replace(mut staged_worker, .None) is .Some(st) {
+                            server.commit_worker_reload(move sp, move ep, move st)
+                        } else {
+                            server.apply_worker_reload_with(move sp, move ep, .None)
+                        }
                         if server.has_shaping() { server.refresh_site_policies() }
                         bus_ack_commit(reload_bus, index, ep_ver)
                         break
                     }
-                    .Abort => break
+                    .Abort => {
+                        if std.mem.replace(mut staged_worker, .None) is .Some(st) { server.abort_worker_reload(st) }
+                        break
+                    }
                 }
             }
         }
@@ -559,23 +578,26 @@ priv fn reload_multi_worker(
     let prep_gen = bus_begin_prepare(reload_bus, sp, ep)
     for inbox in inboxes { inbox.wake.wake() }
     let prep_deadline = std.sys.Clock.now() / 1_000_000 + 5_000
-    let (prep_ready, prep_err, min_pin) = bus_prepared_status(reload_bus, prep_gen)
+    let (prep_ready, prep_err, min_pin, merged_priors) = bus_prepared_status(reload_bus, prep_gen)
     while prep_ready < inboxes.len() && !stop.load(.Acquire) && std.sys.Clock.now() / 1_000_000 < prep_deadline {
         std.sys.Clock.sleep(std.time.millis(5))
         for inbox in inboxes { inbox.wake.wake() }
-        let (r, e, p) = bus_prepared_status(reload_bus, prep_gen)
+        let (r, e, p, mp) = bus_prepared_status(reload_bus, prep_gen)
         prep_ready = r
         prep_err = e
         min_pin = p
+        merged_priors = mp
     }
-    if prep_ready < inboxes.len() || !prep_err.is_empty() {
+    if prep_ready < inboxes.len() || prep_err is .Some(_) {
         bus_abort(reload_bus, prep_gen)
         staged_keys.abort()
         std.sync.Shared.with_mutex(reload_stats, { mut st => st.reload_errors_total += 1 })
-        let (code, fld, detail) = if !prep_err.is_empty() {
-            ("spool_io", "pool", prep_err)
-        } else {
-            ("worker_timeout", "workers", "timed out waiting for workers to prepare reload ($prep_ready/${inboxes.len()} ready, keeping previous config)")
+        let (status_code, retryable, code, fld, detail) = match prep_err {
+            .Some(re) => {
+                let st_c: i32 = if re.code == "spool_io" { 503 } else { 422 }
+                (st_c, re.code == "spool_io", re.code, re.field, re.detail)
+            }
+            .None => (503i32, true, "worker_timeout", "workers", "timed out waiting for workers to prepare reload ($prep_ready/${inboxes.len()} ready, keeping previous config)")
         }
         say("configuration reload failed ($code on $fld): $detail")
         let out = std.bytes.Bytes.new()
@@ -589,7 +611,7 @@ priv fn reload_multi_worker(
         std.json.push_str(mut out, detail)
         out.push_str("}\n")
         write_worker_reload_line(journal, failed, out.view_of())
-        reply_coord_reload(move reply, 503, reload_error_json(code, fld, detail, true))
+        reply_coord_reload(move reply, status_code, reload_error_json(code, fld, detail, retryable))
         return
     }
     let policy_notified = policy.Policy.active().reload
@@ -631,6 +653,13 @@ priv fn reload_multi_worker(
     let pool_n = ep.pools.len()
     let quota_cfg = base_server.clone()
     quota_cfg.auth = sp.auth.clone()
+    if sp.api is .Some(ap) {
+        if std.mem.replace(mut quota_cfg.api, .None) is .Some(prev_api) {
+            let updated_api = prev_api
+            updated_api.login = ap.login.clone()
+            quota_cfg.api = .Some(move updated_api)
+        }
+    }
     let _ = ring.commit_pinned(move staged_keys, min_pin)
     stamp_dkim_generation(mut sp.signing, ring.generation())
     let mono_ms = std.sys.Clock.now() / 1_000_000
@@ -656,7 +685,7 @@ priv fn reload_multi_worker(
         next_cfg.signing = sp.signing.clone()
         next_cfg.signing_policy = sp.signing_policy.clone()
         next_cfg.deferred_signing_policy = sp.deferred_signing_policy.clone()
-        dh.publish_config(next_cfg, [])
+        dh.publish_config(next_cfg, merged_priors)
     }
     epoch = bus_commit(reload_bus, prep_gen, move sp, move ep)
     let commit_deadline = std.sys.Clock.now() / 1_000_000 + 5_000
@@ -1248,9 +1277,16 @@ priv fn serve_workers(
             )
         }
 
-        // Shutdown sequence: stop coordinator API first, then drain mail workers,
-        // flush DMARC/webhooks/log sinks, then stop and join background pools.
+        // Shutdown sequence: fail-close and drain any queued reload requests BEFORE joining
+        // the coordinator API task (preventing a reload-vs-SIGTERM shutdown deadlock), then
+        // drain mail workers, flush DMARC/webhooks/log sinks, and stop background pools.
         api_stop.store(true, .Release)
+        if reload_ch is .Some(rch) {
+            std.sync.Channel.close(rch)
+            while rch.try_recv() is .Ok(req) {
+                req.respond(503, reload_error_json("reload_unavailable", "config", "server is shutting down", true))
+            }
+        }
         std.sync.Channel.close(api_inbox)
         std.Vec.drain_with(move api_tasks) { move t => std.tasks.Task.join_ok(move t) }
 

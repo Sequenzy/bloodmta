@@ -877,6 +877,14 @@ hard_limit = 536870912
             s, b = http_req(api_port, "POST", "/v1/submissions", p, dict(api_hdrs, **{"Idempotency-Key": f"mw-hold-{idx}"}))
             assert s in (200, 201, 202), (s, b)
 
+        # Inspect scheduled queue & ready-q-states across BOTH workers (merged count == 4!).
+        st, body = http_req(api_port, "GET", "/api/admin/inspect-sched-q/v1?queue_name=sender@hold.example.net&want_body=false", headers=admin_hdrs)
+        assert st == 200, (st, body)
+        qinsp = json.loads(body)
+        assert qinsp["num_scheduled"] == 4, f"expected merged num_scheduled=4 across workers, got {qinsp}"
+        st, body = http_req(api_port, "GET", "/api/admin/ready-q-states/v1", headers=admin_hdrs)
+        assert st == 200 and "states_by_ready_queue" in json.loads(body), (st, body)
+
         # Cancel drop@hold.example.net across BOTH workers!
         st, body = http_req(
             api_port, "POST", "/api/admin/cancel/v1",
@@ -942,22 +950,24 @@ hard_limit = 536870912
         mta.cfg_path.write_text(make_cfg())
         mta.proc.send_signal(signal.SIGHUP)
         wait_for(
-            lambda: "blodmta_config_reload_epoch 2" in http_req(api_port, "GET", "/metrics", headers=admin_hdrs)[1],
+            lambda: "bloodmta_config_reload_epoch 2" in http_req(api_port, "GET", "/metrics", headers=admin_hdrs)[1],
             timeout=10.0,
             msg="expected SIGHUP reload epoch 2 in /metrics",
         )
 
-        # 9. Aggregated /metrics check.
+        # 9. Aggregated /metrics check (aligned with single-worker metric names).
         st, metrics = http_req(api_port, "GET", "/metrics", headers=admin_hdrs)
         assert st == 200
         for expected_metric in [
             "blodmta_workers 2",
             "blodmta_proxy_protocol_accepted_total 4",
+            "blodmta_proxy_protocol_rejected_invalid_total",
             "blodmta_suppression_entries 1",
             "bloodmta_shaping_loaded_rules",
             "blodmta_memory_tracked_bytes",
-            "blodmta_config_reload_epoch 2",
-            "blodmta_config_reload_errors_total 1",
+            "blodmta_memory_inbound_bytes",
+            "bloodmta_config_reload_epoch 2",
+            "bloodmta_config_reload_errors_total 1",
             'blodmta_log_sink_events_sent_total{sink="nats1",kind="nats"}',
             'blodmta_webhook_events_delivered_total{endpoint="events"}',
         ]:
