@@ -1,0 +1,1142 @@
+/// HTTP template request parser, eager multi-recipient renderer, and deferred
+/// generation packer for `/v1/submissions`, `/v1/validate`, and `/api/inject/v1`.
+/// Raw-body and simple-text requests without template fields stay on the existing
+/// zero-overhead `fast_read_submission` fast path.
+namespace server
+
+priv struct TemplateRecipient {
+    priv email: str
+    priv name: str = ""
+    priv substitutions: Vec<template.Entry> = []
+    priv meta: Vec<mail.Meta> = []
+}
+
+priv struct TemplateJob {
+    priv sender: str
+    priv dialect: template.Dialect
+    priv content: template.ContentSpec
+    priv global_subst: Vec<template.Entry> = []
+    priv recipients: Vec<TemplateRecipient>
+    priv deferred: bool = false
+    priv tenant: str = ""
+    priv campaign: str = ""
+    priv signing_domain: str = ""
+    priv kumo: bool = false
+}
+
+priv fn kumo_enabled(api: ApiConfig) -> bool {
+    api.journal_receipts && (api.kumo_static || api.templates)
+}
+
+priv fn template_error_answer(err: template.TemplateError) -> Answer {
+    match err {
+        .HeaderInjection => problem(422, "header_injection", "content", false)
+        .SourceTooLarge | .DepthLimit | .NodeLimit | .StepLimit | .LoopLimit | .OutputLimit => {
+            problem(422, "template_limit", "content", false)
+        }
+        .Syntax { .. } | .BadFilter { .. } | .Undefined { .. } => {
+            problem(422, "template_error", "content", false)
+        }
+        .BadValue { .. } => problem(422, "invalid_content", "content", false)
+    }
+}
+
+priv fn map_tpl_invalid(field: str, err: template.TemplateError) -> InvalidSubmission {
+    match err {
+        .HeaderInjection => invalid(field, "header_injection")
+        .SourceTooLarge | .DepthLimit | .NodeLimit | .StepLimit | .LoopLimit | .OutputLimit => invalid(field, "template_limit")
+        .Syntax { .. } | .BadFilter { .. } | .Undefined { .. } => invalid(field, "template_error")
+        .BadValue { .. } => invalid(field, "invalid_schema")
+    }
+}
+
+priv fn read_opt_name(mut p: std.json.Pull, field: str) -> str fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? == .Null { p.read_null()?; return "" }
+    if p.peek_kind()? != .Str { fail invalid(field, "invalid_schema") }
+    let name = p.read_str()?
+    if name.len() > template.MAX_DISPLAY_NAME_BYTES { fail invalid(field, "invalid_schema") }
+    let bytes: [u8] = name
+    for c in bytes { if c < 32u8 || c == 127u8 { fail invalid(field, "invalid_schema") } }
+    name
+}
+
+priv fn read_address_obj(mut p: std.json.Pull, field: str) -> template.Address fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Object { fail invalid(field, "invalid_schema") }
+    p.enter_object()?
+    let seen = std.Set.new<str>()
+    let email = ""
+    let name = ""
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid(field, "invalid_schema") }
+        if key == "email" { email = mailbox(mut p, field)? }
+        else if key == "name" { name = read_opt_name(mut p, field)? }
+        else { fail invalid(field, "invalid_schema") }
+    }
+    if email.is_empty() { fail invalid(field, "invalid_schema") }
+    template.Address { email, name }
+}
+
+priv fn read_subst_map(mut p: std.json.Pull, field: str) -> Vec<template.Entry> fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Object { fail invalid(field, "invalid_schema") }
+    template.parse_json_object_from(mut p, template.ValueLimits {}) catch {
+        std.json.Bad { .. } => fail invalid("request", "invalid_json")
+        e => fail map_tpl_invalid(field, e)
+    }
+}
+
+priv fn read_recipient_meta(mut p: std.json.Pull, json: str) -> Vec<mail.Meta> fails { std.json.Bad, InvalidSubmission } {
+    let bad = invalid("recipients", "invalid_metadata")
+    if p.peek_kind()? != .Object { fail invalid("recipients", "invalid_schema") }
+    p.enter_object()?
+    let raw_meta = Vec.new<mail.Meta>()
+    let seen = std.Set.new<str>()
+    while p.next_field_key()? is .Some(raw) {
+        if raw_meta.len() >= mail.MAX_META_ENTRIES { fail bad }
+        let key = std.json.key_str(raw)?
+        if key == "tracking_id" || key == "bounce_classification" { fail invalid("recipients", "invalid_schema") }
+        if key.len() > mail.MAX_META_KEY || !seen.insert(key.clone()) { fail bad }
+        let kind = p.peek_kind()?
+        if kind == .Object || kind == .Array { fail bad }
+        let value = if kind == .Str { p.read_str()? } else {
+            let at = p.offset()
+            p.skip_value()?
+            json[at..p.offset()].trim().clone()
+        }
+        if value.len() > 1024 { fail bad }
+        raw_meta.push(mail.Meta { key, value })
+    }
+    if raw_meta.is_empty() { return [] }
+    mail.normalize_meta(raw_meta.view_of()) catch {
+        mail.BadEnvelope {} => fail bad
+    }
+}
+
+priv fn read_template_recipients(mut p: std.json.Pull, json: str, kumo: bool) -> Vec<TemplateRecipient> fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Array { fail invalid("recipients", "invalid_schema") }
+    p.enter_array()?
+    let rows = Vec.new<TemplateRecipient>()
+    let distinct = std.Set.new<str>()
+    while p.next_elem_kind()? is .Some(kind) {
+        if rows.len() == MAX_SUBMISSION_RECIPIENTS { fail invalid("recipients", "invalid_recipient_count") }
+        if kind != .Object { fail invalid("recipients", "invalid_schema") }
+        p.enter_object()?
+        let seen = std.Set.new<str>()
+        let email = ""
+        let name = ""
+        let substitutions = Vec.new<template.Entry>()
+        let meta = Vec.new<mail.Meta>()
+        while p.next_field_key()? is .Some(raw) {
+            let key = std.json.key_str(raw)?
+            if !seen.insert(key.clone()) { fail invalid("recipients", "invalid_schema") }
+            if key == "email" { email = mailbox(mut p, "recipients")? }
+            else if key == "name" { name = read_opt_name(mut p, "recipients")? }
+            else if key == "substitutions" { substitutions = read_subst_map(mut p, "recipients")? }
+            else if kumo && key == "metadata" { meta = read_recipient_meta(mut p, json)? }
+            else { fail invalid("recipients", "invalid_schema") }
+        }
+        if email.is_empty() { fail invalid("recipients", "invalid_schema") }
+        let dedup = if kumo { unquoted_mailbox(email) } else { email.clone() }
+        if dedup.is_empty() || !distinct.insert(move dedup) { fail invalid("recipients", "duplicate_recipient") }
+        rows.push(TemplateRecipient { email, name, substitutions, meta })
+    }
+    if rows.is_empty() { fail invalid("recipients", "invalid_recipient_count") }
+    rows
+}
+
+priv fn read_content_headers(mut p: std.json.Pull) -> Vec<template.HeaderSpec> fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Object { fail invalid("content.headers", "invalid_schema") }
+    p.enter_object()?
+    let out = Vec.new<template.HeaderSpec>()
+    let seen = std.Set.new<str>()
+    while p.next_field_key()? is .Some(raw) {
+        if out.len() >= template.MAX_CUSTOM_HEADERS { fail invalid("content.headers", "invalid_schema") }
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid("content.headers", "invalid_schema") }
+        if p.peek_kind()? != .Str { fail invalid("content.headers", "invalid_schema") }
+        let value = p.read_str()?
+        out.push(template.HeaderSpec { name: key, value })
+    }
+    out
+}
+
+priv fn read_attachments(mut p: std.json.Pull) -> Vec<template.Attachment> fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? != .Array { fail invalid("content.attachments", "invalid_schema") }
+    p.enter_array()?
+    let out = Vec.new<template.Attachment>()
+    while p.next_elem_kind()? is .Some(kind) {
+        if out.len() >= template.MAX_ATTACHMENTS { fail invalid("content.attachments", "invalid_schema") }
+        if kind != .Object { fail invalid("content.attachments", "invalid_schema") }
+        p.enter_object()?
+        let seen = std.Set.new<str>()
+        let content_type = ""
+        let data = ""
+        let has_data = false
+        let base64 = false
+        let file_name = ""
+        let content_id = ""
+        while p.next_field_key()? is .Some(raw) {
+            let key = std.json.key_str(raw)?
+            if !seen.insert(key.clone()) { fail invalid("content.attachments", "invalid_schema") }
+            if key == "content_type" {
+                if p.peek_kind()? != .Str { fail invalid("content.attachments", "invalid_schema") }
+                content_type = p.read_str()?
+            } else if key == "data" {
+                if p.peek_kind()? != .Str { fail invalid("content.attachments", "invalid_schema") }
+                data = p.read_str()?
+                has_data = true
+            } else if key == "base64" {
+                if p.peek_kind()? != .Bool { fail invalid("content.attachments", "invalid_schema") }
+                base64 = p.read_bool()?
+            } else if key == "file_name" {
+                if p.peek_kind()? == .Null { p.read_null()? }
+                else if p.peek_kind()? == .Str { file_name = p.read_str()? }
+                else { fail invalid("content.attachments", "invalid_schema") }
+            } else if key == "content_id" {
+                if p.peek_kind()? == .Null { p.read_null()? }
+                else if p.peek_kind()? == .Str { content_id = p.read_str()? }
+                else { fail invalid("content.attachments", "invalid_schema") }
+            } else { fail invalid("content.attachments", "invalid_schema") }
+        }
+        if content_type.is_empty() || !has_data { fail invalid("content.attachments", "invalid_schema") }
+        out.push(template.Attachment { content_type, data, base64, file_name, content_id })
+    }
+    out
+}
+
+priv fn read_opt_str_field(mut p: std.json.Pull, field: str) -> Option<str> fails { std.json.Bad, InvalidSubmission } {
+    if p.peek_kind()? == .Null { p.read_null()?; return .None }
+    if p.peek_kind()? != .Str { fail invalid(field, "invalid_schema") }
+    .Some(p.read_str()?)
+}
+
+priv fn read_template_content(mut p: std.json.Pull, kumo: bool) -> template.ContentSpec fails { std.json.Bad, InvalidSubmission } {
+    let kind = p.peek_kind()?
+    if kind == .Str {
+        return .Raw { raw: p.read_str()? }
+    }
+    if kind != .Object { fail invalid("content", "invalid_schema") }
+    p.enter_object()?
+    let seen = std.Set.new<str>()
+    let from: Option<template.Address> = .None
+    let reply_to: Option<template.Address> = .None
+    let subject: Option<str> = .None
+    let text_simple: Option<str> = .None
+    let text_body: Option<str> = .None
+    let html_body: Option<str> = .None
+    let amp_html_body: Option<str> = .None
+    let headers = Vec.new<template.HeaderSpec>()
+    let attachments = Vec.new<template.Attachment>()
+    let structured_seen = false
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid("content", "invalid_schema") }
+        if key == "from" {
+            structured_seen = true
+            from = .Some(read_address_obj(mut p, "content.from")?)
+        } else if key == "reply_to" {
+            structured_seen = true
+            if p.peek_kind()? == .Null { p.read_null()? }
+            else { reply_to = .Some(read_address_obj(mut p, "content.reply_to")?) }
+        } else if key == "subject" {
+            subject = read_opt_str_field(mut p, "content.subject")?
+        } else if !kumo && key == "text" {
+            if p.peek_kind()? != .Str { fail invalid("content.text", "invalid_schema") }
+            text_simple = .Some(p.read_str()?)
+        } else if key == "text_body" {
+            structured_seen = true
+            text_body = read_opt_str_field(mut p, "content.text_body")?
+        } else if key == "html_body" {
+            structured_seen = true
+            html_body = read_opt_str_field(mut p, "content.html_body")?
+        } else if key == "amp_html_body" {
+            structured_seen = true
+            amp_html_body = read_opt_str_field(mut p, "content.amp_html_body")?
+        } else if key == "headers" {
+            structured_seen = true
+            headers = read_content_headers(mut p)?
+        } else if key == "attachments" {
+            structured_seen = true
+            attachments = read_attachments(mut p)?
+        } else { fail invalid("content", "invalid_schema") }
+    }
+    if text_simple is .Some(t) {
+        if structured_seen { fail invalid("content", "invalid_schema") }
+        let .Some(s) = subject else { fail invalid("content.subject", "invalid_schema") }
+        return .SimpleText { subject: s, text: t }
+    }
+    let .Some(from_addr) = from else { fail invalid("content", "invalid_schema") }
+    if text_body is .None && html_body is .None { fail invalid("content", "invalid_schema") }
+    .Structured { from: from_addr, reply_to, subject, text_body, html_body, amp_html_body, headers, attachments }
+}
+
+priv fn read_template_job(json: str, kumo: bool, labels: bool) -> TemplateJob fails { std.json.Bad, InvalidSubmission } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    if p.peek_kind()? != .Object { fail invalid("request", "invalid_schema") }
+    p.enter_object()?
+    let seen = std.Set.new<str>()
+    let sender = ""
+    let recipients = Vec.new<TemplateRecipient>()
+    let content: Option<template.ContentSpec> = .None
+    let dialect: Option<template.Dialect> = .None
+    let global_subst = Vec.new<template.Entry>()
+    let has_global = false
+    let deferred = false
+    let tenant = ""
+    let campaign = ""
+    let signing_domain = ""
+    let have_metadata = false
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if !seen.insert(key.clone()) { fail invalid("request", "invalid_schema") }
+        if key == "envelope_sender" {
+            sender = mailbox(mut p, "envelope_sender")?
+        } else if key == "recipients" {
+            recipients = read_template_recipients(mut p, json, kumo)?
+        } else if key == "content" {
+            content = .Some(read_template_content(mut p, kumo)?)
+        } else if key == "template_dialect" {
+            if p.peek_kind()? != .Str { fail invalid("template_dialect", "invalid_schema") }
+            let d = p.read_str()?
+            if d == "Static" { dialect = .Some(.Static) }
+            else if d == "Jinja" { dialect = .Some(.Jinja) }
+            else { fail invalid("template_dialect", "invalid_schema") }
+        } else if key == "global_substitutions" {
+            if has_global { fail invalid("global_substitutions", "invalid_schema") }
+            global_subst = read_subst_map(mut p, "global_substitutions")?
+            has_global = true
+        } else if kumo && key == "substitutions" {
+            if has_global { fail invalid("substitutions", "invalid_schema") }
+            global_subst = read_subst_map(mut p, "substitutions")?
+            has_global = true
+        } else if key == "deferred_generation" {
+            deferred = kumo_flag(mut p, "deferred_generation")?
+        } else if kumo && key == "deferred_spool" {
+            if kumo_flag(mut p, "deferred_spool")? { fail invalid("deferred_spool", "invalid_schema") }
+        } else if kumo && key == "trace_headers" {
+            kumo_trace(mut p)?
+        } else if labels && key == "queue_metadata_sha256" && !have_metadata {
+            let digest = [0u8; 32]
+            if p.peek_kind()? != .Str { fail invalid("queue_metadata_sha256", "invalid_schema") }
+            let hex = p.read_str()?
+            if hex.len() != 64 || (try std.enc.hex_decode(hex, mut digest)) is .Err(_) {
+                fail invalid("queue_metadata_sha256", "invalid_schema")
+            }
+            have_metadata = true
+        } else if labels && key == "queue_signing_domain" && signing_domain.is_empty() {
+            if p.peek_kind()? != .Str { fail invalid("queue_signing_domain", "invalid_schema") }
+            signing_domain = p.read_str()?
+            if !dns.is_host_name(signing_domain) { fail invalid("queue_signing_domain", "invalid_schema") }
+        } else if labels && key == "queue_tenant" && tenant.is_empty() {
+            if p.peek_kind()? != .Str { fail invalid("queue_tenant", "invalid_schema") }
+            tenant = p.read_str()?
+            if !valid_queue_label(tenant) { fail invalid("queue_tenant", "invalid_schema") }
+        } else if labels && key == "queue_campaign" && campaign.is_empty() {
+            if p.peek_kind()? != .Str { fail invalid("queue_campaign", "invalid_schema") }
+            campaign = p.read_str()?
+            if !valid_queue_label(campaign) { fail invalid("queue_campaign", "invalid_schema") }
+        } else { fail invalid("request", "invalid_schema") }
+    }
+    if !p.at_end() { fail invalid("request", "invalid_json") }
+    if sender.is_empty() { fail invalid("envelope_sender", "invalid_schema") }
+    if recipients.is_empty() { fail invalid("recipients", "invalid_schema") }
+    let .Some(spec) = move content else { fail invalid("content", "invalid_schema") }
+    if kumo && dialect is .None { fail invalid("template_dialect", "invalid_schema") }
+    let has_any_subst = !global_subst.is_empty() || recipients.any({ r => !r.substitutions.is_empty() })
+    let eff_dialect: template.Dialect = match dialect {
+        .Some(d) => d
+        .None => if has_any_subst { .Jinja } else { .Static }
+    }
+    if eff_dialect == .Static && has_any_subst {
+        fail invalid(if kumo { "substitutions" } else { "global_substitutions" }, "invalid_schema")
+    }
+    TemplateJob {
+        sender, dialect: eff_dialect, content: move spec, global_subst, recipients,
+        deferred, tenant, campaign, signing_domain, kumo,
+    }
+}
+
+priv fn parse_template_job(json: str, kumo: bool, labels: bool) -> TemplateJob fails { InvalidSubmission } {
+    read_template_job(json, kumo, labels) catch {
+        std.json.Bad { .. } => fail invalid("request", "invalid_json")
+        InvalidSubmission { field, code } => fail InvalidSubmission { field, code }
+    }
+}
+
+/// Single-pass property-order-independent check for template or structured fields
+/// on `/v1/submissions` and `/v1/validate`. Returns false for malformed JSON so
+/// the legacy parser produces the exact standard error code.
+priv fn has_template_fields(json: str) -> bool {
+    scan_template_fields(json) catch { std.json.Bad { .. } => false }
+}
+
+priv fn scan_template_fields(json: str) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    if p.peek_kind()? != .Object { return false }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if key == "template_dialect" || key == "global_substitutions" || key == "deferred_generation" {
+            return true
+        }
+        if key == "recipients" && p.peek_kind()? == .Array {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(ek) {
+                if ek == .Object {
+                    p.enter_object()?
+                    while p.next_field_key()? is .Some(rk) {
+                        let rkey = std.json.key_str(rk)?
+                        if rkey == "name" || rkey == "substitutions" { return true }
+                        p.skip_value()?
+                    }
+                } else { p.skip_value()? }
+            }
+        } else if key == "content" && p.peek_kind()? == .Object {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(ck) {
+                let ckey = std.json.key_str(ck)?
+                if ckey == "from" || ckey == "reply_to" || ckey == "text_body" ||
+                    ckey == "html_body" || ckey == "amp_html_body" || ckey == "headers" || ckey == "attachments" {
+                    return true
+                }
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    false
+}
+
+/// Single-pass property-order-independent check for template, structured, or
+/// deferred fields on `/api/inject/v1`. Plain non-deferred `Static` raw MIME
+/// submissions return false so they stay on the legacy Kumo static path
+/// (preserving >256 KiB / 35 MiB raw bodies, `sign_on_delivery`, `parallel_dkim`,
+/// and `pack_bodies`).
+priv fn kumo_uses_templates(json: str) -> bool {
+    scan_kumo_template_fields(json) catch { std.json.Bad { .. } => false }
+}
+
+priv fn scan_kumo_template_fields(json: str) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    if p.peek_kind()? != .Object { return false }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if key == "template_dialect" {
+            if p.peek_kind()? == .Str {
+                if p.read_str()? != "Static" { return true }
+            } else {
+                p.skip_value()?
+            }
+        } else if key == "content" {
+            if p.peek_kind()? != .Str { return true }
+            p.skip_value()?
+        } else if key == "deferred_generation" {
+            if p.peek_kind()? == .Bool {
+                if p.read_bool()? { return true }
+            } else {
+                p.skip_value()?
+            }
+        } else if key == "global_substitutions" ||
+            key == "queue_tenant" || key == "queue_campaign" ||
+            key == "queue_signing_domain" || key == "queue_metadata_sha256" {
+            return true
+        } else if key == "substitutions" {
+            if p.peek_kind()? == .Object {
+                p.enter_object()?
+                if p.next_field_key()? is .Some(_) { return true }
+            } else {
+                return true
+            }
+        } else if key == "recipients" && p.peek_kind()? == .Array {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(ek) {
+                if ek == .Object {
+                    p.enter_object()?
+                    while p.next_field_key()? is .Some(rk) {
+                        let rkey = std.json.key_str(rk)?
+                        if rkey == "name" {
+                            if p.peek_kind()? != .Null { return true }
+                            p.read_null()?
+                        } else if rkey == "substitutions" {
+                            if p.peek_kind()? == .Object {
+                                p.enter_object()?
+                                if p.next_field_key()? is .Some(_) { return true }
+                            } else {
+                                return true
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else { p.skip_value()? }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    false
+}
+
+/// Configuration-independent replay counter extractor for `/api/inject/v1`.
+/// Called only AFTER the exact SHA-256 request digest has matched a durable receipt,
+/// so toggling `templates` or `queue_labels` never breaks replay of accepted keys.
+priv fn kumo_replay_counts(body: str) -> (u64, u64) fails { InvalidSubmission } {
+    read_kumo_replay_counts(body) catch {
+        std.json.Bad { .. } => fail invalid("request", "invalid_json")
+        InvalidSubmission { field, code } => fail InvalidSubmission { field, code }
+    }
+}
+
+priv fn read_kumo_replay_counts(body: str) -> (u64, u64) fails { std.json.Bad, InvalidSubmission } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if p.peek_kind()? != .Object { fail invalid("request", "invalid_schema") }
+    p.enter_object()?
+    let has_dialect = false
+    let count = 0u64
+    let has_recipients = false
+    let deferred = false
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if key == "template_dialect" {
+            if p.peek_kind()? != .Str { fail invalid("template_dialect", "invalid_schema") }
+            let d = p.read_str()?
+            if d != "Static" && d != "Jinja" { fail invalid("template_dialect", "invalid_schema") }
+            has_dialect = true
+        } else if key == "recipients" {
+            if p.peek_kind()? != .Array { fail invalid("recipients", "invalid_schema") }
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                count += 1
+                if count > MAX_SUBMISSION_RECIPIENTS { fail invalid("recipients", "invalid_recipient_count") }
+                p.skip_value()?
+            }
+            has_recipients = true
+        } else if key == "deferred_generation" {
+            if p.peek_kind()? != .Bool { fail invalid("deferred_generation", "invalid_schema") }
+            deferred = p.read_bool()?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() { fail invalid("request", "invalid_json") }
+    if !has_dialect { fail invalid("template_dialect", "invalid_schema") }
+    if !has_recipients || count == 0 { fail invalid("recipients", "invalid_recipient_count") }
+    (count, if deferred { 0 } else { count })
+}
+
+/// Counts logical header fields (non-continuation lines) up to the blank line.
+priv fn count_header_fields(head: [u8]) -> u64 {
+    let at = 0u64
+    let count = 0u64
+    while at < head.len {
+        let end = std.bytes.find_byte(head, at, head.len, '\r')
+        if end == at { break }
+        if head[at] != ' ' && head[at] != '\t' { count += 1 }
+        if end + 2 <= head.len { at = end + 2 } else { break }
+    }
+    count
+}
+
+/// Validates a rendered MIME message (headers, From, no Bcc/Resent-Bcc, line lengths <= 998).
+priv fn validate_rendered_mime(move body: std.bytes.Bytes, max_message: u64, forbid_bcc: bool) -> (std.bytes.Bytes, HeaderSummary) fails { InvalidSubmission } {
+    let content = Content { text: move body }
+    let (norm, summary) = render("", move content, 1, max_message)?
+    let bytes = norm.view_range(0, summary.end)
+    let at = 0u64
+    let field_count = 0u64
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\r')
+        if at < end && bytes[at] != ' ' && bytes[at] != '\t' {
+            field_count += 1
+            if field_count > 1000 { fail invalid("content", "invalid_headers") }
+        }
+        if forbid_bcc {
+            let colon = std.bytes.find_byte(bytes, at, end, ':')
+            if colon < end {
+                let name = std.bytes.trim_ascii(bytes[at..colon])
+                if http_is(name, "bcc") || http_is(name, "resent-bcc") ||
+                    (name.len != colon - at && http_is(name, "from")) {
+                    fail invalid("content", "invalid_headers")
+                }
+            }
+        }
+        at = end + 2
+    }
+    (move norm, summary)
+}
+
+/// Compiles, renders (eager) or packs (deferred), runs policy hooks, adds tracking
+/// headers, and signs all recipients in a templated or structured HTTP submission.
+priv fn prepare_template_intent(
+    config: Config,
+    api: ApiConfig,
+    quotas: Vec<Quota>,
+    request: HttpRequest,
+    move name: str,
+    move path: str,
+    move hash: str,
+    validate: bool,
+    kumo: bool,
+    round: u64,
+    now: u32,
+    ticks: u64,
+) -> Intent needs { dkim.Signer, policy.Policy } fails { Answer } {
+    let limit = config.max_message
+    let job = parse_template_job(request.body, kumo, api.queue_labels) catch {
+        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+    }
+    let sender_domain = smtp.domain_of(job.sender)
+    if !api.login.sender_domains.any({ allowed => std.text.eq_ignore_ascii_case(allowed, sender_domain) }) {
+        fail problem(403, "sender_not_permitted", "envelope_sender", false)
+    }
+    if api.suppressed_recipients is .Some(supp) {
+        for r in job.recipients {
+            if recipient_blocked(supp, r.email) { fail problem(403, "recipient_suppressed", "recipients", false) }
+        }
+    }
+    if !api.expire_campaign.is_empty() && job.campaign == api.expire_campaign {
+        fail problem(422, "reserved_campaign", "queue_campaign", false)
+    }
+    if !job.signing_domain.is_empty() {
+        if !config.signing.any({ setup =>
+            std.text.eq_ignore_ascii_case(setup.domain, sender_domain) &&
+            setup.identity is .Some(identity) && !identity.platform &&
+            std.text.eq_ignore_ascii_case(identity.signing_domain, job.signing_domain)
+        }) { fail problem(422, "invalid_headers", "content", false) }
+    }
+    let count = job.recipients.len()
+    let bucket = api.login.message_rate.count
+    let max_rcpt = recipient_limit(bucket)
+    if count > max_rcpt { fail quota_answer(.Split { max: bucket }) }
+    let debit: Option<Debit> = if validate { .None } else {
+        check_quota(quotas, api.login.username, count, ticks) catch { over => fail quota_answer(over) }
+    }
+
+    let tpl_limits = template.Limits { max_output_bytes: std.num.min(limit, 1_048_576) }
+    let compiled = template.CompiledMessage.compile(job.sender, job.dialect, job.content.clone(), tpl_limits) catch {
+        err => fail template_error_answer(err)
+    }
+    let base_tenant = if job.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${job.tenant}" }
+    let binding: Option<spool.Binding> = if api.journal_receipts {
+        .Some(spool.Binding { name: name.clone(), hash: hash.clone() })
+    } else { .None }
+
+    // Real deferred body generation: pre-validate header templates for CRLF
+    // safety at admission, then store compact shared template + per-recipient
+    // substitution records durably and materialize/sign on delivery.
+    if job.deferred && !validate {
+        for r in job.recipients {
+            let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
+            let hdr_probe = compiled.check_headers_for(rspec, job.global_subst.view_of(), tpl_limits, true, policy.Policy.active().dkim) catch {
+                err => fail template_error_answer(err)
+            }
+            if mail.count_fields(hdr_probe.view_of(), "received") > mail.MAX_HOPS {
+                fail problem(422, "too_many_hops", "content", false)
+            }
+            if config.tracking is .Some(tcfg) {
+                if reports.strip_header(hdr_probe.view_of(), tcfg.header_name) is .Some(cleaned) {
+                    hdr_probe = move cleaned
+                }
+            }
+            // Add Date first so policy.dkim_sign observes the exact same pre-tracking,
+            // pre-generated-Message-ID headers as eager submission and delivery.
+            let dated_probe = if mail.count_fields(hdr_probe.view_of(), "date") == 0 {
+                let d = std.bytes.Bytes.with_capacity(hdr_probe.len() + 64)
+                d.push_str("Date: ")
+                mail.push_date(mut d, now)
+                d.push_str("\r\n")
+                d.push_bytes(hdr_probe.view_of())
+                move d
+            } else { move hdr_probe }
+            // Build the complete generated-header probe (including tracking and Message-ID)
+            // so DKIM identity rules and the 1,000-field verifier limit (including Received
+            // trace and DKIM-Signature fields) are verified identically across all formats.
+            let gen = std.bytes.Bytes.new()
+            if config.tracking is .Some(tcfg) {
+                gen.push_str("${tcfg.header_name}: probe\r\n")
+            }
+            if mail.count_fields(dated_probe.view_of(), "message-id") == 0 {
+                mail.push_message_id(mut gen, now, "probe", config.hostname)
+            }
+            let dkim_probe = if gen.is_empty() {
+                dated_probe.clone()
+            } else {
+                let full = std.bytes.Bytes.with_capacity(gen.len() + dated_probe.len())
+                full.push_bytes(gen.view_of())
+                full.push_bytes(dated_probe.view_of())
+                move full
+            }
+            if !template.validate_mime_message(dkim_probe.view_of(), true) {
+                fail problem(422, "invalid_headers", "content", false)
+            }
+            let sig_count = 0u64
+            if !config.signing.is_empty() {
+                if policy.Policy.active().dkim {
+                    let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
+                    let chosen = choose_dkim_setups(config.signing, job.sender, [r.email.clone()], base_tenant, job.campaign, r.meta, rmeta, dated_probe.view_of())
+                    sig_count = chosen.len()
+                    if !chosen.is_empty() {
+                        dkim.check_selected_delivery_headers(dkim_probe.view_of(), chosen) catch {
+                            _ => fail problem(422, "invalid_headers", "content", false)
+                        }
+                    }
+                } else {
+                    for setup in config.signing {
+                        if std.text.eq_ignore_ascii_case(setup.domain, sender_domain) { sig_count += 1 }
+                    }
+                    dkim.check_delivery_headers(dkim_probe.view_of(), job.sender, config.signing) catch {
+                        _ => fail problem(422, "invalid_headers", "content", false)
+                    }
+                }
+            }
+            // Reserve 1 field for the Received trace header plus 1 per DKIM-Signature so
+            // the final transmitted message stays within the 1,000-field DKIM verifier limit.
+            if count_header_fields(dkim_probe.view_of()) + 1 + sig_count > 1000 {
+                fail problem(422, "invalid_headers", "content", false)
+            }
+        }
+        let shared = template.encode_deferred_shared(job.sender, config.hostname, job.dialect, job.content, job.global_subst.view_of()) catch {
+            err => fail template_error_answer(err)
+        }
+        let def_recips = Vec.with_capacity<mta.DeferredRecipient>(count)
+        let est_bytes = shared.len()
+        let suppress_dsn = api.suppress_dsn && api.event_journal_bytes == 0
+        for r in job.recipients {
+            let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
+            let pref = template.encode_deferred_recipient(rspec) catch {
+                err => fail template_error_answer(err)
+            }
+            if pref.len() + shared.len() > limit + 32_768 { fail problem(422, "message_too_large", "content", false) }
+            est_bytes += pref.len() + 512
+            def_recips.push(mta.DeferredRecipient {
+                recipient: r.email.clone(),
+                payload_prefix: move pref,
+                suppress_dsn,
+                tenant: base_tenant.clone(),
+                campaign: job.campaign.clone(),
+                meta: r.meta.clone(),
+            })
+        }
+        if count > 1 && est_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        let deferred_sign = !config.signing.is_empty() && (
+            config.signing.any({ setup => std.text.eq_ignore_ascii_case(setup.domain, sender_domain) }) ||
+            policy.Policy.active().dkim
+        )
+        let incoming = mta.Incoming {
+            binding,
+            sender: job.sender,
+            recipients: [],
+            utf8: true,
+            eight_bit: true,
+            helo: "localhost",
+            client_ip: if request.client_ip.is_empty() { "127.0.0.1" } else { request.client_ip.clone() },
+            client_port: request.client_port,
+            proxy_ip: request.proxy_ip.clone(),
+            protocol: "HTTP",
+            tenant: base_tenant,
+            campaign: job.campaign,
+        }
+        return Intent {
+            path, name, hash, incoming,
+            top: std.bytes.Bytes.new(),
+            body: std.bytes.Bytes.new(),
+            debit,
+            kumo_success: if kumo { .Some(0) } else { .None },
+            deferred_recipients: move def_recips,
+            deferred_shared: move shared,
+            deferred_sign,
+            deferred_now: now,
+            staged_bytes_est: est_bytes,
+        }
+    }
+
+    // Eager generation: render every recipient once, run policy hooks, add
+    // Date / Message-ID / tracking header, and DKIM-sign before durable commit.
+    let items = Vec.with_capacity<mta.PreparedItem>(count)
+    let total_fanout = 0u64
+    let policy_msg = policy.Policy.active().message
+    for i in 0..count {
+        let r = job.recipients[i]
+        let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
+        let rendered = compiled.render_for(rspec, job.global_subst.view_of(), tpl_limits) catch {
+            err => fail template_error_answer(err)
+        }
+        let (msg_body, headers) = validate_rendered_mime(move rendered, limit, true) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        if headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
+
+        let eff_tenant = base_tenant.clone()
+        let eff_campaign = job.campaign.clone()
+        let eff_pool = ""
+        let eff_route = ""
+        let eff_meta = r.meta.clone()
+        let eight_bit = headers.eight_bit
+        let have_date = headers.have_date
+        if policy_msg {
+            let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
+            let sub = Submission {
+                sender: job.sender.clone(),
+                recipients: [r.email.clone()],
+                recipient_meta: move rmeta,
+                tenant: job.tenant.clone(),
+                campaign: eff_campaign.clone(),
+                signing_domain: job.signing_domain.clone(),
+                body: move msg_body,
+                headers,
+            }
+            let ctx = build_http_message_context(api, sub, request.client_ip, request.client_port, request.proxy_ip)
+            let decision = inspect_message(mut sub.body, move ctx)
+            let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move sub, move decision, limit)?
+            msg_body = move updated.body
+            eight_bit = updated.headers.eight_bit
+            have_date = updated.headers.have_date
+            eff_campaign = move updated.campaign
+            eff_route = move updated.routing_domain
+            eff_pool = move ppool
+            if !pmeta.is_empty() {
+                for m in move pmeta { eff_meta.push(move m) }
+                eff_meta = mail.normalize_meta(eff_meta.view_of()) catch {
+                    mail.BadEnvelope {} => fail problem(422, "policy_rejected", "message", false)
+                }
+            }
+            if ptenant is .Some(t) {
+                if t.is_empty() { eff_tenant = api.login.username.clone() }
+                else if t == api.login.username || t.starts_with("${api.login.username}/") { eff_tenant = t.clone() }
+                else if t.contains("/") { fail problem(422, "policy_rejected", "tenant", false) }
+                else { eff_tenant = "${api.login.username}/$t" }
+            }
+        }
+        if !have_date {
+            let dated = std.bytes.Bytes.with_capacity(msg_body.len() + 64)
+            dated.push_str("Date: ")
+            mail.push_date(mut dated, now)
+            dated.push_str("\r\n")
+            dated.push_bytes(msg_body.view_of())
+            msg_body = move dated
+        }
+        if msg_body.len() > limit { fail problem(422, "message_too_large", "content", false) }
+        if config.tracking is .Some(tcfg) {
+            if reports.strip_header(msg_body.view_of(), tcfg.header_name) is .Some(cleaned) {
+                msg_body = move cleaned
+            }
+        }
+        let dkim_rmeta: Vec<Vec<mail.Meta>> = if eff_meta.is_empty() { [] } else { [eff_meta.clone()] }
+        let (top, tracking_id) = prepare_with_dkim_policy_tracking(
+            config, "$round.api.$i", job.sender, [r.email.clone()], dkim_rmeta, r.email,
+            eff_tenant, eff_campaign, eff_meta, msg_body.view_of(), now,
+        ) catch {
+            mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
+            _ => fail problem(422, "invalid_headers", "content", false)
+        }
+        if count_header_fields(top.view_of()) + count_header_fields(msg_body.view_of()) + 1 > 1000 {
+            fail problem(422, "invalid_headers", "content", false)
+        }
+        total_fanout += msg_body.len() + top.len()
+        if count > 1 && total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        items.push(mta.PreparedItem {
+            recipient: r.email.clone(),
+            eight_bit,
+            utf8: true,
+            suppress_dsn: api.suppress_dsn && api.event_journal_bytes == 0,
+            tenant: eff_tenant,
+            campaign: eff_campaign,
+            pool: eff_pool,
+            routing_domain: eff_route,
+            meta: eff_meta,
+            tracking_id,
+            top: move top,
+            body: move msg_body,
+        })
+    }
+    if validate { fail Answer { status: 200, body: "{\"state\":\"valid\",\"recipient_count\":$count}" } }
+    let incoming = mta.Incoming {
+        binding,
+        sender: job.sender,
+        recipients: [],
+        utf8: true,
+        eight_bit: true,
+        helo: "localhost",
+        client_ip: if request.client_ip.is_empty() { "127.0.0.1" } else { request.client_ip.clone() },
+        client_port: request.client_port,
+        proxy_ip: request.proxy_ip.clone(),
+        protocol: "HTTP",
+        tenant: base_tenant,
+        campaign: job.campaign,
+    }
+    Intent {
+        path, name, hash, incoming,
+        top: std.bytes.Bytes.new(),
+        body: std.bytes.Bytes.new(),
+        debit,
+        kumo_success: if kumo { .Some(count) } else { .None },
+        many: move items,
+        staged_bytes_est: total_fanout,
+    }
+}
+
+/// Pre-rendered recipient entry prepared before offloading `on_message` to an
+/// async policy worker (`async_inbound = true`).
+priv struct RenderedRecipientItem {
+    priv recipient: str
+    priv submission: Submission
+    priv ctx: Option<policy.MessageContext> = .None
+    priv meta: Vec<mail.Meta>
+    priv pool: str = ""
+    priv tenant_override: Option<str> = .None
+}
+
+priv struct EagerTemplateBatch {
+    priv sender: str
+    priv base_tenant: str
+    priv campaign: str
+    priv signing_domain: str
+    priv kumo: bool
+    priv items: Vec<RenderedRecipientItem>
+}
+
+/// Parses, checks admission rules, compiles once, and renders all recipients of an
+/// eager template submission so `on_message` can run on a background policy worker.
+priv fn prepare_eager_batch_for_policy(config: Config, api: ApiConfig, request: HttpRequest, kumo: bool, validate: bool) -> Option<EagerTemplateBatch> fails { Answer } {
+    let limit = config.max_message
+    let job = parse_template_job(request.body, kumo, api.queue_labels) catch {
+        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+    }
+    let sender_domain = smtp.domain_of(job.sender)
+    if !api.login.sender_domains.any({ allowed => std.text.eq_ignore_ascii_case(allowed, sender_domain) }) {
+        fail problem(403, "sender_not_permitted", "envelope_sender", false)
+    }
+    if api.suppressed_recipients is .Some(supp) {
+        for r in job.recipients {
+            if recipient_blocked(supp, r.email) { fail problem(403, "recipient_suppressed", "recipients", false) }
+        }
+    }
+    if !api.expire_campaign.is_empty() && job.campaign == api.expire_campaign {
+        fail problem(422, "reserved_campaign", "queue_campaign", false)
+    }
+    if !job.signing_domain.is_empty() {
+        if !config.signing.any({ setup =>
+            std.text.eq_ignore_ascii_case(setup.domain, sender_domain) &&
+            setup.identity is .Some(identity) && !identity.platform &&
+            std.text.eq_ignore_ascii_case(identity.signing_domain, job.signing_domain)
+        }) { fail problem(422, "invalid_headers", "content", false) }
+    }
+    let bucket = api.login.message_rate.count
+    let max_rcpt = recipient_limit(bucket)
+    if job.recipients.len() > max_rcpt { fail quota_answer(.Split { max: bucket }) }
+    // Deferred generation runs on_message during delivery materialization; no async admission worker needed.
+    if job.deferred && !validate { return .None }
+    let tpl_limits = template.Limits { max_output_bytes: std.num.min(limit, 1_048_576) }
+    let compiled = template.CompiledMessage.compile(job.sender, job.dialect, job.content.clone(), tpl_limits) catch {
+        err => fail template_error_answer(err)
+    }
+    let base_tenant = if job.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${job.tenant}" }
+    let items = Vec.with_capacity<RenderedRecipientItem>(job.recipients.len())
+    let cumulative_bytes = 0u64
+    for r in job.recipients {
+        let rspec = template.RecipientSpec { email: r.email.clone(), name: r.name.clone(), substitutions: r.substitutions.clone() }
+        let rendered = compiled.render_for(rspec, job.global_subst.view_of(), tpl_limits) catch {
+            err => fail template_error_answer(err)
+        }
+        let (msg_body, headers) = validate_rendered_mime(move rendered, limit, true) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        if headers.received > mail.MAX_HOPS { fail problem(422, "too_many_hops", "content", false) }
+        cumulative_bytes += msg_body.len()
+        if job.recipients.len() > 1 && cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        let rmeta: Vec<Vec<mail.Meta>> = if r.meta.is_empty() { [] } else { [r.meta.clone()] }
+        let sub = Submission {
+            sender: job.sender.clone(),
+            recipients: [r.email.clone()],
+            recipient_meta: move rmeta,
+            tenant: job.tenant.clone(),
+            campaign: job.campaign.clone(),
+            signing_domain: job.signing_domain.clone(),
+            body: move msg_body,
+            headers,
+        }
+        let ctx = build_http_message_context(api, sub, request.client_ip, request.client_port, request.proxy_ip)
+        items.push(RenderedRecipientItem {
+            recipient: r.email.clone(),
+            submission: move sub,
+            ctx: .Some(move ctx),
+            meta: r.meta.clone(),
+        })
+    }
+    .Some(EagerTemplateBatch {
+        sender: job.sender,
+        base_tenant,
+        campaign: job.campaign,
+        signing_domain: job.signing_domain,
+        kumo,
+        items: move items,
+    })
+}
+
+/// Runs `on_message` for every rendered recipient inside a background policy worker.
+priv fn evaluate_template_batch_policy(move batch: EagerTemplateBatch, max_message: u64) -> EagerTemplateBatch needs { policy.Policy } fails { Answer } {
+    let count = batch.items.len()
+    let out = Vec.with_capacity<RenderedRecipientItem>(count)
+    let cumulative_bytes = 0u64
+    for item in move batch.items {
+        let .Some(ctx) = move item.ctx else { fail problem(422, "policy_rejected", "message", false) }
+        let decision = inspect_message(mut item.submission.body, move ctx)
+        let (updated, pmeta, ppool, ptenant) = apply_http_policy_decision(move item.submission, move decision, max_message)?
+        cumulative_bytes += updated.body.len()
+        if count > 1 && cumulative_bytes > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        let merged_meta = item.meta
+        if !pmeta.is_empty() {
+            for m in move pmeta { merged_meta.push(move m) }
+            merged_meta = mail.normalize_meta(merged_meta.view_of()) catch {
+                mail.BadEnvelope {} => fail problem(422, "policy_rejected", "message", false)
+            }
+        }
+        out.push(RenderedRecipientItem {
+            recipient: item.recipient,
+            submission: move updated,
+            ctx: .None,
+            meta: move merged_meta,
+            pool: move ppool,
+            tenant_override: move ptenant,
+        })
+    }
+    EagerTemplateBatch { items: move out, ..batch }
+}
+
+/// Turns a policy-approved eager template batch into a signed `Intent` ready for staging.
+priv fn finish_template_batch_intent(
+    config: Config,
+    counted: u64,
+    quotas: Vec<Quota>,
+    request: HttpRequest,
+    known: Option<Receipt>,
+    events: EventStatus,
+    receipts: ReceiptState,
+    move name: str,
+    move path: str,
+    move hash: str,
+    move batch: EagerTemplateBatch,
+    round: u64,
+    now: u32,
+    ticks: u64,
+) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+    let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
+    let limit = config.max_message
+    let validate = request.path == "/v1/validate"
+    let kumo = batch.kumo
+    if !validate {
+        let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
+        if prior is .Some(result) {
+            if kumo && result.status == 200 && known is .Some(receipt) {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
+                    error => fail problem(422, error.code, error.field, false)
+                }
+                if rcpt_cnt != receipt.ids.len() { fail unknown() }
+                fail kumo_accepted(success_cnt)
+            }
+            fail result
+        }
+        require_events(events)?
+        if counted >= api.max_receipts { fail receipt_limit_answer(receipts) }
+    }
+    let sender_domain = smtp.domain_of(batch.sender)
+    if !batch.signing_domain.is_empty() {
+        if !config.signing.any({ setup =>
+            std.text.eq_ignore_ascii_case(setup.domain, sender_domain) &&
+            setup.identity is .Some(identity) && !identity.platform &&
+            std.text.eq_ignore_ascii_case(identity.signing_domain, batch.signing_domain)
+        }) { fail problem(422, "invalid_headers", "content", false) }
+    }
+    let count = batch.items.len()
+    let bucket = api.login.message_rate.count
+    let max_rcpt = recipient_limit(bucket)
+    if count > max_rcpt { fail quota_answer(.Split { max: bucket }) }
+    let debit: Option<Debit> = if validate { .None } else {
+        check_quota(quotas, api.login.username, count, ticks) catch { over => fail quota_answer(over) }
+    }
+    let prepared = Vec.with_capacity<mta.PreparedItem>(count)
+    let total_fanout = 0u64
+    let idx = 0u64
+    for item in move batch.items {
+        let msg_body = move item.submission.body
+        let eight_bit = item.submission.headers.eight_bit
+        if !item.submission.headers.have_date {
+            let dated = std.bytes.Bytes.with_capacity(msg_body.len() + 64)
+            dated.push_str("Date: ")
+            mail.push_date(mut dated, now)
+            dated.push_str("\r\n")
+            dated.push_bytes(msg_body.view_of())
+            msg_body = move dated
+        }
+        if msg_body.len() > limit { fail problem(422, "message_too_large", "content", false) }
+        if config.tracking is .Some(tcfg) {
+            if reports.strip_header(msg_body.view_of(), tcfg.header_name) is .Some(cleaned) {
+                msg_body = move cleaned
+            }
+        }
+        let eff_tenant = match item.tenant_override {
+            .Some(t) => if t.is_empty() { api.login.username.clone() }
+                else if t == api.login.username || t.starts_with("${api.login.username}/") { t.clone() }
+                else if t.contains("/") { fail problem(422, "policy_rejected", "tenant", false) }
+                else { "${api.login.username}/$t" }
+            .None => batch.base_tenant.clone()
+        }
+        let dkim_rmeta: Vec<Vec<mail.Meta>> = if item.meta.is_empty() { [] } else { [item.meta.clone()] }
+        let (top, tracking_id) = prepare_with_dkim_policy_tracking(
+            config, "$round.api.$idx", batch.sender, [item.recipient.clone()], dkim_rmeta, item.recipient,
+            eff_tenant, item.submission.campaign, item.meta, msg_body.view_of(), now,
+        ) catch {
+            mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
+            _ => fail problem(422, "invalid_headers", "content", false)
+        }
+        if count_header_fields(top.view_of()) + count_header_fields(msg_body.view_of()) + 1 > 1000 {
+            fail problem(422, "invalid_headers", "content", false)
+        }
+        total_fanout += msg_body.len() + top.len()
+        if count > 1 && total_fanout > MAX_FANOUT_BYTES { fail problem(422, "fanout_too_large", "recipients", false) }
+        prepared.push(mta.PreparedItem {
+            recipient: item.recipient,
+            eight_bit,
+            utf8: true,
+            suppress_dsn: api.suppress_dsn && api.event_journal_bytes == 0,
+            tenant: eff_tenant,
+            campaign: move item.submission.campaign,
+            pool: move item.pool,
+            routing_domain: move item.submission.routing_domain,
+            meta: move item.meta,
+            tracking_id,
+            top: move top,
+            body: move msg_body,
+        })
+        idx += 1
+    }
+    if validate { fail Answer { status: 200, body: "{\"state\":\"valid\",\"recipient_count\":$count}" } }
+    let binding: Option<spool.Binding> = if api.journal_receipts {
+        .Some(spool.Binding { name: name.clone(), hash: hash.clone() })
+    } else { .None }
+    let incoming = mta.Incoming {
+        binding,
+        sender: batch.sender,
+        recipients: [],
+        utf8: true,
+        eight_bit: true,
+        helo: "localhost",
+        client_ip: if request.client_ip.is_empty() { "127.0.0.1" } else { request.client_ip.clone() },
+        client_port: request.client_port,
+        proxy_ip: request.proxy_ip.clone(),
+        protocol: "HTTP",
+        tenant: batch.base_tenant,
+        campaign: batch.campaign,
+    }
+    Intent {
+        path, name, hash, incoming,
+        top: std.bytes.Bytes.new(),
+        body: std.bytes.Bytes.new(),
+        debit,
+        kumo_success: if kumo { .Some(count) } else { .None },
+        many: move prepared,
+        staged_bytes_est: total_fanout,
+    }
+}
