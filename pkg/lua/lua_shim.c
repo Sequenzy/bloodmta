@@ -222,6 +222,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
                 vm->oom_pending = 0;
+                blua_arm_abort_hooks(vm, vm->active_L);
             } else if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
                 vm->timeout_hit = 1;
                 vm->oom_pending = 0;
@@ -236,6 +237,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             vm->oom_hit = 1;
             vm->poisoned = 1;
             vm->oom_pending = 0;
+            blua_arm_abort_hooks(vm, vm->active_L);
             return NULL;
         }
         vm->mem_used += nsize;
@@ -262,6 +264,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
                 vm->oom_pending = 0;
+                blua_arm_abort_hooks(vm, vm->active_L);
             } else if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
                 vm->timeout_hit = 1;
                 vm->oom_pending = 0;
@@ -276,6 +279,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             vm->oom_hit = 1;
             vm->poisoned = 1;
             vm->oom_pending = 0;
+            blua_arm_abort_hooks(vm, vm->active_L);
             return NULL;
         }
         vm->mem_used += delta;
@@ -669,31 +673,177 @@ static int blua_bounded_str_op(lua_State *L) {
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     lua_call(L, nargs, LUA_MULTRET);
-    charge_and_check_budget(L, 0);
+    uint64_t out_cost = 0;
+    if (lua_gettop(L) >= 1 && lua_type(L, 1) == LUA_TSTRING) {
+        size_t out_len = 0;
+        (void)lua_tolstring(L, 1, &out_len);
+        out_cost = (uint64_t)(out_len / 64);
+    }
+    charge_and_check_budget(L, out_cost);
     return lua_gettop(L);
 }
 
-/* Slice-aware wrapper for string.sub / string.byte so benign short slices of large bodies aren't overcharged. */
-static int blua_bounded_str_slice(lua_State *L) {
+/* Slice-aware wrapper for string.sub (default j = len) and string.byte (default i = 1, j = i). */
+static int blua_bounded_str_slice_aux(lua_State *L, int is_byte) {
     int nargs = lua_gettop(L);
     size_t len = 0;
     if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) (void)lua_tolstring(L, 1, &len);
-    size_t slice = len;
+    uint64_t arg_cost = 16;
+    for (int i = 2; i <= nargs && i <= 3; ++i) {
+        if (lua_type(L, i) == LUA_TSTRING) {
+            size_t alen = 0;
+            (void)lua_tolstring(L, i, &alen);
+            arg_cost += (uint64_t)(alen / 64);
+        }
+    }
+    size_t slice = is_byte ? 1 : len;
     if (nargs >= 2 && lua_isinteger(L, 2)) {
         lua_Integer pi = lua_tointeger(L, 2);
-        lua_Integer pj = (nargs >= 3 && lua_isinteger(L, 3)) ? lua_tointeger(L, 3) : (lua_Integer)len;
+        lua_Integer pj;
+        if (nargs >= 3 && lua_isinteger(L, 3)) {
+            pj = lua_tointeger(L, 3);
+        } else {
+            pj = is_byte ? pi : (lua_Integer)len;
+        }
         if (pi < 0) pi = (lua_Integer)len + pi + 1;
         if (pi < 1) pi = 1;
         if (pj < 0) pj = (lua_Integer)len + pj + 1;
         if (pj > (lua_Integer)len) pj = (lua_Integer)len;
         slice = (pj >= pi) ? (size_t)(pj - pi + 1) : 0;
     }
-    charge_and_check_budget(L, 16ULL + (uint64_t)(slice / 64));
+    charge_and_check_budget(L, arg_cost + (is_byte ? (uint64_t)slice : (uint64_t)(slice / 64)));
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     lua_call(L, nargs, LUA_MULTRET);
     charge_and_check_budget(L, 0);
     return lua_gettop(L);
+}
+
+static int blua_bounded_str_sub(lua_State *L)  { return blua_bounded_str_slice_aux(L, 0); }
+static int blua_bounded_str_byte(lua_State *L) { return blua_bounded_str_slice_aux(L, 1); }
+
+/* Bounded string.format wrapper: pre-converts %s table/userdata args via __tostring so their
+ * returned string lengths are charged BEFORE str_format runs strlen/formatting in C. */
+static int blua_safe_str_format(lua_State *L) {
+    int nargs = lua_gettop(L);
+    size_t flen = 0;
+    const char *fmt = luaL_checklstring(L, 1, &flen);
+    charge_and_check_budget(L, 32ULL + (uint64_t)(flen / 64));
+
+    int arg = 1;
+    uint64_t cost = 0;
+    for (size_t i = 0; i < flen; ) {
+        if (fmt[i] != '%') {
+            i++;
+            continue;
+        }
+        i++;
+        if (i < flen && fmt[i] == '%') {
+            i++;
+            continue;
+        }
+        /* Skip flags, width, precision */
+        while (i < flen && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' || fmt[i] == '0')) i++;
+        while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+        if (i < flen && fmt[i] == '.') {
+            i++;
+            while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+        }
+        char spec = (i < flen) ? fmt[i++] : '\0';
+        arg++;
+        if (arg <= nargs) {
+            int t = lua_type(L, arg);
+            if (spec == 's' && t != LUA_TSTRING && t != LUA_TNUMBER) {
+                size_t slen = 0;
+                (void)luaL_tolstring(L, arg, &slen);
+                lua_replace(L, arg);
+                cost += 16ULL + (uint64_t)(slen / 64);
+            } else if (t == LUA_TSTRING) {
+                size_t slen = 0;
+                (void)lua_tolstring(L, arg, &slen);
+                cost += 8ULL + (uint64_t)(slen / 64);
+            } else {
+                cost += 4ULL;
+            }
+            if (cost >= 256) {
+                charge_and_check_budget(L, cost);
+                cost = 0;
+            }
+        }
+    }
+    /* Account for any extra unreferenced string arguments too. */
+    for (int j = arg + 1; j <= nargs; ++j) {
+        cost += 1;
+        if (lua_type(L, j) == LUA_TSTRING) {
+            size_t slen = 0;
+            (void)lua_tolstring(L, j, &slen);
+            cost += (uint64_t)(slen / 64);
+        }
+        if (cost >= 256) {
+            charge_and_check_budget(L, cost);
+            cost = 0;
+        }
+    }
+    charge_and_check_budget(L, cost);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, 1);
+    size_t out_len = 0;
+    if (lua_type(L, 1) == LUA_TSTRING) (void)lua_tolstring(L, 1, &out_len);
+    charge_and_check_budget(L, (uint64_t)(out_len / 64));
+    return 1;
+}
+
+/* Bounded string.pack wrapper: accounts for c<N> / x fixed-width padding before str_pack writes bytes. */
+static int blua_safe_str_pack(lua_State *L) {
+    int nargs = lua_gettop(L);
+    size_t flen = 0;
+    const char *fmt = luaL_checklstring(L, 1, &flen);
+    uint64_t cost = 32ULL + (uint64_t)(flen / 64);
+    size_t est_out = 0;
+    blua_vm *vm = get_vm(L);
+    for (size_t i = 0; i < flen; ) {
+        char c = fmt[i++];
+        if (c == 'c') {
+            size_t n = 0;
+            while (i < flen && isdigit((unsigned char)fmt[i])) {
+                size_t d = (size_t)(fmt[i++] - '0');
+                if (n > (SIZE_MAX - d) / 10) { n = SIZE_MAX; break; }
+                n = n * 10 + d;
+            }
+            if (n > SIZE_MAX - est_out) est_out = SIZE_MAX;
+            else est_out += n;
+            if (vm && vm->enforcing_mem && est_out > vm->mem_limit) {
+                vm->oom_hit = 1;
+                vm->poisoned = 1;
+                blua_arm_abort_hooks(vm, vm->active_L);
+                return luaL_error(L, "lua memory limit exceeded");
+            }
+        } else if (c == 'x') {
+            if (est_out < SIZE_MAX) est_out++;
+        }
+    }
+    cost += (uint64_t)(est_out / 64);
+    for (int i = 2; i <= nargs; ++i) {
+        cost += 1;
+        if (lua_type(L, i) == LUA_TSTRING) {
+            size_t slen = 0;
+            (void)lua_tolstring(L, i, &slen);
+            cost += (uint64_t)(slen / 64);
+        }
+        if (cost >= 256) {
+            charge_and_check_budget(L, cost);
+            cost = 0;
+        }
+    }
+    charge_and_check_budget(L, cost);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, 1);
+    size_t out_len = 0;
+    if (lua_type(L, 1) == LUA_TSTRING) (void)lua_tolstring(L, 1, &out_len);
+    charge_and_check_budget(L, (uint64_t)(out_len / 64));
+    return 1;
 }
 
 /* Bounded os.date wrapper: charges per format specifier/byte and caps format length to prevent strftime DoS. */
@@ -1100,12 +1250,13 @@ static const char *pm_lmemfind(lua_State *L, const char *s1, size_t l1, const ch
         size_t off = 0;
         while (off < l2) {
             size_t chunk = (l2 - off > 4096) ? 4096 : (l2 - off);
-            if (memcmp(init + off, s2 + 1 + off, chunk) != 0) {
+            int cmp = memcmp(init + off, s2 + 1 + off, chunk);
+            charge_and_check_budget(L, (uint64_t)(chunk / 64) + 1ULL);
+            if (cmp != 0) {
                 matched = 0;
                 break;
             }
             off += chunk;
-            charge_and_check_budget(L, (uint64_t)(chunk / 64) + 1ULL);
         }
         if (matched) return init - 1;
         l1 -= (size_t)(init - s1);
@@ -1604,7 +1755,7 @@ static int blua_safe_tunpack(lua_State *L) {
     lua_Integer e = luaL_opt(L, luaL_checkinteger, 3, luaL_len(L, 1));
     if (i > e) return 0;
     lua_Unsigned n = (lua_Unsigned)e - (lua_Unsigned)i;
-    if (n >= (unsigned int)INT_MAX || !lua_checkstack(L, (int)(++n))) {
+    if (n >= (unsigned int)INT_MAX - 4u || !lua_checkstack(L, (int)(++n) + 4)) {
         return luaL_error(L, "too many results to unpack");
     }
     uint64_t pushed = 0;
@@ -2886,7 +3037,7 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     lua_pushcfunction(L, blua_safe_str_gsub);   lua_setfield(L, -2, "gsub");
     {
         static const char *const bounded_str_fns[] = {
-            "lower", "upper", "reverse", "char", "format", "pack", "unpack", "packsize", "dump"
+            "lower", "upper", "reverse", "char", "unpack", "packsize", "dump"
         };
         for (size_t i = 0; i < sizeof(bounded_str_fns) / sizeof(bounded_str_fns[0]); ++i) {
             if (lua_getfield(L, -1, bounded_str_fns[i]) == LUA_TFUNCTION) {
@@ -2896,14 +3047,29 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
                 lua_pop(L, 1);
             }
         }
-        static const char *const slice_str_fns[] = { "sub", "byte" };
-        for (size_t i = 0; i < sizeof(slice_str_fns) / sizeof(slice_str_fns[0]); ++i) {
-            if (lua_getfield(L, -1, slice_str_fns[i]) == LUA_TFUNCTION) {
-                lua_pushcclosure(L, blua_bounded_str_slice, 1);
-                lua_setfield(L, -2, slice_str_fns[i]);
-            } else {
-                lua_pop(L, 1);
-            }
+        if (lua_getfield(L, -1, "format") == LUA_TFUNCTION) {
+            lua_pushcclosure(L, blua_safe_str_format, 1);
+            lua_setfield(L, -2, "format");
+        } else {
+            lua_pop(L, 1);
+        }
+        if (lua_getfield(L, -1, "pack") == LUA_TFUNCTION) {
+            lua_pushcclosure(L, blua_safe_str_pack, 1);
+            lua_setfield(L, -2, "pack");
+        } else {
+            lua_pop(L, 1);
+        }
+        if (lua_getfield(L, -1, "sub") == LUA_TFUNCTION) {
+            lua_pushcclosure(L, blua_bounded_str_sub, 1);
+            lua_setfield(L, -2, "sub");
+        } else {
+            lua_pop(L, 1);
+        }
+        if (lua_getfield(L, -1, "byte") == LUA_TFUNCTION) {
+            lua_pushcclosure(L, blua_bounded_str_byte, 1);
+            lua_setfield(L, -2, "byte");
+        } else {
+            lua_pop(L, 1);
         }
     }
     lua_pop(L, 1);
@@ -2928,7 +3094,19 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     }
     lua_pop(L, 1);
 
-    luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1); lua_pop(L, 1);
+    luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1);
+    {
+        static const char *const bounded_math_fns[] = { "min", "max" };
+        for (size_t i = 0; i < sizeof(bounded_math_fns) / sizeof(bounded_math_fns[0]); ++i) {
+            if (lua_getfield(L, -1, bounded_math_fns[i]) == LUA_TFUNCTION) {
+                lua_pushcclosure(L, blua_bounded_str_op, 1);
+                lua_setfield(L, -2, bounded_math_fns[i]);
+            } else {
+                lua_pop(L, 1);
+            }
+        }
+    }
+    lua_pop(L, 1);
     luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
     /* Wrap coroutine.create/resume/wrap/close so coroutines cannot bypass limits or swallow OOM/aborts. */
     lua_pushcfunction(L, blua_safe_cocreate);
