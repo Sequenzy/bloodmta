@@ -1,14 +1,23 @@
 /// Parsing and validation for `[[webhook]]` configuration sections.
 namespace bloodmta
 
-priv fn parse_webhooks(doc: toml.Value, get_env: |str| -> Option<str>) -> Vec<webhook.EndpointConfig> needs { std.sys.Fs } fails { ConfigError } {
+priv fn parse_webhooks(
+    doc: toml.Value,
+    get_env: |str| -> Option<str>,
+    vault_cfg: Option<vault.VaultConfig>,
+    fetch_secret: |vault.VaultConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
+) -> (Vec<webhook.EndpointConfig>, Vec<(str, str)>) needs { std.sys.Fs } fails { ConfigError } {
     let out = Vec.new<webhook.EndpointConfig>()
+    errdefer wipe_webhooks_secrets(mut out)
+    let sources = Vec.new<(str, str)>()
     for t in sections(doc, "webhook")? {
         if out.len() >= webhook.MAX_ENDPOINTS {
             fail bad("at most ${webhook.MAX_ENDPOINTS} [[webhook]] endpoints are supported")
         }
         only(t, "webhook.", [
-            "name", "url", "secret_env", "secret_file", "ca_file", "events",
+            "name", "url", "secret_env", "secret_file", "secret_vault",
+            "auth_header_name", "auth_header_env", "auth_header_file", "auth_header_vault",
+            "ca_file", "events",
             "batch_size", "batch_bytes", "batch_timeout_ms", "timeout_ms",
             "retry_first_ms", "retry_max_ms", "permanent_error_action",
         ])?
@@ -25,34 +34,80 @@ priv fn parse_webhooks(doc: toml.Value, get_env: |str| -> Option<str>) -> Vec<we
         }
         let has_env = t.get("secret_env") is .Some(_)
         let has_file = t.get("secret_file") is .Some(_)
-        if has_env == has_file {
-            fail bad("webhook \"$name\" needs exactly one of `secret_env` or `secret_file`")
+        let has_vault = t.get("secret_vault") is .Some(_)
+        let sec_count = (if has_env { 1u64 } else { 0u64 }) + (if has_file { 1u64 } else { 0u64 }) + (if has_vault { 1u64 } else { 0u64 })
+        if sec_count != 1 {
+            fail bad("webhook \"$name\" needs exactly one of `secret_env`, `secret_file`, or `secret_vault`")
         }
+        let secret_source = ""
         let secret: Vec<u8> = if has_env {
             let var_name = text(t, "secret_env", "")?
             if var_name.is_empty() { fail bad("`webhook.secret_env` for \"$name\" must name an environment variable") }
+            secret_source = "env:$var_name"
             let val = get_env(var_name) ?? { fail bad("`webhook.secret_env` for \"$name\": environment variable \"$var_name\" is not set") }
             std.bytes.of_str(val)
-        } else {
+        } else if has_file {
             let path = text(t, "secret_file", "")?
             if path.is_empty() { fail bad("`webhook.secret_file` for \"$name\" must name a file") }
+            secret_source = "file:$path"
             let raw = read_file(path, "webhook secret")?
-            // Trim a single trailing line ending when stored as a text secret file.
-            if raw.len() >= 2 && raw[raw.len() - 2] == '\r' && raw[raw.len() - 1] == '\n' {
-                raw.truncate(raw.len() - 2)
-            } else if raw.len() >= 1 && raw[raw.len() - 1] == '\n' {
-                raw.truncate(raw.len() - 1)
-            }
-            move raw
+            trim_trailing_newline(move raw)
+        } else {
+            let vref = text(t, "secret_vault", "")?
+            secret_source = vref.clone()
+            parse_and_resolve_vault_ref(vault_cfg, vref, "secret", "webhook \"$name\" secret_vault", fetch_secret)?
         }
         if secret.len() < webhook.MIN_SECRET_BYTES {
+            vault.wipe_vec(mut secret)
             fail bad("webhook \"$name\" secret must be at least ${webhook.MIN_SECRET_BYTES} bytes")
         }
+        errdefer vault.wipe_vec(mut secret)
+
+        let has_ah_env = t.get("auth_header_env") is .Some(_)
+        let has_ah_file = t.get("auth_header_file") is .Some(_)
+        let has_ah_vault = t.get("auth_header_vault") is .Some(_)
+        let ah_count = (if has_ah_env { 1u64 } else { 0u64 }) + (if has_ah_file { 1u64 } else { 0u64 }) + (if has_ah_vault { 1u64 } else { 0u64 })
+        if ah_count > 1 {
+            fail bad("webhook \"$name\" allows at most one of `auth_header_env`, `auth_header_file`, or `auth_header_vault`")
+        }
+        let auth_header_name = ""
+        let auth_header = Vec.new<u8>()
+        errdefer vault.wipe_vec(mut auth_header)
+        if ah_count == 1 {
+            auth_header_name = text(t, "auth_header_name", "Authorization")?
+            if !webhook.valid_auth_header_name(auth_header_name) {
+                fail bad("`webhook.auth_header_name` for \"$name\" is not a permitted HTTP header name")
+            }
+            auth_header = if has_ah_env {
+                let var_name = text(t, "auth_header_env", "")?
+                if var_name.is_empty() { fail bad("`webhook.auth_header_env` for \"$name\" must name an environment variable") }
+                let val = get_env(var_name) ?? { fail bad("`webhook.auth_header_env` for \"$name\": environment variable \"$var_name\" is not set") }
+                std.bytes.of_str(val)
+            } else if has_ah_file {
+                let path = text(t, "auth_header_file", "")?
+                if path.is_empty() { fail bad("`webhook.auth_header_file` for \"$name\" must name a file") }
+                let raw = read_file(path, "webhook auth header")?
+                trim_trailing_newline(move raw)
+            } else {
+                let vref = text(t, "auth_header_vault", "")?
+                parse_and_resolve_vault_ref(vault_cfg, vref, "value", "webhook \"$name\" auth_header_vault", fetch_secret)?
+            }
+            if !webhook.valid_auth_header_value(auth_header.view_of()) {
+                vault.wipe_vec(mut auth_header)
+                fail bad("webhook \"$name\" auth header value must be 1 to 4096 visible ASCII characters without line breaks")
+            }
+        } else if t.get("auth_header_name") is .Some(_) {
+            fail bad("`webhook.auth_header_name` for \"$name\" requires `auth_header_env`, `auth_header_file`, or `auth_header_vault`")
+        }
+
+        let ca_source = ""
         let ca_pem: Option<Vec<u8>> = if t.get("ca_file") is .Some(_) {
             let path = text(t, "ca_file", "")?
             if path.is_empty() { fail bad("`webhook.ca_file` for \"$name\" must name a PEM file") }
+            ca_source = path.clone()
             .Some(read_file(path, "webhook CA")?)
         } else { .None }
+        sources.push((secret_source, ca_source))
 
         let events = Vec.new<str>()
         for ev in texts(t, "events")? {
@@ -81,10 +136,10 @@ priv fn parse_webhooks(doc: toml.Value, get_env: |str| -> Option<str>) -> Vec<we
         }
 
         out.push(webhook.EndpointConfig {
-            name, url, url_raw, secret, ca_pem, events,
+            name, url, url_raw, secret, auth_header_name, auth_header, ca_pem, events,
             batch_size, batch_bytes, batch_timeout_ms, timeout_ms,
             retry_first_ms, retry_max_ms, permanent_action,
         })
     }
-    out
+    (out, sources)
 }

@@ -98,10 +98,12 @@ static void fast_state_free(fast_state *s) {
 #ifdef RSA_LANES
 static int fast_put(lanes_num out, int lane, int limbs, const BIGNUM *v, int reversed) {
     uint64_t words[17] = { 0 };
-    if (BN_bn2lebinpad(v, (unsigned char *)words, sizeof(words)) < 0) return 0;
-    for (int i = 0; i < limbs; ++i) out[reversed ? limbs - 1 - i : i][lane] = lanes_limb(words, 17, i * LIMB);
+    int ok = BN_bn2lebinpad(v, (unsigned char *)words, sizeof(words)) >= 0;
+    if (ok) {
+        for (int i = 0; i < limbs; ++i) out[reversed ? limbs - 1 - i : i][lane] = lanes_limb(words, 17, i * LIMB);
+    }
     OPENSSL_cleanse(words, sizeof(words));
-    return 1;
+    return ok;
 }
 
 /* Fills in one lane. `other` is n divided by the prime. */
@@ -109,7 +111,7 @@ static int fast_lane(lanes_pair *out, int lane, int limbs, const BIGNUM *prime, 
     BN_CTX_start(ctx);
     BIGNUM *r = BN_CTX_get(ctx), *t = BN_CTX_get(ctx), *u = BN_CTX_get(ctx), *p = BN_CTX_get(ctx);
     int ok = p != NULL && BN_copy(p, prime) != NULL;
-    if (ok) { BN_set_flags(p, BN_FLG_CONSTTIME); BN_set_flags(t, BN_FLG_CONSTTIME); }
+    if (ok) { BN_set_flags(p, BN_FLG_CONSTTIME); BN_set_flags(t, BN_FLG_CONSTTIME); BN_set_flags(u, BN_FLG_CONSTTIME); }
     ok = ok && BN_set_bit(r, limbs * LIMB)
         && BN_nnmod(t, r, p, ctx) && fast_put(out->one, lane, limbs, t, 0)
         && BN_mod_mul(u, t, t, p, ctx) && fast_put(out->square, lane, limbs, u, 0)
@@ -117,7 +119,10 @@ static int fast_lane(lanes_pair *out, int lane, int limbs, const BIGNUM *prime, 
         && BN_mod_inverse(t, p, r, ctx) && BN_sub(t, r, t) && fast_put(out->inverse_rev, lane, limbs, t, 1)
         && BN_nnmod(t, other, p, ctx) && BN_mod_inverse(u, t, p, ctx) && fast_put(out->share, lane, limbs, u, 0)
         && BN_bn2lebinpad(exponent, (unsigned char *)out->exponent[lane], sizeof(out->exponent[lane])) >= 0;
-    if (p) { BN_clear(r); BN_clear(t); BN_clear(u); BN_clear(p); }
+    if (r) BN_clear(r);
+    if (t) BN_clear(t);
+    if (u) BN_clear(u);
+    if (p) BN_clear(p);
     BN_CTX_end(ctx);
     return ok;
 }
@@ -127,7 +132,7 @@ static int fast_scalar(scalar_prime *out, const BIGNUM *prime, const BIGNUM *exp
     BN_CTX_start(ctx);
     BIGNUM *r = BN_CTX_get(ctx), *t = BN_CTX_get(ctx), *u = BN_CTX_get(ctx), *p = BN_CTX_get(ctx);
     int ok = p != NULL && BN_copy(p, prime) != NULL;
-    if (ok) { BN_set_flags(p, BN_FLG_CONSTTIME); BN_set_flags(t, BN_FLG_CONSTTIME); }
+    if (ok) { BN_set_flags(p, BN_FLG_CONSTTIME); BN_set_flags(t, BN_FLG_CONSTTIME); BN_set_flags(u, BN_FLG_CONSTTIME); }
     ok = ok && BN_set_bit(r, SCALAR_LIMBS * 64)
         && BN_nnmod(t, r, p, ctx) && BN_bn2lebinpad(t, (unsigned char *)out->one, sizeof(out->one)) >= 0
         && BN_mod_mul(u, t, t, p, ctx) && BN_bn2lebinpad(u, (unsigned char *)out->square, sizeof(out->square)) >= 0
@@ -139,7 +144,10 @@ static int fast_scalar(scalar_prime *out, const BIGNUM *prime, const BIGNUM *exp
         for (int i = 0; i < 6; ++i) inv *= 2 - n0 * inv;
         out->n0_inv = 0 - inv;
     }
-    if (p) { BN_clear(r); BN_clear(t); BN_clear(u); BN_clear(p); }
+    if (r) BN_clear(r);
+    if (t) BN_clear(t);
+    if (u) BN_clear(u);
+    if (p) BN_clear(p);
     BN_CTX_end(ctx);
     return ok;
 }
@@ -164,7 +172,8 @@ static int fast_portable_prime(fast_key *k, int i, const BIGNUM *prime, const BI
             && BN_mod_inverse(u, t, k->p[i], ctx) != NULL
             && BN_to_montgomery(k->share_mont[i], u, k->pmont[i], ctx);
     }
-    if (u) { BN_clear(t); BN_clear(u); }
+    if (t) BN_clear(t);
+    if (u) BN_clear(u);
     BN_CTX_end(ctx);
     return ok;
 }
@@ -250,17 +259,28 @@ static fast_key *fast_key_new(EVP_PKEY *pkey) {
     BIGNUM *prime[4] = { NULL }, *exponent[3] = { NULL };
     BN_CTX *ctx = BN_CTX_secure_new();
     fast_key *k = OPENSSL_zalloc(sizeof(*k));
-    BIGNUM *t = BN_new();
-    int ok = ctx && k && t && EVP_PKEY_get_bits(pkey) == 2048
+    BIGNUM *t = BN_new(), *pm1 = BN_new(), *chk = BN_new();
+    int ok = pkey && ctx && k && t && pm1 && chk && EVP_PKEY_get_bits(pkey) == 2048
         && EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &k->modulus)
         && EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &k->exponent)
+        && !BN_is_negative(k->modulus) && !BN_is_negative(k->exponent)
         && BN_num_bits(k->modulus) == 2048 && BN_is_odd(k->modulus) && BN_is_odd(k->exponent)
         && BN_num_bits(k->exponent) >= 2 && BN_num_bits(k->exponent) <= 32
         && (k->modulus_ct = BN_dup(k->modulus)) != NULL;
     if (ok) {
         BN_set_flags(k->modulus_ct, BN_FLG_CONSTTIME);
+        BN_set_flags(pm1, BN_FLG_CONSTTIME);
+        BN_set_flags(chk, BN_FLG_CONSTTIME);
         k->pub_e = BN_get_word(k->exponent);
-        while (k->primes < 4 && EVP_PKEY_get_bn_param(pkey, FACTOR[k->primes], &prime[k->primes])) ++k->primes;
+        while (k->primes < 4) {
+            ERR_set_mark();
+            if (!EVP_PKEY_get_bn_param(pkey, FACTOR[k->primes], &prime[k->primes])) {
+                ERR_pop_to_mark();
+                break;
+            }
+            ERR_clear_last_mark();
+            ++k->primes;
+        }
         ok = k->primes == 2 || k->primes == 3;
     }
     if (ok) {
@@ -271,9 +291,18 @@ static fast_key *fast_key_new(EVP_PKEY *pkey) {
         ok = BN_one(t);
     }
     for (int i = 0; ok && i < k->primes; ++i) {
-        ok = BN_num_bits(prime[i]) <= k->bits && BN_num_bits(prime[i]) >= 600 && BN_is_odd(prime[i])
-            && EVP_PKEY_get_bn_param(pkey, EXPONENT[i], &exponent[i]) && BN_num_bits(exponent[i]) <= k->bits
-            && BN_mul(t, t, prime[i], ctx);
+        ok = !BN_is_negative(prime[i]) && BN_num_bits(prime[i]) <= k->bits && BN_num_bits(prime[i]) >= 600 && BN_is_odd(prime[i])
+            && EVP_PKEY_get_bn_param(pkey, EXPONENT[i], &exponent[i])
+            && !BN_is_negative(exponent[i]) && !BN_is_zero(exponent[i]) && BN_num_bits(exponent[i]) <= k->bits;
+        if (ok) {
+            BN_set_flags(prime[i], BN_FLG_CONSTTIME);
+            BN_set_flags(exponent[i], BN_FLG_CONSTTIME);
+            ok = BN_sub(pm1, prime[i], BN_value_one())
+                && BN_cmp(exponent[i], pm1) < 0
+                && BN_mod_mul(chk, k->exponent, exponent[i], pm1, ctx)
+                && BN_is_one(chk)
+                && BN_mul(t, t, prime[i], ctx);
+        }
     }
     ok = ok && BN_cmp(t, k->modulus) == 0
         && BN_bn2lebinpad(k->modulus, (unsigned char *)k->n, sizeof(k->n)) >= 0
@@ -291,7 +320,7 @@ static fast_key *fast_key_new(EVP_PKEY *pkey) {
     }
     for (int i = 0; i < 4; ++i) BN_clear_free(prime[i]);
     for (int i = 0; i < 3; ++i) BN_clear_free(exponent[i]);
-    BN_clear_free(t); BN_CTX_free(ctx);
+    BN_clear_free(t); BN_clear_free(pm1); BN_clear_free(chk); BN_CTX_free(ctx);
     if (!ok) { fast_key_free(k); return NULL; }
     return k;
 }
@@ -321,6 +350,12 @@ static fast_state *fast_state_new(const fast_key *k) {
     return NULL;
 }
 
+/* Prevent compilers from folding a 0/1 borrow bit into a secret-dependent branch. */
+static inline uint64_t fast_ct_mask(uint64_t bit) {
+    volatile uint64_t v = bit;
+    return 0 - v;
+}
+
 /* Recombines CRT parts into out[32] < n in constant time, given part_w[i][0..pwords-1]. */
 static inline void fast_recombine_words(const fast_key *k, fast_state *s, const uint64_t part_w[3][17], int pwords, int owords, int rounds, uint64_t out[32]) {
     memset(s->sum, 0, sizeof(s->sum));
@@ -346,7 +381,7 @@ static inline void fast_recombine_words(const fast_key *k, fast_state *s, const 
             unsigned __int128 v = (unsigned __int128)s->sum[w] - k->n[w] - borrow;
             s->term[w] = (uint64_t)v; borrow = (uint64_t)(v >> 64) & 1;
         }
-        uint64_t keep = 0 - borrow;
+        uint64_t keep = fast_ct_mask(borrow);
         for (int w = 0; w < 33; ++w) s->sum[w] = (s->sum[w] & keep) | (s->term[w] & ~keep);
     }
     memcpy(out, s->sum, 32 * sizeof(uint64_t));
@@ -355,6 +390,13 @@ static inline void fast_recombine_words(const fast_key *k, fast_state *s, const 
 }
 
 #ifdef RSA_LANES
+/* Scrub the stack region used by the NEON/scalar Montgomery kernels (max ~4.1 KiB)
+ * once per private operation instead of cleansing inside every inner limb call. */
+static __attribute__((noinline)) void fast_scrub_stack(void) {
+    uint8_t burn[4608];
+    OPENSSL_cleanse(burn, sizeof(burn));
+}
+
 /* out = in^d mod n, in constant time. Each prime's part comes back multiplied by its share, so
  * the result is the sum of part * (n / prime), less n as often as it fits. */
 static inline int fast_private(const fast_key *k, fast_state *s, uint64_t out[32]) {
@@ -380,6 +422,7 @@ static inline int fast_private(const fast_key *k, fast_state *s, uint64_t out[32
     OPENSSL_cleanse(part_w, sizeof(part_w));
     OPENSSL_cleanse(&s->work, k->primes == 3 ? sizeof(s->work) : offsetof(lanes_work, stable));
     OPENSSL_cleanse(s->part, sizeof(s->part));
+    fast_scrub_stack();
     return 1;
 }
 #else
@@ -462,8 +505,10 @@ static int fast_sign(const fast_key *k, fast_state *s, const uint8_t digest[32],
                 && BN_bn2binpad(s->s, out, 256) == 256;
         }
     }
+    OPENSSL_cleanse(block, sizeof(block));
     OPENSSL_cleanse(result, sizeof(result));
     OPENSSL_cleanse(s->in, sizeof(s->in));
+    BN_clear(s->m_orig);
     BN_clear(s->m);
     BN_clear(s->s);
     BN_clear(s->check);
