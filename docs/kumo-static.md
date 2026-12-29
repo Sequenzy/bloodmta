@@ -8,7 +8,10 @@ The adapter runs separately from BloodMTA and uses the public
 [submission API](../API.md#submission-and-recovery). It has no database,
 queue, automatic retries or fallback transport.
 
-Journal accounts can also accept [raw Static MIME directly](kumo-native.md).
+Journal accounts can also accept [raw Static MIME directly](kumo-native.md)
+with `kumo_static = true`, or full [native Jinja/Static templates,
+per-recipient substitutions, structured MIME, and deferred generation](templates.md)
+with `templates = true` without running the Python adapter.
 The adapter computes a different receipt digest because it translates
 the input. Keep retries on the original listener.
 
