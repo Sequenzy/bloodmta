@@ -1,0 +1,482 @@
+/// Strict Vault HTTP/1.1 request framing and bounded response parser.
+/// Refuses all redirects (3xx) so Vault tokens can never be forwarded to another host.
+namespace vault
+
+pub const MAX_RESPONSE_HEAD: u64 = 16_384
+priv const MAX_INTERIM_RESPONSES: u8 = 4
+
+/// Overwrites all bytes in `buf` with volatile zeros and clears it.
+pub fn wipe_bytes(mut buf: std.bytes.Bytes) {
+    if !buf.is_empty() {
+        let raw = buf.slice_mut(0, buf.len())
+        std.mem.volatile_zero(mut raw)
+        buf.clear()
+    }
+}
+
+/// Overwrites all bytes in `vec` with volatile zeros and clears it.
+pub fn wipe_vec(mut vec: Vec<u8>) {
+    if !vec.is_empty() {
+        let raw = vec.view_of_mut()
+        std.mem.volatile_zero(mut raw)
+        vec.clear()
+    }
+}
+
+/// Consumes `n` leading bytes from `buf` while volatile-zeroing the consumed buffer
+/// so plaintext Vault responses do not linger in `buf`'s heap capacity.
+priv fn consume_wiped(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0 { return }
+    if n >= buf.len() {
+        wipe_bytes(mut buf)
+        return
+    }
+    let rest_len = buf.len() - n
+    let next = std.bytes.Bytes.with_capacity(rest_len)
+    next.push_bytes(buf.view_range(n, buf.len()))
+    wipe_bytes(mut buf)
+    buf = move next
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub enum ParseState {
+    NeedMore,
+    Done { response: HttpResponse },
+    Failed { error: Error },
+}
+
+/// Builds an HTTP/1.1 GET request for reading a KV v1 or KV v2 secret.
+/// Caller MUST zeroize the returned buffer via [[wipe_bytes]] after sending.
+pub fn build_kv_get_request(url: VaultUrl, spec: SecretRef, token: [u8], vault_namespace: str) -> std.bytes.Bytes {
+    let target = spec.api_path(url.base_path)
+    let out = std.bytes.Bytes.with_capacity(target.len() + url.host_header.len() + token.len + vault_namespace.len() + 192)
+    out.push_str("GET ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(url.host_header)
+    out.push_str("\r\nUser-Agent: BloodMTA/0.1\r\nAccept: application/json\r\nX-Vault-Token: ")
+    out.push_bytes(token)
+    if !vault_namespace.is_empty() {
+        out.push_str("\r\nX-Vault-Namespace: ")
+        out.push_str(vault_namespace)
+    }
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out
+}
+
+/// Builds an HTTP/1.1 POST request for AppRole authentication (`/v1/auth/<mount>/login`).
+/// Caller MUST zeroize the returned buffer via [[wipe_bytes]] after sending.
+pub fn build_approle_login_request(
+    url: VaultUrl,
+    approle_mount: str,
+    role_id: [u8],
+    secret_id: [u8],
+    vault_namespace: str,
+) -> std.bytes.Bytes fails { Error } {
+    let role_str = std.text.from_utf8_slice(role_id) catch { _ => fail .InvalidConfig { why: "Vault AppRole role_id must be valid UTF-8" } }
+    let secret_str = std.text.from_utf8_slice(secret_id) catch { _ => fail .InvalidConfig { why: "Vault AppRole secret_id must be valid UTF-8" } }
+    let body = std.bytes.Bytes.with_capacity(role_id.len + secret_id.len + 64)
+    defer wipe_bytes(mut body)
+    body.push_str("{\"role_id\":")
+    std.json.push_str(mut body, role_str)
+    body.push_str(",\"secret_id\":")
+    std.json.push_str(mut body, secret_str)
+    body.push_byte('}')
+
+    let target = "${url.base_path}/v1/auth/$approle_mount/login"
+    let out = std.bytes.Bytes.with_capacity(target.len() + url.host_header.len() + vault_namespace.len() + body.len() + 256)
+    out.push_str("POST ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(url.host_header)
+    out.push_str("\r\nUser-Agent: BloodMTA/0.1\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    if !vault_namespace.is_empty() {
+        out.push_str("\r\nX-Vault-Namespace: ")
+        out.push_str(vault_namespace)
+    }
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Builds an HTTP/1.1 POST request for renewing the current Vault token (`/v1/auth/token/renew-self`).
+/// Caller MUST zeroize the returned buffer via [[wipe_bytes]] after sending.
+pub fn build_token_renew_request(url: VaultUrl, token: [u8], vault_namespace: str) -> std.bytes.Bytes {
+    let target = "${url.base_path}/v1/auth/token/renew-self"
+    let out = std.bytes.Bytes.with_capacity(target.len() + url.host_header.len() + token.len + vault_namespace.len() + 256)
+    out.push_str("POST ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(url.host_header)
+    out.push_str("\r\nUser-Agent: BloodMTA/0.1\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Vault-Token: ")
+    out.push_bytes(token)
+    if !vault_namespace.is_empty() {
+        out.push_str("\r\nX-Vault-Namespace: ")
+        out.push_str(vault_namespace)
+    }
+    out.push_str("\r\nConnection: close\r\n\r\n{}")
+    out
+}
+
+/// Maps non-200 Vault HTTP status codes to structured, redacted errors.
+/// Never reflects raw response bodies or token values.
+pub fn classify_http_status(status: u16) -> Error {
+    if status >= 300 && status < 400 {
+        return .RedirectRefused { status }
+    }
+    if status == 400 {
+        return .Protocol { why: "Vault rejected the request (HTTP 400)" }
+    }
+    if status == 403 {
+        return .AuthFailed { why: "Vault authentication or permission denied (HTTP 403)" }
+    }
+    if status == 404 {
+        return .NotFound { why: "Vault secret or endpoint not found (HTTP 404)" }
+    }
+    if status == 429 {
+        return .RateLimited { why: "Vault rate limited or standby node (HTTP 429)" }
+    }
+    if status >= 500 && status <= 599 {
+        return .ServerError { status, why: "Vault server error (HTTP ${status.to_u64()})" }
+    }
+    .Protocol { why: "Vault returned unexpected HTTP status ${status.to_u64()}" }
+}
+
+@derive(Copy, Eq)
+priv enum BodyMode {
+    Head,
+    Empty,
+    Fixed,
+    Chunked,
+    UntilClose,
+}
+
+pub struct ResponseParser {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv mode: BodyMode = .Head
+    priv status: u16 = 0
+    priv remaining: u64 = 0
+    priv chunk_remaining: u64 = 0
+    priv chunk_need_crlf: bool = false
+    priv chunk_trailers: bool = false
+    priv body_seen: u64 = 0
+    priv max_body: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    priv interim_count: u8 = 0
+    priv body: Vec<u8> = []
+}
+
+pub fn ResponseParser.new(max_body_bytes: u64) -> ResponseParser {
+    let limit = std.num.clamp(max_body_bytes, MIN_MAX_RESPONSE_BYTES, MAX_MAX_RESPONSE_BYTES)
+    ResponseParser { max_body: limit }
+}
+
+/// Volatile-zeros internal receive and body buffers.
+pub fn ResponseParser.wipe(mut p: ResponseParser) {
+    wipe_bytes(mut p.buf)
+    wipe_vec(mut p.body)
+}
+
+priv fn append_body(mut p: ResponseParser, n: u64) -> bool {
+    if n > p.max_body - p.body_seen { return false }
+    for b in p.buf.view_range(0, n) { p.body.push(b) }
+    p.body_seen += n
+    true
+}
+
+pub fn ResponseParser.feed(mut p: ResponseParser, data: [u8]) -> ParseState {
+    if !data.is_empty() { p.buf.push_bytes(data) }
+    loop {
+        match p.mode {
+            .Head => {
+                let raw = p.buf.view_of()
+                let end = find_crlf_crlf(raw)
+                if end == raw.len {
+                    if raw.len > MAX_RESPONSE_HEAD {
+                        return .Failed { error: .Protocol { why: "Vault HTTP response headers exceed 16 KiB" } }
+                    }
+                    return .NeedMore
+                }
+                if end > MAX_RESPONSE_HEAD {
+                    return .Failed { error: .Protocol { why: "Vault HTTP response headers exceed 16 KiB" } }
+                }
+                let parsed = parse_head(raw[0..end], p.max_body)
+                consume_wiped(mut p.buf, end + 4)
+                match parsed {
+                    .Err(error) => return .Failed { error }
+                    .Ok(info) => {
+                        if info.status == 101 {
+                            return .Failed { error: .Protocol { why: "Vault returned unsupported HTTP 101 response" } }
+                        }
+                        if info.status >= 100 && info.status < 200 {
+                            p.interim_count += 1
+                            if p.interim_count > MAX_INTERIM_RESPONSES {
+                                return .Failed { error: .Protocol { why: "too many interim HTTP 1xx responses from Vault" } }
+                            }
+                            continue
+                        }
+                        if info.status >= 300 && info.status < 400 {
+                            return .Failed { error: .RedirectRefused { status: info.status } }
+                        }
+                        p.status = info.status
+                        p.remaining = info.content_length
+                        p.mode = info.mode
+                    }
+                }
+            }
+            .Empty => return .Done { response: p.take_response() }
+            .Fixed => {
+                let take = std.num.min(p.buf.len(), p.remaining)
+                if take > 0 {
+                    if !append_body(mut p, take) {
+                        return .Failed { error: .Protocol { why: "Vault HTTP response body exceeds size limit" } }
+                    }
+                    consume_wiped(mut p.buf, take)
+                    p.remaining -= take
+                }
+                if p.remaining == 0 { return .Done { response: p.take_response() } }
+                return .NeedMore
+            }
+            .Chunked => {
+                match advance_chunked(mut p) {
+                    .NeedMore => return .NeedMore
+                    .Done { response } => return .Done { response }
+                    .Failed { error } => return .Failed { error }
+                }
+            }
+            .UntilClose => {
+                if !p.buf.is_empty() {
+                    let take = p.buf.len()
+                    if !append_body(mut p, take) {
+                        return .Failed { error: .Protocol { why: "Vault HTTP response body exceeds size limit" } }
+                    }
+                    consume_wiped(mut p.buf, take)
+                }
+                return .NeedMore
+            }
+        }
+    }
+}
+
+pub fn ResponseParser.eof(mut p: ResponseParser) -> ParseState {
+    if p.mode == .UntilClose || p.mode == .Empty || (p.mode == .Fixed && p.remaining == 0) {
+        return .Done { response: p.take_response() }
+    }
+    .Failed { error: .Protocol { why: "truncated HTTP response from Vault" } }
+}
+
+priv fn ResponseParser.take_response(mut p: ResponseParser) -> HttpResponse {
+    let body = std.mem.replace(mut p.body, Vec.new<u8>())
+    HttpResponse { status: p.status, body }
+}
+
+priv fn advance_chunked(mut p: ResponseParser) -> ParseState {
+    loop {
+        if p.chunk_trailers {
+            let raw = p.buf.view_of()
+            if raw.len >= 2 && raw[0] == '\r' && raw[1] == '\n' {
+                consume_wiped(mut p.buf, 2)
+                return .Done { response: p.take_response() }
+            }
+            let end = find_crlf_crlf(raw)
+            if end == raw.len {
+                if raw.len > MAX_RESPONSE_HEAD {
+                    return .Failed { error: .Protocol { why: "oversized chunk trailers in Vault HTTP response" } }
+                }
+                return .NeedMore
+            }
+            if end > MAX_RESPONSE_HEAD {
+                return .Failed { error: .Protocol { why: "oversized chunk trailers in Vault HTTP response" } }
+            }
+            consume_wiped(mut p.buf, end + 4)
+            return .Done { response: p.take_response() }
+        }
+        if p.chunk_remaining > 0 {
+            let take = std.num.min(p.buf.len(), p.chunk_remaining)
+            if take == 0 { return .NeedMore }
+            if !append_body(mut p, take) {
+                return .Failed { error: .Protocol { why: "Vault HTTP response body exceeds size limit" } }
+            }
+            consume_wiped(mut p.buf, take)
+            p.chunk_remaining -= take
+            if p.chunk_remaining == 0 { p.chunk_need_crlf = true }
+            continue
+        }
+        if p.chunk_need_crlf {
+            if p.buf.len() < 2 { return .NeedMore }
+            if p.buf.byte(0) != '\r' || p.buf.byte(1) != '\n' {
+                return .Failed { error: .Protocol { why: "malformed chunk delimiter in Vault HTTP response" } }
+            }
+            consume_wiped(mut p.buf, 2)
+            p.chunk_need_crlf = false
+        }
+        let raw = p.buf.view_of()
+        let eol = find_crlf(raw)
+        if eol == raw.len {
+            if raw.len > 1024 {
+                return .Failed { error: .Protocol { why: "oversized chunk header in Vault HTTP response" } }
+            }
+            return .NeedMore
+        }
+        let line = raw[0..eol]
+        let semi = std.bytes.find_byte(line, 0, line.len, ';')
+        let hex_slice = std.bytes.trim_ascii(line[0..semi])
+        let .Some(size) = parse_hex_u64(hex_slice) else {
+            return .Failed { error: .Protocol { why: "malformed chunk size in Vault HTTP response" } }
+        }
+        consume_wiped(mut p.buf, eol + 2)
+        if size == 0 {
+            p.chunk_trailers = true
+        } else {
+            if size > p.max_body - p.body_seen {
+                return .Failed { error: .Protocol { why: "Vault HTTP response body exceeds size limit" } }
+            }
+            p.chunk_remaining = size
+        }
+    }
+}
+
+priv struct HeadInfo {
+    priv status: u16
+    priv mode: BodyMode
+    priv content_length: u64
+}
+
+priv fn is_tchar(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+        c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+        c == '`' || c == '|' || c == '~'
+}
+
+priv fn has_bare_cr_or_lf(line: [u8]) -> bool {
+    for c in line {
+        if c == '\r' || c == '\n' { return true }
+    }
+    false
+}
+
+priv fn parse_head(head: [u8], max_body: u64) -> Result<HeadInfo, Error> {
+    let first_end = find_crlf(head)
+    let status_line = head[0..first_end]
+    if has_bare_cr_or_lf(status_line) {
+        return .Err(.Protocol { why: "malformed HTTP status line from Vault" })
+    }
+    if status_line.len < 12 || !std.bytes.eq(status_line[0..7], b"HTTP/1.") ||
+        (status_line[7] != '0' && status_line[7] != '1') || status_line[8] != ' ' {
+        return .Err(.Protocol { why: "malformed HTTP status line from Vault" })
+    }
+    for i in 9..12u64 {
+        if status_line[i] < '0' || status_line[i] > '9' {
+            return .Err(.Protocol { why: "malformed HTTP status code from Vault" })
+        }
+    }
+    if status_line.len > 12 && status_line[12] != ' ' {
+        return .Err(.Protocol { why: "malformed HTTP status line from Vault" })
+    }
+    let status = ((status_line[9] - '0').to_u16() * 100) +
+        ((status_line[10] - '0').to_u16() * 10) + (status_line[11] - '0').to_u16()
+
+    // Refuse redirects immediately before examining any headers or body.
+    if status >= 300 && status < 400 {
+        return .Err(.RedirectRefused { status })
+    }
+
+    let chunked = false
+    let has_length = false
+    let content_length: u64 = 0
+
+    let at = if first_end < head.len { first_end + 2 } else { head.len }
+    while at < head.len {
+        let next = at + find_crlf(head[at..head.len])
+        let line = head[at..next]
+        at = if next < head.len { next + 2 } else { head.len }
+        if has_bare_cr_or_lf(line) {
+            return .Err(.Protocol { why: "malformed HTTP response header from Vault" })
+        }
+        let colon = std.bytes.find_byte(line, 0, line.len, ':')
+        if colon == 0 || colon == line.len {
+            return .Err(.Protocol { why: "malformed HTTP response header from Vault" })
+        }
+        let name = line[0..colon]
+        for c in name {
+            if !is_tchar(c) {
+                return .Err(.Protocol { why: "invalid HTTP response header name from Vault" })
+            }
+        }
+        let value = std.bytes.trim_ascii(line[colon + 1..line.len])
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "content-length") {
+            let .Ok(txt) = try std.text.from_utf8_slice(value) else {
+                return .Err(.Protocol { why: "invalid Content-Length from Vault" })
+            }
+            let n = std.num.parse_u64(txt) catch { _ => return .Err(.Protocol { why: "invalid Content-Length from Vault" }) }
+            if has_length && n != content_length {
+                return .Err(.Protocol { why: "conflicting Content-Length headers from Vault" })
+            }
+            has_length = true
+            content_length = n
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "transfer-encoding") {
+            if chunked || !std.bytes.eq_ignore_ascii_case(value, 0, value.len, "chunked") {
+                return .Err(.Protocol { why: "unsupported Transfer-Encoding from Vault" })
+            }
+            chunked = true
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "content-encoding") {
+            if !std.bytes.eq_ignore_ascii_case(value, 0, value.len, "identity") {
+                return .Err(.Protocol { why: "unsupported Content-Encoding from Vault" })
+            }
+        }
+    }
+    if chunked && has_length {
+        return .Err(.Protocol { why: "conflicting Transfer-Encoding and Content-Length headers from Vault" })
+    }
+    if has_length && content_length > max_body {
+        return .Err(.Protocol { why: "Vault HTTP response body exceeds size limit" })
+    }
+    let mode: BodyMode = if (status >= 100 && status < 200) || status == 204 || status == 304 {
+        .Empty
+    } else if chunked {
+        .Chunked
+    } else if has_length {
+        if content_length == 0 { .Empty } else { .Fixed }
+    } else {
+        .UntilClose
+    }
+    .Ok(HeadInfo { status, mode, content_length })
+}
+
+priv fn parse_hex_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len > 16 { return .None }
+    let n: u64 = 0
+    for c in bytes {
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() }
+            else { return .None }
+        n = (n << 4) | d
+    }
+    .Some(n)
+}
+
+priv fn find_crlf(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 1 < data.len {
+        if data[i] == '\r' && data[i + 1] == '\n' { return i }
+        i += 1
+    }
+    data.len
+}
+
+priv fn find_crlf_crlf(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 3 < data.len {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' { return i }
+        i += 1
+    }
+    data.len
+}

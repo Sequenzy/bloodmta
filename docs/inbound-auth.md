@@ -38,8 +38,9 @@ timeout_ms = 5000
 | `public_suffix_list` | built-in fallback | Path to a Mozilla `public_suffix_list.dat` file, loaded and validated once at startup. Shared process-wide: all enabled `[[inbound_auth]]` sections must specify the same path (or all omit it). |
 | `psl_icann_only` | `false` | When `true`, ignores the `PRIVATE DOMAINS` section of the supplied PSL file (requires `public_suffix_list`; shared process-wide). |
 | `max_dkim_signatures` | `10` | Maximum `DKIM-Signature` fields verified per message (`1..32`). |
-| `max_lookups` | `30` | Maximum total DNS lookups per message across SPF, DKIM and DMARC (`10..64`). SPF itself always enforces RFC 7208's 10-lookup and 2-void-lookup limits. |
+| `max_lookups` | `30` | Maximum total DNS lookups per message across SPF, DKIM, DMARC, and ARC (`10..128`). SPF itself always enforces RFC 7208's 10-lookup and 2-void-lookup limits. |
 | `timeout_ms` | `5000` | Total DNS time budget per message in milliseconds (`100..30000`). |
+| `arc_trusted_sealers` | `[]` | Optional list of trusted ARC sealer domains (`d=`) allowed to override DMARC `quarantine`/`reject` when `arc=pass`, a trusted sealer's `ARC-Authentication-Results` recorded `dmarc=pass`, and all subsequent sealers are also trusted. |
 
 Multi-worker smart-host mode (`workers > 1`) rejects enabled `inbound_auth`
 sections at startup; use single-worker mode with multiple listeners when
@@ -157,7 +158,8 @@ format (`public_suffix_list.dat`, exact rules, wildcards `*`, and exceptions `!`
 
 ## Current limitations
 
-- ARC (RFC 8617) is not implemented.
-- DMARC `rua`/`ruf` aggregate and forensic report generation is not implemented.
 - Inbound authentication is supported in single-worker mode (including with
   multiple listeners), not with `workers > 1`.
+- See [ARC, DMARC reporting, and automated suppression](arc-and-complaints.md)
+  for outbound ARC sealing (`[[arc]]`), DMARC `rua`/`ruf` report export, and
+  automated suppression configuration.

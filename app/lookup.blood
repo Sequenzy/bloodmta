@@ -37,6 +37,41 @@ priv layer BackgroundLookup(jobs: std.sync.Channel<Job>, answers: std.sync.Chann
 
 /// Answers jobs until the channel closes.
 priv fn look_up_forever(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<server.Found>, config: dns.ResolverConfig, allow_local: bool, cache_size: u64) needs { dns.Transport, std.sys.Clock, std.sys.Random } {
+    lookup_loop(jobs, answers, cache_size, { mut cache, job, random, now =>
+        server.Found { queue: job.queue, result: try dns.delivery_route(mut cache, config, job.domain, random, now, allow_local) }
+    })
+}
+
+priv fn policy_worker(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<server.Found>, config: dns.ResolverConfig,
+    allow_local: bool, cache_size: u64, options: server.TransportConfig, shared: std.sync.Shared<std.sync.Mutex<server.PolicyCache>>,
+    stop: std.sync.Atomic<bool>) needs { dns.Transport, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, ossl.NativeTls } {
+    let result = try {
+        provide { ossl.ClientTls(.None) } {
+            lookup_loop(jobs, answers, cache_size, { mut cache, job, random, now =>
+                let domain = job.domain
+                let events = std.bytes.Bytes.new()
+                let outcome = try {
+                    let route = dns.delivery_route(mut cache, config, domain, random, now, allow_local)?
+                    server.secure_route(mut route, mut events, config, options, domain, shared, now, stop)?
+                    route
+                }
+                let found = server.Found { queue: job.queue, result: outcome, policy_events: events }
+                if options.rpt && found.result is .Err(.Temporary { why }) && why.starts_with("DNSSEC") {
+                    found.policy_events = server.dns_failure_event(config, domain, now)
+                }
+                found
+            })
+        }
+    }
+    if result is .Err(_) {
+        while (try jobs.recv()) is .Ok(job) {
+            if answers.send(server.Found { queue: job.queue, result: .Err(.Temporary { why: "policy TLS context unavailable" }) }) is .Err(_) { return }
+        }
+    }
+}
+
+@inline priv fn lookup_loop(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<server.Found>, cache_size: u64,
+    resolve: |mut dns.Cache, Job, u64, u32| -> server.Found) needs { std.sys.Clock, std.sys.Random } {
     let cache = dns.Cache.new(cache_size) catch {
         std.sys.IoError { .. } => {
             // Every job needs an answer, or its queue would wait forever.
@@ -51,10 +86,10 @@ priv fn look_up_forever(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<s
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
         random = std.hash.mix64(random)
         let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
-        let result = try dns.delivery_route(mut cache, config, job.domain, random, now, allow_local)
+        let reply = resolve(mut cache, job, random, now)
         // The loop reserved room for this answer before assigning the job.
         // Shutdown closes the channel before joining workers.
-        if answers.send(server.Found { queue: job.queue, result }) is .Err(_) { return }
+        if answers.send(move reply) is .Err(_) { return }
     }
 }
 
