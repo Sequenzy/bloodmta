@@ -165,6 +165,7 @@ priv fn reload_multi_worker(
     config_path: str,
     baseline: RestartBaseline,
     ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
     budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>,
     reload_bus: WorkerReloadBus,
     inboxes: Vec<Inbox>,
@@ -173,9 +174,9 @@ priv fn reload_multi_worker(
     mut epoch: u64,
     base_server: server.Config,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, ossl.Native, policy.Policy } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.Native, ossl.NativeTls, policy.Policy } {
     let ms = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
-    let staged = load_and_stage(config_path, baseline, ring) catch {
+    let staged = load_and_stage(config_path, baseline, ring, vault_rt, stop) catch {
         err => {
             say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
             let out = std.bytes.Bytes.new()
@@ -295,12 +296,13 @@ priv fn dispatch(
     config_path: str,
     baseline: RestartBaseline,
     ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
     budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>,
     reload_bus: WorkerReloadBus,
     journal: std.sync.Shared<std.sync.Mutex<u8>>,
     failed: std.sync.Shared<std.sync.Atomic<bool>>,
     base_server: server.Config,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, ossl.Native, policy.Policy } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.Native, ossl.NativeTls, policy.Policy } fails { std.sys.IoError } {
     let next: u64 = 0
     let epoch: u64 = 0
     let sent = Vec.filled<u64>(inboxes.len(), 0)
@@ -308,7 +310,7 @@ priv fn dispatch(
     while !stop.load(.Acquire) {
         if std.sys.Signals.try_recv(watcher)? is .Some(sig) {
             if sig == .Hup {
-                reload_multi_worker(config_path, baseline, ring, budget, reload_bus, inboxes, journal, failed, mut epoch, base_server, stop)
+                reload_multi_worker(config_path, baseline, ring, vault_rt, budget, reload_bus, inboxes, journal, failed, mut epoch, base_server, stop)
                 continue
             }
             break
@@ -357,11 +359,12 @@ priv fn listen_workers(
     config_path: str,
     baseline: RestartBaseline,
     ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
     budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>,
     reload_bus: WorkerReloadBus,
     journal: std.sync.Shared<std.sync.Mutex<u8>>,
     failed: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, ossl.Native, policy.Policy } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.Native, ossl.NativeTls, policy.Policy } {
     let count = settings.workers
     let listeners = Vec.new_linear<std.os.Fd>()
     defer std.Vec.drain_with(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -380,13 +383,17 @@ priv fn listen_workers(
     let endpoints = std.text.join(settings.server.listen, ", ")
     say("listening on $endpoints with $count workers")
     for _ in 0..count { let _ = start.send(true) }
-    dispatch(listeners, mut poller, inboxes, watcher, stop, config_path, baseline, ring, budget, reload_bus, journal, failed, settings.server) catch {
+    dispatch(listeners, mut poller, inboxes, watcher, stop, config_path, baseline, ring, vault_rt, budget, reload_bus, journal, failed, settings.server) catch {
         std.sys.IoError { kind, .. } => { say("listener failed: ${kind.message()}"); return 1 }
     }
     0
 }
 
-priv fn serve_workers(settings: Settings, config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing, address: dns.Address, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.Native, ossl.NativeTls, policy.Policy } {
+priv fn serve_workers(move settings: Settings, config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing, vault_rt: VaultRuntime, address: dns.Address, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.Native, ossl.NativeTls, policy.Policy } {
+    defer {
+        let id = std.mem.replace(mut settings.identity, .None)
+        wipe_identity_secret(move id)
+    }
     let count = settings.workers
     if std.tasks.Tasks.carrier_limit() <= count * 2 || std.tasks.Tasks.width() < 2 { say("insufficient threads for $count SMTP workers"); return 1 }
     let lock = spool.lock_workers(settings.spool, count) catch { why => { say("cannot open spool for $count workers: $why"); return 1 } }
@@ -400,12 +407,20 @@ priv fn serve_workers(settings: Settings, config_path: str, baseline: RestartBas
     defer std.sync.Shared.release_mutex(move budget)
     let reload_bus = new_worker_reload_bus(settings.workers)
     defer release_worker_reload_bus(move reload_bus)
+    let parent_id = std.sync.Shared.new_mutex(std.mem.replace(mut settings.identity, .None))
+    defer {
+        std.sync.Shared.with_mutex(parent_id, { mut slot =>
+            let rem = std.mem.replace(mut slot, .None)
+            wipe_identity_secret(move rem)
+        })
+        std.sync.Shared.release_mutex(move parent_id)
+    }
     let code: u8 = 0
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
         for i in 0..count {
             tasks.push_linear(fork {
-                run_worker(settings, budget, address, i, ready, start, stop, journal, failed, reload_bus)
+                run_worker(settings, parent_id, budget, address, i, ready, start, stop, journal, failed, reload_bus)
             })
         }
         let inboxes = Vec.new_linear<Inbox>()
@@ -413,8 +428,13 @@ priv fn serve_workers(settings: Settings, config_path: str, baseline: RestartBas
             let inbox = ready.recv() catch { std.sync.ChannelClosed { .. } => { code = 1; break } }
             inboxes.push_linear(move inbox)
         }
+        // Every worker has loaded its private OpenSSL TLS context; wipe the shared copy.
+        std.sync.Shared.with_mutex(parent_id, { mut slot =>
+            let done_id = std.mem.replace(mut slot, .None)
+            wipe_identity_secret(move done_id)
+        })
         if code == 0 {
-            code = listen_workers(settings, inboxes, start, watcher, stop, config_path, baseline, ring, budget, reload_bus, journal, failed)
+            code = listen_workers(settings, inboxes, start, watcher, stop, config_path, baseline, ring, vault_rt, budget, reload_bus, journal, failed)
         }
         std.sync.Channel.close(start)
         stop.store(true, .Release)
@@ -428,11 +448,12 @@ priv fn serve_workers(settings: Settings, config_path: str, baseline: RestartBas
     code
 }
 
-priv fn run_worker(settings: Settings, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, address: dns.Address, i: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, journal: std.sync.Shared<std.sync.Mutex<u8>>, failed: std.sync.Shared<std.sync.Atomic<bool>>, reload_bus: WorkerReloadBus) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.NativeTls, policy.Policy } {
+priv fn run_worker(settings: Settings, shared_id: std.sync.Shared<std.sync.Mutex<Option<ossl.Identity>>>, budget: std.sync.Shared<std.sync.Mutex<server.LoginBudget>>, address: dns.Address, i: u64, ready: std.sync.Channel<Inbox>, start: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, journal: std.sync.Shared<std.sync.Mutex<u8>>, failed: std.sync.Shared<std.sync.Atomic<bool>>, reload_bus: WorkerReloadBus) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, dkim.Signer, peer.Peers, ossl.NativeTls, policy.Policy } {
     let result: u8 = try {
         // Build private client and server contexts for this loop before
         // announcing readiness. No TLS session crosses worker boundaries.
-        provide { ossl.Tls(settings.identity.clone()), SmartHost(address, settings.smart_host_name), WorkerJournal(journal, failed) } {
+        let worker_id = std.sync.Shared.with_mutex(shared_id, { slot => slot.clone() })
+        provide { ossl.Tls(move worker_id), SmartHost(address, settings.smart_host_name), WorkerJournal(journal, failed) } {
             worker_loop(settings, budget, i, ready, start, stop, failed, reload_bus)
         }
     } catch { secure.Failed { why } => { say("cannot start worker $i TLS: $why"); 1 } }

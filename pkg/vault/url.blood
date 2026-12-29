@@ -1,0 +1,380 @@
+/// Vault server URL, namespace, mount, path, token, and `vault:` secret-reference validation.
+namespace vault
+
+pub const DEFAULT_MOUNT: str = "secret"
+pub const DEFAULT_APPROLE_MOUNT: str = "approle"
+pub const DEFAULT_KV_VERSION: u8 = 2
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000
+pub const MIN_TIMEOUT_MS: u64 = 100
+pub const MAX_TIMEOUT_MS: u64 = 60_000
+pub const DEFAULT_CACHE_TTL_S: u64 = 300
+pub const MAX_CACHE_TTL_S: u64 = 86_400
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 262_144
+pub const MIN_MAX_RESPONSE_BYTES: u64 = 4_096
+pub const MAX_MAX_RESPONSE_BYTES: u64 = 1_048_576
+pub const MAX_TOKEN_BYTES: u64 = 4_096
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { why: str },
+    InvalidRef { why: str },
+    RedirectRefused { status: u16 },
+    AuthFailed { why: str },
+    NotFound { why: str },
+    RateLimited { why: str },
+    ServerError { status: u16, why: str },
+    Protocol { why: str },
+    Parse { why: str },
+    Network { why: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidConfig { why } => why.clone()
+        .InvalidRef { why } => why.clone()
+        .RedirectRefused { status } => "Vault server returned HTTP ${status.to_u64()} redirect; redirects are refused"
+        .AuthFailed { why } => why.clone()
+        .NotFound { why } => why.clone()
+        .RateLimited { why } => why.clone()
+        .ServerError { why, .. } => why.clone()
+        .Protocol { why } => why.clone()
+        .Parse { why } => why.clone()
+        .Network { why } => why.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct VaultUrl {
+    pub https: bool
+    pub host: str
+    pub host_header: str
+    pub port: u16
+    pub base_path: str
+    pub is_ip: bool
+    pub is_loopback: bool
+}
+
+@derive(Eq, Show)
+pub struct SecretRef {
+    pub mount: str
+    pub path: str
+    pub field: str
+    pub kv_version: u8
+}
+
+/// Safe non-secret identifier for cache indexing and redacted diagnostics.
+pub fn SecretRef.cache_key(r: SecretRef) -> str {
+    "v${r.kv_version.to_u64()}:${r.mount}:${r.path}#${r.field}"
+}
+
+/// Builds the Vault HTTP API path for reading this secret.
+pub fn SecretRef.api_path(r: SecretRef, base_path: str) -> str {
+    if r.kv_version == 1 {
+        "$base_path/v1/${r.mount}/${r.path}"
+    } else {
+        "$base_path/v1/${r.mount}/data/${r.path}"
+    }
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for b in bytes {
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.into_str() ?? ""
+}
+
+priv fn is_dns_host_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let labels = host.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' { return false }
+        let bytes: [u8] = label
+        for c in bytes {
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Whether `host` (already lowercased, without IPv6 brackets) is strictly loopback.
+pub fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" { return true }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) { return v4.addr >> 24 == 127 }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) { return v6.hi == 0 && v6.lo == 1 }
+    false
+}
+
+priv fn parse_port(text: str) -> u16 fails { Error } {
+    if text.is_empty() || text.len() > 5 { fail .InvalidConfig { why: "invalid port in Vault address" } }
+    if text.len() > 1 && text.byte(0) == '0' { fail .InvalidConfig { why: "invalid port in Vault address" } }
+    let bytes: [u8] = text
+    for c in bytes {
+        if c < '0' || c > '9' { fail .InvalidConfig { why: "invalid port in Vault address" } }
+    }
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidConfig { why: "invalid port in Vault address" } }
+    if n < 1 || n > 65_535 { fail .InvalidConfig { why: "Vault address port must be from 1 to 65535" } }
+    n.to_u16()
+}
+
+priv fn valid_base_path(raw: str) -> str fails { Error } {
+    let trimmed = raw
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1]
+    }
+    if trimmed.is_empty() { return "" }
+    if !trimmed.starts_with("/") { fail .InvalidConfig { why: "invalid base path in Vault address" } }
+    let rest = trimmed[1..trimmed.len()].clone()
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail .InvalidConfig { why: "Vault address path must not contain empty or dot segments" }
+        }
+        let bytes: [u8] = seg
+        for c in bytes {
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.'
+            if !ok { fail .InvalidConfig { why: "Vault address path contains unsupported characters" } }
+        }
+    }
+    trimmed.clone()
+}
+
+/// Parses and validates a HashiCorp Vault server URL.
+/// Requires `https://` by default. Plain `http://` is accepted ONLY when
+/// `allow_insecure_http` is explicitly true AND the host is strictly loopback.
+pub fn parse_vault_url(raw: str, allow_insecure_http: bool) -> VaultUrl fails { Error } {
+    if raw.is_empty() || raw.len() > 2048 {
+        fail .InvalidConfig { why: "vault.address must be 1 to 2048 bytes" }
+    }
+    let bytes: [u8] = raw
+    for c in bytes {
+        if c <= 32 || c >= 127 {
+            fail .InvalidConfig { why: "vault.address must contain only printable ASCII without spaces" }
+        }
+        if c == '#' { fail .InvalidConfig { why: "vault.address must not contain a fragment" } }
+        if c == '?' { fail .InvalidConfig { why: "vault.address must not contain a query string" } }
+    }
+    let sep = raw.find("://") catch { _ => fail .InvalidConfig { why: "vault.address must start with https://" } }
+    let scheme = to_lower_ascii(raw[0..sep])
+    let https = match scheme {
+        "https" => true
+        "http" => false
+        _ => fail .InvalidConfig { why: "vault.address scheme must be https (or http only for loopback with allow_insecure_http = true)" }
+    }
+    let rest = raw[sep + 3..raw.len()]
+    if rest.is_empty() { fail .InvalidConfig { why: "vault.address is missing a host" } }
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash]
+    if authority.is_empty() { fail .InvalidConfig { why: "vault.address is missing a host" } }
+    if authority.contains("@") { fail .InvalidConfig { why: "vault.address must not contain embedded credentials" } }
+    let base_path = if slash < rest.len() { valid_base_path(rest[slash..rest.len()].clone())? } else { "" }
+
+    let default_port: u16 = if https { 443 } else { 80 }
+    let host = ""
+    let port = default_port
+    let explicit_port = false
+    let is_ipv6 = false
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { _ => fail .InvalidConfig { why: "unterminated IPv6 host in vault.address" } }
+        let inside = authority[1..close]
+        if (try std.sys.Ipv6Addr.parse(inside)) is .Err(_) {
+            fail .InvalidConfig { why: "invalid IPv6 address in vault.address" }
+        }
+        host = to_lower_ascii(inside)
+        is_ipv6 = true
+        let tail = authority[close + 1..authority.len()]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { fail .InvalidConfig { why: "invalid port in vault.address" } }
+            port = parse_port(tail[1..tail.len()])?
+            explicit_port = true
+        }
+    } else {
+        if (try authority.find(":")) is .Ok(colon) {
+            let tail = authority[colon + 1..authority.len()]
+            if tail.contains(":") { fail .InvalidConfig { why: "IPv6 addresses in vault.address must be enclosed in brackets" } }
+            host = to_lower_ascii(authority[0..colon])
+            port = parse_port(tail)?
+            explicit_port = true
+        } else {
+            host = to_lower_ascii(authority)
+        }
+    }
+    if host.is_empty() { fail .InvalidConfig { why: "vault.address is missing a host" } }
+    let is_ipv4 = !is_ipv6 && (try std.sys.Ipv4Addr.parse(host)) is .Ok(_)
+    let is_ip = is_ipv6 || is_ipv4
+    if !is_ip && !is_dns_host_name(host) {
+        fail .InvalidConfig { why: "invalid host name in vault.address" }
+    }
+    let loopback = is_loopback_host(host)
+    if !https {
+        if !allow_insecure_http {
+            fail .InvalidConfig { why: "vault.address requires https:// (set allow_insecure_http = true for local loopback tests only)" }
+        }
+        if !loopback {
+            fail .InvalidConfig { why: "vault.allow_insecure_http is permitted only for loopback addresses (127.0.0.1, ::1, localhost)" }
+        }
+    }
+    let host_part = if is_ipv6 { "[$host]" } else { host.clone() }
+    let host_header = if explicit_port && port != default_port { "$host_part:${port.to_u64()}" } else { host_part }
+    VaultUrl { https, host, host_header, port, base_path, is_ip, is_loopback: loopback }
+}
+
+/// Validates an optional `X-Vault-Namespace` header value. Empty means omitted.
+pub fn valid_namespace(ns: str) -> bool {
+    if ns.is_empty() { return true }
+    if ns.len() > 256 { return false }
+    let bytes: [u8] = ns
+    for c in bytes {
+        if c <= 32 || c >= 127 { return false }
+    }
+    true
+}
+
+/// Validates a KV or auth mount path (e.g. `"secret"` or `"team/kv"`).
+pub fn valid_mount(mount: str) -> bool {
+    if mount.is_empty() || mount.len() > 128 { return false }
+    if mount.starts_with("/") || mount.ends_with("/") { return false }
+    for seg in mount.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+        let bytes: [u8] = seg
+        for c in bytes {
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Validates a Vault secret path within a mount (e.g. `"dkim/example.org/s1"`).
+pub fn valid_secret_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 { return false }
+    if path.starts_with("/") || path.ends_with("/") { return false }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+        let bytes: [u8] = seg
+        for c in bytes {
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.' || c == ':' || c == '@'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Validates a secret field name inside a Vault JSON object.
+pub fn valid_field_name(field: str) -> bool {
+    if field.is_empty() || field.len() > 128 { return false }
+    let bytes: [u8] = field
+    for c in bytes {
+        if c <= 32 || c >= 127 { return false }
+    }
+    true
+}
+
+/// Validates a Vault token for safe inclusion in `X-Vault-Token` HTTP headers.
+pub fn valid_token(token: [u8]) -> bool {
+    if token.is_empty() || token.len > MAX_TOKEN_BYTES { return false }
+    for c in token {
+        if c <= 32 || c >= 127 { return false }
+    }
+    true
+}
+
+/// Validates an AppRole `role_id` or `secret_id` byte slice.
+pub fn valid_approle_cred(cred: [u8]) -> bool {
+    if cred.is_empty() || cred.len > MAX_TOKEN_BYTES { return false }
+    for c in cred {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// Builds a validated [[SecretRef]] from explicit structured fields (such as `[[dkim]]`).
+pub fn build_secret_ref(
+    mount_opt: str,
+    path: str,
+    field_opt: str,
+    kv_opt: u8,
+    default_mount: str,
+    default_kv: u8,
+    default_field: str,
+) -> SecretRef fails { Error } {
+    if path.starts_with("vault:") {
+        fail .InvalidRef { why: "vault_path must be a plain Vault path without the `vault:` prefix" }
+    }
+    let mount = if mount_opt.is_empty() { default_mount.clone() } else { mount_opt.clone() }
+    let field = if field_opt.is_empty() { default_field.clone() } else { field_opt.clone() }
+    let kv_version = if kv_opt == 0 { default_kv } else { kv_opt }
+    if kv_version != 1 && kv_version != 2 {
+        fail .InvalidRef { why: "Vault KV version must be 1 or 2" }
+    }
+    if !valid_mount(mount) { fail .InvalidRef { why: "invalid Vault mount name" } }
+    if !valid_secret_path(path) { fail .InvalidRef { why: "invalid Vault secret path" } }
+    if !valid_field_name(field) { fail .InvalidRef { why: "invalid Vault secret field name" } }
+    SecretRef { mount, path: path.clone(), field, kv_version }
+}
+
+/// Parses a `vault:<path>[?mount=<mount>&kv=<1|2>][#<field>]` reference string.
+pub fn parse_secret_ref(
+    raw: str,
+    default_mount: str,
+    default_kv: u8,
+    default_field: str,
+) -> SecretRef fails { Error } {
+    if !raw.starts_with("vault:") {
+        fail .InvalidRef { why: "Vault secret reference must start with `vault:`" }
+    }
+    let body = raw[6..raw.len()]
+    if body.is_empty() || body.len() > 768 {
+        fail .InvalidRef { why: "Vault secret reference must not be empty or exceed 768 bytes" }
+    }
+    let field = default_field.clone()
+    let before_hash = body
+    if (try body.find("#")) is .Ok(hash_at) {
+        let frag = body[hash_at + 1..body.len()]
+        if frag.is_empty() { fail .InvalidRef { why: "Vault secret reference has empty `#field` selector" } }
+        field = frag.clone()
+        before_hash = body[0..hash_at]
+    }
+    let mount = default_mount.clone()
+    let kv_version = default_kv
+    let path = before_hash
+    if (try before_hash.find("?")) is .Ok(q_at) {
+        path = before_hash[0..q_at]
+        let query = before_hash[q_at + 1..before_hash.len()].clone()
+        if query.is_empty() { fail .InvalidRef { why: "Vault secret reference has empty query string" } }
+        let saw_mount = false
+        let saw_kv = false
+        for pair in query.split("&") {
+            let eq = pair.find("=") catch { _ => fail .InvalidRef { why: "invalid query parameter in Vault secret reference" } }
+            let k = pair[0..eq]
+            let v = pair[eq + 1..pair.len()]
+            if k == "mount" {
+                if saw_mount || v.is_empty() { fail .InvalidRef { why: "duplicate or empty `mount` parameter in Vault secret reference" } }
+                saw_mount = true
+                mount = v.clone()
+            } else if k == "kv" {
+                if saw_kv { fail .InvalidRef { why: "duplicate `kv` parameter in Vault secret reference" } }
+                saw_kv = true
+                kv_version = match v {
+                    "1" => 1u8
+                    "2" => 2u8
+                    _ => fail .InvalidRef { why: "Vault `kv` parameter must be 1 or 2" }
+                }
+            } else {
+                fail .InvalidRef { why: "unknown query parameter in Vault secret reference (supported: mount, kv)" }
+            }
+        }
+    }
+    if kv_version != 1 && kv_version != 2 {
+        fail .InvalidRef { why: "Vault KV version must be 1 or 2" }
+    }
+    if !valid_mount(mount) { fail .InvalidRef { why: "invalid Vault mount name in secret reference" } }
+    if !valid_secret_path(path) { fail .InvalidRef { why: "invalid Vault secret path in secret reference" } }
+    if !valid_field_name(field) { fail .InvalidRef { why: "invalid Vault field name in secret reference" } }
+    SecretRef { mount, path: path.clone(), field, kv_version }
+}

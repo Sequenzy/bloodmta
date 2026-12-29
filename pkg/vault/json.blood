@@ -1,0 +1,322 @@
+/// HashiCorp Vault JSON parsers for KV v1, KV v2, and AppRole/token-renewal leases.
+/// Rejects duplicate critical keys, fails closed on malformed metadata, wipes extracted
+/// secret buffers on every error path, and never interpolates secret values into errors.
+namespace vault
+
+@derive(Eq)
+pub struct SecretData {
+    pub value: Vec<u8>
+    pub lease_duration_s: u64 = 0
+    pub version: u64 = 0
+}
+
+@derive(Eq)
+pub struct AuthLease {
+    pub token: Vec<u8>
+    pub lease_duration_s: u64 = 0
+    pub renewable: bool = false
+}
+
+/// Parses a Vault KV v2 response (`GET /v1/<mount>/data/<path>`) and extracts string `field`.
+pub fn parse_kv_v2_secret(body: [u8], field: str) -> SecretData fails { Error } {
+    let text = std.text.from_utf8_slice(body) catch {
+        _ => fail .Parse { why: "Vault KV v2 response is not valid UTF-8" }
+    }
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    let kind = p.peek_kind() catch { _ => fail .Parse { why: "Vault KV v2 response is not valid JSON" } }
+    if kind != .Object { fail .Parse { why: "Vault KV v2 response must be a JSON object" } }
+    p.enter_object() catch { _ => fail .Parse { why: "Vault KV v2 response is not valid JSON" } }
+
+    let lease_duration_s = 0u64
+    let version = 0u64
+    let destroyed = false
+    let deleted = false
+    let saw_outer_data = false
+    let saw_inner_data = false
+    let saw_inner_data_key = false
+    let saw_metadata = false
+    let found_value: Option<Vec<u8>> = .None
+    errdefer {
+        if move found_value is .Some(v) { wipe_vec(mut v) }
+    }
+
+    loop {
+        let key_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+        let .Some(key) = key_opt else { break }
+        if std.json.key_eq(key, "lease_duration") {
+            let k = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+            if k == .Number {
+                lease_duration_s = p.read_u64() catch { _ => fail .Parse { why: "invalid lease_duration in Vault KV v2 JSON" } }
+            } else if k == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+            } else {
+                fail .Parse { why: "invalid lease_duration in Vault KV v2 JSON" }
+            }
+        } else if std.json.key_eq(key, "data") {
+            if saw_outer_data { fail .Parse { why: "duplicate `data` key in Vault KV v2 JSON" } }
+            saw_outer_data = true
+            let dk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+            if dk == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                continue
+            }
+            if dk != .Object { fail .Parse { why: "Vault KV v2 `data` must be an object" } }
+            p.enter_object() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+            loop {
+                let sub_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                let .Some(sub) = sub_opt else { break }
+                if std.json.key_eq(sub, "data") {
+                    if saw_inner_data_key { fail .Parse { why: "duplicate `data.data` key in Vault KV v2 JSON" } }
+                    saw_inner_data_key = true
+                    let inner_k = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                    if inner_k == .Null {
+                        p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                        continue
+                    }
+                    if inner_k != .Object { fail .Parse { why: "Vault KV v2 `data.data` must be an object" } }
+                    saw_inner_data = true
+                    found_value = extract_string_field(mut p, field)?
+                } else if std.json.key_eq(sub, "metadata") {
+                    if saw_metadata { fail .Parse { why: "duplicate `data.metadata` key in Vault KV v2 JSON" } }
+                    saw_metadata = true
+                    let mk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                    if mk == .Null {
+                        p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                    } else if mk == .Object {
+                        let (v, dest, del) = parse_kv_v2_metadata(mut p)?
+                        version = v
+                        destroyed = dest
+                        deleted = del
+                    } else {
+                        fail .Parse { why: "Vault KV v2 `data.metadata` must be an object" }
+                    }
+                } else {
+                    p.skip_value() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+                }
+            }
+        } else {
+            p.skip_value() catch { _ => fail .Parse { why: "malformed Vault KV v2 JSON" } }
+        }
+    }
+    if !p.at_end() { fail .Parse { why: "trailing data in Vault KV v2 JSON response" } }
+    if destroyed { fail .NotFound { why: "Vault KV v2 secret version is destroyed" } }
+    if deleted { fail .NotFound { why: "Vault KV v2 secret version is deleted" } }
+    if !saw_outer_data || !saw_inner_data {
+        fail .NotFound { why: "Vault KV v2 response contains no secret data" }
+    }
+    let taken = std.mem.replace(mut found_value, .None)
+    let .Some(value) = move taken else {
+        fail .NotFound { why: "Vault KV v2 secret is missing requested field \"$field\"" }
+    }
+    SecretData { value, lease_duration_s, version }
+}
+
+priv fn parse_kv_v2_metadata(mut p: std.json.Pull) -> (u64, bool, bool) fails { Error } {
+    p.enter_object() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+    let version = 0u64
+    let destroyed = false
+    let deleted = false
+    let saw_version = false
+    let saw_destroyed = false
+    let saw_deletion = false
+    loop {
+        let key_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+        let .Some(key) = key_opt else { break }
+        if std.json.key_eq(key, "version") {
+            if saw_version { fail .Parse { why: "duplicate `version` in Vault KV v2 metadata" } }
+            saw_version = true
+            let k = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+            if k == .Number {
+                version = p.read_u64() catch { _ => fail .Parse { why: "invalid `version` in Vault KV v2 metadata" } }
+            } else if k == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+            } else {
+                fail .Parse { why: "invalid `version` in Vault KV v2 metadata" }
+            }
+        } else if std.json.key_eq(key, "destroyed") {
+            if saw_destroyed { fail .Parse { why: "duplicate `destroyed` in Vault KV v2 metadata" } }
+            saw_destroyed = true
+            let k = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+            if k == .Bool {
+                destroyed = p.read_bool() catch { _ => fail .Parse { why: "invalid `destroyed` in Vault KV v2 metadata" } }
+            } else {
+                fail .Parse { why: "invalid `destroyed` flag in Vault KV v2 metadata" }
+            }
+        } else if std.json.key_eq(key, "deletion_time") {
+            if saw_deletion { fail .Parse { why: "duplicate `deletion_time` in Vault KV v2 metadata" } }
+            saw_deletion = true
+            let k = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+            if k == .Str {
+                let s = p.read_str() catch { _ => fail .Parse { why: "invalid `deletion_time` in Vault KV v2 metadata" } }
+                if !s.is_empty() { deleted = true }
+            } else if k == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+            } else {
+                fail .Parse { why: "invalid `deletion_time` in Vault KV v2 metadata" }
+            }
+        } else {
+            p.skip_value() catch { _ => fail .Parse { why: "malformed Vault KV v2 metadata" } }
+        }
+    }
+    (version, destroyed, deleted)
+}
+
+/// Parses a Vault KV v1 response (`GET /v1/<mount>/<path>`) and extracts string `field`.
+pub fn parse_kv_v1_secret(body: [u8], field: str) -> SecretData fails { Error } {
+    let text = std.text.from_utf8_slice(body) catch {
+        _ => fail .Parse { why: "Vault KV v1 response is not valid UTF-8" }
+    }
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    let kind = p.peek_kind() catch { _ => fail .Parse { why: "Vault KV v1 response is not valid JSON" } }
+    if kind != .Object { fail .Parse { why: "Vault KV v1 response must be a JSON object" } }
+    p.enter_object() catch { _ => fail .Parse { why: "Vault KV v1 response is not valid JSON" } }
+
+    let lease_duration_s = 0u64
+    let saw_data_key = false
+    let saw_data = false
+    let found_value: Option<Vec<u8>> = .None
+    errdefer {
+        if move found_value is .Some(v) { wipe_vec(mut v) }
+    }
+
+    loop {
+        let key_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault KV v1 JSON" } }
+        let .Some(key) = key_opt else { break }
+        if std.json.key_eq(key, "lease_duration") {
+            let k = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v1 JSON" } }
+            if k == .Number {
+                lease_duration_s = p.read_u64() catch { _ => fail .Parse { why: "invalid lease_duration in Vault KV v1 JSON" } }
+            } else if k == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v1 JSON" } }
+            } else {
+                fail .Parse { why: "invalid lease_duration in Vault KV v1 JSON" }
+            }
+        } else if std.json.key_eq(key, "data") {
+            if saw_data_key { fail .Parse { why: "duplicate `data` key in Vault KV v1 JSON" } }
+            saw_data_key = true
+            let dk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault KV v1 JSON" } }
+            if dk == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault KV v1 JSON" } }
+                continue
+            }
+            if dk != .Object { fail .Parse { why: "Vault KV v1 `data` must be an object" } }
+            saw_data = true
+            found_value = extract_string_field(mut p, field)?
+        } else {
+            p.skip_value() catch { _ => fail .Parse { why: "malformed Vault KV v1 JSON" } }
+        }
+    }
+    if !p.at_end() { fail .Parse { why: "trailing data in Vault KV v1 JSON response" } }
+    if !saw_data { fail .NotFound { why: "Vault KV v1 response contains no secret data" } }
+    let taken = std.mem.replace(mut found_value, .None)
+    let .Some(value) = move taken else {
+        fail .NotFound { why: "Vault KV v1 secret is missing requested field \"$field\"" }
+    }
+    SecretData { value, lease_duration_s, version: 0 }
+}
+
+priv fn extract_string_field(mut p: std.json.Pull, field: str) -> Option<Vec<u8>> fails { Error } {
+    p.enter_object() catch { _ => fail .Parse { why: "malformed Vault secret data object" } }
+    let out: Option<Vec<u8>> = .None
+    errdefer {
+        if move out is .Some(v) { wipe_vec(mut v) }
+    }
+    loop {
+        let key_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault secret data object" } }
+        let .Some(raw_key) = key_opt else { break }
+        let key = std.json.key_str(raw_key) catch { _ => fail .Parse { why: "malformed Vault secret field key" } }
+        if key == field {
+            if out.is_some() {
+                fail .Parse { why: "duplicate field \"$field\" in Vault secret data" }
+            }
+            let vk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault secret field value" } }
+            if vk != .Str {
+                fail .Parse { why: "Vault secret field \"$field\" must be a JSON string" }
+            }
+            let val = p.read_str() catch { _ => fail .Parse { why: "malformed Vault secret string value" } }
+            out = .Some(std.bytes.of_str(val))
+        } else {
+            p.skip_value() catch { _ => fail .Parse { why: "malformed Vault secret data object" } }
+        }
+    }
+    let final_out = std.mem.replace(mut out, .None)
+    move final_out
+}
+
+/// Parses a Vault authentication or token-renewal response (`auth.client_token`, `lease_duration`, `renewable`).
+pub fn parse_auth_lease(body: [u8]) -> AuthLease fails { Error } {
+    let text = std.text.from_utf8_slice(body) catch {
+        _ => fail .Parse { why: "Vault auth response is not valid UTF-8" }
+    }
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    let kind = p.peek_kind() catch { _ => fail .Parse { why: "Vault auth response is not valid JSON" } }
+    if kind != .Object { fail .Parse { why: "Vault auth response must be a JSON object" } }
+    p.enter_object() catch { _ => fail .Parse { why: "Vault auth response is not valid JSON" } }
+
+    let token = Vec.new<u8>()
+    errdefer wipe_vec(mut token)
+    let lease_duration_s = 0u64
+    let renewable = false
+    let saw_auth_key = false
+    let saw_auth = false
+    let saw_token = false
+
+    loop {
+        let key_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+        let .Some(key) = key_opt else { break }
+        if std.json.key_eq(key, "auth") {
+            if saw_auth_key { fail .Parse { why: "duplicate `auth` key in Vault auth JSON" } }
+            saw_auth_key = true
+            let ak = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+            if ak == .Null {
+                p.read_null() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                continue
+            }
+            if ak != .Object { fail .Parse { why: "Vault `auth` response field must be an object" } }
+            saw_auth = true
+            p.enter_object() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+            loop {
+                let sub_opt = p.next_field_key() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                let .Some(sub) = sub_opt else { break }
+                if std.json.key_eq(sub, "client_token") {
+                    if saw_token { fail .Parse { why: "duplicate `client_token` in Vault auth JSON" } }
+                    saw_token = true
+                    let tk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                    if tk != .Str { fail .AuthFailed { why: "Vault auth response missing valid client_token" } }
+                    let s = p.read_str() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                    token = std.bytes.of_str(s)
+                } else if std.json.key_eq(sub, "lease_duration") {
+                    let lk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                    if lk == .Number {
+                        lease_duration_s = p.read_u64() catch { _ => fail .Parse { why: "invalid lease_duration in Vault auth JSON" } }
+                    } else if lk == .Null {
+                        p.read_null() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                    } else {
+                        fail .Parse { why: "invalid lease_duration in Vault auth JSON" }
+                    }
+                } else if std.json.key_eq(sub, "renewable") {
+                    let rk = p.peek_kind() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                    if rk == .Bool {
+                        renewable = p.read_bool() catch { _ => fail .Parse { why: "invalid renewable flag in Vault auth JSON" } }
+                    } else if rk == .Null {
+                        p.read_null() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                    } else {
+                        fail .Parse { why: "invalid renewable flag in Vault auth JSON" }
+                    }
+                } else {
+                    p.skip_value() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+                }
+            }
+        } else {
+            p.skip_value() catch { _ => fail .Parse { why: "malformed Vault auth JSON" } }
+        }
+    }
+    if !p.at_end() {
+        fail .Parse { why: "trailing data in Vault auth JSON response" }
+    }
+    if !saw_auth || !valid_token(token.view_of()) {
+        fail .AuthFailed { why: "Vault auth response did not return a valid client token" }
+    }
+    let final_token = std.mem.replace(mut token, Vec.new<u8>())
+    AuthLease { token: move final_token, lease_duration_s, renewable }
+}
