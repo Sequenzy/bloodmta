@@ -1,0 +1,296 @@
+/// Tests for per-tenant spool budgets, memory cache eviction, and durable cancel-by-recipient.
+namespace mta
+
+priv fn tenant_settings(tenants: TenantBudgets) -> Settings {
+    Settings { queue_admin: true, recent_slots: 16, tenants: tenants.clone(), ..settings() }
+}
+
+test "per-tenant max_queued and max_queued_bytes enforce atomic intake and survive restart" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let budgets = TenantBudgets {
+            enabled: true,
+            defaults: TenantLimits { max_queued: 10 },
+            tenants: [
+                NamedTenant { name: "small", limits: TenantLimits { max_queued: 2 } },
+                NamedTenant { name: "bytecap", limits: TenantLimits { max_queued_bytes: 1200 } },
+            ],
+        }
+        let (e, _) = Engine.open("/q", tenant_settings(budgets.clone()), 1, START)?
+        // Small tenant accepts 2 messages, rejects 3rd (and rejects an atomic 2-rcpt batch when 1 slot left).
+        let m1 = Incoming { tenant: "small", ..incoming("a@example.org", ["u1@target.test"]) }
+        assert (try e.accept(m1, b"", b"Subject: 1\r\n\r\nbody1\r\n", START)) is .Ok(_)
+        let m2_batch = Incoming { tenant: "small", ..incoming("a@example.org", ["u2@target.test", "u3@target.test"]) }
+        assert (try e.accept(m2_batch, b"", b"Subject: 2\r\n\r\nbody2\r\n", START)) is .Err(.TenantQueueFull)
+        let m2 = Incoming { tenant: "small", ..incoming("a@example.org", ["u2@target.test"]) }
+        assert (try e.accept(m2, b"", b"Subject: 2\r\n\r\nbody2\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let m3 = Incoming { tenant: "small", ..incoming("a@example.org", ["u3@target.test"]) }
+        assert (try e.accept(m3, b"", b"Subject: 3\r\n\r\nbody3\r\n", START)) is .Err(.TenantQueueFull)
+
+        // Byte-capped tenant accepts small payload, rejects payload exceeding max_queued_bytes.
+        let big_body = std.bytes.Bytes.new()
+        big_body.push_str("Subject: big\r\n\r\n")
+        for _ in 0..1100 { big_body.push_byte('x') }
+        big_body.push_str("\r\n")
+        let mb = Incoming { tenant: "bytecap", ..incoming("a@example.org", ["b@target.test"]) }
+        assert (try e.accept(mb, b"", big_body.view_of(), START)) is .Err(.TenantBytesFull)
+
+        // Restart rebuilds tenant queued counts accurately from spool.
+        e.close(START)?
+        let (again, _) = Engine.open("/q", tenant_settings(budgets), 2, START)?
+        assert again.held() == 2
+        let m3_again = Incoming { tenant: "small", ..incoming("a@example.org", ["u3@target.test"]) }
+        assert (try again.accept(m3_again, b"", b"Subject: 3\r\n\r\nbody3\r\n", START)) is .Err(.TenantQueueFull)
+
+        // Delivering one message frees a slot for tenant "small".
+        if next_out(mut again, START) is .Some((site, msg)) {
+            again.delivered(msg, reply(250, "ok"))
+            again.closed(site)
+            assert (try again.commit(START)) is .Ok(_)
+        } else { assert false }
+        assert (try again.accept(m3_again, b"", b"Subject: 3\r\n\r\nbody3\r\n", START)) is .Ok(_)
+        assert (try again.commit(START)) is .Ok(_)
+        again.close(START)?
+    }
+}
+
+test "evict_memory_caches drops recent body cache and delivers durably from spool" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let (e, _) = Engine.open("/q", tenant_settings(TenantBudgets {}), 1, START)?
+        let m = incoming("a@example.org", ["u@target.test"])
+        assert (try e.accept(m, b"", b"Subject: cached\r\n\r\nhello world\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        assert e.memory_stats().recent_cache_bytes > 0
+        let freed = e.evict_memory_caches(2)
+        assert freed > 0 && e.memory_stats().recent_cache_bytes == 0
+        // New message while paused does not repopulate recent cache.
+        let m2 = incoming("a@example.org", ["u2@target.test"])
+        assert (try e.accept(m2, b"", b"Subject: nocache\r\n\r\nhello2\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        assert e.memory_stats().recent_cache_bytes == 0
+        // Both messages still deliver cleanly from disk spool!
+        let delivered = 0u64
+        while next_out(mut e, START) is .Some((site, msg)) {
+            e.delivered(msg, reply(250, "ok"))
+            e.closed(site)
+            delivered += 1
+        }
+        assert delivered == 2
+        e.resume_memory_caches()
+        assert (try e.accept(incoming("a@example.org", ["u3@target.test"]), b"", b"Subject: cached2\r\n\r\nhello3\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        assert e.memory_stats().recent_cache_bytes > 0
+        e.close(START)?
+    }
+}
+
+test "admin_cancel cancels only matching recipient across case and persists across crash" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let (e, _) = Engine.open("/q", tenant_settings(TenantBudgets {}), 1, START)?
+        let m_a = Incoming { tenant: "acme", campaign: "promo", ..incoming("s@example.org", ["Alice@Target.Test", "bob@target.test"]) }
+        let m_b = Incoming { tenant: "beta", campaign: "promo", ..incoming("s@example.org", ["alice@target.test"]) }
+        assert (try e.accept(m_a, b"", b"Subject: a\r\n\r\nbody\r\n", START)) is .Ok(_)
+        assert (try e.accept(m_b, b"", b"Subject: b\r\n\r\nbody\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let _ = e.take_events()
+        assert e.held() == 3
+
+        // Cancel alice@target.test scoped to tenant "acme" only!
+        let .Ok(res) = try e.admin_cancel(Selection { recipient: "alice@target.test", tenant: "acme" }, "user unsubscribed", false, START) else {
+            e.abandon()
+            assert false
+            return
+        }
+        assert res.ids.len() == 1 && !res.truncated
+        assert e.held() == 2
+        let evs = e.take_events()
+        assert evs.len() == 1 && evs[0] is .AdminBounce { recipient, .. } && recipient == "Alice@Target.Test"
+
+        // Simulate crash (abandon without close) and verify cancelled message is durably gone!
+        e.abandon()
+        let (again, _) = Engine.open("/q", tenant_settings(TenantBudgets {}), 2, START)?
+        assert again.held() == 2
+        let delivered = Vec.new<str>()
+        while next_out(mut again, START) is .Some((site, msg)) {
+            delivered.push(msg.envelope.recipient.clone())
+            again.delivered(msg, reply(250, "ok"))
+            again.closed(site)
+        }
+        assert delivered.len() == 2
+        assert delivered.contains("bob@target.test") && delivered.contains("alice@target.test")
+        again.close(START)?
+    }
+}
+
+test "recipient-scoped bounce rule spares neighboring recipients and catches new arrivals" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let (e, _) = Engine.open("/q", tenant_settings(TenantBudgets {}), 1, START)?
+        assert (try e.accept(incoming("s@example.org", ["bad@target.test", "good@target.test"]), b"", b"Subject: 1\r\n\r\nbody\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let r = Rule {
+            id: "rcpt-rule-1",
+            action: .Bounce,
+            selector: Selection { recipient: "bad@target.test" },
+            reason: "bad recipient",
+            expires_ms: (START.to_u64() + 60) * 1000,
+        }
+        assert (try e.admin_register(move r)) is .Ok(true)
+        // Queue is NOT held because the bounce rule is recipient-scoped!
+        assert (try e.admin_tick(START.to_u64() * 1000)) is .Ok(_)
+        assert e.held() == 1 && e.admin_rules()[0].total == 1
+
+        // New arrival for bad@target.test + good2@target.test: good ones deliver, bad is deferred (no spin-loop!)
+        // and immediately swept durably by admin_tick (even within <100ms because sweep was armed to 0).
+        assert (try e.accept(incoming("s@example.org", ["bad@target.test", "good2@target.test"]), b"", b"Subject: 2\r\n\r\nbody\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let delivered = Vec.new<str>()
+        while next_out(mut e, START) is .Some((site, msg)) {
+            delivered.push(msg.envelope.recipient.clone())
+            e.delivered(msg, reply(250, "ok"))
+            e.closed(site)
+        }
+        assert delivered.len() == 2 && delivered.contains("good@target.test") && delivered.contains("good2@target.test")
+        assert (try e.commit(START)) is .Ok(_)
+        assert e.held() == 1
+        assert (try e.admin_tick(START.to_u64() * 1000 + 5)) is .Ok(_)
+        assert e.held() == 0 && e.admin_rules()[0].total == 2
+        // Confirm rule bounce count was durably persisted across restart.
+        e.close(START)?
+        let (again, _) = Engine.open("/q", tenant_settings(TenantBudgets {}), 2, START)?
+        assert again.admin_rules().len() == 1 && again.admin_rules()[0].total == 2
+        again.close(START)?
+    }
+}
+
+test "normalize_recipient, valid_recipient_selector, and admin_cancel validation edge cases" {
+    // Malformed leading quote without closing quote does not drop characters.
+    assert normalize_recipient("\"foo@example.org") == "\"foo@example.org"
+    assert normalize_recipient("\"Alice Smith\"@Example.ORG") == "alice smith@example.org"
+    assert valid_recipient_selector("\"alice smith\"@example.org")
+    assert valid_recipient_selector("josé@example.org")
+    assert !valid_recipient_selector("alice smith@example.org")
+    assert !valid_recipient_selector("a@b@example.org")
+    assert !valid_recipient_selector("\"unclosed@example.org")
+
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let (e, _) = Engine.open("/q", tenant_settings(TenantBudgets {}), 1, START)?
+        assert (try e.admin_cancel(Selection { recipient: "a@example.org", recipients: ["b@example.org"] }, "mixed", false, START)) is .Err(.BadOption)
+        assert (try e.admin_cancel(Selection { recipient: "bad@addr@example.org" }, "bad", false, START)) is .Err(.BadOption)
+        e.close(START)?
+    }
+}
+
+test "TenantTracker avoids allocating dynamic slots on rejected intake and keeps empty tenant distinct from default" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let budgets = TenantBudgets {
+            enabled: true,
+            defaults: TenantLimits { max_queued: 1 },
+            tenants: [NamedTenant { name: "default", limits: TenantLimits { max_queued: 5 } }],
+        }
+        let (e, _) = Engine.open("/q", tenant_settings(budgets), 1, START)?
+        // Rejected 2-recipient batch for unseen dynamic tenant must not allocate a dynamic tracking slot.
+        let before_slots = e.tenant_tracker.usage.len()
+        assert (try e.accept(Incoming { tenant: "rogue-1", ..incoming("a@example.org", ["u1@target.test", "u2@target.test"]) }, b"", b"Subject: x\r\n\r\nhi\r\n", START)) is .Err(.TenantQueueFull)
+        assert e.tenant_tracker.usage.len() == before_slots
+
+        // Accept one unlabelled message ("") and one message for literal tenant "default": names stay distinct!
+        assert (try e.accept(incoming("a@example.org", ["u1@target.test"]), b"", b"Subject: empty\r\n\r\nhi\r\n", START)) is .Ok(_)
+        assert (try e.accept(Incoming { tenant: "default", ..incoming("a@example.org", ["u2@target.test"]) }, b"", b"Subject: def\r\n\r\nhi\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        let names = Vec.new<str>()
+        e.visit_tenant_usage({ snap => names.push(snap.name.clone()); true })
+        assert names.contains("") && names.contains("default")
+        // Verify tracker_try_alloc_id fails closed when all MAX_TRACKED_TENANTS slots are live
+        // (never falling back to usage[0] and bypassing max_queued).
+        for idx in e.tenant_tracker.usage.len()..MAX_TRACKED_TENANTS {
+            let dyn_name = "dyn-$idx"
+            e.tenant_tracker.ids.insert(dyn_name.clone(), idx.to_u32())
+            e.tenant_tracker.usage.push(TenantUsage { name: dyn_name, limits: e.tenant_tracker.defaults, live_msgs: 1 })
+        }
+        let u0_before = e.tenant_tracker.usage[0].live_msgs
+        assert (try e.accept(Incoming { tenant: "overflow-tenant", ..incoming("a@example.org", ["u9@target.test"]) }, b"", b"Subject: over\r\n\r\nhi\r\n", START)) is .Err(.TenantQueueFull)
+        assert e.tenant_tracker.usage[0].live_msgs == u0_before
+
+        // With exactly 1 idle dynamic slot, a multi-tenant batch with 2 unseen dynamic tenants MUST fail closed
+        // instead of thrashing slot 1 between both tenants!
+        e.tenant_tracker.usage[MAX_TRACKED_TENANTS - 1].live_msgs = 0
+        let ba = std.bytes.Bytes.new()
+        ba.push_str("Subject: a\r\n\r\nhi\r\n")
+        let bb = std.bytes.Bytes.new()
+        bb.push_str("Subject: b\r\n\r\nhi\r\n")
+        let batch_items: Vec<PreparedItem> = [
+            PreparedItem {
+                recipient: "a@target.test", eight_bit: false, utf8: false,
+                tenant: "new-a", top: std.bytes.Bytes.new(), body: move ba,
+            },
+            PreparedItem {
+                recipient: "b@target.test", eight_bit: false, utf8: false,
+                tenant: "new-b", top: std.bytes.Bytes.new(), body: move bb,
+            },
+        ]
+        assert (try e.accept_many_with_ids(.None, "a@example.org", "mx.test", "127.0.0.1", "HTTP", move batch_items, START, "")) is .Err(.TenantQueueFull)
+        e.close(START)?
+    }
+}
+
+test "admin_cancel truncates cleanly on retained event journal BatchFull without setting event_fault" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let (e, _) = Engine.open("/q", outcome_settings(), 1, START)?
+        // Create 700 messages with ~450-byte reason so AdminBounce events exceed one 256 KiB segment batch.
+        let pad = std.bytes.Bytes.new()
+        for _ in 0..420 { pad.push_byte('r') }
+        let long_reason = pad.into_str() ?? "reason"
+        for i in 0..700 {
+            assert (try e.accept(incoming("s@example.org", ["bulk@target.test"]), b"", b"Subject: x\r\n\r\nhi\r\n", START)) is .Ok(_)
+            if i % 25 == 24 { assert (try e.commit(START)) is .Ok(_) }
+        }
+        assert (try e.commit(START)) is .Ok(_)
+        assert e.held() == 700
+        let .Ok(first) = try e.admin_cancel(Selection { recipient: "bulk@target.test" }, long_reason, false, START) else {
+            e.abandon()
+            assert false
+            return
+        }
+        assert !e.pipeline_failed()
+        assert first.ids.len() > 0 && first.truncated
+        assert e.held() == 700 - first.ids.len()
+        let .Ok(second) = try e.admin_cancel(Selection { recipient: "bulk@target.test" }, long_reason, false, START) else {
+            e.abandon()
+            assert false
+            return
+        }
+        assert !e.pipeline_failed()
+        assert second.ids.len() > 0 && first.ids.len() + second.ids.len() <= 700
+        e.close(START)?
+    }
+}
+
+test "Engine.suppress releases tenant in_flight connection slot so max_connections never deadlocks" {
+    provide { spool.Hardware, std.sys.MemFs, std.sys.Random.Fixed, policy.Default } {
+        let budgets = TenantBudgets {
+            enabled: true,
+            defaults: TenantLimits {},
+            tenants: [
+                NamedTenant { name: "acme", limits: TenantLimits { scheduler: queue.TenantBudget { max_connections: 1 } } },
+            ],
+        }
+        let (e, _) = Engine.open("/q", tenant_settings(budgets), 1, START)?
+        assert (try e.accept(Incoming { tenant: "acme", ..incoming("a@example.org", ["u1@target.test", "u2@target.test"]) }, b"", b"Subject: s\r\n\r\nhi\r\n", START)) is .Ok(_)
+        assert (try e.commit(START)) is .Ok(_)
+        // Take first message -> acme in_flight == 1; suppress it -> in_flight MUST return to 0!
+        if next_out(mut e, START) is .Some((site, msg)) {
+            assert e.scheduler.tenant_in_flight("acme") == 1
+            e.suppress(move msg, "hard_bounce", "suppression", START)
+            e.closed(site)
+            assert e.scheduler.tenant_in_flight("acme") == 0
+        } else { assert false }
+        // Second message MUST still be deliverable (not deadlocked by leaked in_flight!).
+        if next_out(mut e, START) is .Some((site, msg)) {
+            e.delivered(move msg, reply(250, "ok"))
+            e.closed(site)
+            assert e.scheduler.tenant_in_flight("acme") == 0
+        } else { assert false }
+        assert (try e.commit(START)) is .Ok(_)
+        e.close(START)?
+    }
+}

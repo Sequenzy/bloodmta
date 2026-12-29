@@ -237,6 +237,17 @@ are off by default with zero runtime overhead when unconfigured. See
 [PROXY protocol and SOCKS5 egress](proxy-protocol-socks5.md) for trust-boundary
 rules, authentication options, STARTTLS compatibility, and Prometheus metrics.
 
+## Header-selected tenants, per-tenant budgets, and global memory limits
+
+Single-worker mode (`workers = 1`) supports opt-in header-selected tenant and
+campaign routing (`[tenant_headers]`), per-tenant spool/ready/connection/rate
+budgets (`[tenant_defaults]` and `[[tenant]]`), and global memory soft/hard
+pressure limits (`[memory]`). All three are off by default with zero runtime
+overhead when omitted. See
+[Per-Tenant Budgets, Global Memory Accounting, and Cancel-by-Recipient](tenant-budgets-memory.md)
+for all configuration keys, backpressure codes, `POST /api/admin/cancel/v1`,
+`GET /api/admin/memory/stats`, and Prometheus metrics.
+
 ## Bounce classification, VERP, and report processing
 
 Bounce classification (`[bounce_classifier]`), VERP return-path rewriting and

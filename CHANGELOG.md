@@ -18,6 +18,28 @@ First experimental preview. Use only with local test mail.
   loading with zeroization and redaction, Prometheus metrics
   (`blodmta_log_sink_*`), `/v1/health` sink status, and
   `GET /api/admin/log-sinks/v1`.
+- Add opt-in [header-selected tenants, per-tenant queue/rate/connection budgets,
+  global memory accounting, and cancel-by-recipient](docs/tenant-budgets-memory.md):
+  - `[tenant_headers]` extracts and validates queue `tenant`/`campaign` labels
+    from configurable headers (`X-Tenant`/`X-Campaign`), with optional
+    pre-DKIM header stripping, allowlist, `default_tenant`, and `strict` mode.
+  - `[tenant_defaults]` and `[[tenant]]` enforce per-tenant `max_queued`,
+    `max_queued_bytes`, `max_ready` (FIFO overflow promotion), `max_connections`,
+    outbound `message_rate`, `intake_rate`, and weighted fair scheduling on
+    shared MX sites with explicit SMTP `452` / HTTP `429` backpressure and
+    bounded Prometheus `blodmta_tenant_*` metrics.
+  - `[memory]` tracks inbound, outbound, TLS session/wire, spool/scheduler
+    index, first-delivery body cache, Linux `/proc/self/status` RSS, and glibc
+    `mallinfo2()` heap under soft/hard limits with hysteresis (`low_thresh`),
+    cache eviction + ready-prefetch shedding + `malloc_trim(0)` above
+    `soft_limit`, SMTP `421`/`452` & HTTP `503` backpressure above `hard_limit`,
+    `GET /api/admin/memory/stats`, `/v1/health` reporting, and `blodmta_memory_*`
+    metrics.
+  - `POST /api/admin/cancel/v1`, recipient-scoped `POST /api/admin/bounce/v1`
+    (`recipient`/`recipients`), and `tools/queue_cli.py cancel` provide
+    crash-safe targeted cancellation of queued messages by recipient address
+    with `admin_bounce` JSONL and webhook parity while sparing neighboring
+    recipients in the same queue.
 - Add opt-in [HashiCorp Vault secrets integration](docs/vault-secrets.md)
   (`pkg/vault` pure protocol/cache + OpenSSL 3 HTTPS client): supports KV v1
   and KV v2 secret reads, optional `X-Vault-Namespace`, token (`token_env` /
