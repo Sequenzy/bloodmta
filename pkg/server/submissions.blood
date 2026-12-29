@@ -7,6 +7,7 @@ priv fn metered_api(s: Server, api: ApiConfig) -> bool {
 }
 
 priv fn submission_count(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
+    if s.xfer_draining { return 0 }
     let .Some(api) = s.config.api else { return 0 }
     let metered = metered_api(s, api)
     if metered && !api.journal_receipts { return 0 }
@@ -34,7 +35,7 @@ priv fn submission_count(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
         if !c.link.live || c.link.serial != w.serial || now >= c.link.deadline_ms { break }
         let .Some(r) = c.request else { break }
         if !r.authorized || r.method != "POST" || r.key.is_empty() || keys.contains(r.key) { break }
-        if r.path != "/v1/submissions" && !(api.journal_receipts && api.kumo_static && r.path == "/api/inject/v1") { break }
+        if r.path != "/v1/submissions" && !(kumo_enabled(api) && r.path == "/api/inject/v1") { break }
         if metered && r.path == "/v1/submissions" && api.async_submissions && r.prefer_async { break }
         bytes += r.body.len()
         if bytes > HTTP_BODY_LIMIT { break }
@@ -61,14 +62,34 @@ priv fn submit_group(mut s: Server, count: u64, now: u64) -> Vec<Answer> needs {
     let indices = Vec.with_capacity<u64>(count)
     let waiting = s.api_ready.view_of()
     let known = Vec.with_capacity<Option<Receipt>>(count)
+    let pre_suppressed = Vec.with_capacity<Option<Answer>>(count)
     for i in 0..count {
         indices.push(i)
         let client = clients[waiting[i].at]
         known.push(if client.request is .Some(req) { journal_lookup(s, req, "") } else { .None })
+        let early: Option<Answer> = if s.suppression is .Some(_) && config.api is .Some(api) && client.request is .Some(req) {
+            let kumo = req.path == "/api/inject/v1" && req.method == "POST" && kumo_enabled(api)
+            let is_submit = (req.path == "/v1/submissions" && req.method == "POST") || kumo
+            if is_submit && !req.key.is_empty() {
+                suppressed_receipt_answer(s, receipt_name(api.login.username, req.key), fingerprint(req.body), kumo, req.body)
+            } else { .None }
+        } else { .None }
+        pre_suppressed.push(move early)
     }
     let prepared: Vec<Result<Intent, Answer>> = std.tasks.par_map_dynamic(indices.view_of(), grain) { i =>
+        if pre_suppressed[i] is .Some(ans) { return Result.Err(ans.clone()) }
         let .Some(request) = clients[waiting[i].at].request else { return Result.Err(unknown()) }
         try prepare_submit(config, directory, counted, quotas, request, known[i], events, rcpts, base.wrapping_add(i + 1), seconds(now), ticks)
+    }
+    if s.suppression is .Some(_) {
+        let filtered = Vec.with_capacity<Result<Intent, Answer>>(prepared.len())
+        for item in move prepared {
+            match move item {
+                .Ok(intent) => filtered.push(try filter_http_intent_suppression(mut s, move intent, now))
+                .Err(ans) => filtered.push(.Err(move ans))
+            }
+        }
+        prepared = move filtered
     }
     if config.api is .Some(api) && api.journal_receipts { return submit_journal(mut s, move prepared, now) }
     let grouped = config.api is .Some(api) && api.group_receipts
@@ -93,7 +114,7 @@ priv fn submit_group(mut s: Server, count: u64, now: u64) -> Vec<Answer> needs {
             .Err(answer) => staged.push(.Err(move answer))
             .Ok(intent) => {
                 if !touched { s.receipt_error = false; touched = true }
-                let bytes = (intent.body.len() + intent.top.len()) * intent.incoming.recipients.len()
+                let bytes = intent_fanout_bytes(intent)
                 if cost > 0 && cost + bytes > MAX_FANOUT_BYTES {
                     publish_group(mut s, staged, now, width, grouped, mut replies)
                     if s.disk_error { log_failed = true }
@@ -102,7 +123,7 @@ priv fn submit_group(mut s: Server, count: u64, now: u64) -> Vec<Answer> needs {
                 }
                 let previous = s.receipt_error
                 s.receipt_error = false
-                staged.push(try stage_submit(mut s, intent, saved[index], seconds(now)))
+                staged.push(try stage_submit(mut s, move intent, saved[index], seconds(now)))
                 if previous { s.receipt_error = true }
                 cost += bytes
             }
@@ -134,6 +155,7 @@ priv fn publish_group(mut s: Server, staged: Vec<Result<PendingReceipt, Answer>>
         match staged[i] {
             .Err(answer) => replies.push(answer.clone())
             .Ok(receipt) => {
+                emit_dropped_suppressions(mut s, receipt.dropped.clone(), now)
                 if installed[i] == .Durable { replies.push(receipt.answer.clone()) }
                 else { s.receipt_error = true; replies.push(unknown()) }
             }

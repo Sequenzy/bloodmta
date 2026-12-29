@@ -456,8 +456,8 @@ duration = "2s"
 
         # Also test SIGHUP reload!
         proc.send_signal(signal.SIGHUP)
-        wait_for(lambda: any("reloaded traffic shaping" in l for l in stderr_lines),
-                 timeout=5.0, msg="expected SIGHUP reload message on stderr")
+        wait_for(lambda: any(e.get("event") == "config_reloaded" and e.get("trigger") == "sighup" and e.get("shaping_reloaded") is True for e in events),
+                 timeout=5.0, msg="expected SIGHUP config_reloaded event")
 
         # Check Prometheus metrics on /metrics!
         st, prom = http_req(api_port, "GET", "/metrics", admin_token)
@@ -466,6 +466,7 @@ duration = "2s"
         assert "bloodmta_shaping_reloads_total 2\n" in prom
         assert "bloodmta_shaping_reload_errors_total 1\n" in prom
         assert "bloodmta_shaping_rule_hits_total " in prom
+        assert "bloodmta_config_reloads_total 1\n" in prom
         print("ok   stock_live_reload_rollback_sighup_and_metrics")
     finally:
         stop_mta(proc, threads)

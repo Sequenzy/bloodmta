@@ -1,0 +1,963 @@
+/// Structured MIME builder and multi-recipient template compiler/renderer.
+/// Compiles template ASTs once per batch and renders per-recipient CRLF MIME
+/// messages with strict header-injection protection and deterministic boundaries.
+namespace template
+
+pub const MAX_ATTACHMENTS: u64 = 16
+pub const MAX_CUSTOM_HEADERS: u64 = 32
+pub const MAX_HEADER_VALUE_BYTES: u64 = 989
+pub const MAX_DISPLAY_NAME_BYTES: u64 = 255
+pub const MAX_ATTACHMENT_BYTES: u64 = 786_432
+
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Static,
+    Jinja,
+}
+
+@derive(Eq, Show)
+pub struct Address {
+    pub email: str
+    pub name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct HeaderSpec {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct Attachment {
+    pub content_type: str
+    pub data: str
+    pub base64: bool = false
+    pub file_name: str = ""
+    pub content_id: str = ""
+}
+
+@derive(Eq, Show)
+pub enum ContentSpec {
+    Raw { raw: str },
+    SimpleText { subject: str, text: str },
+    Structured {
+        from: Address,
+        reply_to: Option<Address> = .None,
+        subject: Option<str> = .None,
+        text_body: Option<str> = .None,
+        html_body: Option<str> = .None,
+        amp_html_body: Option<str> = .None,
+        headers: Vec<HeaderSpec> = [],
+        attachments: Vec<Attachment> = [],
+    },
+}
+
+@derive(Eq, Show)
+pub struct RecipientSpec {
+    pub email: str
+    pub name: str = ""
+    pub substitutions: Vec<Entry> = []
+}
+
+// ---------- Header / MIME encoding helpers ----------
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for c in bytes { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+priv fn is_reserved_header(lower_name: str) -> bool {
+    if lower_name.starts_with("content-") || lower_name.starts_with("resent-") { return true }
+    match lower_name {
+        "from" | "sender" | "to" | "cc" | "bcc" | "reply-to" | "subject" | "date" |
+        "message-id" | "mime-version" | "received" | "dkim-signature" | "return-path" => true
+        _ => false
+    }
+}
+
+priv fn validate_custom_header(name: str, value: str) fails { TemplateError } {
+    check_header_safe(value)?
+    let lower = ascii_lower_str(name)
+    if lower == "list-unsubscribe" || lower == "list-unsubscribe-post" {
+        if !is_ascii_only(value) || value.contains("=?") || name.len() + 2 + value.len() > 998 {
+            fail .BadValue { detail: "invalid List-Unsubscribe header value" }
+        }
+        return
+    }
+    if value.len() > MAX_HEADER_VALUE_BYTES {
+        fail .BadValue { detail: "header value exceeds 989 bytes" }
+    }
+}
+
+pub fn valid_custom_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let bytes: [u8] = name
+    for c in bytes {
+        if c <= 32u8 || c >= 127u8 || c == ':' { return false }
+    }
+    !is_reserved_header(ascii_lower_str(name))
+}
+
+priv fn is_ascii_only(s: str) -> bool { std.text.is_ascii(s) }
+
+/// Formats a UTF-8 string as RFC 2047 Base64 encoded-words (`=?utf-8?b?...?=`)
+/// wrapped cleanly on 64-char lines with `\r\n ` folding.
+priv fn push_rfc2047(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    let pos = 0u64
+    let first = true
+    while pos < bytes.len {
+        // 36 UTF-8 bytes encode to 48 Base64 chars -> 60 bytes with `=?utf-8?b?...?=`.
+        let end = std.num.min(pos + 36, bytes.len)
+        while end > pos && !text.is_char_boundary(end) { end -= 1 }
+        if end == pos {
+            // Single char > 36 bytes is impossible in UTF-8, safeguard anyway.
+            end = std.num.min(pos + 4, bytes.len)
+        }
+        if !first { out.push_str("\r\n ") }
+        first = false
+        out.push_str("=?utf-8?b?")
+        out.push_str(std.enc.base64_str(bytes[pos..end], .Standard))
+        out.push_str("?=")
+        pos = end
+    }
+}
+
+priv fn needs_header_encoding(value: str) -> bool {
+    if !is_ascii_only(value) || value.len() > 64 || value.contains("=?") { return true }
+    if value.trim() != value { return true }
+    false
+}
+
+priv fn push_unstructured_header(mut out: std.bytes.Bytes, name: str, value: str) fails { TemplateError } {
+    check_header_safe(value)?
+    if value.len() > MAX_HEADER_VALUE_BYTES {
+        fail .BadValue { detail: "header value exceeds 989 bytes" }
+    }
+    out.push_str(name)
+    out.push_str(": ")
+    if !value.is_empty() && needs_header_encoding(value) {
+        push_rfc2047(mut out, value)
+    } else {
+        out.push_str(value)
+    }
+    out.push_str("\r\n")
+}
+
+priv fn push_address_header(mut out: std.bytes.Bytes, header_name: str, email: str, name: str) fails { TemplateError } {
+    check_header_safe(email)?
+    check_header_safe(name)?
+    if name.len() > MAX_DISPLAY_NAME_BYTES {
+        fail .BadValue { detail: "display name exceeds 255 bytes" }
+    }
+    out.push_str(header_name)
+    out.push_str(": ")
+    if name.is_empty() {
+        out.push_str(email)
+    } else {
+        push_rfc2047(mut out, name)
+        out.push_str(" <")
+        out.push_str(email)
+        out.push_byte('>')
+    }
+    out.push_str("\r\n")
+}
+
+/// Formats KumoMTA-compatible `to_header` built-in variable (`<email>` or `"Name" <email>`).
+pub fn format_to_header(email: str, name: str) -> str {
+    if name.is_empty() { return "<$email>" }
+    if !is_ascii_only(name) { return "<$email>" }
+    let bytes: [u8] = name
+    let simple = true
+    for c in bytes {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
+            c == '+' || c == '/' || c == '=' || c == '?' || c == '^' || c == '_' || c == '`' ||
+            c == '|' || c == '~' || c == '-'
+        if !ok { simple = false; break }
+    }
+    let formatted = if simple {
+        "$name <$email>"
+    } else {
+        let q = std.bytes.Bytes.with_capacity(name.len() + email.len() + 8)
+        q.push_byte('"')
+        for c in bytes {
+            if c == '\\' || c == '"' { q.push_byte('\\') }
+            q.push_byte(c)
+        }
+        q.push_str("\" <")
+        q.push_str(email)
+        q.push_byte('>')
+        q.to_str() ?? "<$email>"
+    }
+    if formatted.len() <= 75 { formatted } else { "<$email>" }
+}
+
+/// Builds the per-recipient template variable scope matching KumoMTA precedence:
+/// global substitutions -> recipient built-ins (`email`, `name`, `to_header`) -> recipient substitutions.
+pub fn build_recipient_vars(global_subst: [Entry], recipient: RecipientSpec) -> Vec<Entry> {
+    let out = Vec.with_capacity<Entry>(global_subst.len + recipient.substitutions.len() + 3)
+    for e in global_subst { out.push(e.clone()) }
+    out.push(Entry { key: "email", value: .Str { v: recipient.email.clone() } })
+    if !recipient.name.is_empty() {
+        out.push(Entry { key: "name", value: .Str { v: recipient.name.clone() } })
+    }
+    out.push(Entry { key: "to_header", value: .Str { v: format_to_header(recipient.email, recipient.name) } })
+    for e in recipient.substitutions { out.push(e.clone()) }
+    out
+}
+
+/// Validates a bare `type/subtype` MIME media type.
+priv fn valid_content_type(media: str) -> bool {
+    let .Ok(slash) = try media.find("/") else { return false }
+    if slash == 0 || slash + 1 >= media.len() { return false }
+    let top = ascii_lower_str(media[0..slash])
+    let top_ok = top == "application" || top == "audio" || top == "font" ||
+        top == "image" || top == "model" || top == "text" || top == "video"
+    if !top_ok { return false }
+    let sub: [u8] = media[slash + 1..media.len()]
+    if sub.len == 0 || sub.len > 127 { return false }
+    let first = sub[0]
+    let f_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !f_ok { return false }
+    for i in 1..sub.len {
+        let c = sub[i]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '!' || c == '#' || c == '$' || c == '&' || c == '^' || c == '_' || c == '.' || c == '+' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_content_id(cid: str) -> bool {
+    if cid.is_empty() || cid.len() > 254 || !is_ascii_only(cid) { return false }
+    let bytes: [u8] = cid
+    let at_count = 0u64
+    for c in bytes {
+        if c == '@' { at_count += 1; continue }
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '+' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    if at_count > 1 || bytes[0] == '.' || bytes[0] == '@' || bytes[bytes.len - 1] == '.' || bytes[bytes.len - 1] == '@' {
+        return false
+    }
+    true
+}
+
+priv fn valid_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.trim() != name || name == "." || name == ".." {
+        return false
+    }
+    let bytes: [u8] = name
+    for c in bytes {
+        if c < 32u8 || c == 127u8 || c == '/' || c == '\\' || c == ':' { return false }
+    }
+    true
+}
+
+/// Encodes `raw` bytes as canonical 76-character CRLF-wrapped Base64.
+priv fn push_base64_lines(mut out: std.bytes.Bytes, raw: [u8]) {
+    if raw.len == 0 { return }
+    let b64 = std.enc.base64_str(raw, .Standard)
+    let bytes: [u8] = b64
+    let pos = 0u64
+    while pos < bytes.len {
+        let end = std.num.min(pos + 76, bytes.len)
+        out.push_bytes(bytes[pos..end])
+        out.push_str("\r\n")
+        pos = end
+    }
+}
+
+/// Normalizes LF -> CRLF and rejects bare CR and NUL. Returns whether all lines fit 998 bytes
+/// and whether any byte is non-ASCII.
+priv fn normalize_text_part(src: str, max_out: u64) -> (std.bytes.Bytes, bool, bool) fails { TemplateError } {
+    let bytes: [u8] = src
+    let out = std.bytes.Bytes.with_capacity(std.num.min(bytes.len + 64, max_out))
+    let line_len = 0u64
+    let lines_ok = true
+    let eight_bit = false
+    let i = 0u64
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == 0u8 { fail .BadValue { detail: "NUL byte in body" } }
+        if c >= 128u8 { eight_bit = true }
+        if c == '\r' {
+            if i + 1 >= bytes.len || bytes[i + 1] != '\n' {
+                fail .BadValue { detail: "bare CR in body" }
+            }
+            if out.len() + 2 > max_out { fail .OutputLimit }
+            out.push_str("\r\n")
+            line_len = 0
+            i += 2
+            continue
+        }
+        if c == '\n' {
+            if out.len() + 2 > max_out { fail .OutputLimit }
+            out.push_str("\r\n")
+            line_len = 0
+            i += 1
+            continue
+        }
+        if out.len() + 1 > max_out { fail .OutputLimit }
+        out.push_byte(c)
+        line_len += 1
+        if line_len > 998 { lines_ok = false }
+        i += 1
+    }
+    if out.len() == 0 || out.view_of()[out.len() - 1] != '\n' {
+        if out.len() + 2 > max_out { fail .OutputLimit }
+        out.push_str("\r\n")
+    }
+    (move out, lines_ok, eight_bit)
+}
+
+/// Exact encoded length of `raw_len` bytes formatted as 76-char CRLF-wrapped Base64.
+priv fn wrapped_base64_len(raw_len: u64) -> u64 {
+    if raw_len == 0 { return 0 }
+    let b64 = ((raw_len + 2) / 3) * 4
+    let lines = (b64 + 75) / 76
+    b64 + lines * 2
+}
+
+/// Validates a complete CRLF MIME header block (without trailing blank line).
+/// Checks field-name syntax, no initial continuation line, single nonempty From,
+/// optional Bcc/Resent-Bcc/folded-From rejection, <= 998-byte lines, and hop count.
+pub fn validate_raw_header_block(hdrs: [u8], forbid_bcc: bool) -> bool {
+    if hdrs.len == 0 { return false }
+    let at = 0u64
+    let fields = 0u64
+    let in_from = false
+    let have_from = false
+    let from_text = false
+    let received = 0u64
+    while at < hdrs.len {
+        let cr = std.bytes.find_byte3(hdrs, at, hdrs.len, '\r', '\n', 0u8)
+        if cr < hdrs.len && hdrs[cr] == 0u8 { return false }
+        let line = hdrs[at..cr]
+        if line.len == 0 || line.len > 998 { return false }
+        for c in line { if (c < 32u8 && c != '\t') || c == 127u8 { return false } }
+        let value_start = 0u64
+        if line[0] == ' ' || line[0] == '\t' {
+            if fields == 0 { return false }
+            if forbid_bcc {
+                let colon = std.bytes.find_byte(line, 0, line.len, ':')
+                if colon < line.len {
+                    let trimmed = std.bytes.trim_ascii(line[0..colon])
+                    if std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "bcc") ||
+                        std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "resent-bcc") ||
+                        std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "from") {
+                        return false
+                    }
+                }
+            }
+        } else {
+            let colon = std.bytes.find_byte(line, 0, line.len, ':')
+            if colon == 0 || colon == line.len { return false }
+            for c in line[0..colon] { if c <= 32u8 || c >= 127u8 { return false } }
+            fields += 1
+            if fields > 1000 { return false }
+            in_from = std.bytes.eq_ignore_ascii_case(line, 0, colon, "from")
+            if in_from {
+                if have_from { return false }
+                have_from = true
+            } else if colon == 8 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "received") {
+                received += 1
+                if received > 100 { return false }
+            } else if forbid_bcc && (std.bytes.eq_ignore_ascii_case(line, 0, colon, "bcc") ||
+                std.bytes.eq_ignore_ascii_case(line, 0, colon, "resent-bcc")) {
+                return false
+            }
+            value_start = colon + 1
+        }
+        if in_from && std.bytes.trim_ascii(line[value_start..line.len]).len > 0 { from_text = true }
+        if cr < hdrs.len && hdrs[cr] == '\r' {
+            if cr + 1 >= hdrs.len || hdrs[cr + 1] != '\n' { return false }
+            at = cr + 2
+        } else if cr < hdrs.len {
+            at = cr + 1
+        } else {
+            at = hdrs.len
+        }
+    }
+    from_text
+}
+
+/// Counts logical header fields (non-continuation lines) up to the blank line.
+pub fn count_header_fields(msg: [u8]) -> u64 {
+    let at = 0u64
+    let count = 0u64
+    while at < msg.len {
+        let end = std.bytes.find_byte(msg, at, msg.len, '\r')
+        if end == at { break }
+        if msg[at] != ' ' && msg[at] != '\t' { count += 1 }
+        if end + 2 <= msg.len { at = end + 2 } else { break }
+    }
+    count
+}
+
+/// Validates a complete CRLF MIME message (headers + blank line + body).
+/// Used identically across admission and deferred delivery materialization.
+pub fn validate_mime_message(msg: [u8], forbid_bcc: bool) -> bool {
+    if msg.len < 4 { return false }
+    let sep = 0u64
+    let found = false
+    let i = 0u64
+    while i + 3 < msg.len {
+        if msg[i] == '\r' && msg[i + 1] == '\n' && msg[i + 2] == '\r' && msg[i + 3] == '\n' {
+            sep = i + 2
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found || sep == 0 { return false }
+    if !validate_raw_header_block(msg[0..sep], forbid_bcc) { return false }
+    let at = sep + 2
+    while at < msg.len {
+        let cr = std.bytes.find_byte3(msg, at, msg.len, '\r', '\n', 0u8)
+        if cr - at > 998 { return false }
+        if cr >= msg.len { return false }
+        if msg[cr] != '\r' || cr + 1 >= msg.len || msg[cr + 1] != '\n' { return false }
+        at = cr + 2
+    }
+    true
+}
+
+priv fn build_text_mime_part(subtype: str, rendered: str, max_out: u64) -> std.bytes.Bytes fails { TemplateError } {
+    let (norm, lines_ok, eight_bit) = normalize_text_part(rendered, max_out)?
+    let has_boundary = rendered.contains("=_bloodmta_")
+    let out = std.bytes.Bytes.with_capacity(norm.len() + 128)
+    out.push_str("Content-Type: text/$subtype; charset=utf-8\r\n")
+    if lines_ok && !has_boundary {
+        out.push_str("Content-Transfer-Encoding: ")
+        out.push_str(if eight_bit { "8bit\r\n\r\n" } else { "7bit\r\n\r\n" })
+        if out.len() + norm.len() > max_out { fail .OutputLimit }
+        out.push_bytes(norm.view_of())
+    } else {
+        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n")
+        if out.len() + wrapped_base64_len(norm.len()) > max_out { fail .OutputLimit }
+        push_base64_lines(mut out, norm.view_of())
+    }
+    if out.len() > max_out { fail .OutputLimit }
+    out
+}
+
+priv fn build_multipart(kind: str, parts: [std.bytes.Bytes], max_out: u64) -> std.bytes.Bytes fails { TemplateError } {
+    let boundary = "=_bloodmta_$kind"
+    let est = 128u64
+    for p in parts { est += p.len() + 32 }
+    if est > max_out + 1024 { fail .OutputLimit }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(est, max_out))
+    out.push_str("Content-Type: multipart/$kind; boundary=\"$boundary\"\r\n\r\n")
+    for p in parts {
+        let add = 4 + boundary.len() + p.len() + 2
+        if out.len() + add > max_out { fail .OutputLimit }
+        out.push_str("--$boundary\r\n")
+        out.push_bytes(p.view_of())
+        out.push_str("\r\n")
+    }
+    let tail = 6 + boundary.len()
+    if out.len() + tail > max_out { fail .OutputLimit }
+    out.push_str("--$boundary--\r\n")
+    out
+}
+
+priv struct CompiledAttachment {
+    priv inline: bool
+    priv part: std.bytes.Bytes
+}
+
+priv fn compile_attachment(item: Attachment, mut seen_cids: Vec<str>) -> CompiledAttachment fails { TemplateError } {
+    if !valid_content_type(item.content_type) {
+        fail .BadValue { detail: "invalid attachment content_type" }
+    }
+    let decoded: Vec<u8> = if item.base64 {
+        if item.data.len() > (MAX_ATTACHMENT_BYTES * 4) / 3 + 8 { fail .OutputLimit }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(item.data), .Standard) catch {
+            _ => fail .BadValue { detail: "invalid base64 attachment data" }
+        }
+        if raw.len() > MAX_ATTACHMENT_BYTES { fail .OutputLimit }
+        raw
+    } else {
+        if item.data.len() > MAX_ATTACHMENT_BYTES { fail .OutputLimit }
+        std.bytes.of_str(item.data)
+    }
+    let hdr = std.bytes.Bytes.with_capacity(256)
+    hdr.push_str("Content-Type: ")
+    hdr.push_str(item.content_type)
+    if !item.base64 && ascii_lower_str(item.content_type).starts_with("text/") {
+        hdr.push_str("; charset=utf-8")
+    }
+    let is_inline = !item.content_id.is_empty()
+    if is_inline {
+        if !valid_content_id(item.content_id) {
+            fail .BadValue { detail: "invalid attachment content_id" }
+        }
+        let cid_lower = ascii_lower_str(item.content_id)
+        if seen_cids.contains(cid_lower) {
+            fail .BadValue { detail: "duplicate attachment content_id" }
+        }
+        seen_cids.push(cid_lower)
+        hdr.push_str("\r\nContent-ID: <")
+        hdr.push_str(item.content_id)
+        hdr.push_str(">\r\nContent-Disposition: inline")
+    } else {
+        hdr.push_str("\r\nContent-Disposition: attachment")
+    }
+    if !item.file_name.is_empty() {
+        if !valid_file_name(item.file_name) {
+            fail .BadValue { detail: "invalid attachment file_name" }
+        }
+        hdr.push_str(";\r\n filename*=utf-8''")
+        push_url_encoded(mut hdr, item.file_name, 1024)?
+    }
+    hdr.push_str("\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    push_base64_lines(mut hdr, decoded.view_of())
+    CompiledAttachment { inline: is_inline, part: move hdr }
+}
+
+/// Finds the header/body blank-line separator in a raw MIME template.
+/// Returns `(header_end_offset, body_start_offset)`.
+priv fn split_raw_mime(raw: str) -> (u64, u64) fails { TemplateError } {
+    let bytes: [u8] = raw
+    let i = 0u64
+    while i < bytes.len {
+        if bytes[i] == '\r' {
+            if i + 1 >= bytes.len || bytes[i + 1] != '\n' {
+                fail .BadValue { detail: "bare CR in raw MIME template" }
+            }
+            if i + 3 < bytes.len && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+                return (i, i + 4)
+            }
+            i += 2
+            continue
+        }
+        if bytes[i] == '\n' {
+            if i + 1 < bytes.len && bytes[i + 1] == '\n' {
+                return (i, i + 2)
+            }
+        }
+        i += 1
+    }
+    fail .BadValue { detail: "raw MIME template missing blank line between headers and body" }
+}
+
+// ---------- Compiled Message Template ----------
+
+priv enum CompiledKind {
+    Raw {
+        header_tpl: Option<Template>,
+        body_tpl: Option<Template>,
+        literal_raw: str,
+    },
+    SimpleText {
+        sender: str,
+        subject_tpl: Option<Template>,
+        text_tpl: Option<Template>,
+        literal_subject: str,
+        literal_text: str,
+    },
+    Structured {
+        from_email: str,
+        from_name_tpl: Option<Template>,
+        from_name_lit: str,
+        reply_to_email: str,
+        reply_to_name_tpl: Option<Template>,
+        reply_to_name_lit: str,
+        has_subject: bool,
+        subject_tpl: Option<Template>,
+        subject_lit: str,
+        header_names: Vec<str>,
+        header_tpls: Vec<Option<Template>>,
+        header_lits: Vec<str>,
+        text_tpl: Option<Template>,
+        text_lit: Option<str>,
+        amp_tpl: Option<Template>,
+        amp_lit: Option<str>,
+        html_tpl: Option<Template>,
+        html_lit: Option<str>,
+        inline_parts: Vec<std.bytes.Bytes>,
+        attached_parts: Vec<std.bytes.Bytes>,
+    },
+}
+
+/// Compile-once, render-many representation of a templated or structured email.
+pub struct CompiledMessage {
+    priv dialect: Dialect
+    priv kind: CompiledKind
+}
+
+priv fn compile_opt(dialect: Dialect, text: str, limits: Limits) -> Option<Template> fails { TemplateError } {
+    if dialect == .Jinja { .Some(Template.compile(text, limits)?) } else { .None }
+}
+
+/// Compiles all template fields and validates static MIME structure once per batch.
+pub fn CompiledMessage.compile(sender: str, dialect: Dialect, content: ContentSpec, limits: Limits) -> CompiledMessage fails { TemplateError } {
+    match content {
+        .Raw { raw } => {
+            if raw.len() > limits.max_source_bytes { fail .SourceTooLarge }
+            if dialect == .Jinja {
+                let (h_end, b_start) = split_raw_mime(raw)?
+                let h_tpl = Template.compile(raw[0..h_end], limits)?
+                let b_tpl = Template.compile(raw[b_start..raw.len()], limits)?
+                return CompiledMessage {
+                    dialect,
+                    kind: .Raw { header_tpl: .Some(h_tpl), body_tpl: .Some(b_tpl), literal_raw: "" },
+                }
+            }
+            CompiledMessage {
+                dialect,
+                kind: .Raw { header_tpl: .None, body_tpl: .None, literal_raw: raw.clone() },
+            }
+        }
+        .SimpleText { subject, text } => {
+            if subject.len() > limits.max_source_bytes || text.len() > limits.max_source_bytes {
+                fail .SourceTooLarge
+            }
+            let subject_tpl = compile_opt(dialect, subject, limits)?
+            let text_tpl = compile_opt(dialect, text, limits)?
+            if dialect == .Static { check_header_safe(subject)? }
+            CompiledMessage {
+                dialect,
+                kind: .SimpleText {
+                    sender: sender.clone(),
+                    subject_tpl,
+                    text_tpl,
+                    literal_subject: subject.clone(),
+                    literal_text: text.clone(),
+                },
+            }
+        }
+        .Structured { from, reply_to, subject, text_body, html_body, amp_html_body, headers, attachments } => {
+            if text_body is .None && html_body is .None {
+                fail .BadValue { detail: "structured content requires text_body or html_body" }
+            }
+            if from.email.is_empty() { fail .BadValue { detail: "missing from.email" } }
+            check_header_safe(from.email)?
+            if from.name.len() > limits.max_source_bytes { fail .SourceTooLarge }
+            if dialect == .Static { check_header_safe(from.name)? }
+            let from_name_tpl: Option<Template> = if from.name.is_empty() { .None } else { compile_opt(dialect, from.name, limits)? }
+            let reply_email = ""
+            let reply_name_lit = ""
+            let reply_name_tpl: Option<Template> = .None
+            if reply_to is .Some(rt) {
+                if rt.email.is_empty() { fail .BadValue { detail: "missing reply_to.email" } }
+                check_header_safe(rt.email)?
+                if rt.name.len() > limits.max_source_bytes { fail .SourceTooLarge }
+                if dialect == .Static { check_header_safe(rt.name)? }
+                reply_email = rt.email.clone()
+                reply_name_lit = rt.name.clone()
+                if !rt.name.is_empty() { reply_name_tpl = compile_opt(dialect, rt.name, limits)? }
+            }
+            let has_subject = subject is .Some(_)
+            let subject_lit = match subject { .Some(s) => s.clone(), .None => "" }
+            if subject_lit.len() > limits.max_source_bytes { fail .SourceTooLarge }
+            if has_subject && dialect == .Static { check_header_safe(subject_lit)? }
+            let subject_tpl: Option<Template> = if has_subject { compile_opt(dialect, subject_lit, limits)? } else { .None }
+
+            if headers.len() > MAX_CUSTOM_HEADERS {
+                fail .BadValue { detail: "too many custom headers" }
+            }
+            let seen_hdrs = Vec.new<str>()
+            let header_names = Vec.with_capacity<str>(headers.len())
+            let header_tpls = Vec.with_capacity<Option<Template>>(headers.len())
+            let header_lits = Vec.with_capacity<str>(headers.len())
+            for h in headers {
+                if !valid_custom_header_name(h.name) {
+                    fail .BadValue { detail: "disallowed or invalid header name" }
+                }
+                if h.value.len() > limits.max_source_bytes { fail .SourceTooLarge }
+                let lower = ascii_lower_str(h.name)
+                if seen_hdrs.contains(lower) {
+                    fail .BadValue { detail: "duplicate custom header" }
+                }
+                seen_hdrs.push(lower)
+                if dialect == .Static { check_header_safe(h.value)? }
+                header_names.push(h.name.clone())
+                header_tpls.push(compile_opt(dialect, h.value, limits)?)
+                header_lits.push(h.value.clone())
+            }
+
+            if text_body is .Some(t) && t.len() > limits.max_source_bytes { fail .SourceTooLarge }
+            if amp_html_body is .Some(a) && a.len() > limits.max_source_bytes { fail .SourceTooLarge }
+            if html_body is .Some(h) && h.len() > limits.max_source_bytes { fail .SourceTooLarge }
+            let text_tpl: Option<Template> = if text_body is .Some(t) { compile_opt(dialect, t, limits)? } else { .None }
+            let amp_tpl: Option<Template> = if amp_html_body is .Some(a) { compile_opt(dialect, a, limits)? } else { .None }
+            let html_tpl: Option<Template> = if html_body is .Some(h) { compile_opt(dialect, h, limits)? } else { .None }
+
+            if attachments.len() > MAX_ATTACHMENTS {
+                fail .BadValue { detail: "too many attachments" }
+            }
+            let inline_parts = Vec.new<std.bytes.Bytes>()
+            let attached_parts = Vec.new<std.bytes.Bytes>()
+            let seen_cids = Vec.new<str>()
+            for att in attachments {
+                let compiled = compile_attachment(att, mut seen_cids)?
+                if compiled.inline { inline_parts.push(move compiled.part) }
+                else { attached_parts.push(move compiled.part) }
+            }
+            CompiledMessage {
+                dialect,
+                kind: .Structured {
+                    from_email: from.email.clone(),
+                    from_name_tpl,
+                    from_name_lit: from.name.clone(),
+                    reply_to_email: reply_email,
+                    reply_to_name_tpl: reply_name_tpl,
+                    reply_to_name_lit: reply_name_lit,
+                    has_subject,
+                    subject_tpl,
+                    subject_lit,
+                    header_names,
+                    header_tpls,
+                    header_lits,
+                    text_tpl,
+                    text_lit: match text_body { .Some(s) => .Some(s.clone()), .None => .None },
+                    amp_tpl,
+                    amp_lit: match amp_html_body { .Some(s) => .Some(s.clone()), .None => .None },
+                    html_tpl,
+                    html_lit: match html_body { .Some(s) => .Some(s.clone()), .None => .None },
+                    inline_parts,
+                    attached_parts,
+                },
+            }
+        }
+    }
+}
+
+priv fn render_header_field(tpl: Option<Template>, lit: str, vars: [Entry], limits: Limits) -> str fails { TemplateError } {
+    let val = if tpl is .Some(t) {
+        t.render(vars, RenderOptions { escape: .HeaderValue, limits })?
+    } else { lit.clone() }
+    check_header_safe(val)?
+    val
+}
+
+/// Validates header templates (and static headers) for one recipient and returns
+/// a complete header-only CRLF MIME probe (ending in `\r\n\r\n`) for every
+/// content format so admission can enforce CRLF safety, custom-header rules,
+/// and full DKIM identity/header-count validation even in deferred mode.
+/// When `exact_cte` is true, single-part bodies also compute exact
+/// `Content-Transfer-Encoding` so `dkim_sign` hooks see identical headers.
+pub fn CompiledMessage.check_headers_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits, forbid_bcc: bool, exact_cte: bool) -> std.bytes.Bytes fails { TemplateError } {
+    let vars = build_recipient_vars(global_subst, recipient)
+    let v = vars.view_of()
+    let max_out = limits.max_output_bytes
+    match m.kind {
+        .Raw { header_tpl, literal_raw, .. } => {
+            let hdr_str = if header_tpl is .Some(ht) {
+                ht.render(v, RenderOptions { escape: .RawHeaderBlock, limits })?
+            } else {
+                let (h_end, _) = split_raw_mime(literal_raw)?
+                literal_raw[0..h_end].clone()
+            }
+            let (norm_hdr, lines_ok, _) = normalize_text_part(hdr_str, max_out)?
+            if !lines_ok || !validate_raw_header_block(norm_hdr.view_of(), forbid_bcc) {
+                fail .BadValue { detail: "invalid raw MIME headers" }
+            }
+            let probe = std.bytes.Bytes.with_capacity(norm_hdr.len() + 2)
+            probe.push_bytes(norm_hdr.view_of())
+            probe.push_str("\r\n")
+            probe
+        }
+        .SimpleText { sender, subject_tpl, text_tpl, literal_subject, literal_text } => {
+            let subj = render_header_field(subject_tpl, literal_subject, v, limits)?
+            let cte = if exact_cte {
+                let body_txt = if text_tpl is .Some(tt) {
+                    tt.render(v, RenderOptions { escape: .None, limits })?
+                } else { literal_text.clone() }
+                let (_, lines_ok, body_eight) = normalize_text_part(body_txt, max_out)?
+                if lines_ok { if body_eight { "8bit" } else { "7bit" } } else { "base64" }
+            } else { "7bit" }
+            let out = std.bytes.Bytes.with_capacity(256)
+            push_address_header(mut out, "From", sender, "")?
+            push_address_header(mut out, "To", recipient.email, recipient.name)?
+            push_unstructured_header(mut out, "Subject", subj)?
+            out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: $cte\r\n\r\n")
+            out
+        }
+        .Structured {
+            from_email, from_name_tpl, from_name_lit,
+            reply_to_email, reply_to_name_tpl, reply_to_name_lit,
+            has_subject, subject_tpl, subject_lit,
+            header_names, header_tpls, header_lits,
+            text_tpl, text_lit, amp_tpl, amp_lit, html_tpl, html_lit,
+            inline_parts, attached_parts,
+        } => {
+            let out = std.bytes.Bytes.with_capacity(512)
+            let fname = render_header_field(from_name_tpl, from_name_lit, v, limits)?
+            push_address_header(mut out, "From", from_email, fname)?
+            push_address_header(mut out, "To", recipient.email, recipient.name)?
+            if !reply_to_email.is_empty() {
+                let rname = render_header_field(reply_to_name_tpl, reply_to_name_lit, v, limits)?
+                push_address_header(mut out, "Reply-To", reply_to_email, rname)?
+            }
+            if has_subject {
+                let subj = render_header_field(subject_tpl, subject_lit, v, limits)?
+                push_unstructured_header(mut out, "Subject", subj)?
+            }
+            for i in 0..header_names.len() {
+                let hname = header_names[i]
+                let hval = render_header_field(header_tpls[i], header_lits[i], v, limits)?
+                validate_custom_header(hname, hval)?
+                let lower = ascii_lower_str(hname)
+                if lower == "list-unsubscribe" || lower == "list-unsubscribe-post" {
+                    out.push_str("$hname: $hval\r\n")
+                } else {
+                    push_unstructured_header(mut out, hname, hval)?
+                }
+            }
+            out.push_str("MIME-Version: 1.0\r\n")
+            let body_count = (if text_lit is .Some(_) { 1u64 } else { 0u64 }) +
+                (if amp_lit is .Some(_) { 1u64 } else { 0u64 }) +
+                (if html_lit is .Some(_) { 1u64 } else { 0u64 })
+            if !attached_parts.is_empty() {
+                out.push_str("Content-Type: multipart/mixed; boundary=\"=_bloodmta_mixed\"\r\n\r\n")
+            } else if !inline_parts.is_empty() {
+                out.push_str("Content-Type: multipart/related; boundary=\"=_bloodmta_related\"\r\n\r\n")
+            } else if body_count > 1 {
+                out.push_str("Content-Type: multipart/alternative; boundary=\"=_bloodmta_alternative\"\r\n\r\n")
+            } else {
+                let subtype = if text_lit is .Some(_) { "plain" } else if amp_lit is .Some(_) { "x-amp-html" } else { "html" }
+                let cte = if exact_cte {
+                    let rendered = if text_lit is .Some(tl) {
+                        if text_tpl is .Some(tt) { tt.render(v, RenderOptions { escape: .None, limits })? } else { tl.clone() }
+                    } else if amp_lit is .Some(al) {
+                        if amp_tpl is .Some(at) { at.render(v, RenderOptions { escape: .Html, limits })? } else { al.clone() }
+                    } else if html_lit is .Some(hl) {
+                        if html_tpl is .Some(ht) { ht.render(v, RenderOptions { escape: .Html, limits })? } else { hl.clone() }
+                    } else { "" }
+                    let (_, lines_ok, eight_bit) = normalize_text_part(rendered, max_out)?
+                    let has_boundary = rendered.contains("=_bloodmta_")
+                    if lines_ok && !has_boundary { if eight_bit { "8bit" } else { "7bit" } } else { "base64" }
+                } else { "7bit" }
+                out.push_str("Content-Type: text/$subtype; charset=utf-8\r\nContent-Transfer-Encoding: $cte\r\n\r\n")
+            }
+            out
+        }
+    }
+}
+
+/// Renders one complete CRLF MIME message for `recipient`.
+pub fn CompiledMessage.render_for(m: CompiledMessage, recipient: RecipientSpec, global_subst: [Entry], limits: Limits) -> std.bytes.Bytes fails { TemplateError } {
+    let vars = build_recipient_vars(global_subst, recipient)
+    let v = vars.view_of()
+    let max_out = limits.max_output_bytes
+    match m.kind {
+        .Raw { header_tpl, body_tpl, literal_raw } => {
+            let full = if header_tpl is .Some(ht) && body_tpl is .Some(bt) {
+                let rendered_h = ht.render(v, RenderOptions { escape: .RawHeaderBlock, limits })?
+                let rendered_b = bt.render(v, RenderOptions { escape: .None, limits })?
+                let combined = std.bytes.Bytes.with_capacity(rendered_h.len() + rendered_b.len() + 8)
+                combined.push_str(rendered_h)
+                combined.push_str("\r\n\r\n")
+                combined.push_str(rendered_b)
+                combined.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } }
+            } else { literal_raw.clone() }
+            let (norm, lines_ok, _) = normalize_text_part(full, max_out)?
+            if !lines_ok { fail .BadValue { detail: "raw MIME line exceeds 998 bytes" } }
+            if norm.len() > max_out { fail .OutputLimit }
+            norm
+        }
+        .SimpleText { sender, subject_tpl, text_tpl, literal_subject, literal_text } => {
+            let subj = render_header_field(subject_tpl, literal_subject, v, limits)?
+            let body_txt = if text_tpl is .Some(tt) {
+                tt.render(v, RenderOptions { escape: .None, limits })?
+            } else { literal_text.clone() }
+            let (norm, lines_ok, body_eight) = normalize_text_part(body_txt, max_out)?
+            let out = std.bytes.Bytes.with_capacity(std.num.min(norm.len() + 256, max_out))
+            push_address_header(mut out, "From", sender, "")?
+            push_address_header(mut out, "To", recipient.email, recipient.name)?
+            push_unstructured_header(mut out, "Subject", subj)?
+            out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: ")
+            if lines_ok {
+                out.push_str(if body_eight { "8bit\r\n\r\n" } else { "7bit\r\n\r\n" })
+                if out.len() + norm.len() > max_out { fail .OutputLimit }
+                out.push_bytes(norm.view_of())
+            } else {
+                out.push_str("base64\r\n\r\n")
+                if out.len() + wrapped_base64_len(norm.len()) > max_out { fail .OutputLimit }
+                push_base64_lines(mut out, norm.view_of())
+            }
+            if out.len() > max_out { fail .OutputLimit }
+            out
+        }
+        .Structured {
+            from_email, from_name_tpl, from_name_lit,
+            reply_to_email, reply_to_name_tpl, reply_to_name_lit,
+            has_subject, subject_tpl, subject_lit,
+            header_names, header_tpls, header_lits,
+            text_tpl, text_lit, amp_tpl, amp_lit, html_tpl, html_lit,
+            inline_parts, attached_parts,
+        } => {
+            let out = std.bytes.Bytes.with_capacity(512)
+            let from_name = render_header_field(from_name_tpl, from_name_lit, v, limits)?
+            push_address_header(mut out, "From", from_email, from_name)?
+            push_address_header(mut out, "To", recipient.email, recipient.name)?
+            if !reply_to_email.is_empty() {
+                let rname = render_header_field(reply_to_name_tpl, reply_to_name_lit, v, limits)?
+                push_address_header(mut out, "Reply-To", reply_to_email, rname)?
+            }
+            if has_subject {
+                let subj = render_header_field(subject_tpl, subject_lit, v, limits)?
+                push_unstructured_header(mut out, "Subject", subj)?
+            }
+            for i in 0..header_names.len() {
+                let hname = header_names[i]
+                let hval = render_header_field(header_tpls[i], header_lits[i], v, limits)?
+                validate_custom_header(hname, hval)?
+                let lower = ascii_lower_str(hname)
+                if lower == "list-unsubscribe" || lower == "list-unsubscribe-post" {
+                    out.push_str("$hname: $hval\r\n")
+                } else {
+                    push_unstructured_header(mut out, hname, hval)?
+                }
+            }
+            out.push_str("MIME-Version: 1.0\r\n")
+
+            let bodies = Vec.new<std.bytes.Bytes>()
+            if text_lit is .Some(tl) {
+                let rendered = if text_tpl is .Some(tt) {
+                    tt.render(v, RenderOptions { escape: .None, limits })?
+                } else { tl.clone() }
+                bodies.push(build_text_mime_part("plain", rendered, max_out)?)
+            }
+            if amp_lit is .Some(al) {
+                let rendered = if amp_tpl is .Some(at) {
+                    at.render(v, RenderOptions { escape: .Html, limits })?
+                } else { al.clone() }
+                bodies.push(build_text_mime_part("x-amp-html", rendered, max_out)?)
+            }
+            if html_lit is .Some(hl) {
+                let rendered = if html_tpl is .Some(ht) {
+                    ht.render(v, RenderOptions { escape: .Html, limits })?
+                } else { hl.clone() }
+                bodies.push(build_text_mime_part("html", rendered, max_out)?)
+            }
+            let body = if bodies.len() == 1 {
+                std.Vec.take(mut bodies, 0) catch { _ => fail .BadValue { detail: "missing body" } }
+            } else {
+                build_multipart("alternative", bodies.view_of(), max_out)?
+            }
+            if !inline_parts.is_empty() {
+                let rel = Vec.with_capacity<std.bytes.Bytes>(1 + inline_parts.len())
+                rel.push(move body)
+                for p in inline_parts { rel.push(p.clone()) }
+                body = build_multipart("related", rel.view_of(), max_out)?
+            }
+            if !attached_parts.is_empty() {
+                let mix = Vec.with_capacity<std.bytes.Bytes>(1 + attached_parts.len())
+                mix.push(move body)
+                for p in attached_parts { mix.push(p.clone()) }
+                body = build_multipart("mixed", mix.view_of(), max_out)?
+            }
+            if out.len() + body.len() > max_out { fail .OutputLimit }
+            out.push_bytes(body.view_of())
+            out
+        }
+    }
+}

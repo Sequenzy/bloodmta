@@ -1,0 +1,770 @@
+/// Host configuration reloader: restart-only field validation, 2-phase DKIM key staging,
+/// `server.Reloader` layer, and multi-worker `SIGHUP` broadcast bus.
+namespace bloodmta
+
+@derive(Eq)
+pub struct ApiRestartBaseline {
+    pub port: u16
+    pub username: str
+    pub has_admin: bool
+    pub expire_campaign: str
+    pub queue_labels: bool
+    pub max_receipts: u64
+    pub group_receipts: bool
+    pub journal_receipts: bool
+    pub kumo_static: bool
+    pub templates: bool = false
+    pub suppress_dsn: bool = false
+    pub max_request_bytes: u64 = 0
+    pub reserved_journal: bool
+    pub prefill_journal: bool
+    pub event_journal_bytes: u64
+    pub event_retention_seconds: u32
+    pub receipt_retention_seconds: u32
+    pub receipt_retention_explicit: bool
+    pub allow_short_receipt_retention: bool
+    pub keep_alive: bool
+    pub sign_on_delivery: bool
+    pub parallel_dkim: bool
+    pub delivery_cpus: Vec<u32>
+    pub auto_placement: bool
+    pub async_submissions: bool
+    pub async_pipeline: bool
+    pub async_group: u64
+    pub async_delay_ms: u64
+    pub proxy_protocol: Option<server.ApiProxyProtocol> = .None
+}
+
+pub struct RestartBaseline {
+    pub workers: u64 = 1
+    pub hostname: str = ""
+    pub listen: Vec<str> = []
+    pub spool: str = ""
+    pub smart_host: Option<dns.Address> = .None
+    pub smart_host_name: str = ""
+    pub remote_port: u16 = 25
+    pub dns_servers: Vec<str> = []
+    pub allow_local: bool = false
+    pub has_tls: bool = false
+    pub tls_cert_file: str = ""
+    pub tls_key_file: str = ""
+    pub tls_cert_digest: [u8; 32] = [0u8; 32]
+    pub tls_key_digest: [u8; 32] = [0u8; 32]
+    pub max_message: u64 = 52_428_800
+    pub max_inbound: u64 = 2000
+    pub max_inbound_bytes: u64 = server.DEFAULT_INBOUND_BYTES
+    pub max_outbound: u64 = 0
+    pub max_outbound_bytes: u64 = 0
+    pub has_shaping: bool = false
+    pub has_inbound_auth: bool = false
+    pub psl_path: str = ""
+    pub psl_icann_only: bool = false
+    pub psl_digest: [u8; 32] = [0u8; 32]
+    pub has_report_receivers: bool = false
+    pub webhooks_digest: [u8; 32] = [0u8; 32]
+    pub transport_sts: bool = false
+    pub transport_rpt: bool = false
+    pub transport_test_port: u16 = 0
+    pub dns_dane: dns.Dane = .Off
+    pub http_delivery_digest: [u8; 32] = [0u8; 32]
+    pub cluster_digest: [u8; 32] = [0u8; 32]
+    pub proxy_protocol: Vec<server.ListenerProxyProtocol> = []
+    pub arc: Vec<server.ArcSealConfig> = []
+    pub arc_key_digests: Vec<(str, [u8; 32])> = []
+    pub dmarc_reporting: Option<server.DmarcReportingConfig> = .None
+    pub suppression: Option<server.SuppressionConfig> = .None
+    pub api: Option<ApiRestartBaseline> = .None
+}
+
+priv fn http_delivery_digest(routes: Vec<server.HttpDelivery>) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    defer vault.wipe_bytes(mut b)
+    b.push_u64_le(routes.len())
+    for r in routes {
+        b.push_str(r.domain); b.push_byte(0)
+        b.push_byte(if r.url.https { 1 } else { 0 })
+        b.push_str(r.url.host); b.push_byte(0)
+        b.push_u64_le(r.url.port.to_u64())
+        b.push_str(r.url.target); b.push_byte(0)
+        b.push_u64_le(r.concurrency.to_u64())
+        b.push_u64_le(r.timeout_ms)
+        b.push_byte(if r.allow_loopback { 1 } else { 0 })
+        b.push_u64_le(r.bearer.len()); b.push_bytes(r.bearer)
+        b.push_u64_le(r.secret.len()); b.push_bytes(r.secret)
+    }
+    std.crypto.sha256(b.view_of())
+}
+
+priv fn cluster_digest(cfg: Option<cluster.ClusterConfig>) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    defer vault.wipe_bytes(mut b)
+    let .Some(c) = cfg else {
+        b.push_byte(0)
+        return std.crypto.sha256(b.view_of())
+    }
+    b.push_byte(1)
+    b.push_str(c.node_id); b.push_byte(0)
+    b.push_str(c.xfer_listen); b.push_byte(0)
+    if c.xfer_token_sha256 is .Some(d) { b.push_byte(1); b.push_bytes(d) } else { b.push_byte(0) }
+    b.push_u64_le(c.xfer_token.len()); b.push_bytes(c.xfer_token)
+    if c.xfer_ca_pem is .Some(ca) { b.push_byte(1); b.push_u64_le(ca.len()); b.push_bytes(ca) } else { b.push_byte(0) }
+    b.push_u64_le(c.allowed_peers.len())
+    for p in c.allowed_peers { b.push_str(p.normalized); b.push_byte(0) }
+    b.push_u64_le(c.xfer_timeout_ms)
+    b.push_u64_le(c.xfer_concurrency)
+    if c.redis is .Some(r) {
+        b.push_byte(1)
+        b.push_str(r.url_raw); b.push_byte(0)
+        b.push_str(r.username); b.push_byte(0)
+        b.push_u64_le(r.password.len()); b.push_bytes(r.password)
+        if r.ca_pem is .Some(ca) { b.push_byte(1); b.push_u64_le(ca.len()); b.push_bytes(ca) } else { b.push_byte(0) }
+        b.push_u64_le(r.pool_size)
+        b.push_u64_le(r.timeout_ms)
+        b.push_str(r.key_prefix); b.push_byte(0)
+        b.push_byte(if r.degraded_mode == .StrictHold { 1 } else { 0 })
+        b.push_byte(if r.shared_site_limits { 1 } else { 0 })
+        b.push_u64_le(r.lease_batch.to_u64())
+        b.push_u64_le(r.lease_ttl_ms.to_u64())
+        b.push_u64_le(r.rules.len())
+        for rule in r.rules {
+            b.push_str(rule.name); b.push_byte(0)
+            b.push_str(rule.scope.as_str()); b.push_byte(0)
+            b.push_str(rule.source); b.push_byte(0)
+            b.push_str(rule.site); b.push_byte(0)
+            b.push_str(rule.provider); b.push_byte(0)
+            b.push_str(rule.domain); b.push_byte(0)
+            b.push_str(rule.tenant); b.push_byte(0)
+            b.push_str(rule.campaign); b.push_byte(0)
+            b.push_u64_le(rule.message_rate.count.to_u64()); b.push_u64_le(rule.message_rate.per_ms.to_u64())
+            b.push_u64_le(rule.connect_rate.count.to_u64()); b.push_u64_le(rule.connect_rate.per_ms.to_u64())
+            b.push_u64_le(rule.lease_batch.to_u64()); b.push_u64_le(rule.lease_ttl_ms.to_u64())
+        }
+    } else { b.push_byte(0) }
+    std.crypto.sha256(b.view_of())
+}
+
+priv fn webhooks_digest(webhooks: Vec<webhook.EndpointConfig>, sources: Vec<(str, str)>) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    defer vault.wipe_bytes(mut b)
+    b.push_u64_le(webhooks.len())
+    for i in 0..webhooks.len() {
+        let ep = webhooks[i]
+        b.push_str(ep.name); b.push_byte(0)
+        b.push_str(ep.url_raw); b.push_byte(0)
+        if i < sources.len() {
+            let (sec_src, ca_src) = sources[i]
+            b.push_str(sec_src); b.push_byte(0)
+            b.push_str(ca_src); b.push_byte(0)
+        }
+        b.push_u64_le(ep.secret.len()); b.push_bytes(ep.secret)
+        b.push_str(ep.auth_header_name); b.push_byte(0)
+        b.push_u64_le(ep.auth_header.len()); b.push_bytes(ep.auth_header)
+        if ep.ca_pem is .Some(ca) { b.push_byte(1); b.push_u64_le(ca.len()); b.push_bytes(ca) }
+        else { b.push_byte(0) }
+        b.push_u64_le(ep.events.len())
+        for ev in ep.events { b.push_str(ev); b.push_byte(0) }
+        b.push_u64_le(ep.batch_size)
+        b.push_u64_le(ep.batch_bytes)
+        b.push_u64_le(ep.batch_timeout_ms)
+        b.push_u64_le(ep.timeout_ms)
+        b.push_u64_le(ep.retry_first_ms)
+        b.push_u64_le(ep.retry_max_ms)
+        b.push_byte(if ep.permanent_action == .Halt { 1 } else { 0 })
+    }
+    std.crypto.sha256(b.view_of())
+}
+
+priv fn make_restart_baseline(
+    workers: u64,
+    hostname: str,
+    listen: Vec<str>,
+    spool: str,
+    smart_host: Option<dns.Address>,
+    smart_host_name: str,
+    remote_port: u16,
+    dns_servers: Vec<str>,
+    allow_local: bool,
+    has_tls: bool,
+    tls_cert_file: str,
+    tls_key_file: str,
+    tls_cert_digest: [u8; 32],
+    tls_key_digest: [u8; 32],
+    max_message: u64,
+    max_inbound: u64,
+    max_inbound_bytes: u64,
+    max_outbound: u64,
+    max_outbound_bytes: u64,
+    has_shaping: bool,
+    has_inbound_auth: bool,
+    psl_path: str,
+    psl_icann_only: bool,
+    psl_digest: [u8; 32],
+    has_report_receivers: bool,
+    webhooks: Vec<webhook.EndpointConfig>,
+    webhook_sources: Vec<(str, str)>,
+    transport: server.TransportConfig,
+    dns_dane: dns.Dane,
+    http_delivery: Vec<server.HttpDelivery>,
+    cluster_cfg: Option<cluster.ClusterConfig>,
+    proxy_protocol: Vec<server.ListenerProxyProtocol>,
+    arc: Vec<server.ArcSealConfig>,
+    arc_key_digests: Vec<(str, [u8; 32])>,
+    dmarc_reporting: Option<server.DmarcReportingConfig>,
+    suppression: Option<server.SuppressionConfig>,
+    api: Option<server.ApiConfig>,
+) -> RestartBaseline {
+    let api_base: Option<ApiRestartBaseline> = match api {
+        .Some(a) => .Some(ApiRestartBaseline {
+            port: a.port,
+            username: a.login.username.clone(),
+            has_admin: a.admin_token_sha256 is .Some(_),
+            expire_campaign: a.expire_campaign.clone(),
+            queue_labels: a.queue_labels,
+            max_receipts: a.max_receipts,
+            group_receipts: a.group_receipts,
+            journal_receipts: a.journal_receipts,
+            kumo_static: a.kumo_static,
+            templates: a.templates,
+            suppress_dsn: a.suppress_dsn,
+            max_request_bytes: a.max_request_bytes,
+            reserved_journal: a.reserved_journal,
+            prefill_journal: a.prefill_journal,
+            event_journal_bytes: a.event_journal_bytes,
+            event_retention_seconds: a.event_retention_seconds,
+            receipt_retention_seconds: a.receipt_retention_seconds,
+            receipt_retention_explicit: a.receipt_retention_explicit,
+            allow_short_receipt_retention: a.allow_short_receipt_retention,
+            keep_alive: a.keep_alive,
+            sign_on_delivery: a.sign_on_delivery,
+            parallel_dkim: a.parallel_dkim,
+            delivery_cpus: a.delivery_cpus.clone(),
+            auto_placement: a.auto_placement,
+            async_submissions: a.async_submissions,
+            async_pipeline: a.async_pipeline,
+            async_group: a.async_group,
+            async_delay_ms: a.async_delay_ms,
+            proxy_protocol: a.proxy_protocol.clone(),
+        })
+        .None => .None
+    }
+    RestartBaseline {
+        workers,
+        hostname: hostname.clone(),
+        listen: listen.clone(),
+        spool: spool.clone(),
+        smart_host,
+        smart_host_name: smart_host_name.clone(),
+        remote_port,
+        dns_servers: dns_servers.clone(),
+        allow_local,
+        has_tls,
+        tls_cert_file: tls_cert_file.clone(),
+        tls_key_file: tls_key_file.clone(),
+        tls_cert_digest,
+        tls_key_digest,
+        max_message,
+        max_inbound,
+        max_inbound_bytes,
+        max_outbound,
+        max_outbound_bytes,
+        has_shaping,
+        has_inbound_auth,
+        psl_path: psl_path.clone(),
+        psl_icann_only,
+        psl_digest,
+        has_report_receivers,
+        webhooks_digest: webhooks_digest(webhooks, webhook_sources),
+        transport_sts: transport.sts,
+        transport_rpt: transport.rpt,
+        transport_test_port: transport.test_port,
+        dns_dane,
+        http_delivery_digest: http_delivery_digest(http_delivery),
+        cluster_digest: cluster_digest(cluster_cfg),
+        proxy_protocol: proxy_protocol.clone(),
+        arc: arc.clone(),
+        arc_key_digests: arc_key_digests.clone(),
+        dmarc_reporting: dmarc_reporting.clone(),
+        suppression: suppression.clone(),
+        api: move api_base,
+    }
+}
+
+/// Checks whether any restart-only configuration field changed between `base` and `next`.
+/// Returns `.Some((field, diagnostic))` on the first restart-only mutation so nothing is
+/// silently ignored during a live reload.
+pub fn check_restart_only(base: RestartBaseline, next: RestartBaseline) -> Option<(str, str)> {
+    if base.workers != next.workers { return .Some(("workers", "restart required to change workers")) }
+    if base.hostname != next.hostname { return .Some(("hostname", "restart required to change hostname")) }
+    if base.listen != next.listen { return .Some(("listen", "restart required to change listen addresses")) }
+    if base.spool != next.spool { return .Some(("spool", "restart required to change spool directory")) }
+    if base.smart_host != next.smart_host { return .Some(("smart_host", "restart required to change smart_host")) }
+    if base.smart_host_name != next.smart_host_name { return .Some(("smart_host_name", "restart required to change smart_host_name")) }
+    if base.remote_port != next.remote_port { return .Some(("remote_port", "restart required to change remote_port")) }
+    if base.dns_servers != next.dns_servers { return .Some(("dns.servers", "restart required to change dns.servers")) }
+    if base.allow_local != next.allow_local { return .Some(("dns.allow_local_delivery", "restart required to change dns.allow_local_delivery")) }
+    if base.has_tls != next.has_tls || base.tls_cert_file != next.tls_cert_file || base.tls_key_file != next.tls_key_file ||
+        base.tls_cert_digest != next.tls_cert_digest || base.tls_key_digest != next.tls_key_digest {
+        return .Some(("tls", "restart required to change [tls] settings or certificate/key files"))
+    }
+    if base.max_message != next.max_message { return .Some(("max_message", "restart required to change max_message")) }
+    if base.max_inbound != next.max_inbound { return .Some(("max_inbound", "restart required to change max_inbound")) }
+    if base.max_inbound_bytes != next.max_inbound_bytes { return .Some(("max_inbound_bytes", "restart required to change max_inbound_bytes")) }
+    if base.max_outbound != next.max_outbound { return .Some(("max_outbound", "restart required to change max_outbound")) }
+    if base.max_outbound_bytes != next.max_outbound_bytes { return .Some(("max_outbound_bytes", "restart required to change max_outbound_bytes")) }
+    if base.has_shaping != next.has_shaping {
+        return .Some(("shaping_files", if next.has_shaping { "restart required to enable shaping_files" } else { "restart required to disable shaping_files" }))
+    }
+    if !base.has_inbound_auth && next.has_inbound_auth {
+        return .Some(("inbound_auth", "restart required to enable inbound_auth"))
+    }
+    if base.psl_path != next.psl_path || base.psl_icann_only != next.psl_icann_only || base.psl_digest != next.psl_digest {
+        return .Some(("inbound_auth.public_suffix_list", "restart required to change inbound_auth Public Suffix List"))
+    }
+    if base.has_report_receivers != next.has_report_receivers {
+        return .Some(("report_receiver", if next.has_report_receivers { "restart required to enable report_receiver" } else { "restart required to disable report_receiver" }))
+    }
+    if base.webhooks_digest != next.webhooks_digest {
+        return .Some(("webhook", "restart required to change [[webhook]] endpoints"))
+    }
+    if base.transport_sts != next.transport_sts || base.transport_rpt != next.transport_rpt ||
+        base.transport_test_port != next.transport_test_port || base.dns_dane != next.dns_dane {
+        return .Some(("transport_security", "restart required to change [transport_security] settings"))
+    }
+    if base.http_delivery_digest != next.http_delivery_digest {
+        return .Some(("http_delivery", "restart required to change [[http_delivery]] routes"))
+    }
+    if base.cluster_digest != next.cluster_digest {
+        return .Some(("cluster", "restart required to change [cluster] settings"))
+    }
+    if base.proxy_protocol != next.proxy_protocol {
+        return .Some(("proxy_protocol", "restart required to change [[proxy_protocol]] settings"))
+    }
+    if base.arc != next.arc || base.arc_key_digests != next.arc_key_digests {
+        return .Some(("arc", "restart required to change [[arc]] settings or key files"))
+    }
+    if base.dmarc_reporting != next.dmarc_reporting {
+        return .Some(("dmarc_reporting", "restart required to change [dmarc_reporting] settings"))
+    }
+    if base.suppression != next.suppression {
+        return .Some(("suppression", "restart required to change [suppression] settings"))
+    }
+    match (base.api, next.api) {
+        (.None, .None) => {}
+        (.None, .Some(_)) => return .Some(("api", "restart required to enable [api]"))
+        (.Some(_), .None) => return .Some(("api", "restart required to disable [api]"))
+        (.Some(a), .Some(b)) => {
+            if a.port != b.port { return .Some(("api.port", "restart required to change api.port")) }
+            if a.username != b.username { return .Some(("api.username", "restart required to change api.username")) }
+            if a.has_admin != b.has_admin {
+                return .Some(("api.admin_token_sha256", if b.has_admin { "restart required to enable api.admin_token_sha256" } else { "restart required to disable api.admin_token_sha256" }))
+            }
+            if a.expire_campaign != b.expire_campaign { return .Some(("api.expire_campaign", "restart required to change api.expire_campaign")) }
+            if a.queue_labels != b.queue_labels { return .Some(("api.queue_labels", "restart required to change api.queue_labels")) }
+            if a.max_receipts != b.max_receipts { return .Some(("api.max_receipts", "restart required to change api.max_receipts")) }
+            if a.group_receipts != b.group_receipts { return .Some(("api.group_receipts", "restart required to change api.group_receipts")) }
+            if a.journal_receipts != b.journal_receipts { return .Some(("api.journal_receipts", "restart required to change api.journal_receipts")) }
+            if a.kumo_static != b.kumo_static { return .Some(("api.kumo_static", "restart required to change api.kumo_static")) }
+            if a.templates != b.templates { return .Some(("api.templates", "restart required to change api.templates")) }
+            if a.suppress_dsn != b.suppress_dsn { return .Some(("api.suppress_dsn", "restart required to change api.suppress_dsn")) }
+            if a.max_request_bytes != b.max_request_bytes { return .Some(("api.max_request_bytes", "restart required to change api.max_request_bytes")) }
+            if a.reserved_journal != b.reserved_journal { return .Some(("api.reserved_journal", "restart required to change api.reserved_journal")) }
+            if a.prefill_journal != b.prefill_journal { return .Some(("api.prefill_journal", "restart required to change api.prefill_journal")) }
+            if a.event_journal_bytes != b.event_journal_bytes { return .Some(("api.event_journal_bytes", "restart required to change api.event_journal_bytes")) }
+            if a.event_retention_seconds != b.event_retention_seconds { return .Some(("api.event_retention_seconds", "restart required to change api.event_retention_seconds")) }
+            if a.receipt_retention_seconds != b.receipt_retention_seconds ||
+                a.receipt_retention_explicit != b.receipt_retention_explicit ||
+                a.allow_short_receipt_retention != b.allow_short_receipt_retention {
+                return .Some(("api.receipt_retention_seconds", "restart required to change api.receipt_retention_seconds"))
+            }
+            if a.keep_alive != b.keep_alive { return .Some(("api.keep_alive", "restart required to change api.keep_alive")) }
+            if a.sign_on_delivery != b.sign_on_delivery { return .Some(("api.sign_on_delivery", "restart required to change api.sign_on_delivery")) }
+            if a.parallel_dkim != b.parallel_dkim { return .Some(("api.parallel_dkim", "restart required to change api.parallel_dkim")) }
+            if a.delivery_cpus != b.delivery_cpus || a.auto_placement != b.auto_placement {
+                return .Some(("api.delivery_cpus", "restart required to change api.delivery_cpus"))
+            }
+            if a.async_submissions != b.async_submissions { return .Some(("api.async_submissions", "restart required to change api.async_submissions")) }
+            if a.async_pipeline != b.async_pipeline { return .Some(("api.async_pipeline", "restart required to change api.async_pipeline")) }
+            if a.async_group != b.async_group { return .Some(("api.async_group", "restart required to change api.async_group")) }
+            if a.async_delay_ms != b.async_delay_ms { return .Some(("api.async_delay_ms", "restart required to change api.async_delay_ms")) }
+            if a.proxy_protocol != b.proxy_protocol { return .Some(("api.proxy_protocol", "restart required to change [api.proxy_protocol] settings")) }
+        }
+    }
+    .None
+}
+
+priv fn extract_patches(move settings: Settings) -> (server.ReloadServerPatch, mta.ReloadPatch, Vec<ossl.NamedKey>, Vec<str>) {
+    let api_patch: Option<server.ReloadApiPatch> = match settings.server.api {
+        .Some(a) => .Some(server.ReloadApiPatch {
+            login: a.login,
+            admin_token_sha256: a.admin_token_sha256,
+            suppressed_recipients: a.suppressed_recipients,
+        })
+        .None => .None
+    }
+    let outbound_tls = settings.server.outbound_tls
+    let policy_tls: policy.TlsMode = match outbound_tls {
+        .Off => .Off
+        .Opportunistic => .Opportunistic
+        .Required => .Required
+        .Verified => .Verified
+    }
+    let sp = server.ReloadServerPatch {
+        signing: settings.server.signing,
+        signing_policy: settings.server.signing_policy.clone(),
+        deferred_signing_policy: settings.server.deferred_signing_policy.clone(),
+        sources: settings.server.sources,
+        relay_from: settings.server.relay_from,
+        auth: settings.server.auth,
+        smtp_suppressed_recipients: settings.server.smtp_suppressed_recipients,
+        api: move api_patch,
+        inbound_auth: settings.server.inbound_auth,
+        report_receivers: settings.server.report_receivers,
+        outbound_tls,
+        classifier: settings.server.classifier,
+        verp: settings.server.verp,
+        tracking: settings.server.tracking,
+    }
+    let ep = mta.ReloadPatch {
+        retry: settings.engine.retry,
+        limits: settings.engine.limits,
+        per_connection: settings.engine.per_connection,
+        providers: settings.engine.providers,
+        pools: settings.engine.pools,
+        outbound_tls: policy_tls,
+        classifier: settings.engine.classifier,
+        verp: settings.engine.verp,
+        tracking: settings.engine.tracking,
+        signing_policy: settings.server.signing_policy,
+        deferred_signing_policy: settings.server.deferred_signing_policy,
+    }
+    (move sp, move ep, move settings.keys, move settings.shaping_files)
+}
+
+priv fn classify_config_error(why: str, is_vault: bool) -> (str, str) {
+    if is_vault { return ("vault_error", "vault") }
+    if why.contains("unsafe permissions") { return ("dkim_permissions", "dkim") }
+    if why.contains("dkim") || why.contains("DKIM") || why.contains("key file") { return ("config_invalid", "dkim") }
+    if why.contains("source") || why.contains("pool") { return ("config_invalid", "pool") }
+    if why.contains("shaping_files") { return ("shaping_reload_failed", "shaping_files") }
+    ("config_invalid", "config")
+}
+
+priv fn wipe_named_keys(mut keys: Vec<ossl.NamedKey>) {
+    for i in 0..keys.len() {
+        vault.wipe_vec(mut keys[i].pem)
+    }
+}
+
+priv fn wipe_identity_secret(move id: Option<ossl.Identity>) {
+    if move id is .Some(own) {
+        vault.wipe_vec(mut own.key)
+    }
+}
+
+priv fn wipe_webhooks_secrets(mut webhooks: Vec<webhook.EndpointConfig>) {
+    for i in 0..webhooks.len() {
+        vault.wipe_vec(mut webhooks[i].secret)
+        vault.wipe_vec(mut webhooks[i].auth_header)
+    }
+}
+
+priv fn wipe_http_delivery_secrets(mut routes: Vec<server.HttpDelivery>) {
+    for i in 0..routes.len() {
+        vault.wipe_vec(mut routes[i].bearer)
+        vault.wipe_vec(mut routes[i].secret)
+    }
+}
+
+priv fn wipe_cluster_secrets(move cfg: Option<cluster.ClusterConfig>) {
+    if move cfg is .Some(c) {
+        vault.wipe_vec(mut c.xfer_token)
+        if move c.redis is .Some(r) {
+            vault.wipe_vec(mut r.password)
+        }
+    }
+}
+
+priv fn wipe_sources_secrets(mut sources: Vec<server.Source>) {
+    for i in 0..sources.len() {
+        let sx = std.mem.replace(mut sources[i].socks5, .None)
+        if move sx is .Some(cfg) {
+            vault.wipe_vec(mut cfg.password)
+        }
+    }
+}
+
+priv fn wipe_restart_only_secrets(mut s: Settings) {
+    let id = std.mem.replace(mut s.identity, .None)
+    wipe_identity_secret(move id)
+    wipe_webhooks_secrets(mut s.server.webhooks)
+    wipe_http_delivery_secrets(mut s.server.http_delivery)
+    let cl = std.mem.replace(mut s.server.cluster, .None)
+    wipe_cluster_secrets(move cl)
+}
+
+priv fn wipe_all_settings_secrets(mut s: Settings) {
+    wipe_restart_only_secrets(mut s)
+    wipe_named_keys(mut s.keys)
+    wipe_sources_secrets(mut s.server.sources)
+}
+
+priv linear struct StagedHostReload {
+    priv server_patch: server.ReloadServerPatch
+    priv engine_patch: mta.ReloadPatch
+    priv shaping_files: Vec<str>
+    priv keys: ossl.StagedKeys
+}
+
+priv fn stamp_dkim_generation(mut setups: Vec<dkim.Setup>, generation: u64) {
+    for i in 0..setups.len() {
+        setups[i].generation = generation
+    }
+}
+
+priv fn load_and_stage(
+    config_path: str,
+    baseline: RestartBaseline,
+    ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
+    stop: std.sync.Atomic<bool>,
+) -> StagedHostReload needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.Native, ossl.NativeTls } fails { server.ReloadError } {
+    let source = std.sys.Fs.read_text(config_path) catch {
+        std.sys.IoError { kind, .. } => fail server.ReloadError {
+            code: "config_read", field: "config", detail: "cannot read \"$config_path\": ${kind.message()}",
+        }
+        std.Malformed { .. } => fail server.ReloadError {
+            code: "config_utf8", field: "config", detail: "\"$config_path\" is not valid UTF-8",
+        }
+    }
+    if (try toml.parse(source)) is .Ok(doc) {
+        let next_workers = match doc.get("workers") {
+            .None => 1u64
+            .Some(v) => if v is .Int(n) && n >= 1 && n <= 8 { n.to_u64() } else { baseline.workers }
+        }
+        if next_workers != baseline.workers {
+            fail server.ReloadError {
+                code: "restart_required",
+                field: "workers",
+                detail: "restart required to change workers",
+            }
+        }
+    }
+    // Explicitly invalidate the in-memory Vault secret cache so live reload always
+    // picks up rotated secrets from Vault rather than serving stale cached entries.
+    vault_rt.invalidate_cache()
+    // When traffic shaping is active, skip the eager shaping parse here so `Server.prepare_reload_commit`
+    // parses `shaping_files` once through the active `shaping.Handle`, preserving shaping failure telemetry.
+    let next = parse_config_live(source, { name => std.sys.Env.var(name) }, !baseline.has_shaping, vault_rt, stop) catch {
+        ConfigError { why, vault: is_vault, .. } => {
+            let (code, fld) = classify_config_error(why, is_vault)
+            fail server.ReloadError { code, field: fld, detail: why }
+        }
+    }
+    if next.vault_ca_pem is .Some(ca) {
+        ossl.validate_ca_bundle(ca) catch {
+            secure.Failed { why } => {
+                wipe_all_settings_secrets(mut next)
+                fail server.ReloadError { code: "vault_error", field: "vault", detail: "vault.ca_file cannot be used: $why" }
+            }
+        }
+    }
+    if check_restart_only(baseline, next.baseline) is .Some((fld, detail)) {
+        wipe_all_settings_secrets(mut next)
+        fail server.ReloadError { code: "restart_required", field: fld, detail }
+    }
+    wipe_restart_only_secrets(mut next)
+    let (sp, ep, keys, shaping_files) = extract_patches(move next)
+    defer wipe_named_keys(mut keys)
+    errdefer wipe_sources_secrets(mut sp.sources)
+    let staged_keys = ring.prepare(keys) catch {
+        e => fail server.ReloadError { code: "dkim_key", field: "dkim", detail: "cannot load DKIM/ARC private key ($e)" }
+    }
+    StagedHostReload { server_patch: move sp, engine_patch: move ep, shaping_files, keys: move staged_keys }
+}
+
+/// Runs a complete 2-phase atomic host reload (TOML config, `dkim_files`, Vault secret
+/// resolution, DKIM key permissions & PEM loading, restart-only checks, traffic shaping,
+/// and `policy.Policy.on_reload`) on the main event loop thread with strict rollback on any error.
+priv fn run_host_reload(
+    mut s: server.Server,
+    config_path: str,
+    baseline: RestartBaseline,
+    ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
+    stop: std.sync.Atomic<bool>,
+    trigger: policy.ReloadTrigger,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secure.Tls, ossl.Native, ossl.NativeTls, server.Journal, policy.Policy } {
+    let staged = load_and_stage(config_path, baseline, ring, vault_rt, stop) catch {
+        err => {
+            say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
+            s.abort_host_reload(trigger, err)
+            return
+        }
+    }
+    let StagedHostReload { server_patch: sp, engine_patch: ep, shaping_files, keys: staged_keys } = move staged
+    let srv_staged = match s.prepare_reload_commit(trigger, config_path, sp, ep, shaping_files) {
+        .Ok(st) => move st
+        .Err(err) => {
+            staged_keys.abort()
+            say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
+            s.abort_host_reload(trigger, err)
+            return
+        }
+    }
+    let min_pinned = s.min_pinned_dkim_generation()
+    let _ = ring.commit_pinned(move staged_keys, min_pinned)
+    stamp_dkim_generation(mut sp.signing, ring.generation())
+    let res = s.commit_host_reload(trigger, move sp, move ep, move srv_staged)
+    say("reloaded configuration (epoch ${res.epoch}, ${res.dkim_identities} DKIM identities, ${res.sources} sources, ${res.pools} pools)")
+}
+
+priv enum WorkerDecision {
+    Pending,
+    Commit { epoch: u64, sp: server.ReloadServerPatch, ep: mta.ReloadPatch },
+    Abort,
+}
+
+priv struct WorkerReloadItem {
+    priv epoch: u64 = 0
+    priv prepare_epoch: u64 = 0
+    priv decision_prep: u64 = 0
+    priv committed: bool = false
+    priv prepared: Vec<u64> = []
+    priv prepare_errs: Vec<str> = []
+    priv worker_pins: Vec<u64> = []
+    priv applied: Vec<u64> = []
+    priv candidate_sp: Option<server.ReloadServerPatch> = .None
+    priv candidate_ep: Option<mta.ReloadPatch> = .None
+    priv committed_sp: Option<server.ReloadServerPatch> = .None
+    priv committed_ep: Option<mta.ReloadPatch> = .None
+}
+
+priv struct WorkerReloadBus {
+    priv prepare_ver: std.sync.Shared<std.sync.Atomic<u64>>
+    priv decision_ver: std.sync.Shared<std.sync.Atomic<u64>>
+    priv state: std.sync.Shared<std.sync.Mutex<WorkerReloadItem>>
+}
+
+priv fn new_worker_reload_bus(worker_count: u64) -> WorkerReloadBus {
+    WorkerReloadBus {
+        prepare_ver: std.sync.Shared.new_atomic(0u64),
+        decision_ver: std.sync.Shared.new_atomic(0u64),
+        state: std.sync.Shared.new_mutex(WorkerReloadItem {
+            prepared: Vec.filled<u64>(worker_count, 0u64),
+            prepare_errs: Vec.filled<str>(worker_count, ""),
+            worker_pins: Vec.filled<u64>(worker_count, 0u64),
+            applied: Vec.filled<u64>(worker_count, 0u64),
+        }),
+    }
+}
+
+priv fn release_worker_reload_bus(move b: WorkerReloadBus) {
+    let WorkerReloadBus { prepare_ver, decision_ver, state } = move b
+    std.sync.Shared.release_atomic(move prepare_ver)
+    std.sync.Shared.release_atomic(move decision_ver)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn bus_prepare_current(b: WorkerReloadBus) -> u64 {
+    b.prepare_ver.with({ v => v.load(.Acquire) })
+}
+
+priv fn bus_begin_prepare(b: WorkerReloadBus, sp: server.ReloadServerPatch, ep: mta.ReloadPatch) -> u64 {
+    let gen = std.sync.Shared.with_mutex(b.state, { mut st =>
+        st.prepare_epoch += 1
+        st.candidate_sp = .Some(sp.clone())
+        st.candidate_ep = .Some(ep.clone())
+        for i in 0..st.prepare_errs.len() { st.prepare_errs[i] = "" }
+        st.prepare_epoch
+    })
+    b.prepare_ver.with({ v => v.store(gen, .Release) })
+    gen
+}
+
+priv fn bus_take_candidate(b: WorkerReloadBus, prep_gen: u64) -> Option<(server.ReloadServerPatch, mta.ReloadPatch)> {
+    std.sync.Shared.with_mutex(b.state, { st =>
+        if st.prepare_epoch != prep_gen { return .None }
+        match (st.candidate_sp, st.candidate_ep) {
+            (.Some(sp), .Some(ep)) => .Some((sp.clone(), ep.clone()))
+            _ => .None
+        }
+    })
+}
+
+priv fn bus_report_prepare(b: WorkerReloadBus, worker_idx: u64, prep_gen: u64, err: str, min_pin: u64) {
+    std.sync.Shared.with_mutex(b.state, { mut st =>
+        if worker_idx < st.prepared.len() && prep_gen > st.prepared[worker_idx] {
+            st.prepared[worker_idx] = prep_gen
+            st.prepare_errs[worker_idx] = err.clone()
+            st.worker_pins[worker_idx] = min_pin
+        }
+    })
+}
+
+priv fn bus_prepared_status(b: WorkerReloadBus, prep_gen: u64) -> (u64, str, u64) {
+    std.sync.Shared.with_mutex(b.state, { st =>
+        let n = 0u64
+        let first_err = ""
+        let min_pin = 0u64
+        for i in 0..st.prepared.len() {
+            if st.prepared[i] >= prep_gen {
+                n += 1
+                if first_err.is_empty() && !st.prepare_errs[i].is_empty() {
+                    first_err = st.prepare_errs[i].clone()
+                }
+                let p = st.worker_pins[i]
+                if p != 0 && (min_pin == 0 || p < min_pin) { min_pin = p }
+            }
+        }
+        (n, first_err, min_pin)
+    })
+}
+
+priv fn bus_commit(b: WorkerReloadBus, prep_gen: u64, move sp: server.ReloadServerPatch, move ep: mta.ReloadPatch) -> u64 {
+    let epoch = std.sync.Shared.with_mutex(b.state, { mut st =>
+        st.epoch += 1
+        st.committed_sp = .Some(move sp)
+        st.committed_ep = .Some(move ep)
+        st.decision_prep = prep_gen
+        st.committed = true
+        st.epoch
+    })
+    b.decision_ver.with({ v => v.store(prep_gen, .Release) })
+    epoch
+}
+
+priv fn bus_abort(b: WorkerReloadBus, prep_gen: u64) {
+    std.sync.Shared.with_mutex(b.state, { mut st =>
+        st.decision_prep = prep_gen
+        st.committed = false
+    })
+    b.decision_ver.with({ v => v.store(prep_gen, .Release) })
+}
+
+priv fn bus_decision(b: WorkerReloadBus, prep_gen: u64) -> WorkerDecision {
+    if b.decision_ver.with({ v => v.load(.Acquire) }) < prep_gen { return .Pending }
+    std.sync.Shared.with_mutex(b.state, { st =>
+        if st.decision_prep < prep_gen { return .Pending }
+        if !st.committed || st.decision_prep != prep_gen { return .Abort }
+        match (st.committed_sp, st.committed_ep) {
+            (.Some(sp), .Some(ep)) => .Commit { epoch: st.epoch, sp: sp.clone(), ep: ep.clone() }
+            _ => .Abort
+        }
+    })
+}
+
+priv fn bus_ack_commit(b: WorkerReloadBus, worker_idx: u64, epoch: u64) {
+    std.sync.Shared.with_mutex(b.state, { mut st =>
+        if worker_idx < st.applied.len() && epoch > st.applied[worker_idx] {
+            st.applied[worker_idx] = epoch
+        }
+    })
+}
+
+priv fn bus_applied_count(b: WorkerReloadBus, epoch: u64) -> u64 {
+    std.sync.Shared.with_mutex(b.state, { st =>
+        let n = 0u64
+        for g in st.applied { if g >= epoch { n += 1 } }
+        n
+    })
+}

@@ -1,0 +1,418 @@
+/// Unit tests for RFC 8617 ARC verification & sealing, and RFC 7489 DMARC rua/ruf reporting.
+namespace mailauth
+
+/// Deterministic mock signer/verifier for pure `pkg/mailauth` tests (no OpenSSL dependency needed).
+priv fn mock_sig(key: str, digest: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(key.len() + digest.len + 16)
+    buf.push_str("mock-sig:")
+    buf.push_str(key)
+    buf.push_byte(':')
+    buf.push_bytes(digest)
+    let h = std.crypto.sha256(buf.view_of())
+    let out = Vec.with_capacity<u8>(64)
+    for b in h { out.push(b) }
+    for b in h { out.push(b ^ 0x5A) }
+    out
+}
+
+priv layer MockSigner(): dkim.Signer {
+    fn algorithm(key: str) -> dkim.Algorithm fails { dkim.SignError } {
+        if key.starts_with("ed:") { .Ed25519Sha256 }
+        else if key.starts_with("rsa:") { .RsaSha256 }
+        else { fail .Key { why: "unknown mock key $key" } }
+    }
+    fn sign(key: str, digest: [u8]) -> Vec<u8> fails { dkim.SignError } {
+        if !key.starts_with("rsa:") && !key.starts_with("ed:") { fail .Key { why: "unknown mock key" } }
+        mock_sig(key, digest)
+    }
+}
+
+priv layer MockVerifier(): dkim.Verifier {
+    fn verify_rsa_sha256(der: [u8], digest: [u8], signature: [u8]) -> dkim.KeyCheck {
+        let key = std.text.from_utf8_slice(der) catch { _ => return .BadKey }
+        if !key.starts_with("rsa:") { return .BadKey }
+        if std.bytes.eq(signature, mock_sig(key, digest)) { .Valid } else { .BadSignature }
+    }
+    fn verify_ed25519_sha256(public_key: [u8], digest: [u8], signature: [u8]) -> dkim.KeyCheck {
+        let key = std.text.from_utf8_slice(public_key) catch { _ => return .BadKey }
+        if !key.starts_with("ed:") { return .BadKey }
+        if std.bytes.eq(signature, mock_sig(key, digest)) { .Valid } else { .BadSignature }
+    }
+}
+
+priv fn make_txt_response(query: [u8], qname: str, texts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    // Copy txid from query.
+    out.push_byte(if query.len >= 1 { query[0] } else { 0 })
+    out.push_byte(if query.len >= 2 { query[1] } else { 0 })
+    // Standard response, no error (rcode=0).
+    out.push_byte(0x81)
+    out.push_byte(0x80)
+    // QDCOUNT=1, ANCOUNT=texts.len, NSCOUNT=0, ARCOUNT=0.
+    out.push_byte(0); out.push_byte(1)
+    out.push_byte(0); out.push_byte(texts.len.to_u8())
+    out.push_byte(0); out.push_byte(0)
+    out.push_byte(0); out.push_byte(0)
+    // Question section: copy qname + QTYPE=TXT(16) + QCLASS=IN(1).
+    push_dns_name(mut out, qname)
+    out.push_byte(0); out.push_byte(16)
+    out.push_byte(0); out.push_byte(1)
+    // Answer records.
+    for txt in texts {
+        push_dns_name(mut out, qname)
+        out.push_byte(0); out.push_byte(16) // TXT
+        out.push_byte(0); out.push_byte(1)  // IN
+        out.push_byte(0); out.push_byte(0); out.push_byte(1); out.push_byte(44) // TTL 300
+        let raw = std.bytes.of_str(txt)
+        // Split into <= 255 byte character-strings.
+        let rdata = std.bytes.Bytes.with_capacity(raw.len() + 4)
+        let at = 0u64
+        while at < raw.len() {
+            let take = std.num.min(raw.len() - at, 255)
+            rdata.push_byte(take.to_u8())
+            rdata.push_bytes(raw[at..at + take])
+            at += take
+        }
+        out.push_byte((rdata.len() >> 8).to_u8())
+        out.push_byte((rdata.len() & 0xFF).to_u8())
+        out.push_bytes(rdata.view_of())
+    }
+    out
+}
+
+priv fn make_nxdomain_response(query: [u8], qname: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(if query.len >= 1 { query[0] } else { 0 })
+    out.push_byte(if query.len >= 2 { query[1] } else { 0 })
+    out.push_byte(0x81); out.push_byte(0x83) // NXDOMAIN
+    out.push_byte(0); out.push_byte(1)
+    out.push_byte(0); out.push_byte(0)
+    out.push_byte(0); out.push_byte(0)
+    out.push_byte(0); out.push_byte(0)
+    push_dns_name(mut out, qname)
+    out.push_byte(0); out.push_byte(16)
+    out.push_byte(0); out.push_byte(1)
+    out
+}
+
+priv fn push_dns_name(mut out: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        if label.is_empty() { continue }
+        let b = std.bytes.of_str(label)
+        out.push_byte(b.len().to_u8())
+        out.push_bytes(b)
+    }
+    out.push_byte(0)
+}
+
+priv layer ArcMockDns(records: Map<str, Vec<str>>): dns.Transport {
+    fn exchange(_server: str, query: [u8], question: dns.Question, _tcp: bool, _timeout_ms: u32) -> std.bytes.Bytes fails { dns.TransportError } {
+        let q = normalize_domain(question.name)
+        if question.kind == .Txt {
+            if (try records.get(q)) is .Ok(texts) {
+                return make_txt_response(query, q, texts.view_of())
+            }
+        }
+        make_nxdomain_response(query, q)
+    }
+    fn now_ms() -> u64 { 1000 }
+    fn fresh_id() -> u16 { 7 }
+}
+
+priv fn key_txt_rsa(name: str) -> str {
+    let p = std.enc.base64_str(std.bytes.of_str(name), .Standard)
+    "v=DKIM1; k=rsa; p=$p"
+}
+
+priv fn key_txt_ed(name: str) -> str {
+    let p = std.enc.base64_str(std.bytes.of_str(name), .Standard)
+    "v=DKIM1; k=ed25519; p=$p"
+}
+
+priv fn arc_test_resolver() -> dns.ResolverConfig {
+    dns.ResolverConfig { servers: ["127.0.0.1"], timeout_ms: 1000, attempts: 1, deadline_ms: 2000 }
+}
+
+test "ARC multi-hop RSA + Ed25519 sealing and verification preserves DKIM and honors trusted sealers" {
+    let recs = Map.new<str, Vec<str>>()
+    recs.insert("s1._domainkey.orig.example.org", [key_txt_rsa("rsa:orig")])
+    recs.insert("a1._domainkey.hop1.example.org", [key_txt_rsa("rsa:hop1")])
+    recs.insert("a2._domainkey.hop2.example.org", [key_txt_ed("ed:hop2")])
+    recs.insert("_dmarc.orig.example.org", ["v=DMARC1; p=reject; rua=mailto:dmarc@orig.example.org"])
+
+    let base_msg = "From: alice@orig.example.org\r\nTo: bob@dest.example.org\r\nSubject: Hello ARC\r\nDate: Tue, 29 Dec 2026 00:00:00 +0000\r\nMessage-ID: <m1@orig.example.org>\r\n\r\nHello world!\r\n"
+
+    provide { std.sys.Random.Fixed, MockSigner(), MockVerifier(), ArcMockDns(recs) } {
+        // Sign original message with DKIM first.
+        let body = dkim.body_of(std.bytes.of_str(base_msg))?
+        let h = dkim.BodyHasher.new(.Relaxed)
+        h.update(body)
+        let dkim_hdr = std.bytes.Bytes.new()
+        dkim.sign(
+            std.bytes.of_str(base_msg), h.finish(),
+            dkim.Setup { key: "rsa:orig", domain: "orig.example.org", selector: "s1", headers: dkim.default_headers(), oversign: ["from"] },
+            1700000000, mut dkim_hdr,
+        )?
+        let signed_msg = std.bytes.Bytes.new()
+        signed_msg.push_bytes(dkim_hdr.view_of())
+        signed_msg.push_str(base_msg)
+
+        // Hop 1: check_message (arc=none), then seal i=1 cv=none with RSA.
+        let cache = dns.Cache.new(128)?
+        let auth1 = check_message(
+            mut cache, arc_test_resolver(), Psl.builtin(),
+            CheckConfig { authserv_id: "mx1.hop1.example.org" },
+            MessageContext { client_ip: "192.0.2.10", helo: "mail.orig.example.org", mail_from: "alice@orig.example.org", now: 1700000010 },
+            signed_msg.view_of(),
+        )
+        assert auth1.arc.status == .None
+        assert auth1.dkim_overall == .Pass
+        assert auth1.dmarc.result == .Pass
+
+        let hop1_arc = std.bytes.Bytes.new()
+        let out1 = seal_arc(
+            signed_msg.view_of(),
+            ArcSealSetup { key: "rsa:hop1", domain: "hop1.example.org", selector: "a1", authserv_id: "mx1.hop1.example.org" },
+            .Some(auth1), 1700000010, mut hop1_arc,
+        )?
+        assert out1 == .Sealed { instance: 1, cv: "none" }
+
+        let msg_after_hop1 = std.bytes.Bytes.new()
+        msg_after_hop1.push_bytes(hop1_arc.view_of())
+        msg_after_hop1.push_bytes(signed_msg.view_of())
+
+        // Verify Hop 1 ARC chain AND confirm original DKIM signature is still intact!
+        let arc_v1 = verify_arc(mut cache, arc_test_resolver(), msg_after_hop1.view_of(), 1700000020)
+        assert arc_v1.status == .Pass
+        assert arc_v1.max_instance == 1
+        assert arc_v1.oldest_pass == 1
+        assert arc_v1.has_trusted_sealer(["hop1.example.org"], true)
+        assert !arc_v1.has_trusted_sealer(["evil.example.net"], true)
+
+        let dkim_after1 = verify_dkim(mut cache, arc_test_resolver(), msg_after_hop1.view_of(), 1700000020, 4)
+        assert summarize_dkim(dkim_after1) == .Pass
+
+        // Hop 2: verify i=1, then seal i=2 cv=pass with Ed25519.
+        let auth2 = check_message(
+            mut cache, arc_test_resolver(), Psl.builtin(),
+            CheckConfig { authserv_id: "mx2.hop2.example.org", arc_trusted_sealers: ["hop1.example.org"] },
+            MessageContext { client_ip: "192.0.2.20", helo: "mx1.hop1.example.org", mail_from: "bounce@hop1.example.org", now: 1700000020 },
+            msg_after_hop1.view_of(),
+        )
+        assert auth2.arc.status == .Pass
+        assert auth2.arc.max_instance == 1
+
+        let hop2_arc = std.bytes.Bytes.new()
+        let out2 = seal_arc(
+            msg_after_hop1.view_of(),
+            ArcSealSetup { key: "ed:hop2", domain: "hop2.example.org", selector: "a2", authserv_id: "mx2.hop2.example.org" },
+            .Some(auth2), 1700000020, mut hop2_arc,
+        )?
+        assert out2 == .Sealed { instance: 2, cv: "pass" }
+
+        let msg_after_hop2 = std.bytes.Bytes.new()
+        msg_after_hop2.push_bytes(hop2_arc.view_of())
+        msg_after_hop2.push_bytes(msg_after_hop1.view_of())
+
+        // Verify 2-hop chain passes!
+        let arc_v2 = verify_arc(mut cache, arc_test_resolver(), msg_after_hop2.view_of(), 1700000030)
+        assert arc_v2.status == .Pass
+        assert arc_v2.max_instance == 2
+        assert arc_v2.oldest_pass == 1
+        assert arc_v2.sets.len() == 2
+        assert arc_v2.sets[0].seal_domain == "hop1.example.org"
+        assert arc_v2.sets[1].seal_domain == "hop2.example.org"
+        assert arc_v2.sets[1].seal_algorithm == "ed25519-sha256"
+
+        // Confirm Authentication-Results includes `arc=pass (i=2)`.
+        let ar_out = std.bytes.Bytes.new()
+        let auth3 = check_message(
+            mut cache, arc_test_resolver(), Psl.builtin(),
+            CheckConfig { authserv_id: "rx.dest.example.org" },
+            MessageContext { client_ip: "192.0.2.30", helo: "mx2.hop2.example.org", mail_from: "bounce@hop2.example.org", now: 1700000030 },
+            msg_after_hop2.view_of(),
+        )
+        push_auth_results(mut ar_out, auth3)
+        let ar_str = ar_out.to_str() ?? ""
+        assert ar_str.contains("arc=pass (i=2)")
+
+        // Tampering body breaks AMS i=2 -> arc=fail!
+        let tampered = (msg_after_hop2.to_str() ?? "").replace("Hello world!", "Tampered!")
+        let arc_tampered = verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(tampered), 1700000030)
+        assert arc_tampered.status == .Fail
+    }
+}
+
+test "ARC rejects malformed chains, duplicate i=, i > 50, cv=fail, h= on ARC-Seal, and AMS signing ARC-Seal" {
+    let recs = Map.new<str, Vec<str>>()
+    recs.insert("a1._domainkey.hop1.example.org", [key_txt_rsa("rsa:hop1")])
+    provide { std.sys.Random.Fixed, MockSigner(), MockVerifier(), ArcMockDns(recs) } {
+        let cache = dns.Cache.new(64)?
+
+        // 1. Duplicate i=1 -> Fail.
+        let dup = "ARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=from; bh=AAAA; b=AAAA\r\nARC-Authentication-Results: i=1; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\nhi\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(dup), 1000).status == .Fail
+
+        // 2. i=51 (> 50) -> Fail.
+        let over50 = "ARC-Seal: i=51; a=rsa-sha256; cv=pass; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=51; a=rsa-sha256; d=hop1.example.org; s=a1; h=from; bh=AAAA; b=AAAA\r\nARC-Authentication-Results: i=51; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\nhi\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(over50), 1000).status == .Fail
+
+        // 3. cv=fail at i=1 -> Fail.
+        let bad_cv = "ARC-Seal: i=1; a=rsa-sha256; cv=fail; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=from; bh=AAAA; b=AAAA\r\nARC-Authentication-Results: i=1; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\nhi\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(bad_cv), 1000).status == .Fail
+
+        // 4. ARC-Seal containing forbidden h= tag -> Fail.
+        let seal_h = "ARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; h=from; b=AAAA\r\nARC-Message-Signature: i=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=from; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA\r\nARC-Authentication-Results: i=1; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(seal_h), 1000).status == .Fail
+
+        // 5. AMS signing arc-seal in h= -> Fail.
+        let ams_seal = "ARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=from:arc-seal; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA\r\nARC-Authentication-Results: i=1; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(ams_seal), 1000).status == .Fail
+
+        // 6. AMS with forbidden v= tag -> Fail.
+        let ams_v = "ARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=1; v=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=from; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA\r\nARC-Authentication-Results: i=1; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(ams_v), 1000).status == .Fail
+
+        // 7. AMS omitting From in h= -> Fail.
+        let ams_nofrom = "ARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=subject; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA\r\nARC-Authentication-Results: i=1; mx.hop1.example.org; none\r\nFrom: a@example.org\r\nSubject: Hi\r\n\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(ams_nofrom), 1000).status == .Fail
+
+        // 8. Leading-zero i=001 in AAR -> Fail.
+        let aar_zero = "ARC-Seal: i=1; a=rsa-sha256; cv=none; d=hop1.example.org; s=a1; b=AAAA\r\nARC-Message-Signature: i=1; a=rsa-sha256; d=hop1.example.org; s=a1; h=from; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA\r\nARC-Authentication-Results: i=001; mx.hop1.example.org; none\r\nFrom: a@example.org\r\n\r\n"
+        assert verify_arc(mut cache, arc_test_resolver(), std.bytes.of_str(aar_zero), 1000).status == .Fail
+
+        // 9. RFC 8617 section 5.1 step 2: seal_arc MUST skip a chain already marked cv=fail even if seal_on_fail = true!
+        let out_skip = std.bytes.Bytes.new()
+        let skip_cv = seal_arc(
+            std.bytes.of_str(bad_cv),
+            ArcSealSetup { key: "rsa:hop1", domain: "hop1.example.org", selector: "a1", seal_on_fail: true },
+            .None, 1000, mut out_skip,
+        )?
+        assert skip_cv is .Skipped { .. } && out_skip.is_empty()
+    }
+}
+
+test "ARC trusted-sealer DMARC override inspects AAR dmarc=pass and requires unbroken trusted suffix" {
+    let pass_arc = ArcResult {
+        status: .Pass,
+        max_instance: 2,
+        oldest_pass: 1,
+        chain_complete: true,
+        sets: [
+            ArcSetResult {
+                instance: 1, seal_domain: "hop1.example.org", seal_selector: "a1", seal_algorithm: "rsa-sha256",
+                seal_cv: "none", ams_domain: "hop1.example.org", ams_selector: "a1", aar_authserv_id: "mx1.hop1.example.org",
+                aar_value: "mx1.hop1.example.org; dmarc=pass (p=reject) header.from=orig.example.org; spf=pass",
+                valid: true,
+            },
+            ArcSetResult {
+                instance: 2, seal_domain: "hop2.example.org", seal_selector: "a2", seal_algorithm: "ed25519-sha256",
+                seal_cv: "pass", ams_domain: "hop2.example.org", ams_selector: "a2", aar_authserv_id: "mx2.hop2.example.org",
+                aar_value: "mx2.hop2.example.org; dmarc=fail header.from=orig.example.org",
+                valid: true,
+            },
+        ],
+    }
+    // Unbroken trusted suffix (both hop1 and hop2 trusted) and hop1 recorded dmarc=pass for orig.example.org -> true!
+    assert pass_arc.has_trusted_dmarc_pass(["hop1.example.org", "hop2.example.org"], "orig.example.org")
+    // Wrong header.from domain -> false!
+    assert !pass_arc.has_trusted_dmarc_pass(["hop1.example.org", "hop2.example.org"], "other.example.org")
+    // Untrusted latest sealer (hop2 not trusted) breaks the trusted suffix -> false!
+    assert !pass_arc.has_trusted_dmarc_pass(["hop1.example.org"], "orig.example.org")
+    // Trusted latest sealer (hop2) alone recorded dmarc=fail -> false!
+    assert !pass_arc.has_trusted_dmarc_pass(["hop2.example.org"], "orig.example.org")
+    // Comment smuggling `(dmarc=pass)` must not fool the parser!
+    let comment_arc = ArcResult {
+        status: .Pass, max_instance: 1, oldest_pass: 1, chain_complete: true,
+        sets: [ArcSetResult {
+            instance: 1, seal_domain: "hop1.example.org", seal_selector: "a1", seal_algorithm: "rsa-sha256",
+            seal_cv: "none", ams_domain: "hop1.example.org", ams_selector: "a1", aar_authserv_id: "mx1.hop1.example.org",
+            aar_value: "mx1.hop1.example.org; spf=fail (dmarc=pass header.from=orig.example.org); dmarc=fail",
+            valid: true,
+        }],
+    }
+    assert !comment_arc.has_trusted_dmarc_pass(["hop1.example.org"], "orig.example.org")
+}
+
+test "DMARC rua/ruf authorization, fo= options, aggregate XML, and redacted forensic AFRF" {
+    let recs = Map.new<str, Vec<str>>()
+    recs.insert("sender.example.org._report._dmarc.collector.example.net", ["v=DMARC1;"])
+    provide { std.sys.Random.Fixed, ArcMockDns(recs) } {
+        let cache = dns.Cache.new(64)?
+        let uris = [
+            "mailto:dmarc@sender.example.org!10m",
+            "mailto:ext@collector.example.net",
+            "mailto:unauth@evil.example.net",
+            "https://ignored.example.org/dmarc",
+        ]
+        let authz = authorize_report_uris(mut cache, arc_test_resolver(), Psl.builtin(), "sender.example.org", uris, 1700000000, 10, 2000)
+        assert authz.len() == 2
+        assert authz[0].email == "dmarc@sender.example.org"
+        assert authz[0].max_bytes == .Some(10 * 1024 * 1024)
+        assert authz[1].email == "ext@collector.example.net"
+    }
+
+    // Test fo=0 / fo=1 / fo=d / fo=s evaluation.
+    let base_auth = MessageAuth {
+        authserv_id: "mx.receiver.example.net",
+        client_ip: "192.0.2.55",
+        helo: "mail.sender.example.org",
+        mail_from: "alice@sender.example.org",
+        spf: SpfResult { result: .Pass, domain: "sender.example.org", identity: "mailfrom" },
+        dkim: [DkimSignatureResult { result: .Fail, domain: "sender.example.org", selector: "s1", algorithm: "rsa-sha256" }],
+        dkim_overall: .Fail,
+        dmarc: DmarcResult {
+            result: .Pass,
+            from_domain: "sender.example.org",
+            org_domain: "sender.example.org",
+            policy_domain: "sender.example.org",
+            policy: .Some(.Reject),
+            published_policy: .Some(.Reject),
+            spf_aligned: true,
+            dkim_aligned: false,
+            fo: "0",
+            ruf: ["mailto:ruf@sender.example.org"],
+        },
+    }
+    assert should_generate_ruf(base_auth) is .None
+    let fo1 = base_auth.clone(); fo1.dmarc.fo = "1"
+    assert should_generate_ruf(fo1) == .Some("dkim")
+    let fod = base_auth.clone(); fod.dmarc.fo = "d"
+    assert should_generate_ruf(fod) == .Some("dkim")
+    let fos = base_auth.clone(); fos.dmarc.fo = "s"
+    assert should_generate_ruf(fos) is .None
+    fos.spf.result = .Fail
+    assert should_generate_ruf(fos) == .Some("spf")
+
+    // Test aggregate XML rendering with XML escaping & arc_override.
+    let xml = render_dmarc_aggregate_xml(
+        DmarcReporterMeta { org_name: "Example & Co", email: "dmarc@receiver.example.net", report_id: "r1", begin: 100, end: 200 },
+        DmarcPolicyPublished { domain: "sender.example.org", p: .Reject, sp: .Some(.Quarantine), pct: 100 },
+        [DmarcAggregateRow {
+            source_ip: "192.0.2.55", count: 3, disposition: .Reject, dkim_aligned: false, spf_aligned: false,
+            header_from: "sender.example.org", dkim_domain: "sender.example.org", dkim_result: "fail",
+            spf_domain: "sender.example.org", spf_result: "fail", arc_override: true,
+        }],
+    )
+    let xml_str = xml.to_str() ?? ""
+    assert xml_str.contains("<org_name>Example &amp; Co</org_name>")
+    assert xml_str.contains("<disposition>none</disposition>")
+    assert xml_str.contains("<type>local_policy</type>")
+    assert xml_str.contains("<comment>arc=pass</comment>")
+
+    // Test redacted forensic AFRF strips body and private headers.
+    let raw = b"From: alice@sender.example.org\r\nTo: secret-recipient@receiver.example.net\r\nSubject: Private Reset Token 999999\r\nX-Secret-Header: top-secret\r\nDate: Tue, 29 Dec 2026 00:00:00 +0000\r\nMessage-ID: <id1@sender.example.org>\r\n\r\nBODY-SECRET-CONTENT\r\n"
+    let afrf = build_dmarc_forensic_afrf(
+        ForensicOptions { reporter_email: "dmarc@receiver.example.net", reporter_host: "mx.receiver.example.net", auth_failure: "dkim", delivery_result: "reject", redact_headers: true, now: 1700000000 },
+        base_auth, "ruf@sender.example.org", raw,
+    )
+    let afrf_str = afrf.to_str() ?? ""
+    assert afrf_str.starts_with("Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n")
+    assert afrf_str.contains("Content-Type: multipart/report; report-type=feedback-report")
+    assert afrf_str.contains("Feedback-Type: auth-failure")
+    assert afrf_str.contains("From: alice@sender.example.org")
+    assert !afrf_str.contains("BODY-SECRET-CONTENT")
+    assert !afrf_str.contains("Private Reset Token 999999")
+    assert !afrf_str.contains("top-secret")
+    assert !afrf_str.contains("secret-recipient@receiver.example.net")
+}
