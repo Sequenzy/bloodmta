@@ -67,8 +67,8 @@ before swapping any active state:
 |---|---|---|
 | **DKIM & keys** | Inline `[[dkim]]`, external `dkim_files`, PEM rotation on disk (private keys must not be group-writable or world-accessible: use `0600` or `0640`) | — |
 | **Egress & routing** | `[[source]]` (`ipv4`, `ipv6`, `ehlo`), `[[pool]]` (names, weights, `sender_domains`, `default`), `[limits]`, `[[provider]]`, `default_providers`, `[retry]`, `outbound_tls` | `smart_host`, `smart_host_name`, `remote_port`, `[dns]` |
-| **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]` |
-| **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver` |
+| **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]`, `[suppression]` |
+| **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver`, `[[arc]]` (including key files), `[dmarc_reporting]` |
 | **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
 | **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[api]` spool/journal/receipt/async flags |
 
@@ -204,13 +204,16 @@ The SMTP and HTTP lists are independent. Set both to enforce the same
 policy on both paths. Neither changes message headers, recalls queued
 mail, filters internally generated bounces or updates from feedback.
 
-## Inbound authentication (SPF, DKIM and DMARC)
+## Inbound authentication (SPF, DKIM, DMARC and ARC)
 
-Inbound SPF, DKIM and DMARC checks are off by default and configured per
-listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
-`"reject"`). See [inbound authentication](inbound-auth.md) for all settings,
-Public Suffix List setup and license notes, `Authentication-Results` handling
-and event log fields.
+Inbound SPF, DKIM, DMARC, and ARC (RFC 8617) checks are off by default and
+configured per listener with `[[inbound_auth]]` sections (`mode = "off"`,
+`"check"`, or `"reject"`). Outbound/relay ARC sealing (`[[arc]]`), DMARC
+aggregate/forensic reporting (`[dmarc_reporting]`), and automated
+complaint/hard-bounce suppression (`[suppression]`) are also off by default.
+See [inbound authentication](inbound-auth.md) and
+[ARC, DMARC reporting, and automated suppression](arc-and-complaints.md) for
+full settings, Public Suffix List notes, admin API controls, and event schemas.
 
 ## Inbound PROXY protocol and outbound SOCKS5 egress
 
