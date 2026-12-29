@@ -14,9 +14,9 @@ const metrics = byId('metrics').children;
 const methods = {
   forced: 'Both servers wait for disk sync before acknowledging mail. KumoMTA uses forced sync and 32 SMTP server threads.',
   default: byId('method').textContent,
-  http201: 'BloodMTA returns HTTP 201 with a durable receipt after syncing each submission to disk.',
+  http201: 'The prewritten v9 journal retains delivery outcomes. BloodMTA waits for disk sync before returning HTTP 201.',
   http202: 'With opt-in HTTP 202, the initial response is provisional. A crash can lose pending mail. The client fetches every outstanding durable receipt, in groups of up to 128.',
-  http201v9: 'The v9 journal retains delivery outcomes. BloodMTA waits for disk sync before returning HTTP 201.',
+  http201v9: 'The prewritten v9 journal retains delivery outcomes. BloodMTA waits for disk sync before returning HTTP 201.',
 };
 const reports = byId('raw').href;
 const defaultBuildsHtml = byId('builds-note').innerHTML;
@@ -93,16 +93,15 @@ function render(data) {
   byId('method').textContent = methods[policy];
   byId('smtp-setup').hidden = http;
   byId('http-setup').hidden = !http;
-  byId('reserved-setup').hidden = !retained;
+  byId('reserved-setup').hidden = mode !== 'http201';
   byId('confirmation').hidden = !http;
-  byId('extra-checks').hidden = host !== 'laptop' || policy !== 'http201';
+  byId('extra-checks').hidden = true;
   const comparison = byId('comparison');
-  comparison.hidden = mode !== 'http201';
+  comparison.hidden = !retained;
   if (!comparison.hidden) {
     const hits = rows.reduce((sum, row) => sum + row[policy].hits, 0);
     const trials = rows.length * 3;
-    const version = retained ? 'Prewritten v9' : 'Original v6';
-    comparison.textContent = version + ' with the stream client reached 2× KumoMTA in ' + hits + ' of ' + trials + ' pairs.';
+    comparison.textContent = 'Prewritten v9 with the stream client reached 2× KumoMTA in ' + hits + ' of ' + trials + ' pairs.';
   }
   byId('retained-setup').hidden = !retained;
   byId('other-runs').hidden = !retained;
