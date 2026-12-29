@@ -1,10 +1,9 @@
 # Customer and platform DKIM identities
 
-Use synthetic mail and disposable RSA keys on loopback. This experimental
-configuration covers a static sender policy. For each envelope domain the
-operator authorizes one exact visible From domain, one customer signature
-and optionally one additional platform signature. This requires a separate
-envelope domain for each distinct policy.
+This static sender policy binds each envelope domain to one exact visible
+From domain, one customer signature, and optionally one additional platform
+signature. Each distinct policy uses its own envelope domain. For local
+testing, use synthetic mail and disposable RSA keys on loopback.
 
 ## Example
 
