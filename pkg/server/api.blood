@@ -60,6 +60,8 @@ pub struct ApiConfig {
     pub async_delay_ms: u64 = ASYNC_DELAY_MS
     pub keep_alive: bool = false
     pub group_receipts: bool = false
+    /// Optional HAProxy PROXY protocol (v1/v2) enforcement on the HTTP API listener.
+    pub proxy_protocol: Option<ApiProxyProtocol> = .None
 }
 
 priv const API_LISTENER: u64 = 4
@@ -74,6 +76,10 @@ priv struct ApiClient {
     priv sending: bool = false
     priv reuse: bool = false
     priv xfer_only: bool = false
+    priv awaiting_proxy: bool = false
+    priv client_ip: str = ""
+    priv client_port: u16 = 0
+    priv proxy_ip: str = ""
     priv link: Link
     priv input: std.bytes.Bytes
     priv parser: HttpParser = HttpParser {}
@@ -97,16 +103,17 @@ priv fn problem(status: i32, code: str, field_name: str, retryable: bool) -> Ans
     Answer { status, body: json.to_str() ?? "{}" }
 }
 
-priv fn accept_api(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn accept_api(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     accept_http_listener(mut s, index, false)
 }
 
-priv fn accept_xfer(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn accept_xfer(mut s: Server, index: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     accept_http_listener(mut s, index, true)
 }
 
-priv fn accept_http_listener(mut s: Server, index: u64, xfer_tls: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
+priv fn accept_http_listener(mut s: Server, index: u64, xfer_tls: bool) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     if index >= s.listeners.len() || s.stopping { return }
+    let api_pp: Option<ApiProxyProtocol> = if !xfer_tls && s.config.api is .Some(a) { a.proxy_protocol.clone() } else { .None }
     for _ in 0..API_CONNECTIONS {
         let raw: i32 = -1
         let _ = with_fd(s.listeners[index]) { fd =>
@@ -117,13 +124,30 @@ priv fn accept_http_listener(mut s: Server, index: u64, xfer_tls: bool) needs { 
             true
         }
         if raw < 0 { return }
+        let awaiting_proxy = false
+        let proxy_ip = ""
+        let deadline_ms = now_ms() + API_TIMEOUT_MS
+        if api_pp is .Some(pp) {
+            let peer_ip = peer.Peers.address(raw)
+            if !is_trusted_proxy(pp.trusted_proxies.view_of(), peer_ip) {
+                s.proxy_rejected_untrusted += 1
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                continue
+            }
+            awaiting_proxy = true
+            proxy_ip = peer_ip
+            deadline_ms = now_ms() + pp.timeout_ms
+        }
         let i: u64 = 0
         while i < s.api_clients.len() && s.api_clients[i].link.live { i += 1 }
         if i >= API_CONNECTIONS { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
         s.serial = s.serial.wrapping_add(1)
         let client = ApiClient {
             xfer_only: xfer_tls,
-            link: new_link(raw, s.serial, now_ms() + API_TIMEOUT_MS),
+            awaiting_proxy,
+            client_ip: proxy_ip.clone(),
+            proxy_ip,
+            link: new_link(raw, s.serial, deadline_ms),
             input: std.bytes.Bytes.with_capacity(READ_SIZE),
         }
         if xfer_tls && !secure_link(mut client.link, false, "", false) {
@@ -159,6 +183,10 @@ priv fn close_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secu
     s.api_clients[i].request = .None
     s.api_clients[i].sending = false
     s.api_clients[i].reuse = false
+    s.api_clients[i].awaiting_proxy = false
+    s.api_clients[i].client_ip = ""
+    s.api_clients[i].client_port = 0
+    s.api_clients[i].proxy_ip = ""
     close_link(mut s.api_clients[i].link, mut s.poller)
 }
 
@@ -249,7 +277,7 @@ priv fn parse_api_input(mut c: ApiClient, config: Option<ApiConfig>, cluster_cfg
     request
 }
 
-priv fn api_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn api_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if s.api_clients[i].sending || s.api_clients[i].link.closing {
         if ev.error || ev.hangup { close_api(mut s, i) }
         else if ev.writable { flush_api(mut s, i) }
@@ -262,12 +290,16 @@ priv fn api_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.
     if ev.writable && s.api_clients[i].link.tls is .Some(_) {
         if !flush_link(mut s.api_clients[i].link, mut s.poller, API, i) { close_api(mut s, i); return }
     }
-    if (ev.error || ev.hangup) && !ev.readable { close_api(mut s, i); return }
+    if (ev.error || ev.hangup) && !ev.readable {
+        if s.api_clients[i].awaiting_proxy { s.proxy_rejected_invalid += 1 }
+        close_api(mut s, i)
+        return
+    }
     if !ev.readable || s.api_clients[i].request is .Some(_) || s.api_clients[i].working { return }
     receive_api(mut s, i)
 }
 
-priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls } {
+priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     // A header and the body may have arrived in separate writes. Drain
     // at most one more ready chunk before returning to the other sockets.
     let request = loop (again: bool = true) {
@@ -283,7 +315,50 @@ priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, se
                 }
                 return
             }
-            _ => { close_api(mut s, i); return }
+            _ => {
+                if s.api_clients[i].awaiting_proxy { s.proxy_rejected_invalid += 1 }
+                close_api(mut s, i)
+                return
+            }
+        }
+        if s.api_clients[i].awaiting_proxy {
+            match parse_proxy_header(s.api_clients[i].input.view_of()) {
+                .NeedMore => {
+                    if s.api_clients[i].input.len() > MAX_PROXY_HEADER_BYTES {
+                        s.proxy_rejected_invalid += 1
+                        close_api(mut s, i)
+                    }
+                    return
+                }
+                .Invalid { .. } => {
+                    s.proxy_rejected_invalid += 1
+                    close_api(mut s, i)
+                    return
+                }
+                .Complete { info, consumed } => {
+                    s.proxy_accepted += 1
+                    s.api_clients[i].awaiting_proxy = false
+                    if info.proxied {
+                        s.api_clients[i].client_ip = info.client_ip.clone()
+                        s.api_clients[i].client_port = info.client_port
+                    }
+                    s.api_clients[i].link.deadline_ms = now_ms() + API_TIMEOUT_MS
+                    // Copy trailing HTTP bytes into a fresh buffer and volatile-zero the old
+                    // buffer so any pipelined Bearer token never lingers in a vacated tail.
+                    let old_len = s.api_clients[i].input.len()
+                    let fresh = std.bytes.Bytes.with_capacity(READ_SIZE)
+                    if consumed < old_len {
+                        fresh.push_bytes(s.api_clients[i].input.view_range(consumed, old_len))
+                    }
+                    let old_raw = s.api_clients[i].input.slice_mut(0, old_len)
+                    std.mem.volatile_zero(mut old_raw)
+                    s.api_clients[i].input = move fresh
+                    if s.api_clients[i].input.is_empty() {
+                        if again { continue(false) }
+                        return
+                    }
+                }
+            }
         }
         let parsed = parse_api_input(mut s.api_clients[i], s.config.api, s.config.cluster, s.config.max_message) catch {
             error => { clear_input(mut s.api_clients[i]); reply_api(mut s, i, problem(error.status, error.code, "request", false)); return }
@@ -310,6 +385,17 @@ priv fn receive_api(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, se
         if parsed is .Some(_) { break move parsed }
         if !again || s.api_clients[i].parser.start == 0 { return }
         continue(false)
+    }
+    request = match move request {
+        .Some(r) => {
+            if !s.api_clients[i].proxy_ip.is_empty() {
+                r.client_ip = s.api_clients[i].client_ip.clone()
+                r.client_port = s.api_clients[i].client_port
+                r.proxy_ip = s.api_clients[i].proxy_ip.clone()
+            }
+            .Some(move r)
+        }
+        .None => .None
     }
     let keep_alive = (s.api_clients[i].xfer_only || (s.config.api is .Some(api) && api.keep_alive))
     s.api_clients[i].reuse = keep_alive && request is .Some(r) && !r.close
