@@ -27,6 +27,8 @@ pub struct Settings {
     /// Optional configured max_receipts hint for reserved-segment rollover.
     pub max_receipts: u64 = 0
     pub signing_policy: str = ""
+    /// DKIM policy fingerprint enforced on deferred-template records even when `sign_on_delivery` is false.
+    pub deferred_signing_policy: str = ""
     /// Our host name, for `Received` fields and bounces.
     pub hostname: str
     pub retry: queue.RetryPolicy = queue.RetryPolicy {}
@@ -41,6 +43,8 @@ pub struct Settings {
     pub pools: Vec<Pool> = []
     /// The largest message to store, with everything we add to it.
     pub max_stored: u64 = 104_857_600
+    /// Configured logical message size limit (excluding Received/DKIM/tracking overhead).
+    pub max_message: u64 = 0
     /// Optional per-buffer bound, at least max_stored + DELIVERY_HEADROOM.
     pub delivery_buffer: u64 = 0
     /// Write reversible packed bodies only in versioned worker spools.
@@ -297,12 +301,24 @@ priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sy
     let envelope = load_envelope(mut e, ref) catch {
         Unreadable {} => {
             if (try e.store.info(ref)) is .Ok(_) { e.unread.push(ref) }
-            return e.settings.signing_policy.is_empty() && e.settings.delivery_buffer == 0
+            return e.settings.signing_policy.is_empty() && !e.store.has_deferred_marker() && e.settings.delivery_buffer == 0
         }
     }
     if e.settings.delivery_buffer != 0 && envelope.packed is .Some(p) &&
         p.prefix.to_u64() + p.original.to_u64() > e.settings.max_stored { return false }
-    if envelope.signing is .Some(s) && s.policy != e.settings.signing_policy {
+    if envelope.signing is .Some(s) {
+        let expected = if envelope.deferred_trace_bytes > 0 && !e.settings.deferred_signing_policy.is_empty() {
+            e.settings.deferred_signing_policy
+        } else {
+            e.settings.signing_policy
+        }
+        if s.policy != expected {
+            e.unread.push(ref)
+            return false
+        }
+    }
+    if envelope.deferred_trace_bytes > 0 && envelope.deferred_max_message > 0 &&
+        e.settings.max_message > 0 && envelope.deferred_max_message.to_u64() > e.settings.max_message {
         e.unread.push(ref)
         return false
     }
@@ -578,6 +594,219 @@ pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32
     stage(mut e, envelopes, received.view_of(), body, head, scope_name, now, m.binding, m.tracking_id)?
     count_staged(mut e, m)
     remember(mut e, move envelopes, received.view_of(), body)
+}
+
+/// One distinct rendered message in a multi-recipient personalized batch.
+pub struct PreparedItem {
+    pub recipient: str
+    pub eight_bit: bool
+    pub utf8: bool = true
+    pub suppress_dsn: bool = false
+    pub tenant: str = ""
+    pub campaign: str = ""
+    pub pool: str = ""
+    pub routing_domain: str = ""
+    pub meta: Vec<mail.Meta> = []
+    pub tracking_id: str = ""
+    pub top: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+}
+
+/// One recipient in a deferred-generation batch sharing a common template suffix.
+pub struct DeferredRecipient {
+    pub recipient: str
+    pub payload_prefix: std.bytes.Bytes
+    pub suppress_dsn: bool = false
+    pub tenant: str = ""
+    pub campaign: str = ""
+    pub pool: str = ""
+    pub meta: Vec<mail.Meta> = []
+}
+
+/// Stages distinct per-recipient rendered messages atomically under one optional
+/// receipt binding. Returns assigned IDs in recipient order.
+pub fn Engine.accept_many_with_ids(
+    mut e: Engine,
+    binding: Option<spool.Binding>,
+    sender: str,
+    helo: str,
+    client_ip: str,
+    protocol: str,
+    move items: Vec<PreparedItem>,
+    now: u32,
+) -> Vec<u64> needs { spool.Hardware, policy.Policy } fails { Rejection } {
+    if items.is_empty() { return [] }
+    if e.settings.event_journal_bytes != 0 {
+        if e.pipeline_failed() || !e.event_budget_available() { fail .Busy }
+        if protocol == "HTTP" && binding is .None { fail .BadEnvelope }
+    }
+    let envelopes = Vec.with_capacity<mail.Envelope>(items.len())
+    let parts = Vec.with_capacity<spool.MessagePart>(items.len())
+    let tracking_ids = Vec.with_capacity<str>(items.len())
+    for item in move items {
+        let meta = if item.meta.is_empty() { Vec.new<mail.Meta>() } else {
+            mail.normalize_meta(item.meta.view_of()) catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
+        }
+        let body_view = item.body.view_of()
+        let (hops, head) = mail.count_and_end(body_view, "received")
+        if hops > mail.MAX_HOPS { fail .Loop }
+        e.trace = e.trace.wrapping_add(1)
+        let tag = std.hash.mix64(e.trace)
+        let received = std.bytes.Bytes.with_capacity(item.top.len() + 512)
+        mail.push_received(mut received, mail.Hop {
+            helo: helo.clone(), client_ip: client_ip.clone(), our_name: e.settings.hostname.clone(),
+            protocol: protocol.clone(), id: tag, now,
+        })
+        received.push_bytes(item.top.view_of())
+        let wide = item.utf8 && (std.bytes.find_non_ascii(body_view, 0, head) < head ||
+            !std.text.is_ascii(sender) || !std.text.is_ascii(item.recipient))
+        if !item.routing_domain.is_empty() && !dns.is_host_name(item.routing_domain) { fail .BadEnvelope }
+        let routing_domain = if item.routing_domain.is_empty() { "" } else { dns.to_lower(item.routing_domain) }
+        let env = mail.Envelope {
+            sender: sender.clone(), recipient: item.recipient.clone(), received: now,
+            eight_bit: item.eight_bit, utf8: wide, suppress_dsn: item.suppress_dsn && protocol == "HTTP",
+            tenant: item.tenant.clone(), campaign: item.campaign.clone(),
+            pool: item.pool.clone(), routing_domain, meta,
+        }
+        let encoded = env.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
+        envelopes.push(move env)
+        tracking_ids.push(item.tracking_id)
+        parts.push(spool.MessagePart { envelope: move encoded, prefix: move received, body: move item.body })
+    }
+    let refs = try {
+        if binding is .Some(key) {
+            e.store.append_submission_many(key, parts.view_of(), now)?
+        } else {
+            e.store.append_many(parts.view_of(), now)?
+        }
+    } catch {
+        spool.Error.TooLarge => fail .TooLarge
+        _ => fail .Busy
+    }
+    let ids = Vec.with_capacity<u64>(refs.len())
+    for i in 0..refs.len() {
+        let envelope = envelopes[i]
+        let tid = tracking_ids[i]
+        let lane = lane_of(e.settings, envelope, refs[i].id)
+        let detail: Option<DetailedEvent> = if e.settings.record_details {
+            let d = detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0)
+            if !tid.is_empty() && !d.meta.any({ f => f.key == "tracking_id" }) { d.meta.push(MetaField { key: "tracking_id", value: tid.clone() }) }
+            .Some(move d)
+        } else { .None }
+        e.arriving.push(Arrival {
+            ref: refs[i], queue: queue_name(envelope, lane), lane,
+            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), tracking_id: tid.clone(), meta: envelope.meta.clone() },
+            detail: move detail,
+        })
+        ids.push(refs[i].id)
+    }
+    if e.settings.queue_admin {
+        if protocol == "HTTP" { e.admin.staged.http += refs.len() }
+        else { e.admin.staged.smtp += refs.len() }
+    }
+    ids
+}
+
+/// Stages compact deferred-template records atomically under one optional receipt
+/// binding, sharing `shared_blob` via spool suffix deduplication whenever eligible.
+/// Each recipient's full MIME body and DKIM signature are materialized at delivery time.
+pub fn Engine.accept_deferred_with_ids(
+    mut e: Engine,
+    binding: Option<spool.Binding>,
+    sender: str,
+    helo: str,
+    client_ip: str,
+    protocol: str,
+    sign_deferred: bool,
+    move recipients: Vec<DeferredRecipient>,
+    shared_blob: [u8],
+    now: u32,
+) -> Vec<u64> needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Rejection } {
+    if recipients.is_empty() { return [] }
+    if e.settings.event_journal_bytes != 0 {
+        if e.pipeline_failed() || !e.event_budget_available() { fail .Busy }
+        if protocol == "HTTP" && binding is .None { fail .BadEnvelope }
+    }
+    // Persist LOCK/deferred-v1 before staging any deferred record so older
+    // binaries without DEFERRED_VERSION (v4) envelope decoding fail closed on open.
+    e.store.mark_deferred() catch {
+        spool.Error.BadOption => fail .BadEnvelope
+        _ => fail .Busy
+    }
+    let envelopes = Vec.with_capacity<mail.Envelope>(recipients.len())
+    let encoded_envs = Vec.with_capacity<std.bytes.Bytes>(recipients.len())
+    let prefixes = Vec.with_capacity<std.bytes.Bytes>(recipients.len())
+    let scope_tenant = ""
+    let eff_policy = if !e.settings.deferred_signing_policy.is_empty() {
+        e.settings.deferred_signing_policy.clone()
+    } else {
+        e.settings.signing_policy.clone()
+    }
+    if sign_deferred && eff_policy.len() != 64 { fail .BadEnvelope }
+    for item in move recipients {
+        let meta = if item.meta.is_empty() { Vec.new<mail.Meta>() } else {
+            mail.normalize_meta(item.meta.view_of()) catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
+        }
+        e.trace = e.trace.wrapping_add(1)
+        let tag = std.hash.mix64(e.trace)
+        let pref = std.bytes.Bytes.with_capacity(512 + item.payload_prefix.len())
+        mail.push_received(mut pref, mail.Hop {
+            helo: helo.clone(), client_ip: client_ip.clone(), our_name: e.settings.hostname.clone(),
+            protocol: protocol.clone(), id: tag, now,
+        })
+        let trace_bytes = pref.len().to_u32()
+        pref.push_bytes(item.payload_prefix.view_of())
+        let signing: Option<mail.Signing> = if sign_deferred {
+            .Some(mail.Signing { policy: eff_policy.clone(), trace_bytes })
+        } else { .None }
+        if scope_tenant.is_empty() && !item.tenant.is_empty() {
+            scope_tenant = "login\n${item.tenant}"
+        }
+        let deferred_max = if e.settings.max_message > 0 {
+            std.num.min(e.settings.max_message, std.u32.MAX.to_u64()).to_u32()
+        } else { 0u32 }
+        let env = mail.Envelope {
+            signing, sender: sender.clone(), recipient: item.recipient.clone(), received: now,
+            eight_bit: true, utf8: true, suppress_dsn: item.suppress_dsn && protocol == "HTTP",
+            tenant: item.tenant.clone(), campaign: item.campaign.clone(),
+            pool: item.pool.clone(), meta,
+            deferred_trace_bytes: trace_bytes,
+            deferred_max_message: deferred_max,
+        }
+        let encoded = env.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
+        envelopes.push(move env)
+        encoded_envs.push(move encoded)
+        prefixes.push(move pref)
+    }
+    let refs = try {
+        if binding is .Some(key) {
+            e.store.append_submission_many_shared(key, encoded_envs.view_of(), prefixes.view_of(), shared_blob, scope_tenant, now)?
+        } else {
+            e.store.append_many_shared(encoded_envs.view_of(), prefixes.view_of(), shared_blob, scope_tenant, now)?
+        }
+    } catch {
+        spool.Error.TooLarge => fail .TooLarge
+        _ => fail .Busy
+    }
+    let ids = Vec.with_capacity<u64>(refs.len())
+    for i in 0..refs.len() {
+        let envelope = envelopes[i]
+        let lane = lane_of(e.settings, envelope, refs[i].id)
+        let detail: Option<DetailedEvent> = if e.settings.record_details {
+            .Some(detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0))
+        } else { .None }
+        e.arriving.push(Arrival {
+            ref: refs[i], queue: queue_name(envelope, lane), lane,
+            event: .Accepted { id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(), tracking_id: "", meta: envelope.meta.clone() },
+            detail: move detail,
+        })
+        ids.push(refs[i].id)
+    }
+    if e.settings.queue_admin {
+        if protocol == "HTTP" { e.admin.staged.http += refs.len() }
+        else { e.admin.staged.smtp += refs.len() }
+    }
+    ids
 }
 
 /// Same staging as SMTP, returning the assigned IDs in recipient order.
