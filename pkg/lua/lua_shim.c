@@ -92,10 +92,10 @@ typedef struct {
     uint32_t allow_unsafe;
 
     /* Per-call execution state */
+    lua_State *active_L;
     uint64_t instructions_used;
     uint64_t hook_step;
     uint64_t deadline_ns;
-    uint32_t egc_count;
     int limit_hit;
     int timeout_hit;
     int oom_pending;
@@ -175,15 +175,25 @@ static int buf_push_cstr(blua_buf *b, const char *s) {
 
 static void blua_step_hook(lua_State *L, lua_Debug *ar);
 
+static void blua_arm_abort_hooks(blua_vm *vm, lua_State *L) {
+    if (L) lua_sethook(L, blua_step_hook, LUA_MASKCOUNT, 1);
+    if (vm) {
+        if (vm->L && vm->L != L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->active_L && vm->active_L != L && vm->active_L != vm->L) {
+            lua_sethook(vm->active_L, blua_step_hook, LUA_MASKCOUNT, 1);
+        }
+    }
+}
+
 static void blua_charge_egc_recovery(blua_vm *vm) {
     /* Charge completed emergency GC proportional to live heap so tight alloc loops cannot thrash. */
     vm->instructions_used += (uint64_t)(vm->mem_used / 128);
     if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
         vm->timeout_hit = 1;
-        if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        blua_arm_abort_hooks(vm, vm->active_L);
     } else if (vm->max_instructions > 0 && vm->instructions_used >= vm->max_instructions) {
         vm->limit_hit = 1;
-        if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        blua_arm_abort_hooks(vm, vm->active_L);
     }
 }
 
@@ -199,6 +209,10 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     }
     if (ptr == NULL) {
         /* Note: when ptr == NULL, Lua passes object type tag in osize, NOT old size. */
+        if (vm->enforcing_mem && (vm->limit_hit || vm->timeout_hit) && nsize > 256) {
+            vm->oom_pending = 0;
+            return NULL;
+        }
         if (vm->enforcing_mem && (nsize > vm->mem_limit || vm->mem_used > vm->mem_limit - nsize)) {
             if (vm->limit_hit || vm->timeout_hit) {
                 vm->oom_pending = 0;
@@ -211,9 +225,8 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             } else if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
                 vm->timeout_hit = 1;
                 vm->oom_pending = 0;
-                if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+                blua_arm_abort_hooks(vm, vm->active_L);
             } else {
-                vm->egc_count++;
                 vm->oom_pending = 1;
             }
             return NULL;
@@ -236,6 +249,10 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     /* Reallocation */
     if (nsize > osize) {
         size_t delta = nsize - osize;
+        if (vm->enforcing_mem && (vm->limit_hit || vm->timeout_hit) && delta > 256) {
+            vm->oom_pending = 0;
+            return NULL;
+        }
         if (vm->enforcing_mem && (delta > vm->mem_limit || vm->mem_used > vm->mem_limit - delta)) {
             if (vm->limit_hit || vm->timeout_hit) {
                 vm->oom_pending = 0;
@@ -248,9 +265,8 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             } else if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
                 vm->timeout_hit = 1;
                 vm->oom_pending = 0;
-                if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+                blua_arm_abort_hooks(vm, vm->active_L);
             } else {
-                vm->egc_count++;
                 vm->oom_pending = 1;
             }
             return NULL;
@@ -335,8 +351,8 @@ static void blua_step_hook(lua_State *L, lua_Debug *ar) {
 }
 
 static void arm_sandbox(blua_vm *vm) {
+    vm->active_L = vm->L;
     vm->instructions_used = 0;
-    vm->egc_count = 0;
     vm->limit_hit = 0;
     vm->timeout_hit = 0;
     vm->oom_pending = 0;
@@ -359,8 +375,8 @@ static void disarm_sandbox(blua_vm *vm) {
 static void close_lua_bounded(blua_vm *vm) {
     if (!vm || !vm->L) return;
     /* Bound any __gc finalizers during lua_close so a hostile script can never hang or OOM teardown. */
+    vm->active_L = vm->L;
     vm->instructions_used = 0;
-    vm->egc_count = 0;
     vm->limit_hit = 0;
     vm->timeout_hit = 0;
     vm->oom_pending = 0;
@@ -482,7 +498,10 @@ static int blua_safe_auxresume(lua_State *L, lua_State *co, int narg) {
     }
     lua_xmove(L, co, narg);
     int nres = 0;
+    lua_State *prev_L = vm ? vm->active_L : NULL;
+    if (vm) vm->active_L = co;
     int status = lua_resume(co, L, narg, &nres);
+    if (vm) vm->active_L = prev_L;
     if (status == LUA_ERRMEM && vm) {
         vm->oom_hit = 1;
         vm->poisoned = 1;
@@ -523,7 +542,10 @@ static int blua_safe_auxwrap(lua_State *L) {
         int stat = lua_status(co);
         if (stat != LUA_OK && stat != LUA_YIELD) {
             blua_ensure_co_hook(L, co);
+            lua_State *prev_L = vm ? vm->active_L : NULL;
+            if (vm) vm->active_L = co;
             stat = lua_closethread(co, L);
+            if (vm) vm->active_L = prev_L;
             if (stat == LUA_ERRMEM && vm) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
@@ -576,7 +598,10 @@ static int blua_safe_coclose(lua_State *L) {
         return luaL_error(L, "cannot close a %s coroutine", bad_state);
     }
     blua_ensure_co_hook(L, co);
+    lua_State *prev_L = vm ? vm->active_L : NULL;
+    if (vm) vm->active_L = co;
     int st = lua_closethread(co, L);
+    if (vm) vm->active_L = prev_L;
     if (st == LUA_ERRMEM && vm) {
         vm->oom_hit = 1;
         vm->poisoned = 1;
@@ -622,20 +647,106 @@ static int blua_safe_collectgarbage(lua_State *L) {
     return luaL_error(L, "collectgarbage('%s') is disabled in sandboxed Lua policy mode", opt);
 }
 
-/* ---------------- Bounded stdlib overrides (table.*, string.*, utf8.*) ---------------- */
+/* ---------------- Bounded stdlib overrides (table.*, string.*, utf8.*, os.date, tonumber) ---------------- */
 
-/* Generic wrapper for linear-time C string/utf8 operations (lower, upper, reverse, byte, format, pack, unpack, utf8.*). */
+/* Generic wrapper charging all arguments and their string lengths before invoking a C stdlib function. */
 static int blua_bounded_str_op(lua_State *L) {
     int nargs = lua_gettop(L);
-    size_t len1 = 0, len2 = 0;
-    if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) (void)lua_tolstring(L, 1, &len1);
-    if (nargs >= 2 && lua_type(L, 2) == LUA_TSTRING) (void)lua_tolstring(L, 2, &len2);
-    charge_and_check_budget(L, 32ULL + (uint64_t)((len1 + len2) / 64));
+    uint64_t cost = 32;
+    for (int i = 1; i <= nargs; ++i) {
+        cost += 1;
+        if (lua_type(L, i) == LUA_TSTRING) {
+            size_t len = 0;
+            (void)lua_tolstring(L, i, &len);
+            cost += (uint64_t)(len / 64);
+        }
+        if (cost >= 256) {
+            charge_and_check_budget(L, cost);
+            cost = 0;
+        }
+    }
+    charge_and_check_budget(L, cost);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     lua_call(L, nargs, LUA_MULTRET);
     charge_and_check_budget(L, 0);
     return lua_gettop(L);
+}
+
+/* Slice-aware wrapper for string.sub / string.byte so benign short slices of large bodies aren't overcharged. */
+static int blua_bounded_str_slice(lua_State *L) {
+    int nargs = lua_gettop(L);
+    size_t len = 0;
+    if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) (void)lua_tolstring(L, 1, &len);
+    size_t slice = len;
+    if (nargs >= 2 && lua_isinteger(L, 2)) {
+        lua_Integer pi = lua_tointeger(L, 2);
+        lua_Integer pj = (nargs >= 3 && lua_isinteger(L, 3)) ? lua_tointeger(L, 3) : (lua_Integer)len;
+        if (pi < 0) pi = (lua_Integer)len + pi + 1;
+        if (pi < 1) pi = 1;
+        if (pj < 0) pj = (lua_Integer)len + pj + 1;
+        if (pj > (lua_Integer)len) pj = (lua_Integer)len;
+        slice = (pj >= pi) ? (size_t)(pj - pi + 1) : 0;
+    }
+    charge_and_check_budget(L, 16ULL + (uint64_t)(slice / 64));
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    charge_and_check_budget(L, 0);
+    return lua_gettop(L);
+}
+
+/* Bounded os.date wrapper: charges per format specifier/byte and caps format length to prevent strftime DoS. */
+static int blua_safe_os_date(lua_State *L) {
+    int nargs = lua_gettop(L);
+    size_t flen = 0;
+    if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) {
+        (void)lua_tolstring(L, 1, &flen);
+        blua_vm *vm = get_vm(L);
+        if (vm && !vm->allow_unsafe && flen > 16384) {
+            return luaL_error(L, "os.date format string too long in sandbox mode");
+        }
+    }
+    charge_and_check_budget(L, 32ULL + (uint64_t)flen * 8ULL);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    charge_and_check_budget(L, 0);
+    return lua_gettop(L);
+}
+
+/* Bounded utf8.codes iterator wrapper: bounds continuation-byte scans between codepoints. */
+static int blua_safe_utf8_codes_iter(lua_State *L) {
+    size_t len = 0;
+    const char *s = luaL_checklstring(L, 1, &len);
+    lua_Unsigned n = (lua_Unsigned)lua_tointeger(L, 2);
+    charge_and_check_budget(L, 16);
+    if (n < len) {
+        uint64_t cont = 0;
+        while (n < len && (((unsigned char)s[n]) & 0xC0u) == 0x80u) {
+            n++;
+            if ((++cont & 255ULL) == 0) charge_and_check_budget(L, 256);
+        }
+    }
+    if (n >= len) return 0;
+    int base = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, (lua_Integer)n);
+    lua_call(L, 2, LUA_MULTRET);
+    return lua_gettop(L) - base;
+}
+
+static int blua_safe_utf8_codes(lua_State *L) {
+    int nargs = lua_gettop(L);
+    charge_and_check_budget(L, 32);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, 3); /* returns (iter, s, init) */
+    lua_pushvalue(L, 1);   /* copy orig iter as upvalue */
+    lua_pushcclosure(L, blua_safe_utf8_codes_iter, 1);
+    lua_replace(L, 1);
+    return 3;
 }
 
 /* Bounded string.rep: short-circuits empty (s, sep) in O(1) and enforces memory, instruction, and timeout limits. */
@@ -740,6 +851,7 @@ static const char *pm_classend(BluaMatchState *ms, const char *p) {
         case '[':
             if (*p == '^') p++;
             do {
+                pm_tick(ms, 1);
                 if (p == ms->p_end) luaL_error(ms->L, "malformed pattern (missing ']')");
                 if (*(p++) == BLUA_PM_ESC && p < ms->p_end) p++;
             } while (*p != ']');
@@ -863,16 +975,20 @@ static const char *pm_end_capture(BluaMatchState *ms, const char *s, const char 
 
 static const char *pm_match_capture(BluaMatchState *ms, const char *s, int l) {
     l = pm_check_capture(ms, l);
-    size_t len = (size_t)ms->capture[l].len;
+    ptrdiff_t raw_len = ms->capture[l].len;
+    if (raw_len < 0) return NULL; /* position captures cannot be matched as backreferences */
+    size_t len = (size_t)raw_len;
+    if ((size_t)(ms->src_end - s) < len) return NULL;
     pm_tick(ms, 4ULL + (uint64_t)(len / 64));
-    if ((size_t)(ms->src_end - s) >= len && memcmp(ms->capture[l].init, s, len) == 0) {
+    if (memcmp(ms->capture[l].init, s, len) == 0) {
         return s + len;
     }
     return NULL;
 }
 
 static const char *pm_match(BluaMatchState *ms, const char *s, const char *p) {
-    if (ms->matchdepth-- == 0) luaL_error(ms->L, "pattern too complex");
+    if (ms->matchdepth <= 0) luaL_error(ms->L, "pattern too complex");
+    ms->matchdepth--;
     init:
     pm_tick(ms, 4);
     if (p != ms->p_end) {
@@ -963,26 +1079,33 @@ static const char *pm_lmemfind(lua_State *L, const char *s1, size_t l1, const ch
     l2--;
     l1 = l1 - l2;
     uint64_t probes = 0;
-    while (l1 > 0 && (init = (const char *)memchr(s1, *s2, l1)) != NULL) {
+    size_t scan_bytes = 0;
+    while (l1 > 0) {
+        init = (const char *)memchr(s1, *s2, l1);
+        if (init == NULL) {
+            scan_bytes += l1;
+            if (scan_bytes >= 64) charge_and_check_budget(L, (uint64_t)(scan_bytes / 64));
+            return NULL;
+        }
         init++;
+        scan_bytes += (size_t)(init - s1);
         probes++;
-        if (l2 >= 1024 || (probes & 63ULL) == 0) {
-            charge_and_check_budget(L, 16ULL + (uint64_t)(l2 / 32));
+        if (scan_bytes >= 4096) {
+            charge_and_check_budget(L, (uint64_t)(scan_bytes / 64));
+            scan_bytes = 0;
+        } else if ((probes & 63ULL) == 0) {
+            charge_and_check_budget(L, 64);
         }
         int matched = 1;
-        if (l2 <= 4096) {
-            matched = (memcmp(init, s2 + 1, l2) == 0);
-        } else {
-            size_t off = 0;
-            while (off < l2) {
-                size_t chunk = (l2 - off > 4096) ? 4096 : (l2 - off);
-                if (memcmp(init + off, s2 + 1 + off, chunk) != 0) {
-                    matched = 0;
-                    break;
-                }
-                off += chunk;
-                charge_and_check_budget(L, 128);
+        size_t off = 0;
+        while (off < l2) {
+            size_t chunk = (l2 - off > 4096) ? 4096 : (l2 - off);
+            if (memcmp(init + off, s2 + 1 + off, chunk) != 0) {
+                matched = 0;
+                break;
             }
+            off += chunk;
+            charge_and_check_budget(L, (uint64_t)(chunk / 64) + 1ULL);
         }
         if (matched) return init - 1;
         l1 -= (size_t)(init - s1);
@@ -1019,12 +1142,19 @@ static int pm_push_captures(BluaMatchState *ms, const char *s, const char *e) {
     return nlevels;
 }
 
-static int pm_nospecials(const char *p, size_t l) {
-    size_t upto = 0;
-    do {
-        if (strpbrk(p + upto, BLUA_PM_SPECIALS)) return 0;
-        upto += strlen(p + upto) + 1;
-    } while (upto <= l);
+static int pm_nospecials(lua_State *L, const char *p, size_t l) {
+    size_t i = 0;
+    while (i < l) {
+        size_t chunk = (l - i > 4096) ? 4096 : (l - i);
+        for (size_t j = 0; j < chunk; ++j) {
+            unsigned char c = (unsigned char)p[i + j];
+            if (c != '\0' && strchr(BLUA_PM_SPECIALS, (int)c) != NULL) return 0;
+        }
+        i += chunk;
+        if (i < l || l >= 4096) {
+            charge_and_check_budget(L, (uint64_t)(chunk / 64) + 1ULL);
+        }
+    }
     return 1;
 }
 
@@ -1048,7 +1178,12 @@ static int blua_str_find_aux(lua_State *L, int find) {
         luaL_pushfail(L);
         return 1;
     }
-    if (find && (lua_toboolean(L, 4) || pm_nospecials(p, lp))) {
+    int plain = find && lua_toboolean(L, 4);
+    if (plain && lp > ls - init) {
+        luaL_pushfail(L);
+        return 1;
+    }
+    if (plain || (find && pm_nospecials(L, p, lp))) {
         const char *s2 = pm_lmemfind(L, s + init, ls - init, p, lp);
         if (s2) {
             lua_pushinteger(L, (lua_Integer)((s2 - s) + 1));
@@ -1063,6 +1198,7 @@ static int blua_str_find_aux(lua_State *L, int find) {
         pm_prepstate(&ms, L, s, ls, p, lp);
         do {
             ms.level = 0;
+            ms.matchdepth = BLUA_PM_MAXCCALLS;
             pm_tick(&ms, 2);
             const char *res = pm_match(&ms, s1, p);
             if (res != NULL) {
@@ -1095,6 +1231,7 @@ static int blua_gmatch_aux(lua_State *L) {
     gm->ms.L = L;
     for (const char *src = gm->src; src <= gm->ms.src_end; src++) {
         gm->ms.level = 0;
+        gm->ms.matchdepth = BLUA_PM_MAXCCALLS;
         pm_tick(&gm->ms, 2);
         const char *e = pm_match(&gm->ms, src, gm->p);
         if (e != NULL && e != gm->lastmatch) {
@@ -1198,6 +1335,7 @@ static int blua_safe_str_gsub(lua_State *L) {
     pm_prepstate(&ms, L, src, srcl, p, lp);
     while (n < max_s) {
         ms.level = 0;
+        ms.matchdepth = BLUA_PM_MAXCCALLS;
         pm_tick(&ms, 4);
         const char *e = pm_match(&ms, src, p);
         if (e != NULL && e != lastmatch) {
@@ -1458,6 +1596,24 @@ static void blua_auxsort(lua_State *L, unsigned int lo, unsigned int up, unsigne
             rnd = (unsigned int)(monotonic_ns() ^ (uintptr_t)L ^ (uintptr_t)(*steps)) | 1u;
         }
     }
+}
+
+static int blua_safe_tunpack(lua_State *L) {
+    charge_and_check_budget(L, 32);
+    lua_Integer i = luaL_optinteger(L, 2, 1);
+    lua_Integer e = luaL_opt(L, luaL_checkinteger, 3, luaL_len(L, 1));
+    if (i > e) return 0;
+    lua_Unsigned n = (lua_Unsigned)e - (lua_Unsigned)i;
+    if (n >= (unsigned int)INT_MAX || !lua_checkstack(L, (int)(++n))) {
+        return luaL_error(L, "too many results to unpack");
+    }
+    uint64_t pushed = 0;
+    for (; i < e; i++) {
+        if ((++pushed & 255ULL) == 0) charge_and_check_budget(L, 256);
+        lua_geti(L, 1, i);
+    }
+    lua_geti(L, 1, e);
+    return (int)n;
 }
 
 static int blua_safe_tsort(lua_State *L) {
@@ -2671,9 +2827,19 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
     lua_pop(L, 1);
 
-    /* Always redirect print to kumo.log_info so stdout JSONL is never corrupted. */
+    /* Always redirect print & warn to bounded log buffer so stdout JSONL / stderr are never flooded. */
     lua_pushcfunction(L, kumo_log_info);
     lua_setglobal(L, "print");
+    lua_pushcfunction(L, kumo_log_warn);
+    lua_setglobal(L, "warn");
+
+    /* Bound tonumber string scanning across huge whitespace-padded inputs. */
+    if (lua_getglobal(L, "tonumber") == LUA_TFUNCTION) {
+        lua_pushcclosure(L, blua_bounded_str_op, 1);
+        lua_setglobal(L, "tonumber");
+    } else {
+        lua_pop(L, 1);
+    }
 
     /* Replace pcall & xpcall with lua_pcallk wrappers so OOM/timeout/instruction aborts cannot be swallowed. */
     lua_pushcfunction(L, blua_safe_pcall);
@@ -2703,6 +2869,13 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     lua_pushcfunction(L, blua_safe_tmove);   lua_setfield(L, -2, "move");
     lua_pushcfunction(L, blua_safe_tconcat); lua_setfield(L, -2, "concat");
     lua_pushcfunction(L, blua_safe_tsort);   lua_setfield(L, -2, "sort");
+    lua_pushcfunction(L, blua_safe_tunpack); lua_setfield(L, -2, "unpack");
+    if (lua_getfield(L, -1, "pack") == LUA_TFUNCTION) {
+        lua_pushcclosure(L, blua_bounded_str_op, 1);
+        lua_setfield(L, -2, "pack");
+    } else {
+        lua_pop(L, 1);
+    }
     lua_pop(L, 1);
 
     luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1);
@@ -2713,7 +2886,7 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     lua_pushcfunction(L, blua_safe_str_gsub);   lua_setfield(L, -2, "gsub");
     {
         static const char *const bounded_str_fns[] = {
-            "lower", "upper", "reverse", "byte", "format", "pack", "unpack", "dump"
+            "lower", "upper", "reverse", "char", "format", "pack", "unpack", "packsize", "dump"
         };
         for (size_t i = 0; i < sizeof(bounded_str_fns) / sizeof(bounded_str_fns[0]); ++i) {
             if (lua_getfield(L, -1, bounded_str_fns[i]) == LUA_TFUNCTION) {
@@ -2723,12 +2896,21 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
                 lua_pop(L, 1);
             }
         }
+        static const char *const slice_str_fns[] = { "sub", "byte" };
+        for (size_t i = 0; i < sizeof(slice_str_fns) / sizeof(slice_str_fns[0]); ++i) {
+            if (lua_getfield(L, -1, slice_str_fns[i]) == LUA_TFUNCTION) {
+                lua_pushcclosure(L, blua_bounded_str_slice, 1);
+                lua_setfield(L, -2, slice_str_fns[i]);
+            } else {
+                lua_pop(L, 1);
+            }
+        }
     }
     lua_pop(L, 1);
 
     luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1);
     {
-        static const char *const bounded_utf8_fns[] = { "len", "codepoint", "offset" };
+        static const char *const bounded_utf8_fns[] = { "len", "codepoint", "offset", "char" };
         for (size_t i = 0; i < sizeof(bounded_utf8_fns) / sizeof(bounded_utf8_fns[0]); ++i) {
             if (lua_getfield(L, -1, bounded_utf8_fns[i]) == LUA_TFUNCTION) {
                 lua_pushcclosure(L, blua_bounded_str_op, 1);
@@ -2736,6 +2918,12 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
             } else {
                 lua_pop(L, 1);
             }
+        }
+        if (lua_getfield(L, -1, "codes") == LUA_TFUNCTION) {
+            lua_pushcclosure(L, blua_safe_utf8_codes, 1);
+            lua_setfield(L, -2, "codes");
+        } else {
+            lua_pop(L, 1);
         }
     }
     lua_pop(L, 1);
@@ -2754,14 +2942,21 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     lua_pop(L, 1);
 
     if (allow_unsafe) {
-        luaL_requiref(L, LUA_OSLIBNAME, luaopen_os, 1); lua_pop(L, 1);
+        luaL_requiref(L, LUA_OSLIBNAME, luaopen_os, 1);
+        if (lua_getfield(L, -1, "date") == LUA_TFUNCTION) {
+            lua_pushcclosure(L, blua_safe_os_date, 1);
+            lua_setfield(L, -2, "date");
+        } else {
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
         luaL_requiref(L, LUA_IOLIBNAME, luaopen_io, 1); lua_pop(L, 1);
         luaL_requiref(L, LUA_DBLIBNAME, luaopen_debug, 1); lua_pop(L, 1);
         luaL_requiref(L, LUA_LOADLIBNAME, luaopen_package, 1); lua_pop(L, 1);
         lua_getglobal(L, "require");
         lua_rawsetp(L, LUA_REGISTRYINDEX, &g_key_orig_require);
     } else {
-        /* Expose ONLY safe read-only time functions from os: clock, date, difftime, time. */
+        /* Expose ONLY safe read-only time functions from os: clock, date (bounded), difftime, time. */
         lua_pushcfunction(L, luaopen_os);
         lua_pushstring(L, LUA_OSLIBNAME);
         lua_call(L, 1, 1); /* [full_os] */
@@ -2769,6 +2964,9 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
         static const char *const safe_os_keys[] = { "clock", "date", "difftime", "time" };
         for (size_t i = 0; i < sizeof(safe_os_keys) / sizeof(safe_os_keys[0]); ++i) {
             lua_getfield(L, -2, safe_os_keys[i]);
+            if (strcmp(safe_os_keys[i], "date") == 0 && lua_isfunction(L, -1)) {
+                lua_pushcclosure(L, blua_safe_os_date, 1);
+            }
             lua_setfield(L, -2, safe_os_keys[i]);
         }
         lua_setglobal(L, "os");

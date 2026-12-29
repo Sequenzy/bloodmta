@@ -720,6 +720,99 @@ static void test_security_regressions(void) {
     rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
     assert(rc == -3 || rc == -4 || rc == -5);
     blodmta_lua_free(vm);
+
+    /* 19. string.gmatch matchdepth reset after pcall error (no C stack overflow) & position capture ()%1 */
+    static const char s_gmatch_depth[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  assert(string.find('hello', '()%1') == nil)\n"
+        "  local it = string.gmatch(string.rep('a', 10000), string.rep('a?', 10000))\n"
+        "  local ok1 = pcall(it)\n"
+        "  local ok2 = pcall(it)\n"
+        "  assert(not ok1 and not ok2)\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_gmatch_depth, sizeof(s_gmatch_depth) - 1,
+                           (const uint8_t *)"gmd.lua", 7, 500000, 4 * 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 0);
+    blodmta_lua_free(vm);
+
+    /* 20. Remaining stdlib C-loop DoS vectors: format, packsize, utf8.codes, table.unpack, os.date, tonumber */
+    static const char *const stdlib_dos_cases[] = {
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local big = string.rep('a', 1000000)\n"
+        "  local t = {}; for i = 1, 2000 do t[i] = big end\n"
+        "  string.format(string.rep('%.0s', 2000), table.unpack(t))\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local sp = string.rep(' ', 1000000)\n"
+        "  for i = 1, 200 do string.packsize(sp) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local iter = utf8.codes('a')\n"
+        "  local bad = 'a' .. string.rep('\\x80', 1000000)\n"
+        "  for i = 1, 200 do iter(bad, 1) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 200 do local _ = table.unpack({}, 1, 100000) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  os.date(string.rep('%Y', 100000), 0)\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local s = string.rep(' ', 1000000) .. '1'\n"
+        "  for i = 1, 200 do tonumber(s, 10) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local p = '[' .. string.rep('a', 1000000) .. ']b'\n"
+        "  for i = 1, 20 do string.find('aaaaaaaaaaaaaaaaaaaa', p) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local p = string.rep('a', 1000000)\n"
+        "  for i = 1, 200 do string.find('', p) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local s = string.rep('a', 2000000)\n"
+        "  for i = 1, 200 do string.find(s, 'b', 1, true) end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+    };
+    for (size_t idx = 0; idx < sizeof(stdlib_dos_cases) / sizeof(stdlib_dos_cases[0]); ++idx) {
+        assert(blodmta_lua_new((const uint8_t *)stdlib_dos_cases[idx], strlen(stdlib_dos_cases[idx]),
+                               (const uint8_t *)"dos.lua", 7, 200000, 16 * 1024 * 1024, 50, 0,
+                               &vm, err, sizeof(err), &err_len) == 0);
+        rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+        assert(rc == -2 || rc == -3 || rc == -4);
+        blodmta_lua_free(vm);
+    }
+
+    /* 21. Coroutine emergency-GC thrashing obeys active_L abort hook and timeout */
+    static const char s_coro_egc[] =
+        "local hold = {}\n"
+        "for i = 1, 25000 do hold[i] = { i, i + 1 } end\n"
+        "local big = string.rep('A', 400000)\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local co = coroutine.create(function()\n"
+        "    for i = 1, 800 do local s = big .. 'a'; assert(#s > 0) end\n"
+        "  end)\n"
+        "  coroutine.resume(co)\n"
+        "  return { accept = true, n = #hold }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_coro_egc, sizeof(s_coro_egc) - 1,
+                           (const uint8_t *)"cegc.lua", 8, 500000, 6 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4 || rc == -5);
+    blodmta_lua_free(vm);
 }
 
 int main(void) {
