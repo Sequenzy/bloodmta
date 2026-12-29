@@ -25,11 +25,39 @@ priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, s
 
 priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     let count = s.connections().0
+    let ip = peer.Peers.address(raw)
+    if !s.config.proxy_protocol.is_empty() {
+        if listener_proxy_config(s.config, listener) is .Some(pp) {
+            if !is_trusted_proxy(pp.trusted_proxies.view_of(), ip) {
+                s.proxy_rejected_untrusted += 1
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                return
+            }
+            s.total_in_connections += 1
+            let place = s.free_inbound.pop() ?? s.inbound.len()
+            if count >= s.config.max_inbound || place > 0xFF_FFFF || s.xfer_draining || s.stopping {
+                if place < s.inbound.len() { s.free_inbound.push(place) }
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                return
+            }
+            s.serial = s.serial.wrapping_add(1)
+            let link = new_link(raw, s.serial, now_ms() + pp.timeout_ms)
+            let session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
+            let fresh = Inbound { link, session, ip: ip.clone(), may_relay: false, waiting: false }
+            if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
+            set_proxy_slot(mut s, place, listener, ip, true)
+            if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
+            if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
+            if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
+                close_inbound(mut s, place)
+            }
+            return
+        }
+    }
     s.total_in_connections += 1
     let place = s.free_inbound.pop() ?? s.inbound.len()
     s.serial = s.serial.wrapping_add(1)
     let link = new_link(raw, s.serial, now_ms() + INBOUND_IDLE_MS)
-    let ip = peer.Peers.address(raw)
     let session = smtp.Session.new(smtp.ServerConfig { hostname: s.config.hostname.clone(), max_message: s.config.max_message, starttls: secure.Tls.can_accept(), auth: !s.config.auth.is_empty() }, false, mut link.out)
     let refuse_conn = count >= s.config.max_inbound || place > 0xFF_FFFF || s.xfer_draining
     if refuse_conn {
@@ -39,6 +67,7 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
     let may_relay = is_allowed(s.config.relay_from, ip)
     let fresh = Inbound { link, session, ip, may_relay, waiting: false }
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
+    if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, place) }
     if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
     if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
@@ -59,7 +88,7 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
 /// Closes a client's connection and lets go of all it held: a half-sent message can be large.
 priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if !s.inbound[i].link.live { return }
-    if s.trace_in > 0 {
+    if s.trace_in > 0 && !is_awaiting_proxy(s, i) {
         let serial = s.inbound[i].link.serial
         let peer_ip = s.inbound[i].ip.clone()
         emit_inbound_event(mut s, serial, peer_ip, "Closed", "", false, 0, now_ms())
@@ -72,6 +101,7 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
     clear_inbound_policy(mut s.inbound[i])
+    if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, i) }
     if !s.auth_slots.is_empty() { clear_auth_slot(mut s, i) }
     if !s.tracking_ids.is_empty() && i < s.tracking_ids.len() { s.tracking_ids[i] = "" }
     s.free_inbound.push(i)
@@ -92,6 +122,7 @@ priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.
     // A terminal event also fires when the poller has suspended reads for
     // backpressure. Drain queued input while possible, otherwise retire it.
     if (ev.error || ev.hangup) && (!ev.readable || !s.inbound[i].link.reading || s.inbound[i].link.closing) {
+        if !s.proxy_slots.is_empty() && is_awaiting_proxy(s, i) { s.proxy_rejected_invalid += 1 }
         close_inbound(mut s, i)
         return
     }
@@ -104,6 +135,10 @@ priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.
     // While a message waits for its commit, or our answers pile up, the client's next words can
     // wait in the kernel.
     if !ev.readable || s.inbound[i].waiting || !s.inbound[i].link.reading { return }
+    if !s.proxy_slots.is_empty() && is_awaiting_proxy(s, i) {
+        handle_inbound_proxy(mut s, i, now)
+        return
+    }
     match read_link(mut s.inbound[i].link, mut s.buf, mut s.raw) {
         .Nothing => {
             // A step of a handshake can have an answer.
@@ -260,7 +295,7 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
         s.inbound[i].waiting = true
         s.rcpt_pending.push(Waiting { at: i, serial: s.inbound[i].link.serial })
     } else {
-        let ctx = build_rcpt_context(s.inbound[i], to)
+        let ctx = build_rcpt_context(s.inbound[i], to, inbound_client_port(s, i), inbound_proxy_ip(s, i))
         match policy.Policy.on_rcpt(ctx) {
             .Accept => s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
             .Reject { code, enhanced, text } => s.inbound[i].session.refuse(mut s.inbound[i].link.out, policy_smtp_refusal(code, enhanced, text))
@@ -439,10 +474,10 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
 
 priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let tid = take_tracking_id(mut s, i)
-    stage_client(mut s.engine, s.inbound[i], top, tid, now)
+    stage_client(mut s.engine, s.inbound[i], top, tid, inbound_client_port(s, i), inbound_proxy_ip(s, i), now)
 }
 
-priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], tracking_id: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], tracking_id: str, client_port: u16, proxy_ip: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let c = client.session
     let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => c.identity() }
     let campaign = match client.policy_campaign { .Some(v) => v.clone(), .None => "" }
@@ -452,6 +487,7 @@ priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], trackin
         utf8: c.sender().utf8 || client.policy_eight_bit,
         tenant, campaign, pool: client.policy_pool.clone(), routing_domain: client.policy_route.clone(), meta: client.policy_meta.clone(),
         tracking_id: tracking_id.clone(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
+        client_port, proxy_ip: proxy_ip.clone(),
     }
     try engine.accept(m, top, c.body(), seconds(now))
 }
@@ -466,33 +502,17 @@ priv fn refusal_for(why: mta.Rejection) -> smtp.Refusal {
     }
 }
 
-/// The two parts of an IPv4 range such as `10.0.0.0/8`: its fixed bits and their mask.
-priv fn parse_range(text: str) -> Option<(u32, u32)> {
-    let parts = text.split("/")
-    if parts.len() != 2 { return .None }
-    let net = std.sys.Ipv4Addr.parse(parts[0]) catch { std.Malformed { .. } => return .None }
-    let bits = std.num.parse_u64(parts[1]) ?? 99
-    if bits > 32 { return .None }
-    let mask: u32 = if bits == 0 { 0 } else { std.u32.MAX << (32 - bits).to_u32() }
-    .Some((net.addr & mask, mask))
-}
-
-/// Whether an entry of [[Config]]'s `relay_from` means something.
+/// Whether an entry of [[Config]]'s `relay_from` is a valid IPv4/IPv6 address or CIDR range.
 pub fn is_relay_entry(text: str) -> bool {
-    parse_range(text) is .Some(_) || (try std.sys.Ipv4Addr.parse(text)) is .Ok(_) || (try std.sys.Ipv6Addr.parse(text)) is .Ok(_)
+    parse_proxy_cidr(text) is .Some(_)
 }
 
-/// Whether `ip` is in the list, as itself or in an IPv4 range.
+/// Whether `ip` matches any IPv4/IPv6 address or CIDR entry in `list`.
 priv fn is_allowed(list: Vec<str>, ip: str) -> bool {
-    if ip.is_empty() { return false }
+    if ip.is_empty() || list.is_empty() { return false }
     for entry in list {
-        if parse_range(entry) is .Some((net, mask)) {
-            if (try std.sys.Ipv4Addr.parse(ip)) is .Ok(own) && own.addr & mask == net { return true }
-        } else if entry == ip {
-            return true
-        } else if (try std.sys.Ipv6Addr.parse(entry)) is .Ok(a) {
-            // One address can be written in several ways.
-            if (try std.sys.Ipv6Addr.parse(ip)) is .Ok(b) && a == b { return true }
+        if parse_proxy_cidr(entry) is .Some(cidr) {
+            if is_trusted_proxy([cidr], ip) { return true }
         }
     }
     false
