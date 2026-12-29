@@ -19,7 +19,9 @@ const methods = {
   http201v9: 'The v9 journal retains delivery outcomes. BloodMTA waits for disk sync before returning HTTP 201.',
 };
 const reports = byId('raw').href;
-let host = 'server';
+const defaultBuildsHtml = byId('builds-note').innerHTML;
+const defaultSmtpSetup = byId('smtp-setup').textContent;
+let host = 'ryzen5600x';
 let mode = 'default';
 let metric = 'rate';
 
@@ -55,10 +57,13 @@ function badgeText(metricName, row, policy) {
 }
 
 function render(data) {
+  const entry = data[host];
+  const hasHttp = Boolean(entry.http201 || entry.http201v9);
+  if (!hasHttp && mode.startsWith('http')) mode = 'default';
   const retained = host === 'server' && mode === 'http201';
   const policy = retained ? 'http201v9' : mode;
   const http = policy.startsWith('http');
-  const rows = http ? data[host][policy] : data[host].rows;
+  const rows = http ? entry[policy] : entry.rows;
   const unit = {
     rate: (http ? 'Confirmed emails per second' : 'Delivered emails per second') + ' · higher is better',
     us: 'CPU time per email (milliseconds) · lower is better',
@@ -66,9 +71,25 @@ function render(data) {
   }[metric];
   const maximum = Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
   for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
-  for (const button of policies) button.setAttribute('aria-pressed', button.dataset.policy === mode);
+  for (const button of policies) {
+    const isHttpBtn = button.dataset.policy.startsWith('http');
+    button.hidden = isHttpBtn && !hasHttp;
+    button.setAttribute('aria-pressed', button.dataset.policy === mode);
+  }
   for (const button of metrics) button.setAttribute('aria-pressed', button.dataset.metric === metric);
-  byId('conditions').textContent = data[host].conditions;
+  const buildsEl = byId('builds-note');
+  if (entry.build) {
+    buildsEl.textContent = '';
+    const strong = document.createElement('strong');
+    strong.textContent = 'Measured builds. ';
+    buildsEl.append(strong, entry.build);
+  } else {
+    buildsEl.innerHTML = defaultBuildsHtml;
+  }
+  byId('conditions').textContent = entry.conditions;
+  byId('smtp-setup').textContent = entry.unique
+    ? 'Each trial sends 20,000 messages with unique deterministic bodies over 200 SMTP connections to a compiled loopback sink, with up to 50 outgoing connections across 50 domains. Signed runs use DKIM with RSA-2048.'
+    : defaultSmtpSetup;
   byId('method').textContent = methods[policy];
   byId('smtp-setup').hidden = http;
   byId('http-setup').hidden = !http;
@@ -86,9 +107,16 @@ function render(data) {
   byId('retained-setup').hidden = !retained;
   byId('other-runs').hidden = !retained;
   const report = 'http-' + policy.slice(4) + '-full.json';
-  byId('raw').href = retained ? reports.replace('/tree/', '/blob/') + '/RETAINED.md' : http
-    ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
-    : reports + '/' + host;
+  const rawEl = byId('raw');
+  if (entry.proof) {
+    rawEl.href = entry.proof;
+    rawEl.textContent = 'raw json proof ↓';
+  } else {
+    rawEl.href = retained ? reports.replace('/tree/', '/blob/') + '/RETAINED.md' : http
+      ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
+      : reports + '/' + host;
+    rawEl.textContent = 'raw reports ↗';
+  }
   byId('unit').textContent = unit;
   byId('notice').textContent = 'Median of 3 alternating trials per workload';
   byId('cpu-note').hidden = metric !== 'us';
