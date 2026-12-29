@@ -106,9 +106,11 @@ Partition selection uses Kafka's standard 32-bit Murmur2 hash (`toPositive(murmu
 
 ### AMQP 0-9-1 (`kind = "amqp"`)
 
-Implements native AMQP 0-9-1 framing with `PLAIN` auth, `Confirm.Select`
-publisher confirms (`confirm = true`), persistent `delivery_mode = 2` messages,
-content-type `application/json`, `message_id = event_id`, and idle heartbeats.
+Implements native AMQP 0-9-1 framing with `PLAIN` auth (defaulting to
+`guest`/`guest` when `username` is omitted for local development),
+`Confirm.Select` publisher confirms (`confirm = true`), persistent
+`delivery_mode = 2` messages, content-type `application/json`,
+`message_id = event_id`, and idle heartbeats.
 
 ```toml
 [[log_sink]]

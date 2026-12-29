@@ -120,7 +120,8 @@ def _encode_uvarint(val):
 
 class MockKafkaBroker:
     def __init__(self, topic, partitions=3, tls_context=None, sasl_user=None, sasl_pass=None,
-                 sasl_mech="SCRAM-SHA-256", fail_produce_count=0, fallback_api_versions_v0=False):
+                 sasl_mech="SCRAM-SHA-256", fail_produce_count=0, fallback_api_versions_v0=False,
+                 node_id=1, cluster_brokers=None, partition_leaders=None):
         self.topic = topic
         self.partitions = partitions
         self.tls_context = tls_context
@@ -129,6 +130,9 @@ class MockKafkaBroker:
         self.sasl_mech = sasl_mech
         self.fail_produce_left = fail_produce_count
         self.fallback_api_versions_v0 = fallback_api_versions_v0
+        self.node_id = node_id
+        self.cluster_brokers = cluster_brokers  # optional list of (node_id, host, port)
+        self.partition_leaders = partition_leaders  # optional dict {pid: leader_node_id}
         self.lock = threading.Lock()
         self.records = []  # list of (partition, key_str, event_dict)
         self.errors = []
@@ -278,14 +282,17 @@ class MockKafkaBroker:
                 elif api_key == 3:  # Metadata v1
                     if not authed:
                         break
-                    host_b = b"127.0.0.1"
+                    brokers_list = self.cluster_brokers if self.cluster_brokers else [(self.node_id, "127.0.0.1", self.port)]
                     tb = self.topic.encode("utf-8")
-                    out = bytearray(struct.pack(">ii", corr_id, 1))
-                    out += struct.pack(">ih", 1, len(host_b)) + host_b + struct.pack(">ih", self.port, -1)
-                    out += struct.pack(">ii", 1, 1)  # controller=1, 1 topic
+                    out = bytearray(struct.pack(">ii", corr_id, len(brokers_list)))
+                    for nid, bhost, bport in brokers_list:
+                        hb = bhost.encode("utf-8")
+                        out += struct.pack(">ih", nid, len(hb)) + hb + struct.pack(">ih", bport, -1)
+                    out += struct.pack(">ii", brokers_list[0][0], 1)  # controller, 1 topic
                     out += struct.pack(">hh", 0, len(tb)) + tb + struct.pack(">Bi", 0, self.partitions)
                     for pid in range(self.partitions):
-                        out += struct.pack(">hiiiiii", 0, pid, 1, 1, 1, 1, 1)
+                        lid = self.partition_leaders[pid] if self.partition_leaders else self.node_id
+                        out += struct.pack(">hiiiiii", 0, pid, lid, 1, lid, 1, lid)
                     self._send_frame(conn, bytes(out))
 
                 elif api_key == 0:  # Produce v3/v7
@@ -340,6 +347,8 @@ class MockKafkaBroker:
                                 rpos = end
                                 parsed.append((pid, key_s, val))
                             if fail_now:
+                                part_resps.append((pid, 6, -1))  # NOT_LEADER_OR_FOLLOWER
+                            elif self.partition_leaders and self.partition_leaders.get(pid) != self.node_id:
                                 part_resps.append((pid, 6, -1))  # NOT_LEADER_OR_FOLLOWER
                             else:
                                 with self.lock:
@@ -491,16 +500,18 @@ class MockAmqpBroker:
                         pending_pub = {"exchange": exch, "routing_key": rkey, "body": bytearray(), "size": None, "props": {}}
                 elif ft == 2 and pending_pub is not None:  # Content Header
                     _, _, body_size, pflags = struct.unpack(">HHQH", pl[:14])
+                    assert pflags == 0x90C0, f"unexpected AMQP 0-9-1 Basic property flags: {pflags:#06x}"
                     pos = 14
                     props = {}
                     if pflags & 0x8000:
                         n = pl[pos]; pos += 1; props["content_type"] = pl[pos:pos + n].decode(); pos += n
                     if pflags & 0x1000:
                         props["delivery_mode"] = pl[pos]; pos += 1
-                    if pflags & 0x0100:
-                        n = pl[pos]; pos += 1; props["message_id"] = pl[pos:pos + n].decode(); pos += n
                     if pflags & 0x0080:
+                        n = pl[pos]; pos += 1; props["message_id"] = pl[pos:pos + n].decode(); pos += n
+                    if pflags & 0x0040:
                         props["timestamp"] = struct.unpack(">Q", pl[pos:pos + 8])[0]; pos += 8
+                    assert pos == len(pl), f"unparsed trailing bytes in AMQP Content Header: {pos} != {len(pl)}"
                     pending_pub["size"] = body_size
                     pending_pub["props"] = props
                 elif ft == 3 and pending_pub is not None:  # Content Body
@@ -539,11 +550,12 @@ class MockAmqpBroker:
 # ---------------------------------------------------------------------------
 
 class MockNatsBroker:
-    def __init__(self, tls_context=None, expected_token=None, jetstream=False, fail_js_503_count=0):
+    def __init__(self, tls_context=None, expected_token=None, jetstream=False, fail_js_503_count=0, tls_first=False):
         self.tls_context = tls_context
         self.expected_token = expected_token
         self.jetstream = jetstream
         self.fail_js_left = fail_js_503_count
+        self.tls_first = tls_first
         self.lock = threading.Lock()
         self.messages = []  # list of (subject, msg_id, event_dict)
         self.errors = []
@@ -613,8 +625,10 @@ class MockNatsBroker:
                 "tls_available": self.tls_context is not None,
                 "auth_required": self.expected_token is not None,
             }
+            if self.tls_context is not None and self.tls_first:
+                conn = self.tls_context.wrap_socket(raw_conn, server_side=True)
             conn.sendall(f"INFO {json.dumps(info)}\r\n".encode("utf-8"))
-            if self.tls_context is not None:
+            if self.tls_context is not None and not self.tls_first:
                 conn = self.tls_context.wrap_socket(raw_conn, server_side=True)
             authed = self.expected_token is None
             sub_sid = "1"
@@ -1158,6 +1172,9 @@ def test_retained_journal_sigkill_and_event_ack_pinning():
         broker.sasl_mech = "PLAIN"
         broker.fail_produce_left = 0
         broker.fallback_api_versions_v0 = False
+        broker.node_id = 1
+        broker.cluster_brokers = None
+        broker.partition_leaders = None
         broker.lock = threading.Lock()
         broker.records = []
         broker.errors = []
@@ -1305,6 +1322,80 @@ def test_simultaneous_webhook_and_kafka_plain():
         close_rx(rx)
 
 
+def test_kafka_multibroker_leader_routing_and_nats_tls_first():
+    """Verify Kafka routes disjoint partitions to distinct leader brokers and NATS tls_handshake_first works."""
+    root = Path(WORK, "multibroker-tlsfirst")
+    root.mkdir()
+    key, cert = make_cert("nats-first.example.org", "IP:127.0.0.1,DNS:localhost")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+
+    # Two Kafka brokers owning disjoint partitions: broker1 leads 0 & 2, broker2 leads 1.
+    # BloodMTA is only configured with broker1 as bootstrap; it must discover & produce to broker2 for partition 1!
+    b1 = MockKafkaBroker(topic="multi.events", partitions=3, node_id=1)
+    b2 = MockKafkaBroker(topic="multi.events", partitions=3, node_id=2)
+    cluster = [(1, "127.0.0.1", b1.port), (2, "127.0.0.1", b2.port)]
+    leaders = {0: 1, 1: 2, 2: 1}
+    b1.cluster_brokers = cluster
+    b1.partition_leaders = leaders
+    b2.cluster_brokers = cluster
+    b2.partition_leaders = leaders
+
+    nats_first = MockNatsBroker(tls_context=ctx, expected_token="tok-tlsfirst", jetstream=True, tls_first=True)
+    rx_port = free_port()
+    rx = Receiver(rx_port)
+    smtp_port = free_port()
+    cfg = root / "mta.toml"
+    cfg.write_text(
+        f'hostname = "mx.example.org"\n'
+        f'listen = ["127.0.0.1:{smtp_port}"]\n'
+        f'relay_from = ["127.0.0.1"]\n'
+        f'spool = "{root / "spool"}"\n'
+        f'smart_host = "127.0.0.1"\n'
+        f'remote_port = {rx_port}\n'
+        f'outbound_tls = "off"\n\n'
+        f'[[log_sink]]\n'
+        f'name = "kafka-multi"\n'
+        f'kind = "kafka"\n'
+        f'brokers = ["127.0.0.1:{b1.port}"]\n'
+        f'topic = "multi.events"\n'
+        f'partition_key = "none"\n'
+        f'events = ["delivered"]\n'
+        f'batch_size = 6\n'
+        f'flush_ms = 50\n\n'
+        f'[[log_sink]]\n'
+        f'name = "nats-tlsfirst"\n'
+        f'kind = "nats"\n'
+        f'url = "tls://127.0.0.1:{nats_first.port}"\n'
+        f'ca_file = "{cert}"\n'
+        f'tls_handshake_first = true\n'
+        f'token_env = "NATS_TF_TOK"\n'
+        f'subject = "mail.tf"\n'
+        f'jetstream = true\n'
+        f'events = ["delivered"]\n'
+        f'flush_ms = 50\n'
+    )
+    try:
+        with run_mta(cfg, env={"NATS_TF_TOK": "tok-tlsfirst"}):
+            for i in range(6):
+                send_smtp(smtp_port, "sender@example.org", [f"u{i}@example.net"])
+            wait_until(lambda: len(b1.records) + len(b2.records) >= 6, desc="6 events split across 2 Kafka leaders")
+            wait_until(lambda: len(nats_first.messages) >= 6, desc="6 events delivered over NATS tls_handshake_first")
+            assert not b1.errors, b1.errors
+            assert not b2.errors, b2.errors
+            assert not nats_first.errors, nats_first.errors
+            # Verify disjoint partition leadership: b1 only received partitions 0/2, b2 only received partition 1!
+            assert len(b1.records) == 4, b1.records
+            assert len(b2.records) == 2, b2.records
+            assert all(pid in (0, 2) for pid, _, _ in b1.records)
+            assert all(pid == 1 for pid, _, _ in b2.records)
+    finally:
+        b1.close()
+        b2.close()
+        nats_first.close()
+        close_rx(rx)
+
+
 def main():
     try:
         test_kafka_tls_scram_partitioning_and_metrics()
@@ -1312,6 +1403,7 @@ def main():
         test_nats_core_and_jetstream_tls_token_auth()
         test_retained_journal_sigkill_and_event_ack_pinning()
         test_simultaneous_webhook_and_kafka_plain()
+        test_kafka_multibroker_leader_routing_and_nats_tls_first()
         test_check_json_and_secret_redaction()
         print("log_sinks: ok")
     finally:
