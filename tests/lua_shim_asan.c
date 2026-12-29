@@ -300,6 +300,175 @@ static void test_security_regressions(void) {
     obuf[got] = '\0';
     assert(strstr((const char *)obuf, "\\uFFFD") != NULL);
     blodmta_lua_free(vm);
+
+    /* 8. Coroutine hook-count reset bypasses (nested create/wrap + single reused yielding coroutine) */
+    static const char s_coro_nested[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 200 do\n"
+        "    local co = coroutine.create(function()\n"
+        "      local s = 0\n"
+        "      for j = 1, 500 do s = s + j end\n"
+        "      return s\n"
+        "    end)\n"
+        "    coroutine.resume(co)\n"
+        "  end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_coro_nested, sizeof(s_coro_nested) - 1,
+                           (const uint8_t *)"cn.lua", 6, 5000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_coro_wrap_nested[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 200 do\n"
+        "    local w = coroutine.wrap(function()\n"
+        "      local s = 0\n"
+        "      for j = 1, 500 do s = s + j end\n"
+        "      return s\n"
+        "    end)\n"
+        "    w()\n"
+        "  end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_coro_wrap_nested, sizeof(s_coro_wrap_nested) - 1,
+                           (const uint8_t *)"cwn.lua", 7, 5000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_coro_reused[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local co = coroutine.create(function()\n"
+        "    local s = 0\n"
+        "    while true do\n"
+        "      for j = 1, 300 do s = s + j end\n"
+        "      coroutine.yield(s)\n"
+        "    end\n"
+        "  end)\n"
+        "  for i = 1, 200 do\n"
+        "    local ok = coroutine.resume(co)\n"
+        "    if not ok then break end\n"
+        "  end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_coro_reused, sizeof(s_coro_reused) - 1,
+                           (const uint8_t *)"cr.lua", 6, 5000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    /* 9. OOM inside pcall (shrinkstack), pcall+<close>, xpcall, and coroutine.close MUST NOT be swallowed */
+    static const char s_pcall_oom_shrink[] =
+        "local function deep(n)\n"
+        "  if n > 0 then return deep(n - 1) end\n"
+        "  local t = {}\n"
+        "  for i = 1, 10000 do t[i] = string.rep('Z', 1024) end\n"
+        "  return t\n"
+        "end\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local ok, e = pcall(deep, 60)\n"
+        "  return { accept = true, meta = { ok = tostring(ok), err = tostring(e) } }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_pcall_oom_shrink, sizeof(s_pcall_oom_shrink) - 1,
+                           (const uint8_t *)"po1.lua", 7, 500000, 512 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -5 && blodmta_lua_is_poisoned(vm) == 1);
+    blodmta_lua_free(vm);
+
+    static const char s_pcall_oom_tbc[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local ok, e = pcall(function()\n"
+        "    local guard <close> = setmetatable({}, { __close = function()\n"
+        "      local small = { 1, 2, 3 }\n"
+        "      return #small\n"
+        "    end })\n"
+        "    local t = {}\n"
+        "    for i = 1, 10000 do t[i] = string.rep('Q', 1024) end\n"
+        "    return guard, t\n"
+        "  end)\n"
+        "  return { accept = true, meta = { ok = tostring(ok), err = tostring(e) } }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_pcall_oom_tbc, sizeof(s_pcall_oom_tbc) - 1,
+                           (const uint8_t *)"po2.lua", 7, 500000, 512 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -5 && blodmta_lua_is_poisoned(vm) == 1);
+    blodmta_lua_free(vm);
+
+    static const char s_coclose_oom[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local co = coroutine.create(function()\n"
+        "    local outer <close> = setmetatable({}, { __close = function() local x = {1}; return #x end })\n"
+        "    local inner <close> = setmetatable({}, { __close = function()\n"
+        "      local t = {}\n"
+        "      for i = 1, 10000 do t[i] = string.rep('W', 1024) end\n"
+        "    end })\n"
+        "    coroutine.yield(outer, inner)\n"
+        "  end)\n"
+        "  coroutine.resume(co)\n"
+        "  local ok, e = coroutine.close(co)\n"
+        "  return { accept = true, meta = { ok = tostring(ok), err = tostring(e) } }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_coclose_oom, sizeof(s_coclose_oom) - 1,
+                           (const uint8_t *)"po3.lua", 7, 500000, 512 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -5 && blodmta_lua_is_poisoned(vm) == 1);
+    blodmta_lua_free(vm);
+
+    /* 10. json_encode DAG of cleared sparse tables MUST obey instruction AND pure wall-clock timeout limits */
+    static const char s_json_dag[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local empty = {}\n"
+        "  for i = 1, 8000 do empty[i] = 1 end\n"
+        "  for i = 1, 8000 do empty[i] = nil end\n"
+        "  local cur = empty\n"
+        "  for lvl = 1, 18 do cur = { cur, cur } end\n"
+        "  local s = kumo.json_encode(cur)\n"
+        "  return { accept = true, meta = { n = tostring(#s) } }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_json_dag, sizeof(s_json_dag) - 1,
+                           (const uint8_t *)"jdag.lua", 8, 2000000, 4 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    /* Pure wall-clock timeout (max_instructions = 0) on JSON DAG */
+    assert(blodmta_lua_new((const uint8_t *)s_json_dag, sizeof(s_json_dag) - 1,
+                           (const uint8_t *)"jdag2.lua", 9, 0, 4 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -4);
+    blodmta_lua_free(vm);
+
+    /* 11. kumo.reject table exposes zero internal lightuserdata keys to pairs() */
+    static const char s_reject_opaque[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local ok, e = pcall(function() kumo.reject(550, '5.7.1 Opaque') end)\n"
+        "  assert(not ok and type(e) == 'table')\n"
+        "  for k, _ in pairs(e) do\n"
+        "    assert(type(k) == 'string', 'unexpected key type: ' .. type(k))\n"
+        "  end\n"
+        "  e.code = 250; e.message = 'tampered'\n"
+        "  error(e)\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_reject_opaque, sizeof(s_reject_opaque) - 1,
+                           (const uint8_t *)"rop.lua", 7, 50000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 2 && olen > 0);
+    got = blodmta_lua_read_out(vm, obuf, sizeof(obuf) - 1);
+    assert(got > 0);
+    obuf[got] = '\0';
+    assert(strstr((const char *)obuf, "550") != NULL && strstr((const char *)obuf, "Opaque") != NULL);
+    blodmta_lua_free(vm);
 }
 
 int main(void) {
