@@ -118,6 +118,20 @@ pub fn CoordinatorApi.serve(mut c: CoordinatorApi, listener: std.os.Fd, stop: st
     if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return }
     if (try std.sys.Poll.register(mut poller, lfd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))) is .Err(_) { return }
 
+    let coord_waker = poller.waker(std.sys.WAKE_TOKEN) catch { _ => return }
+    let coord_wake = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.Some(move coord_waker))
+    defer {
+        std.sync.Shared.with_mutex(coord_wake, { mut slot =>
+            if std.mem.replace(mut slot, .None) is .Some(w) { w.release() }
+        })
+        release_coord_wake(move coord_wake)
+    }
+    let async_rx = std.sync.Channel.new<CoordAsyncReply>(API_CONNECTIONS * 2)
+    defer {
+        std.sync.Channel.close(async_rx)
+        std.sync.Channel.release(move async_rx)
+    }
+
     let clients = Vec.new<ApiClient>()
     let events = Vec.new<std.sys.PollEvent>()
     let serial: u32 = 1
@@ -131,10 +145,25 @@ pub fn CoordinatorApi.serve(mut c: CoordinatorApi, listener: std.os.Fd, stop: st
                 coord_accept(mut c, listener, mut poller, mut clients, mut serial, now)
                 continue
             }
+            if tok == std.sys.WAKE_TOKEN.raw {
+                continue
+            }
             let idx = (tok >> 32) & 0xFF_FFFF
             let ser = (tok & 0xFFFF_FFFF).to_u32()
             if idx >= clients.len() || !clients[idx].link.live || clients[idx].link.serial != ser { continue }
-            coord_client_event(mut c, mut poller, mut clients, idx, ev, now, stop)
+            coord_client_event(mut c, mut poller, mut clients, idx, ev, now, stop, async_rx, coord_wake)
+        }
+        // Drain completed async worker replies without waiting for the next poll tick.
+        while async_rx.try_recv() is .Ok(done) {
+            let idx = done.client_idx
+            if idx < clients.len() && clients[idx].link.live && clients[idx].link.serial == done.serial && clients[idx].working {
+                clients[idx].working = false
+                if (try std.sys.Poll.register(mut poller, clients[idx].link.fd, coord_token(idx, clients[idx].link.serial), std.sys.Interest.of(.Writable))) is .Err(_) {
+                    coord_close_client(mut c, mut poller, mut clients[idx])
+                } else {
+                    coord_reply_client(mut c, mut poller, mut clients[idx], idx, done.answer, stop)
+                }
+            }
         }
         // Expire idle/stalled API connections.
         for i in 0..clients.len() {
@@ -170,6 +199,7 @@ priv fn coord_close_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
     clear_input(mut cl)
     cl.link.out.clear()
     cl.request = .None
+    cl.working = false
     cl.sending = false
     cl.reuse = false
     cl.awaiting_proxy = false
@@ -274,7 +304,46 @@ priv fn receive_coord(mut cl: ApiClient, limit: u64) -> Got needs { std.sys.Net 
     receive_upto(cl.link, mut cl.input, limit)
 }
 
-priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut clients: Vec<ApiClient>, i: u64, ev: std.sys.PollEvent, now: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } {
+priv fn coord_async_shard(mut c: CoordinatorApi, api: ApiConfig, request: HttpRequest) -> Option<u64> {
+    if c.workers == 0 || !request.authorized || is_admin_path(request.path) { return .None }
+    if request.method == "POST" && request.path == "/v1/receipts/lookup" { return .None }
+    if request.method == "GET" {
+        if request.path == "/v1/capabilities" || request.path == "/v1/health" || request.path == "/v1/metrics" {
+            return .None
+        }
+        if (try request.path.strip_prefix("/v1/submissions/")) is .Ok(rest) {
+            let key = rest.strip_suffix("/queue") ?? rest
+            if !valid_key(key) { return .None }
+            return .Some(worker_shard_for_key(api.login.username, key, c.workers))
+        }
+        return .None
+    }
+    if request.path == "/v1/validate" && request.method == "POST" {
+        let shard = c.rr % c.workers
+        c.rr = c.rr.wrapping_add(1)
+        return .Some(shard)
+    }
+    let shard = if !request.key.is_empty() {
+        worker_shard_for_key(api.login.username, request.key, c.workers)
+    } else { 0u64 }
+    .Some(shard)
+}
+
+priv fn coord_client_event(
+    mut c: CoordinatorApi,
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ApiClient>,
+    i: u64,
+    ev: std.sys.PollEvent,
+    now: u64,
+    stop: std.sync.Atomic<bool>,
+    async_rx: std.sync.Channel<CoordAsyncReply>,
+    coord_wake: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } {
+    if clients[i].working {
+        if ev.error || ev.hangup { coord_close_client(mut c, mut poller, mut clients[i]) }
+        return
+    }
     if clients[i].sending || clients[i].link.closing {
         if ev.error || ev.hangup { coord_close_client(mut c, mut poller, mut clients[i]) }
         else if ev.writable { coord_flush_client(mut c, mut poller, mut clients[i], i, stop) }
@@ -378,6 +447,33 @@ priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
     clients[i].reuse = api_cfg.keep_alive && !req.close && !stop.load(.Acquire)
     clients[i].link.deadline_ms = now + API_TIMEOUT_MS
     clear_input(mut clients[i])
+    if coord_async_shard(mut c, api_cfg, req) is .Some(shard) && shard < c.rpc_sinks.len() {
+        let rpc = WorkerRpc {
+            op: .HttpRoute { request: move req, at_ms: now },
+            reply: .Async {
+                sink: async_rx.sink(),
+                wake: coord_wake.share(),
+                client_idx: i,
+                serial: clients[i].link.serial,
+            },
+        }
+        match c.rpc_sinks[shard].try_send(move rpc) {
+            .Ok(_) => {
+                c.wakers[shard].wake()
+                clients[i].working = true
+                let _ = try std.sys.Poll.deregister(mut poller, clients[i].link.fd)
+            }
+            .Err(.Full { item }) => {
+                release_worker_rpc(move item)
+                coord_reply_client(mut c, mut poller, mut clients[i], i, problem(503, "inbound_busy", "request", true), stop)
+            }
+            .Err(.Closed { item }) => {
+                release_worker_rpc(move item)
+                coord_reply_client(mut c, mut poller, mut clients[i], i, problem(503, "shutting_down", "request", true), stop)
+            }
+        }
+        return
+    }
     let ans = coord_route(mut c, api_cfg, move req, now)
     coord_reply_client(mut c, mut poller, mut clients[i], i, ans, stop)
 }
@@ -389,7 +485,7 @@ priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
 priv fn coord_call_worker(c: CoordinatorApi, worker: u64, move op: WorkerOp) -> Option<WorkerReply> {
     if worker >= c.rpc_sinks.len() { return .None }
     let ch = std.sync.Channel.new<WorkerReply>(1)
-    let rpc = WorkerRpc { op: move op, reply: ch.sink() }
+    let rpc = WorkerRpc { op: move op, reply: .Sync { sink: ch.sink() } }
     match c.rpc_sinks[worker].send(move rpc) {
         .Ok(_) => c.wakers[worker].wake()
         .Err(.Closed { item }) | .Err(.Full { item }) => {
@@ -410,7 +506,7 @@ priv fn coord_fanout(c: CoordinatorApi, make_op: |u64| -> WorkerOp) -> Vec<Optio
     let channels = Vec.new_linear<std.sync.Channel<WorkerReply>>()
     for i in 0..n {
         let ch = std.sync.Channel.new<WorkerReply>(1)
-        let rpc = WorkerRpc { op: make_op(i), reply: ch.sink() }
+        let rpc = WorkerRpc { op: make_op(i), reply: .Sync { sink: ch.sink() } }
         match c.rpc_sinks[i].send(move rpc) {
             .Ok(_) => c.wakers[i].wake()
             .Err(.Closed { item }) | .Err(.Full { item }) => {
