@@ -192,118 +192,50 @@ addEventListener('hashchange', revealSetup);
 document.querySelector('a[href="#api-setup"]').onclick = () => { byId("api-setup").open = true; };
 revealSetup();
 
-// ASCII blood drip & bath backdrop behind hero
+// Whisper-subtle dark crimson ink field behind hero (blood-lang style)
 (function initBloodField() {
   const cv = byId('blood-field');
   if (!cv) return;
   const ctx = cv.getContext('2d');
   if (!ctx) return;
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const cellW = 11;
-  const cellH = 15;
-  const trailGlyphs = ['█', '▓', '▒', '░', ':', '.', ' '];
-  let cols = 0, rows = 0, streams = [], ripples = [], dpr = 1;
+  let w = 0, h = 0, dpr = 1;
 
-  function seed(i, randomY) {
-    const len = 5 + ((i * 7 + Math.floor(Math.random() * 14)) % 16);
-    const speed = 1.6 + Math.random() * 4.4;
-    const active = Math.random() < 0.34;
-    return {
-      y: randomY ? Math.random() * (rows + 10) - 6 : -Math.random() * 24 - 2,
-      speed,
-      len,
-      active,
-      phase: Math.random() * Math.PI * 2,
-      w: Math.random() < 0.25 ? 2 : 1,
-    };
-  }
+  const blooms = [
+    { bx: 0.24, by: 0.30, rx: 0.32, ry: 0.45, ax: 0.03, ay: 0.03, sp: 0.10, ph: 0.0, c: [120, 10, 26], a: 0.22 },
+    { bx: 0.72, by: 0.44, rx: 0.30, ry: 0.40, ax: 0.035, ay: 0.025, sp: 0.08, ph: 2.4, c: [96, 8, 22], a: 0.16 },
+    { bx: 0.48, by: 0.20, rx: 0.24, ry: 0.32, ax: 0.025, ay: 0.02, sp: 0.12, ph: 4.3, c: [148, 16, 36], a: 0.12 },
+  ];
 
   function resize() {
     const rect = cv.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     dpr = Math.min(devicePixelRatio || 1, 2);
-    cv.width = Math.round(rect.width * dpr);
-    cv.height = Math.round(rect.height * dpr);
+    w = rect.width;
+    h = rect.height;
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    cols = Math.ceil(rect.width / cellW);
-    rows = Math.ceil(rect.height / cellH);
-    streams = Array.from({ length: cols }, (_, i) => seed(i, true));
-    ripples = new Float32Array(cols);
   }
 
   function draw(t) {
-    const w = cv.width / dpr;
-    const h = cv.height / dpr;
     ctx.clearRect(0, 0, w, h);
-    ctx.font = '600 13px "IBM Plex Mono", ui-monospace, monospace';
-    ctx.textBaseline = 'top';
-
     const sec = t * 0.001;
-    // Top oozing curtain + pooling blood bath at bottom
-    const bathBase = rows - 4;
-    for (let x = 0; x < cols; x++) {
-      const s = streams[x];
-      const px = x * cellW;
-
-      // Top uneven viscous fringe
-      const fringe = 1.6 + Math.sin(x * 0.41 + sec * 0.6) * 1.1 + Math.sin(x * 0.17 - sec * 0.35) * 1.2;
-      for (let r = 0; r < fringe; r++) {
-        ctx.fillStyle = r < 1 ? 'rgba(138, 16, 36, 0.55)' : 'rgba(220, 31, 58, 0.32)';
-        ctx.fillText(r < 1 ? '▓' : '▒', px, r * cellH);
-      }
-
-      // Falling ASCII blood drips
-      if (s.active) {
-        const head = Math.floor(s.y);
-        for (let k = 0; k < s.len; k++) {
-          const r = head - k;
-          if (r < 0 || r >= rows) continue;
-          const fade = 1 - k / s.len;
-          const ch = k === 0 ? '●' : k === 1 ? '▼' : trailGlyphs[Math.min(trailGlyphs.length - 1, Math.floor((k / s.len) * trailGlyphs.length))];
-          if (ch === ' ') continue;
-          const alpha = k === 0 ? 0.85 : 0.12 + fade * 0.48;
-          ctx.fillStyle = k <= 1 ? `rgba(237, 16, 55, ${alpha})` : `rgba(170, 18, 42, ${alpha})`;
-          ctx.fillText(ch, px, r * cellH);
-        }
-      }
-
-      // Bottom shimmering blood bath + surface ripples
-      const wave = Math.sin(x * 0.22 + sec * 1.4) * 0.8 + Math.cos(x * 0.09 - sec * 0.8) * 0.6 + ripples[x];
-      const surface = Math.max(bathBase - 2, bathBase + wave);
-      for (let r = Math.floor(surface); r < rows; r++) {
-        const depth = r - surface;
-        const ch = depth < 0.7 ? '~' : depth < 1.6 ? '░' : depth < 2.6 ? '▒' : '▓';
-        const alpha = depth < 0.7 ? 0.65 : Math.min(0.55, 0.22 + depth * 0.1);
-        ctx.fillStyle = depth < 0.7 ? `rgba(237, 16, 55, ${alpha})` : `rgba(130, 14, 34, ${alpha})`;
-        ctx.fillText(ch, px, r * cellH);
-      }
-      ripples[x] *= 0.92;
+    for (let i = 0; i < blooms.length; i++) {
+      const p = blooms[i];
+      const cx = (p.bx + Math.sin(sec * p.sp + p.ph) * p.ax) * w;
+      const cy = (p.by + Math.cos(sec * p.sp * 0.8 + p.ph) * p.ay) * h;
+      const r = Math.max(w * p.rx, h * p.ry);
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+      g.addColorStop(0, `rgba(${p.c[0]}, ${p.c[1]}, ${p.c[2]}, ${p.a})`);
+      g.addColorStop(0.55, `rgba(${p.c[0]}, ${p.c[1]}, ${p.c[2]}, ${p.a * 0.28})`);
+      g.addColorStop(1, `rgba(${p.c[0]}, ${p.c[1]}, ${p.c[2]}, 0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
     }
   }
 
-  let last = 0;
   function tick(t) {
-    const dt = last ? Math.min(0.05, (t - last) * 0.001) : 0.016;
-    last = t;
-    for (let x = 0; x < cols; x++) {
-      const s = streams[x];
-      if (!s.active) {
-        if (Math.random() < dt * 0.08) {
-          streams[x] = seed(x, false);
-          streams[x].active = true;
-        }
-        continue;
-      }
-      s.y += s.speed * dt * 2.2;
-      if (s.y >= rows - 4 && s.y - s.speed * dt * 2.2 < rows - 4) {
-        for (let d = -2; d <= 2; d++) {
-          if (x + d >= 0 && x + d < cols) ripples[x + d] -= (3 - Math.abs(d)) * 0.35;
-        }
-      }
-      if (s.y - s.len > rows) {
-        streams[x] = seed(x, false);
-      }
-    }
     draw(t);
     if (!reduced) requestAnimationFrame(tick);
   }
