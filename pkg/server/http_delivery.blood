@@ -65,28 +65,29 @@ pub struct DeliveryWorkers {
     priv answers: std.sync.Shared<std.sync.Mutex<Vec<DeliveryDone>>>
     priv wake: std.sys.Waker
     priv routes: Vec<HttpDelivery>
-    priv signing: Vec<dkim.Setup>
-    priv policy_hash: str
+    priv live: LiveConfig
 }
 
 pub fn Server.delivery_workers(mut s: Server) -> Option<DeliveryWorkers> fails { std.sys.IoError } {
     let width = s.config.delivery_workers()
     if width == 0 { return .None }
     let wake = s.waker()?
+    let live = ensure_live_config(mut s)
     let jobs = std.sync.Channel.new<DeliveryJob>(width)
     let answers = std.sync.Shared.new_mutex<Vec<DeliveryDone>>([])
     let pool = DeliveryPool { jobs: jobs.sink(), answers: answers.share() }
     release_delivery_pool(std.mem.replace(mut s.delivery_pool, .Some(move pool)))
     .Some(DeliveryWorkers {
         width, jobs, answers, wake, routes: s.config.http_delivery.clone(),
-        signing: s.config.signing.clone(), policy_hash: s.config.signing_policy.clone(),
+        live: move live,
     })
 }
 
 pub fn DeliveryWorkers.stop(w: DeliveryWorkers) { std.sync.Channel.close(w.jobs) }
 
 pub fn DeliveryWorkers.release(move w: DeliveryWorkers) {
-    let DeliveryWorkers { jobs, answers, wake, .. } = move w
+    let DeliveryWorkers { jobs, answers, wake, live, .. } = move w
+    release_live_config_val(move live)
     std.sync.Channel.release(move jobs)
     std.sync.Shared.release_mutex(move answers)
     wake.release()
@@ -257,14 +258,24 @@ priv fn post_message(target: HttpDelivery, message: mta.Outbound, mut cache: dns
 /// Run with a separate TLS layer per worker. Failed local initialization defers mail.
 pub fn DeliveryWorkers.run(w: DeliveryWorkers, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
     needs { dkim.Signer, policy.Policy, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } {
+    let (pin, snap) = live_register_pin(w.live)
+    defer {
+        live_end_job(pin)
+        std.sync.Shared.release_atomic(move pin)
+    }
     while !stop.load(.Acquire) {
         let job = w.jobs.recv() catch { _ => return }
         if stop.load(.Acquire) { return }
         let status: u16 = 0
         job.item = match std.mem.replace(mut job.item, .Empty) {
-            .Sign { job: unsigned } => match unsigned.sign(w.signing, w.policy_hash) {
-                .Ok(message) => .Send { message }
-                .Err(original) => .Sign { job: original }
+            .Sign { job: unsigned } => {
+                live_begin_job(w.live, pin, mut snap)
+                let res = match unsigned.sign_allowing(snap.config.signing, snap.config.signing_policy, snap.prior_policies.view_of()) {
+                    .Ok(message) => mta.Next.Send { message }
+                    .Err(original) => mta.Next.Sign { job: original }
+                }
+                live_end_job(pin)
+                move res
             }
             other => move other
         }
