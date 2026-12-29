@@ -373,10 +373,93 @@ priv fn sync_webhook_acks(mut s: Server) needs { std.sys.Fs } {
     }
 }
 
-/// Takes per-endpoint worker hubs and a flush monitor (call once after `Server.start`).
-pub fn Server.take_webhook_hubs(mut s: Server) -> (Vec<WebhookHub>, Option<WebhookMonitor>) needs { std.sys.Fs } {
+/// Opens WAL-backed webhook state at `dir` without requiring a single-writer spool engine
+/// (used by multi-worker coordinator mode so all workers share one WAL and one worker per endpoint).
+priv fn start_webhooks_wal_only(config: Config, dir: str) -> WebhookState needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StartError } {
+    if config.webhooks.is_empty() { fail .Spool { why: .BadOption } }
+    let sources = source_addresses(config.sources.view_of())
+    let seed_bytes = std.sys.Random.bytes(32) catch { _ => fail .Listen { kind: .Invalid } }
+    let seed = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_bytes[i] }
+    let (writer, snap) = webhook.WalWriter.open(dir, seed) catch {
+        std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+    }
+    let stream = snap.stream.clone()
+    let wm = WebhookWatermark {
+        journal_mode: false, stream: snap.stream, total_events: snap.total_events,
+        total_bytes: snap.total_bytes, wal_segments: snap.segments,
+    }
+    let wal: Option<webhook.WalWriter> = .Some(move writer)
+    errdefer { match move wal { .Some(w) => w.close(), .None => {} } }
+    let metrics_vec = Vec.with_capacity<WebhookMetrics>(config.webhooks.len())
+    let wakes = Vec.new_linear<std.sync.Sink<u8>>()
+    errdefer { for s in move wakes { std.sync.Sink.release(move s) } }
+    let receivers = Vec.new_linear<std.sync.Channel<u8>>()
+    errdefer { for ch in move receivers { std.sync.Channel.release(move ch) } }
+    let endpoints = Vec.with_capacity<str>(config.webhooks.len())
+    let now = now_ms()
+    for ep in config.webhooks {
+        let loaded = webhook.load_consumer_position(dir, ep.name) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        let pos = match loaded {
+            .Some(existing) => {
+                if existing.source != webhook.SOURCE_WAL { fail .Spool { why: .Corrupt } }
+                if !existing.stream.is_empty() && !stream.is_empty() && existing.stream != stream {
+                    fail .Spool { why: .Corrupt }
+                }
+                existing
+            }
+            .None => {
+                let init = webhook.ConsumerPosition {
+                    endpoint: ep.name.clone(),
+                    consumer: webhook.consumer_name(ep.name),
+                    source: webhook.SOURCE_WAL.clone(),
+                    stream: stream.clone(),
+                    acknowledged_cursor: 0,
+                    acknowledged_event_seq: 0,
+                    updated_ms: now,
+                }
+                webhook.save_consumer_position(dir, init) catch {
+                    std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+                }
+                init
+            }
+        }
+        metrics_vec.push(WebhookMetrics {
+            endpoint: ep.name.clone(),
+            acked_segment: pos.acknowledged_segment,
+            acked_offset: pos.acknowledged_offset,
+            acked_source_events: pos.acknowledged_event_seq,
+        })
+        let ch = std.sync.Channel.new<u8>(1)
+        wakes.push_linear(ch.sink())
+        receivers.push_linear(move ch)
+        endpoints.push(ep.name.clone())
+    }
+    WebhookState {
+        spool_dir: dir.clone(),
+        journal_mode: false,
+        wal: move wal,
+        sources,
+        smart_host_name: config.smart_host_name.clone(),
+        smart_host_addr: config.smart_host_addr.clone(),
+        watermark: std.sync.Shared.new_mutex<WebhookWatermark>(move wm),
+        metrics: std.sync.Shared.new_mutex<Vec<WebhookMetrics>>(move metrics_vec),
+        pending_acks: std.sync.Shared.new_mutex<Vec<webhook.ConsumerAckEvent>>([]),
+        wakes: move wakes,
+        receivers: move receivers,
+        endpoints,
+        initial_acks: [],
+        stream_registered: !stream.is_empty(),
+        journal_events: 0,
+        journal_bytes: 0,
+        admin_len: 0,
+    }
+}
+
+priv fn take_webhook_hubs_from(mut wh: WebhookState) -> (Vec<WebhookHub>, Option<WebhookMonitor>) {
     let hubs = Vec.new_linear<WebhookHub>()
-    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return (move hubs, .None) }
     let recs = std.mem.replace(mut wh.receivers, Vec.new_linear<std.sync.Channel<u8>>())
     for ch in move recs {
         hubs.push_linear(WebhookHub {
@@ -397,9 +480,16 @@ pub fn Server.take_webhook_hubs(mut s: Server) -> (Vec<WebhookHub>, Option<Webho
         watermark: wh.watermark.share(),
         metrics: wh.metrics.share(),
     }
+    (move hubs, .Some(move mon))
+}
+
+/// Takes per-endpoint worker hubs and a flush monitor (call once after `Server.start`).
+pub fn Server.take_webhook_hubs(mut s: Server) -> (Vec<WebhookHub>, Option<WebhookMonitor>) needs { std.sys.Fs } {
+    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return (Vec.new_linear<WebhookHub>(), .None) }
+    let (hubs, mon) = take_webhook_hubs_from(mut wh)
     let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
     match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
-    (move hubs, .Some(move mon))
+    (move hubs, move mon)
 }
 
 priv fn convert_detail(move d: mta.DetailedEvent, sources: [webhook.SourceAddress]) -> webhook.Event {
@@ -561,15 +651,47 @@ priv fn publish_webhooks_with(mut s: Server, move extra: Vec<webhook.Event>, mov
     }
 }
 
-/// Reclaims old internal WAL segments acknowledged by every endpoint (non-v8/v9 only).
-/// Never touches mail spool segments.
-priv fn reclaim_webhook_wal(mut s: Server) needs { std.sys.Fs } {
-    if s.webhooks is .None { return }
-    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return }
-    defer {
-        let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
-        match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
+priv fn publish_webhook_wal_state(mut wh: WebhookState, move extra: Vec<webhook.Event>, move details: Vec<mta.DetailedEvent>) -> bool needs { std.sys.Fs } {
+    for ev in move extra {
+        if wh.wal_retry.len() < 4096 { wh.wal_retry.push(move ev) }
     }
+    if details.is_empty() && wh.wal_retry.is_empty() { return false }
+    let converted = std.mem.replace(mut wh.wal_retry, Vec.new<webhook.Event>())
+    for d in move details { converted.push(convert_detail(move d, wh.sources.view_of())) }
+    let snap_opt: Option<webhook.WalSnapshot> = .None
+    let disk_err = false
+    if std.mem.replace(mut wh.wal, .None) is .Some(writer) {
+        match try writer.append_batch(converted.view_of(), true) {
+            .Ok(snap) => {
+                wh.wal_failed = false
+                snap_opt = .Some(move snap)
+            }
+            .Err(_) => {
+                wh.wal_errors = wh.wal_errors.saturating_add(1)
+                if !wh.wal_failed {
+                    wh.wal_failed = true
+                    disk_err = true
+                }
+                let keep = std.num.min(converted.len(), 4096)
+                for i in 0..keep { wh.wal_retry.push(converted[i].clone()) }
+            }
+        }
+        let prev = std.mem.replace(mut wh.wal, .Some(move writer))
+        match move prev { .Some(old) => old.close(), .None => {} }
+    }
+    if move snap_opt is .Some(snap) {
+        std.sync.Shared.with_mutex(wh.watermark, { mut wm =>
+            wm.stream = snap.stream
+            wm.total_events = snap.total_events
+            wm.total_bytes = snap.total_bytes
+            wm.wal_segments = snap.segments
+        })
+        for sink in wh.wakes { let _ = sink.try_send(1u8) }
+    }
+    disk_err
+}
+
+priv fn reclaim_webhook_wal_state(mut wh: WebhookState) needs { std.sys.Fs } {
     if wh.journal_mode { return }
     let min_seg = std.sync.Shared.with_mutex(wh.metrics, { mut list =>
         let floor = std.u64.MAX
@@ -589,9 +711,27 @@ priv fn reclaim_webhook_wal(mut s: Server) needs { std.sys.Fs } {
     }
 }
 
+/// Reclaims old internal WAL segments acknowledged by every endpoint (non-v8/v9 only).
+/// Never touches mail spool segments.
+priv fn reclaim_webhook_wal(mut s: Server) needs { std.sys.Fs } {
+    if s.shared_webhooks is .Some(sw) { sw.reclaim(); return }
+    if s.webhooks is .None { return }
+    let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return }
+    defer {
+        let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
+        match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
+    }
+    reclaim_webhook_wal_state(mut wh)
+}
+
 /// Emits Prometheus webhook metrics into `out` when at least one endpoint is configured.
 priv fn append_webhook_metrics(mut out: std.bytes.Bytes, s: Server, now: u64) {
+    if s.shared_webhooks is .Some(sw) { sw.append_metrics(mut out, now); return }
     let .Some(wh) = s.webhooks else { return }
+    append_webhook_metrics_state(mut out, wh, now)
+}
+
+priv fn append_webhook_metrics_state(mut out: std.bytes.Bytes, wh: WebhookState, now: u64) {
     let (total_events, journal_mode, j_marks, w_segs, stream_present) = std.sync.Shared.with_mutex(wh.watermark, { mut wm =>
         (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone(), !wm.stream.is_empty())
     })

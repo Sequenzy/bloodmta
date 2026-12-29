@@ -65,6 +65,14 @@ pub struct Config {
     pub sources: Vec<Source> = []
     /// Exact routing domains that use HTTP in place of SMTP.
     pub http_delivery: Vec<HttpDelivery> = []
+    /// Per-domain RFC 2033 LMTP delivery routes (TCP, STARTTLS, implicit TLS, or Unix socket).
+    pub lmtp_delivery: Vec<LmtpDelivery> = []
+    /// Optional LMTP smart-host endpoint when `smart_host` uses an `lmtp://`, `lmtps://`, or `lmtp+unix://` URI.
+    pub smart_host_lmtp: Option<LmtpEndpoint> = .None
+    /// Default outbound wire protocol (`Smtp` or RFC 2033 `Lmtp`).
+    pub default_protocol: policy.DeliveryProtocol = .Smtp
+    /// Default max recipients per LMTP DATA transaction for smart-host LMTP mode.
+    pub lmtp_max_recipients: u32 = DEFAULT_LMTP_MAX_RECIPIENTS
     /// Optional remote webhook endpoints for committed mail events.
     pub webhooks: Vec<webhook.EndpointConfig> = []
     /// Optional external streaming log sinks (Kafka, AMQP 0-9-1, NATS/JetStream).
@@ -194,6 +202,10 @@ priv struct Target {
     priv address: std.sys.SocketAddr
     /// Our own address to use.
     priv from: Option<std.sys.IpAddr>
+    /// Non-empty for Unix domain socket targets (`lmtp+unix://`).
+    priv unix_path: str = ""
+    /// True for implicit TLS (`lmtps://` / `lmtps+unix://`).
+    priv implicit_tls: bool = false
 }
 
 /// A server that we send mail to.
@@ -202,6 +214,9 @@ priv struct Outbound {
     /// Reserved while dialing, loading or signing. Reduced to actual buffer capacity on send.
     priv held_bytes: u64 = 0
     priv client: smtp.Client
+    priv protocol: smtp.Protocol = .Smtp
+    priv lmtp_max_recipients: u32 = DEFAULT_LMTP_MAX_RECIPIENTS
+    priv lmtp_flight: Vec<Option<mta.Outbound>> = []
     /// The name we greet with.
     priv ehlo: str
     priv site: u32
@@ -269,6 +284,12 @@ pub linear struct Server {
     priv history: Option<mta.EventFeed> = .None
     priv webhooks: Option<WebhookState> = .None
     priv log_sinks: Option<LogSinkState> = .None
+    priv shared_webhooks: Option<SharedWebhookBus> = .None
+    priv shared_log_sinks: Option<SharedLogSinkBus> = .None
+    priv shared_reports: Option<SharedReportStore> = .None
+    priv shared_dmarc: Option<SharedDmarcReports> = .None
+    priv shared_memory: Option<SharedMemoryPool> = .None
+    priv delivery_worker_idx: u64 = 0
     /// Unconfirmed keys on the single HTTP writer, bounded by the configured async group.
     priv pending_api: Vec<str> = []
     priv pending_by: u64 = 0
@@ -382,6 +403,10 @@ pub linear struct Server {
     priv last_commit_ms: u64
     priv total_in_connections: u64 = 0
     priv total_out_connections: u64 = 0
+    priv lmtp_delivered: u64 = 0
+    priv lmtp_transfailed: u64 = 0
+    priv lmtp_failed: u64 = 0
+    priv lmtp_connections_total: u64 = 0
     priv stopping: bool
 }
 
@@ -413,12 +438,12 @@ priv fn seconds(ms: u64) -> u32 { (ms / 1000).to_u32() }
 
 /// Opens the spool and starts to listen.
 pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) -> (Server, spool.Report) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, std.sys.Random, policy.Policy } fails { StartError } {
-    if !config.http_delivery.is_empty() && (config.worker != 0 || !valid_delivery_routes(config)) {
+    if !config.http_delivery.is_empty() && !valid_delivery_routes(config) {
         fail .Spool { why: .BadOption }
     }
     let outbound_slot: u64 = 0
     if config.max_outbound > 0 || config.max_outbound_bytes > 0 {
-        if config.worker != 0 || config.max_message > MAX_MESSAGE || config.max_outbound > 1_000_000 { fail .Spool { why: .BadOption } }
+        if config.max_message > MAX_MESSAGE || config.max_outbound > 1_000_000 { fail .Spool { why: .BadOption } }
         if config.max_outbound_bytes > 0 {
             outbound_slot = outbound_reservation(config.max_message)
             if config.max_outbound_bytes < outbound_slot { fail .Spool { why: .BadOption } }
@@ -426,6 +451,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     }
     settings.delivery_buffer = outbound_slot / 2
     settings.outbound_tls = to_policy_tls(config.outbound_tls)
+    settings.default_protocol = config.default_protocol
     let salt_bytes = std.sys.Random.bytes(16) catch { _ => fail .Listen { kind: .Invalid } }
     let now = now_ms()
     settings.max_stored = config.max_message + HEADROOM
@@ -434,7 +460,6 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     if settings.classifier is .None && config.classifier is .Some(c) { settings.classifier = .Some(c.clone()) }
     if settings.verp is .None && config.verp is .Some(v) { settings.verp = .Some(v.clone()) }
     if settings.tracking is .None && config.tracking is .Some(t) { settings.tracking = .Some(t.clone()) }
-    if !config.report_receivers.is_empty() && config.worker != 0 { fail .Spool { why: .BadOption } }
     settings.record_details = !config.webhooks.is_empty() || !config.log_sinks.is_empty()
     settings.queue_admin = config.api is .Some(admin) && admin.admin_token_sha256 is .Some(_)
     settings.journal = config.api is .Some(a) && a.journal_receipts
@@ -497,7 +522,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
         config.deferred_signing_policy.clone()
     } else { config.signing_policy.clone() }
     if settings.journal {
-        if config.worker != 0 || config.api is .Some(a) && a.group_receipts { fail .Spool { why: .BadOption } }
+        if config.api is .Some(a) && a.group_receipts { fail .Spool { why: .BadOption } }
         settings.recent_slots = 64
         settings.pack_bodies = true
     }
@@ -507,41 +532,47 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
         engine.abandon()
         fail .Spool { why: .BadOption }
     }
-    let report_store: Option<ReportStore> = if config.report_receivers.is_empty() { .None } else {
+    let report_store: Option<ReportStore> = if config.report_receivers.is_empty() || config.worker != 0 { .None } else {
         let opened = open_report_store(dir) catch { std.sys.IoError { kind, .. } => { engine.abandon(); fail .Spool { why: .Io { kind } } } }
         .Some(move opened)
     }
     let dmarc_rpt: Option<DmarcReportState> = match config.dmarc_reporting {
         .Some(dcfg) => {
-            if config.worker != 0 { engine.abandon(); fail .Spool { why: .BadOption } }
-            let opened = open_dmarc_report_state(dir, dcfg, seconds(now)) catch {
-                std.sys.IoError { kind, .. } => { engine.abandon(); fail .Spool { why: .Io { kind } } }
+            if config.worker != 0 { .None } else {
+                let opened = open_dmarc_report_state(dir, dcfg, seconds(now)) catch {
+                    std.sys.IoError { kind, .. } => { engine.abandon(); fail .Spool { why: .Io { kind } } }
+                }
+                .Some(move opened)
             }
-            .Some(move opened)
         }
         .None => .None
     }
     let suppression: Option<SuppressionHandle> = match config.suppression {
         .Some(scfg) => {
-            if config.worker != 0 { engine.abandon(); fail .Spool { why: .BadOption } }
-            let opened = SuppressionHandle.open(dir, scfg, now) catch {
-                std.sys.IoError { kind, .. } => { engine.abandon(); fail .Spool { why: .Io { kind } } }
+            if config.worker != 0 { .None } else {
+                let opened = SuppressionHandle.open(dir, scfg, now) catch {
+                    std.sys.IoError { kind, .. } => { engine.abandon(); fail .Spool { why: .Io { kind } } }
+                }
+                .Some(move opened)
             }
-            .Some(move opened)
         }
         .None => .None
     }
-    let webhooks = start_webhooks(config, dir, engine) catch { why => {
-        if move suppression is .Some(sh) { sh.release() }
-        engine.abandon()
-        fail why
-    } }
-    let log_sinks = start_log_sinks(config, dir, engine) catch { why => {
-        match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
-        if move suppression is .Some(sh) { sh.release() }
-        engine.abandon()
-        fail why
-    } }
+    let webhooks: Option<WebhookState> = if config.worker != 0 { .None } else {
+        start_webhooks(config, dir, engine) catch { why => {
+            if move suppression is .Some(sh) { sh.release() }
+            engine.abandon()
+            fail why
+        } }
+    }
+    let log_sinks: Option<LogSinkState> = if config.worker != 0 { .None } else {
+        start_log_sinks(config, dir, engine) catch { why => {
+            match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
+            if move suppression is .Some(sh) { sh.release() }
+            engine.abandon()
+            fail why
+        } }
+    }
     let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => {
         match move log_sinks { .Some(ls) => release_log_sink_state(move ls), .None => {} }
         match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
@@ -572,9 +603,11 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
             s.receipt_error = report.receipts_uncertain
         }
         else { s.receipt_count = open_receipts(dir, s.receipts) catch { std.sys.IoError { kind, .. } => { s.stop_now(); fail .Receipts { kind } } } }
-        listen_on(mut s, address, API_LISTENER) catch { why => { s.stop_now(); fail why } }
+        if s.config.worker == 0 {
+            listen_on(mut s, address, API_LISTENER) catch { why => { s.stop_now(); fail why } }
+        }
     }
-    if s.config.cluster is .Some(cc) {
+    if s.config.cluster is .Some(cc) && s.config.worker == 0 {
         if !cc.xfer_listen.is_empty() {
             if !secure.Tls.can_accept() { s.stop_now(); fail .Spool { why: .BadOption } }
             let xaddr = cc.xfer_listen.clone()

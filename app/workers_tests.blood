@@ -4,19 +4,23 @@ test "a full or closed worker inbox passes the same socket to the next worker" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
-        let first = std.sync.Channel.new<std.os.Fd>(1)
-        let second = std.sync.Channel.new<std.os.Fd>(1)
-        defer std.sync.Channel.close_drain(move first) { move fd => std.sys.Net.close_quiet(move fd) }
-        defer std.sync.Channel.close_drain(move second) { move fd => std.sys.Net.close_quiet(move fd) }
+        let first = std.sync.Channel.new<server.AdoptedClient>(1)
+        let second = std.sync.Channel.new<server.AdoptedClient>(1)
+        let rpc1 = std.sync.Channel.new<server.WorkerRpc>(1)
+        let rpc2 = std.sync.Channel.new<server.WorkerRpc>(1)
+        defer std.sync.Channel.close_drain(move first) { move c => server.release_adopted_client(move c) }
+        defer std.sync.Channel.close_drain(move second) { move c => server.release_adopted_client(move c) }
+        defer std.sync.Channel.close_drain(move rpc1) { move r => server.release_worker_rpc(move r) }
+        defer std.sync.Channel.close_drain(move rpc2) { move r => server.release_worker_rpc(move r) }
         let inboxes = Vec.new_linear<Inbox>()
         defer std.Vec.drain_with(move inboxes) { move inbox => release_inbox(move inbox) }
-        inboxes.push_linear(Inbox { clients: first.sink(), wake: poller.waker(std.sys.WAKE_TOKEN)?, limit: 3, released: std.sync.Shared.new_atomic<u64>(0) })
-        inboxes.push_linear(Inbox { clients: second.sink(), wake: poller.waker(std.sys.WAKE_TOKEN)?, limit: 3, released: std.sync.Shared.new_atomic<u64>(0) })
+        inboxes.push_linear(Inbox { worker_idx: 0, clients: first.sink(), rpc: .Some(rpc1.sink()), wake: poller.waker(std.sys.WAKE_TOKEN)?, api_wake: .None, delivery_wake: .None, auth_wake: .None, redis_wake: .None, limit: 3, released: std.sync.Shared.new_atomic<u64>(0) })
+        inboxes.push_linear(Inbox { worker_idx: 1, clients: second.sink(), rpc: .Some(rpc2.sink()), wake: poller.waker(std.sys.WAKE_TOKEN)?, api_wake: .None, delivery_wake: .None, auth_wake: .None, redis_wake: .None, limit: 3, released: std.sync.Shared.new_atomic<u64>(0) })
         let next = 0u64
         let sent = Vec.filled<u64>(2, 0)
         let (held, peer) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move peer)
-        hand_off(move held, inboxes, mut sent, mut next)
+        hand_off(move held, 0, inboxes, mut sent, mut next)
         assert next == 1 && first.len() == 1
         for closed in [false, true] {
             if closed { std.sync.Channel.close(first) }
@@ -24,11 +28,12 @@ test "a full or closed worker inbox passes the same socket to the next worker" {
             defer std.sys.Net.close_quiet(move other)
             let raw = fd.borrow().raw_fd()
             next = 0
-            hand_off(move fd, inboxes, mut sent, mut next)
+            hand_off(move fd, 1, inboxes, mut sent, mut next)
             assert next == 0 && second.len() == 1
             let received = second.recv()?
-            defer std.sys.Net.close_quiet(move received)
-            assert received.borrow().raw_fd() == raw
+            let got_raw = received.raw_fd()
+            server.release_adopted_client(move received)
+            assert got_raw == raw
         }
         assert sent[0] == 1 && sent[1] == 2
     }
@@ -48,18 +53,21 @@ test "multiple loops divide the configured limits with no extra capacity" {
     }
 }
 
-test "worker settings reject incompatible policy and capacity combinations" {
+test "worker settings reject invalid worker counts and capacity minimums while allowing parity features" {
     provide { std.sys.MemFs } {
         let base = "hostname = \"mx.test\"\nlisten = [\"127.0.0.1:2525\"]\nspool = \"/q\"\n"
         assert parse_config(base)?.workers == 1
-        assert (try parse_config("${base}workers = 4\n")) is .Err(_)
+        // Direct MX now works with workers > 1!
+        assert parse_config("${base}workers = 4\n")?.workers == 4
         let relay = "${base}smart_host = \"127.0.0.1\"\n"
         assert parse_config("${relay}workers = 8\n")?.workers == 8
+        // Rates and providers now partition cleanly across workers > 1!
+        assert parse_config("${relay}workers = 4\n[limits]\nmessage_rate = \"1/s\"\n")?.workers == 4
+        assert parse_config("${relay}workers = 2\n[limits]\nconnect_rate = \"1/min\"\n")?.workers == 2
+        assert parse_config("${relay}workers = 2\n[[provider]]\nname = \"bulk\"\ndomains = [\"x.test\"]\n")?.workers == 2
         for extra in ["workers = 0", "workers = 9", "workers = 2.0", "workers = \"3\"",
             "workers = 4\nmax_inbound = 3", "workers = 4\nmax_inbound_bytes = 4095",
-            "workers = 4\n[limits]\nconnections = 3", "workers = 4\n[limits]\nmessage_rate = \"1/s\"",
-            "workers = 2\n[limits]\nconnect_rate = \"1/min\"",
-            "workers = 2\n[[provider]]\nname = \"bulk\"\ndomains = [\"x.test\"]"] {
+            "workers = 4\n[limits]\nconnections = 3"] {
             assert (try parse_config("$relay$extra\n")) is .Err(_)
         }
     }
@@ -72,13 +80,13 @@ test "worker listeners share one configuration and every endpoint must parse" {
         let both = "listen = [\"127.0.0.1:2525\", \"[::1]:2587\"]\n"
         let cfg = parse_config("$base$relay$both")?
         assert cfg.server.listen.len() == 2 && cfg.server.listen[1] == "[::1]:2587"
-        assert (try parse_config("$base$both")) is .Err(_)
+        assert parse_config("$base$both")?.workers == 4
         assert (try parse_config("$base$relay\nlisten = []\n")) is .Err(_)
         assert (try parse_config("$base$relay\nlisten = [\"127.0.0.1:2525\", \"bad\"]\n")) is .Err(_)
     }
 }
 
-test "worker submission allows TLS, signing and login quotas and excludes the API" {
+test "worker submission allows TLS, signing, login quotas and coordinated HTTP API" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/certificate", [1])?
         std.sys.Fs.write("/key", [2])?
@@ -93,7 +101,11 @@ test "worker submission allows TLS, signing and login quotas and excludes the AP
         assert cfg.identity is .Some(_) && cfg.server.auth.len() == 1 && cfg.keys.len() == 1
         assert (try parse_config("$relay$auth")) is .Err(_)
         assert parse_config("$relay$tls$auth\nmessage_rate = \"1/min\"\n")?.server.auth[0].message_rate.count == 1
-        assert (try parse_config("$relay[api]\n$account")) is .Err(_)
+        // Coordinator HTTP API is now supported with workers > 1, while single-loop journal flags fail closed.
+        assert parse_config("$relay[api]\n$account")?.server.api is .Some(_)
+        assert (try parse_config("$relay[api]\n${account}event_journal_bytes = 65536\n")) is .Err(_)
+        assert (try parse_config("$relay[api]\n${account}async_submissions = true\n")) is .Err(_)
+        assert (try parse_config("$relay[api]\n${account}group_receipts = true\n")) is .Err(_)
     }
 }
 

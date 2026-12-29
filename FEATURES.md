@@ -20,7 +20,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Loop detection
 
 ### Spool
-- [x] One process with multiple SMTP listeners, workers and private queues for smart-host relay
+- [x] One process with multiple SMTP listeners, workers, private queues, and [full multi-worker feature parity](docs/lmtp-and-multi-worker.md) (`workers = 2..8`)
 - [x] Reversible storage of canonical Base64 bodies and multipart attachments in worker queues
 - [x] Append-only segment log, checksummed records
 - [x] Group commit: one fsync covers many messages, `250 OK` only after it
@@ -86,7 +86,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Basic Prometheus gauges, liveness and readiness through the local API
 - [x] [Kumo-style admin monitoring](docs/kumo-monitor.md) for queues, providers, connections and traffic with bounded label cardinality
 - [x] Aggregate SMTP input and body buffer limit with backpressure
-- [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
+- [x] Outbound connection and message buffer limits (single- and multi-worker), bounded MX lookups and [idle route cleanup](docs/route-retention.md)
 - [x] [Receipt expiry and capacity checks](docs/receipt-capacity.md) for indefinite journal operation (`v12`–`v16`, up to 10,000,000 concurrent receipts) and offline event recovery
 - [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
 - [x] [Global memory accounting](docs/tenant-budgets-memory.md#3-global-memory-accounting-and-softhard-limits-memory) including inbound, outbound mail, TLS, queues, body cache, and Linux RSS with soft/hard backpressure
@@ -107,7 +107,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [HAProxy PROXY protocol and SOCKS5 egress](docs/proxy-protocol-socks5.md) (per-listener inbound PROXY v1/v2 with fail-closed `trusted_proxies` CIDRs and per-source non-blocking outbound RFC 1928/1929 SOCKS5 with auth, remote DNS, and STARTTLS)
 - [x] [External log sinks: Kafka, AMQP 0-9-1, and NATS](docs/external-log-sinks.md) (native pure-Blood Kafka binary producer with RecordBatch v2/CRC32C/SASL PLAIN & SCRAM-SHA-256, AMQP 0-9-1 with publisher confirms, NATS Core + JetStream acked publish, TLS/Vault secret loading, durable `sink.<name>` retained-journal cursors, Prometheus metrics, and zero overhead when disabled)
 - [x] [Secrets from Vault](docs/vault-secrets.md) (HashiCorp Vault KV v1/v2 over verified HTTPS, token and lease-aware AppRole auth, redirect refusal, TTL cache with live-reload invalidation, atomic DKIM key rotation with outage rollback, and secret-source integration for DKIM, TLS, webhooks, HTTP delivery, SOCKS5, and Redis)
-- [ ] LMTP delivery
+- [x] [LMTP delivery](docs/lmtp-and-multi-worker.md) (RFC 2033 `LHLO`, TCP/STARTTLS, `lmtps://` implicit TLS, `lmtp+unix://` Unix domain sockets, multi-recipient per-recipient post-DATA/BDAT reply state machine, policy/shaping/bounce integration, and Prometheus metrics)
 
 ## Proof
 

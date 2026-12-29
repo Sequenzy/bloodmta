@@ -17,10 +17,33 @@ pub fn Server.waker(mut s: Server) -> std.sys.Waker fails { std.sys.IoError } {
     s.poller.waker(std.sys.WAKE_TOKEN)?
 }
 
+/// One accepted inbound client socket paired with its originating `listen` index.
+pub linear struct AdoptedClient {
+    pub fd: std.os.Fd
+    pub listener: u64
+}
+
+pub fn AdoptedClient.new(move fd: std.os.Fd, listener: u64) -> AdoptedClient {
+    AdoptedClient { fd: move fd, listener }
+}
+
+pub fn AdoptedClient.raw_fd(c: AdoptedClient) -> i32 {
+    c.fd.borrow().raw_fd()
+}
+
+pub fn release_adopted_client(move c: AdoptedClient) needs { std.sys.Net } {
+    let AdoptedClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
 pub fn Server.adopt(mut s: Server, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
+    s.adopt_on(move fd, 0)
+}
+
+pub fn Server.adopt_on(mut s: Server, move fd: std.os.Fd, listener: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     s.adopted += 1
     if s.stopping { std.sys.Net.close_quiet(move fd); return }
-    add_client(mut s, std.os.into_raw(move fd))
+    add_client_on(mut s, std.os.into_raw(move fd), listener)
 }
 
 /// On a worker with no listeners, every inbound socket came from its inbox.
@@ -125,6 +148,91 @@ priv fn settle_dispatch(mut s: Server, mut active: Vec<Waiting>, now: u64, jobs:
         finish_policy_workers(mut s, move policy_wake, move policy_jobs, move policy_done)
         policy_result?
     }
+}
+
+/// Full-featured multi-worker dispatch loop supporting per-listener client handoff
+/// (`AdoptedClient`) and coordinator HTTP/admin RPCs (`WorkerRpc`).
+@inline pub fn Server.run_dispatch_multi(mut s: Server, incoming: std.sync.Channel<AdoptedClient>, rpc: std.sync.Channel<WorkerRpc>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
+    if s.config.worker == 0 { fail std.sys.io(.Invalid, "dispatch requires a numbered worker") }
+    let budget = std.num.min(std.num.min(s.config.worker_signers, std.tasks.Tasks.width()), std.tasks.Tasks.carrier_limit().saturating_sub(2))
+    let threshold = std.sync.Atomic.new(0u64)
+    let policy_width: u64 = if !use_async_policy() { 0 }
+        else { std.num.min(s.config.worker_policy, std.tasks.Tasks.carrier_limit().saturating_sub(3)) }
+    let signer_budget = std.num.min(budget, std.tasks.Tasks.carrier_limit().saturating_sub(policy_width + 3))
+    provide { Unpinned } {
+        let policy_wake: Option<std.sys.Waker> = if policy_width == 0 { .None } else { .Some(s.waker()?) }
+        let policy_jobs = std.sync.Channel.new<PolicyJob>(0)
+        let policy_done = std.sync.Channel.new<PolicyDone>(0)
+        s.async_policy = policy_width > 0
+        let policy_result: Result<(), std.sys.IoError> = .Ok(())
+        scope {
+            let policy_workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..policy_width { policy_workers.push_linear(fork { policy_worker(policy_jobs, policy_done, policy_wake) }) }
+            policy_result = try with_signers(mut s, signer_budget, policy_width + 1, false, threshold, { mut server, work, signed =>
+                try dispatch_turns_multi(mut server, incoming, rpc, work, signed, policy_jobs, policy_done, threshold, { mut current => finished(mut current) })
+            })
+            std.sync.Channel.close(policy_jobs)
+            std.Vec.drain_with(move policy_workers) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        finish_policy_workers(mut s, move policy_wake, move policy_jobs, move policy_done)
+        policy_result?
+    }
+}
+
+@inline priv fn dispatch_turns_multi(mut s: Server, incoming: std.sync.Channel<AdoptedClient>, rpc: std.sync.Channel<WorkerRpc>, work: std.sync.Channel<Work>, signed: std.sync.Channel<Prepared>, policy_jobs: std.sync.Channel<PolicyJob>, policy_done: std.sync.Channel<PolicyDone>, threshold: std.sync.Atomic<u64>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
+    let wake = s.waker()?
+    let jobs = std.sync.Channel.new<mta.Pending>(1)
+    let done = std.sync.Channel.new<mta.Pending>(1)
+    let result: Result<(), std.sys.IoError> = .Ok(())
+    let active = Vec.new<Waiting>()
+    scope {
+        let leftover = std.sync.Mutex.new(Vec.new_linear<mta.Pending>())
+        let disk = fork {
+            match move sync_batches(jobs, done, wake) {
+                .None => {}
+                .Some(item) => leftover.with { mut slot => slot.push_linear(move item) }
+            }
+        }
+        while !finished(mut s) {
+            for _ in 0..64 {
+                let .Ok(client) = incoming.try_recv() else { break }
+                let AdoptedClient { fd, listener } = move client
+                s.adopt_on(move fd, listener)
+            }
+            for _ in 0..16 {
+                let .Ok(req) = rpc.try_recv() else { break }
+                s.handle_worker_rpc(move req)
+            }
+            let wait: u64 = if !s.stopping && (incoming.len() > 0 || rpc.len() > 0) { 0 } else if s.async_policy && policy_done.len() > 0 { 0 } else { signing_wait(s, signed, threshold, 200) }
+            result = try turn_body(mut s, wait, { mut server, now =>
+                disarm_sign(threshold)
+                if server.async_policy {
+                    drain_policy_done(mut server, policy_done, now)
+                    dispatch_policy_jobs(mut server, policy_jobs, now)
+                }
+                prepare_arrivals(mut server, work, signed, now)
+                try settle_dispatch(mut server, mut active, now, jobs, done, work, signed)
+            })
+            if result is .Ok(_) && s.async_policy {
+                let now = now_ms()
+                dispatch_policy_jobs(mut s, policy_jobs, now)
+                drain_policy_done(mut s, policy_done, now)
+            }
+            if result is .Err(_) { break }
+        }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move disk)
+        std.Vec.drain_with(move std.sync.Mutex.into_inner(move leftover)) { move pending => complete_batch(mut s, mut active, move pending) }
+    }
+    std.sync.Channel.close_drain(move jobs) { move pending => complete_batch(mut s, mut active, move pending) }
+    std.sync.Channel.close_drain(move done) { move pending => complete_batch(mut s, mut active, move pending) }
+    if !s.waiting.is_empty() {
+        let now = now_ms()
+        let ok = (try s.engine.commit(seconds(now))) is .Ok(_)
+        answer_batch(mut s, now, ok)
+    }
+    wake.release()
+    result?
 }
 
 @inline priv fn dispatch_turns(mut s: Server, incoming: std.sync.Channel<std.os.Fd>, work: std.sync.Channel<Work>, signed: std.sync.Channel<Prepared>, policy_jobs: std.sync.Channel<PolicyJob>, policy_done: std.sync.Channel<PolicyDone>, threshold: std.sync.Atomic<u64>, finished: |mut Server| -> bool) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Lookup, Journal, policy.Policy } fails { std.sys.IoError } {
