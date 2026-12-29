@@ -18,6 +18,42 @@ First experimental preview. Use only with local test mail.
   limits and custom bounded allocator, safe default stdlib, `async_inbound`
   worker offloading, and 2-phase atomic reload (`POST /api/admin/reload/v1` and
   `SIGHUP`) with strict rollback on syntax, runtime, or policy errors.
+- Add native [external log sinks](docs/external-log-sinks.md) (`[[log_sink]]`
+  in `pkg/logsink` and `pkg/server`) for **Kafka**, **AMQP 0-9-1**, and
+  **NATS / JetStream** with zero overhead when unconfigured: pure-Blood Kafka
+  binary producer (`ApiVersions` v0–v3, `Metadata` v1, `Produce` v3/v7
+  RecordBatch v2 with CRC32C, Murmur2 partition keying, SASL PLAIN and
+  SCRAM-SHA-256), AMQP 0-9-1 framing with `Confirm.Select` publisher confirms
+  and persistent `delivery_mode = 2` messages, and NATS Core + JetStream acked
+  `HPUB` (`Nats-Msg-Id` dedup) with TLS upgrade and token/user-pass auth;
+  non-blocking per-sink background workers, durable atomic cursor checkpoints
+  registering `sink.<name>` in `event-ack-v1` on retained journals (plus
+  dedicated checksummed WAL on non-retained spools), Vault/env/file secret
+  loading with zeroization and redaction, Prometheus metrics
+  (`blodmta_log_sink_*`), `/v1/health` sink status, and
+  `GET /api/admin/log-sinks/v1`.
+- Add opt-in [header-selected tenants, per-tenant queue/rate/connection budgets,
+  global memory accounting, and cancel-by-recipient](docs/tenant-budgets-memory.md):
+  - `[tenant_headers]` extracts and validates queue `tenant`/`campaign` labels
+    from configurable headers (`X-Tenant`/`X-Campaign`), with optional
+    pre-DKIM header stripping, allowlist, `default_tenant`, and `strict` mode.
+  - `[tenant_defaults]` and `[[tenant]]` enforce per-tenant `max_queued`,
+    `max_queued_bytes`, `max_ready` (FIFO overflow promotion), `max_connections`,
+    outbound `message_rate`, `intake_rate`, and weighted fair scheduling on
+    shared MX sites with explicit SMTP `452` / HTTP `429` backpressure and
+    bounded Prometheus `blodmta_tenant_*` metrics.
+  - `[memory]` tracks inbound, outbound, TLS session/wire, spool/scheduler
+    index, first-delivery body cache, Linux `/proc/self/status` RSS, and glibc
+    `mallinfo2()` heap under soft/hard limits with hysteresis (`low_thresh`),
+    cache eviction + ready-prefetch shedding + `malloc_trim(0)` above
+    `soft_limit`, SMTP `421`/`452` & HTTP `503` backpressure above `hard_limit`,
+    `GET /api/admin/memory/stats`, `/v1/health` reporting, and `blodmta_memory_*`
+    metrics.
+  - `POST /api/admin/cancel/v1`, recipient-scoped `POST /api/admin/bounce/v1`
+    (`recipient`/`recipients`), and `tools/queue_cli.py cancel` provide
+    crash-safe targeted cancellation of queued messages by recipient address
+    with `admin_bounce` JSONL and webhook parity while sparing neighboring
+    recipients in the same queue.
 - Add opt-in [HashiCorp Vault secrets integration](docs/vault-secrets.md)
   (`pkg/vault` pure protocol/cache + OpenSSL 3 HTTPS client): supports KV v1
   and KV v2 secret reads, optional `X-Vault-Namespace`, token (`token_env` /

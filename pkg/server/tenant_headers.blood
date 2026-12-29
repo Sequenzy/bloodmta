@@ -1,0 +1,297 @@
+/// Opt-in header-selected tenant and campaign extraction (`[tenant_headers]`)
+/// and per-tenant intake rate buckets.
+///
+/// Zero cost on the hot path when unconfigured (`TenantHeaderConfig.enabled == false`).
+namespace server
+
+/// Configuration for extracting tenant and campaign queue labels from message headers.
+pub struct TenantHeaderConfig {
+    pub enabled: bool = false
+    /// Lowercase header name for tenant selection (e.g. `"x-tenant"`), or empty to disable.
+    pub tenant_header: str = ""
+    /// Lowercase header name for campaign selection (e.g. `"x-campaign"`), or empty to disable.
+    pub campaign_header: str = ""
+    /// Strip configured routing headers from the message before DKIM signing and delivery.
+    pub strip_headers: bool = false
+    /// Optional allowlist of permitted tenant labels (empty allows any valid label).
+    pub allowlist: Vec<str> = []
+    /// Optional fallback tenant when the tenant header is absent (or ignored in non-strict mode).
+    pub default_tenant: str = ""
+    /// When true, invalid or disallowed header values reject the message at intake.
+    pub strict: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum TenantHeaderError {
+    InvalidTenant,
+    TenantNotAllowed,
+    InvalidCampaign,
+    ReservedCampaign,
+}
+
+priv struct ExtractedHeaders {
+    priv tenant: str
+    priv campaign: str
+    priv stripped: Option<std.bytes.Bytes>
+}
+
+/// Extracts tenant and campaign labels from `body`'s header section according to `cfg`,
+/// preserving any already-supplied explicit `existing_tenant` / `existing_campaign`.
+priv fn extract_tenant_headers(
+    cfg: TenantHeaderConfig,
+    body: [u8],
+    existing_tenant: str,
+    existing_campaign: str,
+    expire_campaign: str,
+) -> ExtractedHeaders fails { TenantHeaderError } {
+    let tenant = existing_tenant.clone()
+    let campaign = existing_campaign.clone()
+    if !cfg.enabled {
+        return ExtractedHeaders { tenant, campaign, stripped: .None }
+    }
+    if tenant.is_empty() {
+        if !cfg.tenant_header.is_empty() {
+            if mail.first_header_value(body, cfg.tenant_header) is .Some(raw) {
+                if !mta.valid_label(raw) {
+                    if cfg.strict { fail .InvalidTenant }
+                } else if !cfg.allowlist.is_empty() && !cfg.allowlist.contains(raw) {
+                    if cfg.strict { fail .TenantNotAllowed }
+                } else {
+                    tenant = raw
+                }
+            }
+        }
+        if tenant.is_empty() && !cfg.default_tenant.is_empty() {
+            tenant = cfg.default_tenant.clone()
+        }
+    }
+    if campaign.is_empty() && !cfg.campaign_header.is_empty() {
+        if mail.first_header_value(body, cfg.campaign_header) is .Some(raw) {
+            if !mta.valid_label(raw) {
+                if cfg.strict { fail .InvalidCampaign }
+            } else if !expire_campaign.is_empty() && raw == expire_campaign {
+                fail .ReservedCampaign
+            } else {
+                campaign = raw
+            }
+        }
+    }
+    let stripped: Option<std.bytes.Bytes> = if cfg.strip_headers {
+        let names = Vec.new<str>()
+        if !cfg.tenant_header.is_empty() { names.push(cfg.tenant_header.clone()) }
+        if !cfg.campaign_header.is_empty() { names.push(cfg.campaign_header.clone()) }
+        mail.strip_headers_ci(body, names.view_of())
+    } else { .None }
+    ExtractedHeaders { tenant, campaign, stripped }
+}
+
+priv fn tenant_header_smtp_refusal(err: TenantHeaderError) -> smtp.Refusal {
+    match err {
+        .InvalidTenant => smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid tenant header" }
+        .TenantNotAllowed => smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Tenant not allowed" }
+        .InvalidCampaign => smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Invalid campaign header" }
+        .ReservedCampaign => smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Reserved campaign header" }
+    }
+}
+
+priv fn tenant_header_http_answer(err: TenantHeaderError) -> Answer {
+    match err {
+        .InvalidTenant => problem(422, "invalid_tenant_header", "content", false)
+        .TenantNotAllowed => problem(422, "tenant_not_allowed", "content", false)
+        .InvalidCampaign => problem(422, "invalid_campaign_header", "content", false)
+        .ReservedCampaign => problem(422, "reserved_campaign", "content", false)
+    }
+}
+
+/// Applies `[tenant_headers]` to an arrived SMTP session before Hook 2 (`on_message`)
+/// and DKIM signing. Idempotent per transaction via `header_checked`. Returns `false`
+/// if the message was refused in strict mode.
+priv fn apply_smtp_tenant_headers(mut s: Server, w: Waiting, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
+    if !s.config.tenant_headers.enabled || s.inbound[w.at].header_checked { return true }
+    let expire = if s.config.api is .Some(a) { a.expire_campaign.clone() } else { "" }
+    let extracted = extract_tenant_headers(
+        s.config.tenant_headers,
+        s.inbound[w.at].session.body(),
+        "",
+        "",
+        expire,
+    ) catch {
+        err => {
+            if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+            s.inbound[w.at].waiting = false
+            clear_inbound_policy(mut s.inbound[w.at])
+            let refusal = tenant_header_smtp_refusal(err)
+            let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
+            s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, refusal)
+            if s.trace_in > 0 && s.inbound[w.at].link.out.len() > from {
+                let sent = std.bytes.Bytes.new()
+                sent.push_bytes(s.inbound[w.at].link.out.view_range(from, s.inbound[w.at].link.out.len()))
+                trace_inbound_write(mut s, w.at, sent.view_of(), now)
+            }
+            pump_inbound(mut s, w.at, now)
+            return false
+        }
+    }
+    s.inbound[w.at].header_tenant = extracted.tenant
+    s.inbound[w.at].header_campaign = extracted.campaign
+    s.inbound[w.at].header_checked = true
+    if move extracted.stripped is .Some(cleaned) {
+        let _ = s.inbound[w.at].session.exchange_body(move cleaned)
+        let held = s.inbound[w.at].session.buffer_bytes()
+        s.inbound_bytes = s.inbound_bytes - s.inbound[w.at].held_bytes + held
+        s.inbound[w.at].held_bytes = held
+    }
+    true
+}
+
+/// Resolves the effective stored tenant for an SMTP session (policy override >
+/// header-selected tenant > authenticated login username).
+priv fn resolved_smtp_tenant(client: Inbound) -> str {
+    let identity = client.session.identity()
+    if client.policy_tenant is .Some(t) { return t.clone() }
+    if !client.header_tenant.is_empty() {
+        return if identity.is_empty() { client.header_tenant.clone() } else { "$identity/${client.header_tenant}" }
+    }
+    identity
+}
+
+/// Resolves the effective campaign for an SMTP session (policy override > header).
+priv fn resolved_smtp_campaign(client: Inbound) -> str {
+    if client.policy_campaign is .Some(c) { return c.clone() }
+    client.header_campaign.clone()
+}
+
+/// Extracts the visible tenant label from a possibly `account/tenant` scoped string.
+priv fn visible_tenant_name(tenant: str) -> str {
+    if (try tenant.find("/")) is .Ok(i) { return tenant[i + 1..tenant.len()].clone() }
+    tenant.clone()
+}
+
+priv const MAX_TENANT_QUOTAS: u64 = 4096
+
+/// Resolves or allocates an intake-rate bucket index for `visible` while never
+/// recycling `""`, named `[[tenant]]` entries, or slots already in `claimed`
+/// (reserved for earlier distinct tenants in the same batch). Fails closed with
+/// `.Wait { seconds: 1 }` if all `MAX_TENANT_QUOTAS` dynamic buckets are actively throttling.
+priv fn check_tenant_intake_quota_excluding(mut s: Server, visible: str, recipients: u64, now_ms: u64, claimed: [u64]) -> Option<Debit> fails { OverQuota } {
+    if !s.engine.tenants_enabled() { return .None }
+    let .Some(limits) = s.engine.tenant_limits_for(visible) else { return .None }
+    if limits.intake_rate.count == 0 { return .None }
+    let idx = match s.tenant_quota_ids.lookup(visible) {
+        .Some(i) => i
+        .None => {
+            let r = limits.intake_rate
+            let full_credit = r.count.to_u64() * r.per_ms.to_u64()
+            let pinned = visible.is_empty() || s.engine.is_named_tenant(visible)
+            if !pinned && s.tenant_quotas.len() >= MAX_TENANT_QUOTAS {
+                let recycled: Option<u64> = .None
+                for i in 0..s.tenant_quotas.len() {
+                    let skip = false
+                    for c in claimed { if c == i { skip = true; break } }
+                    if skip { continue }
+                    let q = s.tenant_quotas[i]
+                    if q.username.is_empty() || s.engine.is_named_tenant(q.username) { continue }
+                    let cap = q.rate.count.to_u64() * q.rate.per_ms.to_u64()
+                    let elapsed = std.num.min(now_ms.saturating_sub(q.at_ms), q.rate.per_ms.to_u64())
+                    if q.credit.saturating_add(elapsed * q.rate.count.to_u64()) >= cap {
+                        recycled = .Some(i)
+                        break
+                    }
+                }
+                match recycled {
+                    .Some(slot) => {
+                        let old_name = s.tenant_quotas[slot].username.clone()
+                        let _ = s.tenant_quota_ids.remove(old_name)
+                        s.tenant_quotas[slot] = Quota { username: visible.clone(), rate: r, credit: full_credit }
+                        s.tenant_quota_ids.insert(visible.clone(), slot)
+                        slot
+                    }
+                    .None => fail .Wait { seconds: 1 }
+                }
+            } else {
+                let slot = s.tenant_quotas.len()
+                s.tenant_quotas.push(Quota { username: visible.clone(), rate: r, credit: full_credit })
+                s.tenant_quota_ids.insert(visible.clone(), slot)
+                slot
+            }
+        }
+    }
+    check_quota_at(s.tenant_quotas, idx, recipients, now_ms)?
+}
+
+/// Checks per-tenant intake rate limit (`intake_rate` from `[[tenant]]` / `[tenant_defaults]`).
+/// Uses O(1) map indexing keyed directly on `visible` (`""` for unlabelled) and caps dynamic
+/// bucket cardinality by recycling idle full buckets when over `MAX_TENANT_QUOTAS`.
+priv fn check_tenant_intake_quota(mut s: Server, visible: str, recipients: u64, now_ms: u64) -> Option<Debit> fails { OverQuota } {
+    check_tenant_intake_quota_excluding(mut s, visible, recipients, now_ms, [])?
+}
+
+/// Checks per-tenant intake rate limits across all distinct tenants in an HTTP `Intent`
+/// (including per-recipient overrides in eager/deferred template batches). Zero overhead
+/// and no `Clock.now()` syscall when per-tenant budgets are disabled.
+priv fn check_intent_tenant_intake_quotas(mut s: Server, intent: Intent) -> Vec<Debit> needs { std.sys.Clock } fails { OverQuota } {
+    let debits = Vec.new<Debit>()
+    if !s.engine.tenants_enabled() { return debits }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    if intent.many.is_empty() && intent.deferred_recipients.is_empty() {
+        let vis = visible_tenant_name(intent.incoming.tenant)
+        if check_tenant_intake_quota_excluding(mut s, vis, intent.incoming.recipients.len(), now_ms, [])? is .Some(d) {
+            debits.push(d)
+        }
+        return debits
+    }
+    let counts = Vec.new<(str, u64)>()
+    if !intent.many.is_empty() {
+        for item in intent.many {
+            let vis = visible_tenant_name(item.tenant)
+            let found = false
+            for idx in 0..counts.len() {
+                if counts[idx].0 == vis { counts[idx].1 += 1; found = true; break }
+            }
+            if !found { counts.push((vis, 1)) }
+        }
+    } else {
+        for r in intent.deferred_recipients {
+            let vis = visible_tenant_name(r.tenant)
+            let found = false
+            for idx in 0..counts.len() {
+                if counts[idx].0 == vis { counts[idx].1 += 1; found = true; break }
+            }
+            if !found { counts.push((vis, 1)) }
+        }
+    }
+    let claimed = Vec.new<u64>()
+    for pair in counts {
+        if check_tenant_intake_quota_excluding(mut s, pair.0, pair.1, now_ms, claimed.view_of())? is .Some(d) {
+            claimed.push(d.index)
+            debits.push(d)
+        }
+    }
+    debits
+}
+
+priv fn charge_tenant_debits(mut s: Server, debits: Vec<Debit>) {
+    for d in debits { charge_quota(mut s.tenant_quotas, .Some(d)) }
+}
+
+priv fn tenant_quota_smtp_refusal(over: OverQuota) -> smtp.Refusal {
+    match over {
+        .Wait { seconds } => smtp.Refusal { code: 452, enhanced: "4.7.0", text: "Tenant intake rate limited, retry after $seconds seconds" }
+        .Split { max } => smtp.Refusal { code: 452, enhanced: "4.5.3", text: "Split into groups of at most $max recipients" }
+    }
+}
+
+priv fn tenant_quota_http_answer(over: OverQuota) -> Answer {
+    match over {
+        .Split { .. } => problem(422, "recipient_batch_too_large", "recipients", false)
+        .Wait { seconds } => Answer { retry_after: seconds, ..problem(429, "tenant_rate_limited", "tenant", true) }
+    }
+}
+
+priv fn tenant_rejection_http_answer(why: mta.Rejection) -> Option<Answer> {
+    match why {
+        .TenantQueueFull => .Some(Answer { retry_after: 5, ..problem(429, "tenant_queue_limit", "tenant", true) })
+        .TenantBytesFull => .Some(Answer { retry_after: 5, ..problem(429, "tenant_byte_limit", "tenant", true) })
+        _ => .None
+    }
+}

@@ -1,0 +1,530 @@
+/// Pure-Blood AMQP 0-9-1 wire protocol codec and publisher-confirm tracker.
+///
+/// Supports:
+/// - Protocol header `AMQP\x00\x00\x09\x01`
+/// - Strict frame framing with `0xCE` end-octet verification and bounded payload size
+/// - `Connection.Start` / `Start-Ok` (PLAIN auth) / `Tune` / `Tune-Ok` / `Open` / `Open-Ok` / `Close` / `Close-Ok`
+/// - `Channel.Open` / `Open-Ok` / `Close` / `Close-Ok`
+/// - `Confirm.Select` / `Select-Ok` + `Basic.Ack` / `Basic.Nack` publisher confirms
+/// - `Basic.Publish` (Method + Content Header with `delivery_mode=2` + chunked Content Body)
+/// - `Heartbeat` frames
+namespace logsink
+
+pub const AMQP_PROTOCOL_HEADER: [u8; 8] = b"AMQP\x00\x00\x09\x01"
+pub const AMQP_FRAME_METHOD: u8 = 1
+pub const AMQP_FRAME_HEADER: u8 = 2
+pub const AMQP_FRAME_BODY: u8 = 3
+pub const AMQP_FRAME_HEARTBEAT: u8 = 8
+pub const AMQP_FRAME_END: u8 = 0xCEu8
+
+pub const MAX_AMQP_FRAME_BYTES: u64 = 2_097_152
+pub const DEFAULT_AMQP_FRAME_MAX: u32 = 131_072
+pub const MIN_AMQP_FRAME_MAX: u32 = 4096
+priv const MAX_AMQP_TABLE_DEPTH: u64 = 8
+priv const MAX_AMQP_TABLE_ENTRIES: u64 = 256
+
+pub const AMQP_CLASS_CONNECTION: u16 = 10
+pub const AMQP_CLASS_CHANNEL: u16 = 20
+pub const AMQP_CLASS_BASIC: u16 = 60
+pub const AMQP_CLASS_CONFIRM: u16 = 85
+
+pub const AMQP_METHOD_CONN_START: u16 = 10
+pub const AMQP_METHOD_CONN_START_OK: u16 = 11
+pub const AMQP_METHOD_CONN_TUNE: u16 = 30
+pub const AMQP_METHOD_CONN_TUNE_OK: u16 = 31
+pub const AMQP_METHOD_CONN_OPEN: u16 = 40
+pub const AMQP_METHOD_CONN_OPEN_OK: u16 = 41
+pub const AMQP_METHOD_CONN_CLOSE: u16 = 50
+pub const AMQP_METHOD_CONN_CLOSE_OK: u16 = 51
+
+pub const AMQP_METHOD_CHAN_OPEN: u16 = 10
+pub const AMQP_METHOD_CHAN_OPEN_OK: u16 = 11
+pub const AMQP_METHOD_CHAN_CLOSE: u16 = 40
+pub const AMQP_METHOD_CHAN_CLOSE_OK: u16 = 41
+
+pub const AMQP_METHOD_BASIC_PUBLISH: u16 = 40
+pub const AMQP_METHOD_BASIC_RETURN: u16 = 50
+pub const AMQP_METHOD_BASIC_ACK: u16 = 80
+pub const AMQP_METHOD_BASIC_NACK: u16 = 120
+
+pub const AMQP_METHOD_CONFIRM_SELECT: u16 = 10
+pub const AMQP_METHOD_CONFIRM_SELECT_OK: u16 = 11
+
+@derive(Eq, Show)
+pub struct AmqpFrame {
+    pub kind: u8
+    pub channel: u16
+    pub payload: Vec<u8>
+}
+
+/// Validates a 7-byte AMQP frame header (`type: u8, channel: u16, size: u32`)
+/// and returns `(kind, channel, payload_size)`.
+pub fn parse_amqp_frame_header(hdr: [u8]) -> (u8, u16, u64) fails { CodecError } {
+    if hdr.len < 7 { fail codec_err("short AMQP frame header") }
+    let kind = hdr[0]
+    let valid_kind = kind == AMQP_FRAME_METHOD || kind == AMQP_FRAME_HEADER ||
+        kind == AMQP_FRAME_BODY || kind == AMQP_FRAME_HEARTBEAT
+    if !valid_kind { fail codec_err("invalid AMQP frame type ${kind.to_u64()}") }
+    let channel = std.bytes.load_u16_be(hdr, 1)
+    let size = std.bytes.load_u32_be(hdr, 3).to_u64()
+    if size > MAX_AMQP_FRAME_BYTES { fail codec_err("AMQP frame payload $size exceeds limit") }
+    if kind == AMQP_FRAME_HEARTBEAT && (channel != 0 || size != 0) {
+        fail codec_err("invalid AMQP heartbeat frame")
+    }
+    (kind, channel, size)
+}
+
+/// Verifies the trailing `0xCE` frame-end octet.
+pub fn check_amqp_frame_end(end_byte: u8) fails { CodecError } {
+    if end_byte != AMQP_FRAME_END { fail codec_err("missing AMQP 0xCE frame-end octet") }
+}
+
+/// Wraps one AMQP frame (`type`, `channel`, `size`, `payload`, `0xCE`) into `out`.
+pub fn push_amqp_frame(mut out: std.bytes.Bytes, kind: u8, channel: u16, payload: [u8]) {
+    out.push_byte(kind)
+    out.push_u16_be(channel)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.push_byte(AMQP_FRAME_END)
+}
+
+pub fn encode_amqp_heartbeat() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(8)
+    push_amqp_frame(mut out, AMQP_FRAME_HEARTBEAT, 0, b"")
+    out
+}
+
+priv fn push_shortstr(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let n = std.num.min(bytes.len, 255)
+    out.push_byte(n.to_u8())
+    out.push_bytes(bytes[0..n])
+}
+
+priv fn push_longstr(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u32_be(b.len.to_u32())
+    out.push_bytes(b)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded AMQP payload reader + FieldTable skipper
+// ---------------------------------------------------------------------------
+
+priv struct AmqpReader { priv pos: u64 = 0 }
+
+priv fn AmqpReader.rem(r: AmqpReader, buf: [u8]) -> u64 {
+    if r.pos >= buf.len { 0 } else { buf.len - r.pos }
+}
+
+priv fn AmqpReader.u8(mut r: AmqpReader, buf: [u8]) -> u8 fails { CodecError } {
+    if r.rem(buf) < 1 { fail codec_err("truncated AMQP u8") }
+    let v = buf[r.pos]; r.pos += 1; v
+}
+
+priv fn AmqpReader.u16(mut r: AmqpReader, buf: [u8]) -> u16 fails { CodecError } {
+    if r.rem(buf) < 2 { fail codec_err("truncated AMQP u16") }
+    let v = std.bytes.load_u16_be(buf, r.pos); r.pos += 2; v
+}
+
+priv fn AmqpReader.u32(mut r: AmqpReader, buf: [u8]) -> u32 fails { CodecError } {
+    if r.rem(buf) < 4 { fail codec_err("truncated AMQP u32") }
+    let v = std.bytes.load_u32_be(buf, r.pos); r.pos += 4; v
+}
+
+priv fn AmqpReader.u64(mut r: AmqpReader, buf: [u8]) -> u64 fails { CodecError } {
+    if r.rem(buf) < 8 { fail codec_err("truncated AMQP u64") }
+    let v = std.bytes.load_u64_be(buf, r.pos); r.pos += 8; v
+}
+
+priv fn AmqpReader.shortstr(mut r: AmqpReader, buf: [u8]) -> str fails { CodecError } {
+    let n = r.u8(buf)?.to_u64()
+    if n > r.rem(buf) { fail codec_err("truncated AMQP shortstr") }
+    let s = std.text.from_utf8_slice(buf[r.pos..r.pos + n]) catch { _ => fail codec_err("invalid UTF-8 in AMQP shortstr") }
+    r.pos += n
+    s
+}
+
+priv fn AmqpReader.longstr(mut r: AmqpReader, buf: [u8]) -> str fails { CodecError } {
+    let n = r.u32(buf)?.to_u64()
+    if n > 65_536 || n > r.rem(buf) { fail codec_err("invalid AMQP longstr length") }
+    let s = std.text.from_utf8_slice(buf[r.pos..r.pos + n]) catch { _ => fail codec_err("invalid UTF-8 in AMQP longstr") }
+    r.pos += n
+    s
+}
+
+priv fn AmqpReader.skip(mut r: AmqpReader, buf: [u8], n: u64) fails { CodecError } {
+    if n > r.rem(buf) { fail codec_err("truncated AMQP field") }
+    r.pos += n
+}
+
+priv fn skip_field_value(mut r: AmqpReader, buf: [u8], depth: u64) fails { CodecError } {
+    if depth > MAX_AMQP_TABLE_DEPTH { fail codec_err("AMQP field table nesting too deep") }
+    let tag = r.u8(buf)?
+    match tag {
+        't' | 'b' | 'B' => r.skip(buf, 1)?
+        'U' | 'u' | 's' => r.skip(buf, 2)?
+        'I' | 'i' | 'f' => r.skip(buf, 4)?
+        'D' => r.skip(buf, 5)?
+        'L' | 'l' | 'd' | 'T' => r.skip(buf, 8)?
+        'V' => {}
+        'S' | 'x' => {
+            let n = r.u32(buf)?.to_u64()
+            r.skip(buf, n)?
+        }
+        'F' => skip_field_table(mut r, buf, depth + 1)?
+        'A' => {
+            let arr_len = r.u32(buf)?.to_u64()
+            if arr_len > r.rem(buf) { fail codec_err("truncated AMQP field array") }
+            let end = r.pos + arr_len
+            let items = 0u64
+            while r.pos < end {
+                items += 1
+                if items > MAX_AMQP_TABLE_ENTRIES { fail codec_err("too many AMQP field array items") }
+                skip_field_value(mut r, buf, depth + 1)?
+            }
+            if r.pos != end { fail codec_err("AMQP field array length mismatch") }
+        }
+        _ => fail codec_err("unknown AMQP field value tag ${tag.to_u64()}")
+    }
+}
+
+priv fn skip_field_table(mut r: AmqpReader, buf: [u8], depth: u64) fails { CodecError } {
+    if depth > MAX_AMQP_TABLE_DEPTH { fail codec_err("AMQP field table nesting too deep") }
+    let table_len = r.u32(buf)?.to_u64()
+    if table_len > r.rem(buf) { fail codec_err("truncated AMQP field table") }
+    let end = r.pos + table_len
+    let count = 0u64
+    while r.pos < end {
+        count += 1
+        if count > MAX_AMQP_TABLE_ENTRIES { fail codec_err("too many AMQP field table entries") }
+        let klen = r.u8(buf)?.to_u64()
+        r.skip(buf, klen)?
+        skip_field_value(mut r, buf, depth + 1)?
+    }
+    if r.pos != end { fail codec_err("AMQP field table length mismatch") }
+}
+
+// ---------------------------------------------------------------------------
+// Decoded AMQP Method events
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum AmqpMethod {
+    ConnectionStart { major: u8, minor: u8, mechanisms: str },
+    ConnectionTune { channel_max: u16, frame_max: u32, heartbeat: u16 },
+    ConnectionOpenOk,
+    ConnectionClose { reply_code: u16, reply_text: str },
+    ConnectionCloseOk,
+    ChannelOpenOk,
+    ChannelClose { reply_code: u16, reply_text: str },
+    ChannelCloseOk,
+    ConfirmSelectOk,
+    BasicAck { delivery_tag: u64, multiple: bool },
+    BasicNack { delivery_tag: u64, multiple: bool, requeue: bool },
+    BasicReturn { reply_code: u16, reply_text: str },
+    Other { class_id: u16, method_id: u16 },
+}
+
+pub fn decode_amqp_method(payload: [u8]) -> AmqpMethod fails { CodecError } {
+    let r = AmqpReader {}
+    let class_id = r.u16(payload)?
+    let method_id = r.u16(payload)?
+    if class_id == AMQP_CLASS_CONNECTION {
+        if method_id == AMQP_METHOD_CONN_START {
+            let major = r.u8(payload)?
+            let minor = r.u8(payload)?
+            skip_field_table(mut r, payload, 0)?
+            let mechanisms = r.longstr(payload)?
+            let _locales = r.longstr(payload)?
+            return .ConnectionStart { major, minor, mechanisms }
+        }
+        if method_id == AMQP_METHOD_CONN_TUNE {
+            let channel_max = r.u16(payload)?
+            let frame_max = r.u32(payload)?
+            let heartbeat = r.u16(payload)?
+            return .ConnectionTune { channel_max, frame_max, heartbeat }
+        }
+        if method_id == AMQP_METHOD_CONN_OPEN_OK {
+            let _reserved = r.shortstr(payload)?
+            return .ConnectionOpenOk
+        }
+        if method_id == AMQP_METHOD_CONN_CLOSE {
+            let reply_code = r.u16(payload)?
+            let reply_text = r.shortstr(payload)?
+            let _c = r.u16(payload)?
+            let _m = r.u16(payload)?
+            return .ConnectionClose { reply_code, reply_text }
+        }
+        if method_id == AMQP_METHOD_CONN_CLOSE_OK { return .ConnectionCloseOk }
+    } else if class_id == AMQP_CLASS_CHANNEL {
+        if method_id == AMQP_METHOD_CHAN_OPEN_OK {
+            let _ = r.longstr(payload)?
+            return .ChannelOpenOk
+        }
+        if method_id == AMQP_METHOD_CHAN_CLOSE {
+            let reply_code = r.u16(payload)?
+            let reply_text = r.shortstr(payload)?
+            let _c = r.u16(payload)?
+            let _m = r.u16(payload)?
+            return .ChannelClose { reply_code, reply_text }
+        }
+        if method_id == AMQP_METHOD_CHAN_CLOSE_OK { return .ChannelCloseOk }
+    } else if class_id == AMQP_CLASS_CONFIRM {
+        if method_id == AMQP_METHOD_CONFIRM_SELECT_OK { return .ConfirmSelectOk }
+    } else if class_id == AMQP_CLASS_BASIC {
+        if method_id == AMQP_METHOD_BASIC_ACK {
+            let delivery_tag = r.u64(payload)?
+            let flags = r.u8(payload)?
+            return .BasicAck { delivery_tag, multiple: (flags & 1u8) != 0 }
+        }
+        if method_id == AMQP_METHOD_BASIC_NACK {
+            let delivery_tag = r.u64(payload)?
+            let flags = r.u8(payload)?
+            return .BasicNack { delivery_tag, multiple: (flags & 1u8) != 0, requeue: (flags & 2u8) != 0 }
+        }
+        if method_id == AMQP_METHOD_BASIC_RETURN {
+            let reply_code = r.u16(payload)?
+            let reply_text = r.shortstr(payload)?
+            let _exchange = r.shortstr(payload)?
+            let _rkey = r.shortstr(payload)?
+            return .BasicReturn { reply_code, reply_text }
+        }
+    }
+    .Other { class_id, method_id }
+}
+
+// ---------------------------------------------------------------------------
+// AMQP Client Method Encoders
+// ---------------------------------------------------------------------------
+
+pub fn encode_amqp_start_ok(username: str, password: [u8]) -> std.bytes.Bytes {
+    // Client properties table: { "product": "bloodmta", "capabilities": { "publisher_confirms": true } }
+    let caps = std.bytes.Bytes.with_capacity(32)
+    push_shortstr(mut caps, "publisher_confirms")
+    caps.push_byte('t')
+    caps.push_byte(1)
+
+    let props = std.bytes.Bytes.with_capacity(64)
+    push_shortstr(mut props, "product")
+    props.push_byte('S')
+    push_longstr(mut props, b"bloodmta")
+    push_shortstr(mut props, "capabilities")
+    props.push_byte('F')
+    props.push_u32_be(caps.len().to_u32())
+    props.push_bytes(caps.view_of())
+
+    let resp = std.bytes.Bytes.with_capacity(2 + username.len() + password.len)
+    resp.push_byte(0)
+    resp.push_str(username)
+    resp.push_byte(0)
+    resp.push_bytes(password)
+
+    let payload = std.bytes.Bytes.with_capacity(32 + props.len() + resp.len())
+    payload.push_u16_be(AMQP_CLASS_CONNECTION)
+    payload.push_u16_be(AMQP_METHOD_CONN_START_OK)
+    payload.push_u32_be(props.len().to_u32())
+    payload.push_bytes(props.view_of())
+    push_shortstr(mut payload, "PLAIN")
+    push_longstr(mut payload, resp.view_of())
+    push_shortstr(mut payload, "en_US")
+
+    let resp_raw = resp.slice_mut(0, resp.len())
+    std.mem.volatile_zero(mut resp_raw)
+
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, 0, payload.view_of())
+    let p_raw = payload.slice_mut(0, payload.len())
+    std.mem.volatile_zero(mut p_raw)
+    out
+}
+
+pub fn negotiate_amqp_tune(srv_channel_max: u16, srv_frame_max: u32, srv_heartbeat: u16, client_heartbeat: u16) -> (u16, u32, u16) fails { CodecError } {
+    let ch_max: u16 = if srv_channel_max == 0 { 16 } else { std.num.min(srv_channel_max, 16) }
+    if srv_frame_max != 0 && srv_frame_max < MIN_AMQP_FRAME_MAX {
+        fail codec_err("AMQP server frame_max ${srv_frame_max.to_u64()} below minimum $MIN_AMQP_FRAME_MAX")
+    }
+    let f_max: u32 = if srv_frame_max == 0 {
+        DEFAULT_AMQP_FRAME_MAX
+    } else {
+        std.num.min(srv_frame_max, DEFAULT_AMQP_FRAME_MAX)
+    }
+    let hb: u16 = if srv_heartbeat == 0 {
+        client_heartbeat
+    } else if client_heartbeat == 0 {
+        srv_heartbeat
+    } else {
+        std.num.min(srv_heartbeat, client_heartbeat)
+    }
+    (ch_max, f_max, hb)
+}
+
+pub fn encode_amqp_tune_ok(channel_max: u16, frame_max: u32, heartbeat: u16) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(12)
+    payload.push_u16_be(AMQP_CLASS_CONNECTION)
+    payload.push_u16_be(AMQP_METHOD_CONN_TUNE_OK)
+    payload.push_u16_be(channel_max)
+    payload.push_u32_be(frame_max)
+    payload.push_u16_be(heartbeat)
+    let out = std.bytes.Bytes.with_capacity(20)
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, 0, payload.view_of())
+    out
+}
+
+pub fn encode_amqp_open(vhost: str) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(8 + vhost.len())
+    payload.push_u16_be(AMQP_CLASS_CONNECTION)
+    payload.push_u16_be(AMQP_METHOD_CONN_OPEN)
+    push_shortstr(mut payload, vhost)
+    push_shortstr(mut payload, "")
+    payload.push_byte(0)
+    let out = std.bytes.Bytes.with_capacity(16 + payload.len())
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, 0, payload.view_of())
+    out
+}
+
+pub fn encode_amqp_channel_open(channel: u16) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(6)
+    payload.push_u16_be(AMQP_CLASS_CHANNEL)
+    payload.push_u16_be(AMQP_METHOD_CHAN_OPEN)
+    push_shortstr(mut payload, "")
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, channel, payload.view_of())
+    out
+}
+
+pub fn encode_amqp_confirm_select(channel: u16) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(5)
+    payload.push_u16_be(AMQP_CLASS_CONFIRM)
+    payload.push_u16_be(AMQP_METHOD_CONFIRM_SELECT)
+    payload.push_byte(0) // nowait = false
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, channel, payload.view_of())
+    out
+}
+
+pub fn encode_amqp_conn_close_ok() -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(4)
+    payload.push_u16_be(AMQP_CLASS_CONNECTION)
+    payload.push_u16_be(AMQP_METHOD_CONN_CLOSE_OK)
+    let out = std.bytes.Bytes.with_capacity(12)
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, 0, payload.view_of())
+    out
+}
+
+pub fn encode_amqp_chan_close_ok(channel: u16) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(4)
+    payload.push_u16_be(AMQP_CLASS_CHANNEL)
+    payload.push_u16_be(AMQP_METHOD_CHAN_CLOSE_OK)
+    let out = std.bytes.Bytes.with_capacity(12)
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, channel, payload.view_of())
+    out
+}
+
+/// Appends `Basic.Publish` method + Content Header (`delivery_mode=2`, `application/json`,
+/// `message_id`, `timestamp`) + chunked Content Body frame(s) to `out`.
+pub fn append_amqp_publish(
+    mut out: std.bytes.Bytes,
+    channel: u16,
+    exchange: str,
+    routing_key: str,
+    message_id: str,
+    timestamp_s: u64,
+    body: [u8],
+    frame_max: u32,
+) {
+    // 1. Basic.Publish method frame
+    let m = std.bytes.Bytes.with_capacity(10 + exchange.len() + routing_key.len())
+    m.push_u16_be(AMQP_CLASS_BASIC)
+    m.push_u16_be(AMQP_METHOD_BASIC_PUBLISH)
+    m.push_u16_be(0) // reserved1
+    push_shortstr(mut m, exchange)
+    push_shortstr(mut m, routing_key)
+    m.push_byte(0) // mandatory=0, immediate=0
+    push_amqp_frame(mut out, AMQP_FRAME_METHOD, channel, m.view_of())
+
+    // 2. Content Header frame
+    // AMQP 0-9-1 Basic property bits (MSB-first):
+    //   0x8000 = content-type (shortstr)
+    //   0x1000 = delivery-mode (octet)
+    //   0x0080 = message-id (shortstr)
+    //   0x0040 = timestamp (u64)
+    let flags: u16 = 0x8000u16 | 0x1000u16 | 0x0080u16 | 0x0040u16
+    let h = std.bytes.Bytes.with_capacity(48 + message_id.len())
+    h.push_u16_be(AMQP_CLASS_BASIC)
+    h.push_u16_be(0) // weight
+    h.push_u64_be(body.len)
+    h.push_u16_be(flags)
+    push_shortstr(mut h, "application/json")
+    h.push_byte(2) // delivery_mode = 2 (persistent)
+    push_shortstr(mut h, message_id)
+    h.push_u64_be(timestamp_s)
+    push_amqp_frame(mut out, AMQP_FRAME_HEADER, channel, h.view_of())
+
+    // 3. Content Body frame(s) respecting frame_max (8 bytes framing overhead).
+    // Per AMQP 0-9-1, a zero-length body sends 0 Content Body frames.
+    let max_chunk: u64 = if frame_max > 8 { (frame_max - 8).to_u64() } else { 4088 }
+    let at = 0u64
+    while at < body.len {
+        let end = std.num.min(at + max_chunk, body.len)
+        push_amqp_frame(mut out, AMQP_FRAME_BODY, channel, body[at..end])
+        at = end
+    }
+}
+
+/// Parses `body_size` from an AMQP Content Header frame payload.
+pub fn parse_amqp_header_body_size(payload: [u8]) -> u64 fails { CodecError } {
+    if payload.len < 12 { fail codec_err("truncated AMQP content header") }
+    let size = std.bytes.load_u64_be(payload, 4)
+    if size > 64 * 1024 * 1024 { fail codec_err("AMQP content body size $size exceeds limit") }
+    size
+}
+
+/// Checks whether a space-separated AMQP `mechanisms` list advertises `PLAIN`.
+pub fn amqp_has_mechanism(mechanisms: str, target: str) -> bool {
+    for tok in mechanisms.split(" ") {
+        if tok == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Publisher Confirm tracker for a batch of delivery tags [first_tag..=last_tag]
+// ---------------------------------------------------------------------------
+
+pub struct AmqpConfirmTracker {
+    priv first_tag: u64
+    priv acked: Vec<bool>
+    priv remaining: u64
+}
+
+pub fn AmqpConfirmTracker.new(first_tag: u64, count: u64) -> AmqpConfirmTracker {
+    let acked = Vec.filled<bool>(count, false)
+    AmqpConfirmTracker { first_tag, acked, remaining: count }
+}
+
+pub fn AmqpConfirmTracker.is_complete(t: AmqpConfirmTracker) -> bool { t.remaining == 0 }
+
+/// Applies a `Basic.Ack` (`delivery_tag`, `multiple`). Ignores stale tags `< first_tag`.
+pub fn AmqpConfirmTracker.apply_ack(mut t: AmqpConfirmTracker, delivery_tag: u64, multiple: bool) fails { CodecError } {
+    if t.acked.is_empty() { return }
+    if delivery_tag < t.first_tag { return }
+    let last_tag = t.first_tag + t.acked.len() - 1
+    if delivery_tag > last_tag {
+        fail codec_err("AMQP Basic.Ack delivery_tag $delivery_tag exceeds published tag $last_tag")
+    }
+    if multiple {
+        let up_to = delivery_tag - t.first_tag
+        for i in 0..(up_to + 1) {
+            if !t.acked[i] {
+                t.acked[i] = true
+                t.remaining -= 1
+            }
+        }
+    } else {
+        let idx = delivery_tag - t.first_tag
+        if !t.acked[idx] {
+            t.acked[idx] = true
+            t.remaining -= 1
+        }
+    }
+}
