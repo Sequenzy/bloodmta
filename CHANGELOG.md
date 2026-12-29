@@ -4,6 +4,20 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add opt-in [HashiCorp Vault secrets integration](docs/vault-secrets.md)
+  (`pkg/vault` pure protocol/cache + OpenSSL 3 HTTPS client): supports KV v1
+  and KV v2 secret reads, optional `X-Vault-Namespace`, token (`token_env` /
+  `token_file` with strict `0600`/`0640` checks) and lease-aware AppRole
+  authentication (`POST /v1/auth/<mount>/login` + `token/renew-self` + automatic
+  re-login), strict HTTPS with `ca_file` / SNI / SAN verification (loopback-only
+  `allow_insecure_http` opt-in), redirect refusal, bounded responses, volatile
+  zeroization and secret redaction across logs and `bloodmta check --json`,
+  TTL-bounded in-memory caching invalidated on live reload, and Vault secret
+  loading for DKIM keys (`[[dkim]]` / `dkim_files` with atomic live rotation
+  and Vault-outage rollback), TLS keys, webhook HMAC secrets and optional auth
+  headers, HTTP delivery bearer/HMAC secrets, SOCKS5 passwords, and cluster
+  Redis/transfer credentials, with zero overhead when unconfigured.
+
 - Add opt-in [inbound HAProxy PROXY protocol (v1/v2) and outbound SOCKS5
   egress (RFC 1928/1929)](docs/proxy-protocol-socks5.md): per-listener
   `[[proxy_protocol]]` and `[api.proxy_protocol]` with fail-closed IPv4/IPv6

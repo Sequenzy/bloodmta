@@ -74,6 +74,7 @@ pub struct RestartBaseline {
 
 priv fn http_delivery_digest(routes: Vec<server.HttpDelivery>) -> [u8; 32] {
     let b = std.bytes.Bytes.new()
+    defer vault.wipe_bytes(mut b)
     b.push_u64_le(routes.len())
     for r in routes {
         b.push_str(r.domain); b.push_byte(0)
@@ -92,6 +93,7 @@ priv fn http_delivery_digest(routes: Vec<server.HttpDelivery>) -> [u8; 32] {
 
 priv fn cluster_digest(cfg: Option<cluster.ClusterConfig>) -> [u8; 32] {
     let b = std.bytes.Bytes.new()
+    defer vault.wipe_bytes(mut b)
     let .Some(c) = cfg else {
         b.push_byte(0)
         return std.crypto.sha256(b.view_of())
@@ -139,6 +141,7 @@ priv fn cluster_digest(cfg: Option<cluster.ClusterConfig>) -> [u8; 32] {
 
 priv fn webhooks_digest(webhooks: Vec<webhook.EndpointConfig>, sources: Vec<(str, str)>) -> [u8; 32] {
     let b = std.bytes.Bytes.new()
+    defer vault.wipe_bytes(mut b)
     b.push_u64_le(webhooks.len())
     for i in 0..webhooks.len() {
         let ep = webhooks[i]
@@ -150,6 +153,8 @@ priv fn webhooks_digest(webhooks: Vec<webhook.EndpointConfig>, sources: Vec<(str
             b.push_str(ca_src); b.push_byte(0)
         }
         b.push_u64_le(ep.secret.len()); b.push_bytes(ep.secret)
+        b.push_str(ep.auth_header_name); b.push_byte(0)
+        b.push_u64_le(ep.auth_header.len()); b.push_bytes(ep.auth_header)
         if ep.ca_pem is .Some(ca) { b.push_byte(1); b.push_u64_le(ca.len()); b.push_bytes(ca) }
         else { b.push_byte(0) }
         b.push_u64_le(ep.events.len())
@@ -414,12 +419,72 @@ priv fn extract_patches(move settings: Settings) -> (server.ReloadServerPatch, m
     (move sp, move ep, move settings.keys, move settings.shaping_files)
 }
 
-priv fn classify_config_error(why: str) -> (str, str) {
+priv fn classify_config_error(why: str, is_vault: bool) -> (str, str) {
+    if is_vault { return ("vault_error", "vault") }
     if why.contains("unsafe permissions") { return ("dkim_permissions", "dkim") }
     if why.contains("dkim") || why.contains("DKIM") || why.contains("key file") { return ("config_invalid", "dkim") }
     if why.contains("source") || why.contains("pool") { return ("config_invalid", "pool") }
     if why.contains("shaping_files") { return ("shaping_reload_failed", "shaping_files") }
     ("config_invalid", "config")
+}
+
+priv fn wipe_named_keys(mut keys: Vec<ossl.NamedKey>) {
+    for i in 0..keys.len() {
+        vault.wipe_vec(mut keys[i].pem)
+    }
+}
+
+priv fn wipe_identity_secret(move id: Option<ossl.Identity>) {
+    if move id is .Some(own) {
+        vault.wipe_vec(mut own.key)
+    }
+}
+
+priv fn wipe_webhooks_secrets(mut webhooks: Vec<webhook.EndpointConfig>) {
+    for i in 0..webhooks.len() {
+        vault.wipe_vec(mut webhooks[i].secret)
+        vault.wipe_vec(mut webhooks[i].auth_header)
+    }
+}
+
+priv fn wipe_http_delivery_secrets(mut routes: Vec<server.HttpDelivery>) {
+    for i in 0..routes.len() {
+        vault.wipe_vec(mut routes[i].bearer)
+        vault.wipe_vec(mut routes[i].secret)
+    }
+}
+
+priv fn wipe_cluster_secrets(move cfg: Option<cluster.ClusterConfig>) {
+    if move cfg is .Some(c) {
+        vault.wipe_vec(mut c.xfer_token)
+        if move c.redis is .Some(r) {
+            vault.wipe_vec(mut r.password)
+        }
+    }
+}
+
+priv fn wipe_sources_secrets(mut sources: Vec<server.Source>) {
+    for i in 0..sources.len() {
+        let sx = std.mem.replace(mut sources[i].socks5, .None)
+        if move sx is .Some(cfg) {
+            vault.wipe_vec(mut cfg.password)
+        }
+    }
+}
+
+priv fn wipe_restart_only_secrets(mut s: Settings) {
+    let id = std.mem.replace(mut s.identity, .None)
+    wipe_identity_secret(move id)
+    wipe_webhooks_secrets(mut s.server.webhooks)
+    wipe_http_delivery_secrets(mut s.server.http_delivery)
+    let cl = std.mem.replace(mut s.server.cluster, .None)
+    wipe_cluster_secrets(move cl)
+}
+
+priv fn wipe_all_settings_secrets(mut s: Settings) {
+    wipe_restart_only_secrets(mut s)
+    wipe_named_keys(mut s.keys)
+    wipe_sources_secrets(mut s.server.sources)
 }
 
 priv linear struct StagedHostReload {
@@ -439,7 +504,9 @@ priv fn load_and_stage(
     config_path: str,
     baseline: RestartBaseline,
     ring: ossl.KeyRing,
-) -> StagedHostReload needs { std.sys.Fs, std.sys.Env, ossl.Native } fails { server.ReloadError } {
+    vault_rt: VaultRuntime,
+    stop: std.sync.Atomic<bool>,
+) -> StagedHostReload needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.Native, ossl.NativeTls } fails { server.ReloadError } {
     let source = std.sys.Fs.read_text(config_path) catch {
         std.sys.IoError { kind, .. } => fail server.ReloadError {
             code: "config_read", field: "config", detail: "cannot read \"$config_path\": ${kind.message()}",
@@ -461,35 +528,52 @@ priv fn load_and_stage(
             }
         }
     }
+    // Explicitly invalidate the in-memory Vault secret cache so live reload always
+    // picks up rotated secrets from Vault rather than serving stale cached entries.
+    vault_rt.invalidate_cache()
     // When traffic shaping is active, skip the eager shaping parse here so `Server.prepare_reload_commit`
     // parses `shaping_files` once through the active `shaping.Handle`, preserving shaping failure telemetry.
-    let next = parse_config_env_opts(source, { name => std.sys.Env.var(name) }, !baseline.has_shaping) catch {
-        ConfigError { why, .. } => {
-            let (code, fld) = classify_config_error(why)
+    let next = parse_config_live(source, { name => std.sys.Env.var(name) }, !baseline.has_shaping, vault_rt, stop) catch {
+        ConfigError { why, vault: is_vault, .. } => {
+            let (code, fld) = classify_config_error(why, is_vault)
             fail server.ReloadError { code, field: fld, detail: why }
         }
     }
+    if next.vault_ca_pem is .Some(ca) {
+        ossl.validate_ca_bundle(ca) catch {
+            secure.Failed { why } => {
+                wipe_all_settings_secrets(mut next)
+                fail server.ReloadError { code: "vault_error", field: "vault", detail: "vault.ca_file cannot be used: $why" }
+            }
+        }
+    }
     if check_restart_only(baseline, next.baseline) is .Some((fld, detail)) {
+        wipe_all_settings_secrets(mut next)
         fail server.ReloadError { code: "restart_required", field: fld, detail }
     }
+    wipe_restart_only_secrets(mut next)
     let (sp, ep, keys, shaping_files) = extract_patches(move next)
+    defer wipe_named_keys(mut keys)
+    errdefer wipe_sources_secrets(mut sp.sources)
     let staged_keys = ring.prepare(keys) catch {
         e => fail server.ReloadError { code: "dkim_key", field: "dkim", detail: "cannot load DKIM RSA private key ($e)" }
     }
     StagedHostReload { server_patch: move sp, engine_patch: move ep, shaping_files, keys: move staged_keys }
 }
 
-/// Runs a complete 2-phase atomic host reload (TOML config, `dkim_files`, DKIM key
-/// permissions & PEM loading, restart-only checks, traffic shaping, and `policy.Policy.on_reload`)
-/// on the main event loop thread with strict rollback on any error.
+/// Runs a complete 2-phase atomic host reload (TOML config, `dkim_files`, Vault secret
+/// resolution, DKIM key permissions & PEM loading, restart-only checks, traffic shaping,
+/// and `policy.Policy.on_reload`) on the main event loop thread with strict rollback on any error.
 priv fn run_host_reload(
     mut s: server.Server,
     config_path: str,
     baseline: RestartBaseline,
     ring: ossl.KeyRing,
+    vault_rt: VaultRuntime,
+    stop: std.sync.Atomic<bool>,
     trigger: policy.ReloadTrigger,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, secure.Tls, ossl.Native, server.Journal, policy.Policy } {
-    let staged = load_and_stage(config_path, baseline, ring) catch {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secure.Tls, ossl.Native, ossl.NativeTls, server.Journal, policy.Policy } {
+    let staged = load_and_stage(config_path, baseline, ring, vault_rt, stop) catch {
         err => {
             say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
             s.abort_host_reload(trigger, err)
