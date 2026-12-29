@@ -1,0 +1,199 @@
+namespace server
+
+priv fn test_token_hash(token: str) -> [u8; 32] {
+    let raw = std.crypto.sha256(std.bytes.of_str(token))
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn reply_async_rpc(move rpc: WorkerRpc, status: i32, body: str) {
+    let WorkerRpc { reply, .. } = move rpc
+    match move reply {
+        .Sync { sink } => {
+            let _ = sink.try_send(.Http { answer: Answer { status, body: body.clone() } })
+            std.sync.Sink.release(move sink)
+        }
+        .Async { sink, wake, client_idx, serial } => {
+            let _ = sink.try_send(CoordAsyncReply {
+                client_idx,
+                serial,
+                answer: Answer { status, body: body.clone() },
+            })
+            std.sync.Shared.with_mutex(wake, { slot =>
+                if slot is .Some(w) { w.wake() }
+            })
+            std.sync.Sink.release(move sink)
+            release_coord_wake(move wake)
+        }
+    }
+}
+
+priv linear struct TestCoordJob {
+    priv coord: CoordinatorApi
+    priv listener: std.os.Fd
+}
+
+priv fn release_test_coord_job(move j: TestCoordJob) needs { std.sys.Fs, std.sys.Net } {
+    let TestCoordJob { coord, listener } = move j
+    coord.release()
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn coord_test_read_http(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        let n = std.sys.Net.recv_upto(fd, mut out, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+            _ => break
+        }
+        if n == 0 { break }
+        let text = out.to_str() ?? ""
+        if text.contains("\r\n\r\n") && text.contains("}") { return text }
+    }
+    out.to_str() ?? ""
+}
+
+test "coordinator dispatches concurrent sharded HTTP requests across workers without head-of-line blocking" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        LoopbackPeer,
+        CaptureJournal,
+    } {
+        let p0 = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p0) }
+        let p1 = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p1) }
+        let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+        errdefer w0.release()
+        let w1 = p1.waker(std.sys.WAKE_TOKEN)?
+        errdefer w1.release()
+
+        let port: u16 = 18993
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port),
+            std.sys.ListenOptions { backlog: 16 },
+        )?
+        errdefer std.sys.Net.close_quiet(move listener)
+
+        let token = "bm1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let api_cfg = ApiConfig {
+            port,
+            login: Login {
+                username: "bench",
+                token_sha256: test_token_hash(token),
+                sender_domains: ["example.test"],
+            },
+            max_receipts: 1000,
+            journal_receipts: true,
+            kumo_static: true,
+            keep_alive: true,
+        }
+        let cfg = Config {
+            hostname: "mx.test",
+            listen: [],
+            relay_from: [],
+            api: .Some(api_cfg.clone()),
+        }
+        let live_api = std.sync.Shared.new_mutex(api_cfg.clone())
+        defer std.sync.Shared.release_mutex(move live_api)
+        let reload_stats = std.sync.Shared.new_mutex(CoordinatorReloadStats {})
+        defer std.sync.Shared.release_mutex(move reload_stats)
+
+        let rpc0 = std.sync.Channel.new<WorkerRpc>(8)
+        let rpc1 = std.sync.Channel.new<WorkerRpc>(8)
+        defer std.sync.Channel.close_drain(move rpc0) { move r => release_worker_rpc(move r) }
+        defer std.sync.Channel.close_drain(move rpc1) { move r => release_worker_rpc(move r) }
+
+        let sinks = Vec.new_linear<std.sync.Sink<WorkerRpc>>()
+        sinks.push_linear(rpc0.sink())
+        sinks.push_linear(rpc1.sink())
+        let wakers = Vec.new_linear<std.sys.Waker>()
+        wakers.push_linear(move w0)
+        wakers.push_linear(move w1)
+
+        let coord = CoordinatorApi.new(
+            cfg,
+            live_api,
+            2,
+            move sinks,
+            move wakers,
+            .None, .None, .None, .None, .None, .None, .None, .None,
+            reload_stats,
+        )
+
+        let key0 = ""
+        let key1 = ""
+        for k in 0..64u64 {
+            let cand = "k-$k"
+            let shard = worker_shard_for_key("bench", cand, 2)
+            if shard == 0 && key0.is_empty() { key0 = cand }
+            else if shard == 1 && key1.is_empty() { key1 = cand }
+            if !key0.is_empty() && !key1.is_empty() { break }
+        }
+        assert !key0.is_empty() && !key1.is_empty()
+
+        let stop = std.sync.Atomic.new(false)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port)
+        let start_ch = std.sync.Channel.new<TestCoordJob>(1)
+        defer std.sync.Channel.close_drain(move start_ch) { move j => release_test_coord_job(move j) }
+        match start_ch.try_send(TestCoordJob { coord: move coord, listener: move listener }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                release_test_coord_job(move item)
+                assert false
+            }
+        }
+
+        let ok = false
+        scope {
+            let server_task = fork {
+                if (try start_ch.recv()) is .Ok(TestCoordJob { coord: c, listener: lfd }) {
+                    defer {
+                        c.release()
+                        std.sys.Net.close_quiet(move lfd)
+                    }
+                    c.serve(lfd, stop)
+                }
+            }
+
+            let run: Option<()> = try {
+                let c0 = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c0)
+                let c1 = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c1)
+
+                let req0 = "POST /api/inject/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $token\r\nIdempotency-Key: $key0\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                let req1 = "POST /api/inject/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $token\r\nIdempotency-Key: $key1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                let _ = std.sys.Net.send(c0, std.bytes.of_str(req0))?
+                let _ = std.sys.Net.send(c1, std.bytes.of_str(req1))?
+
+                // Both workers MUST receive their requests concurrently before either replies.
+                let r0 = rpc0.recv()?
+                errdefer release_worker_rpc(move r0)
+                let r1 = rpc1.recv()?
+
+                // Reply out-of-order: shard 1 first, then shard 0.
+                reply_async_rpc(move r1, 200, "{\"worker\":1}")
+                reply_async_rpc(move r0, 200, "{\"worker\":0}")
+
+                let resp1 = coord_test_read_http(c1)
+                let resp0 = coord_test_read_http(c0)
+                ok = resp1.contains("200 OK") && resp1.contains("{\"worker\":1}") &&
+                     resp0.contains("200 OK") && resp0.contains("{\"worker\":0}")
+            }
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+            assert run is .Some(_)
+        }
+        assert ok
+    }
+}
