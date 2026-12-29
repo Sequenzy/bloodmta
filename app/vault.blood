@@ -1,0 +1,675 @@
+/// HashiCorp Vault TOML configuration parsing, verified OpenSSL HTTPS client,
+/// AppRole lease management, TTL-bounded secret caching, and redacted resolution.
+namespace bloodmta
+
+priv const MAX_VAULT_CRED_BYTES: u64 = 8_192
+priv const MAX_VAULT_CA_BYTES: u64 = 1_048_576
+
+priv fn bad_vault(why: str) -> ConfigError {
+    ConfigError { why: why.clone(), vault: true }
+}
+
+priv fn trim_trailing_newline(move raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() >= 2 && raw[raw.len() - 2] == '\r' && raw[raw.len() - 1] == '\n' {
+        raw.truncate(raw.len() - 2)
+    } else if raw.len() >= 1 && raw[raw.len() - 1] == '\n' {
+        raw.truncate(raw.len() - 1)
+    }
+    move raw
+}
+
+/// Reads a Vault credential from exactly one of `env_key` or `file_key`.
+/// File sources enforce regular-file, no-symlink, non-empty, and strict 0600/0640 permissions.
+priv fn read_vault_cred(
+    t: toml.Value,
+    env_key: str,
+    file_key: str,
+    what: str,
+    get_env: |str| -> Option<str>,
+) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    let has_env = t.get(env_key) is .Some(_)
+    let has_file = t.get(file_key) is .Some(_)
+    if has_env == has_file {
+        fail bad_vault("`[vault]` requires exactly one of `$env_key` or `$file_key`")
+    }
+    if has_env {
+        let var_name = text(t, env_key, "")?
+        if var_name.is_empty() { fail bad_vault("`vault.$env_key` must name an environment variable") }
+        let val = get_env(var_name) ?? {
+            fail bad_vault("`vault.$env_key`: environment variable \"$var_name\" is not set")
+        }
+        return std.bytes.of_str(val)
+    }
+    let path = text(t, file_key, "")?
+    if path.is_empty() { fail bad_vault("`vault.$file_key` must name a file") }
+    let raw = read_regular_fd_checked(path, what, MAX_VAULT_CRED_BYTES, true) catch {
+        ConfigError { why, .. } => fail ConfigError { why, vault: true }
+    }
+    trim_trailing_newline(move raw)
+}
+
+/// Parses the optional `[vault]` configuration section.
+priv fn parse_vault_config(
+    doc: toml.Value,
+    get_env: |str| -> Option<str>,
+) -> Option<vault.VaultConfig> needs { std.sys.Fs } fails { ConfigError } {
+    let .Some(t) = doc.get("vault") else { return .None }
+    only(t, "vault.", [
+        "address", "allow_insecure_http", "ca_file", "namespace", "mount",
+        "kv_version", "timeout_ms", "cache_ttl_seconds", "max_response_bytes",
+        "auth_method", "token_env", "token_file",
+        "approle_mount", "role_id_env", "role_id_file", "secret_id_env", "secret_id_file",
+    ])?
+
+    let allow_insecure_http = if t.get("allow_insecure_http") is .Some(_) {
+        t.get_bool("allow_insecure_http") ?? { fail bad_vault("`vault.allow_insecure_http` must be true or false") }
+    } else { false }
+
+    let url_raw = text(t, "address", "")?
+    let url = vault.parse_vault_url(url_raw, allow_insecure_http) catch {
+        e => fail bad_vault(e.message())
+    }
+
+    let ca_pem: Option<Vec<u8>> = if t.get("ca_file") is .Some(_) {
+        let path = text(t, "ca_file", "")?
+        if path.is_empty() { fail bad_vault("`vault.ca_file` must name a PEM file") }
+        let bytes = read_regular_fd_checked(path, "vault CA", MAX_VAULT_CA_BYTES, false) catch {
+            ConfigError { why, .. } => fail ConfigError { why, vault: true }
+        }
+        .Some(bytes)
+    } else { .None }
+
+    let vault_namespace = text(t, "namespace", "")?
+    if !vault.valid_namespace(vault_namespace) {
+        fail bad_vault("`vault.namespace` must be 1 to 256 printable ASCII characters without spaces")
+    }
+    let mount = text(t, "mount", vault.DEFAULT_MOUNT)?
+    if !vault.valid_mount(mount) {
+        fail bad_vault("`vault.mount` must be a valid Vault mount path")
+    }
+    let kv_version = number(t, "kv_version", vault.DEFAULT_KV_VERSION.to_u64(), 1, 2)?.to_u8()
+    let timeout_ms = number(t, "timeout_ms", vault.DEFAULT_TIMEOUT_MS, vault.MIN_TIMEOUT_MS, vault.MAX_TIMEOUT_MS)?
+    let cache_ttl_s = number(t, "cache_ttl_seconds", vault.DEFAULT_CACHE_TTL_S, 0, vault.MAX_CACHE_TTL_S)?
+    let max_response_bytes = number(
+        t, "max_response_bytes", vault.DEFAULT_MAX_RESPONSE_BYTES,
+        vault.MIN_MAX_RESPONSE_BYTES, vault.MAX_MAX_RESPONSE_BYTES,
+    )?
+
+    let has_token = t.get("token_env") is .Some(_) || t.get("token_file") is .Some(_)
+    let has_approle = t.get("role_id_env") is .Some(_) || t.get("role_id_file") is .Some(_) ||
+        t.get("secret_id_env") is .Some(_) || t.get("secret_id_file") is .Some(_) ||
+        t.get("approle_mount") is .Some(_)
+
+    let auth_method: vault.AuthMethod = if t.get("auth_method") is .Some(_) {
+        match text(t, "auth_method", "")? {
+            "token" => .Token
+            "approle" => .AppRole
+            _ => fail bad_vault("`vault.auth_method` must be \"token\" or \"approle\"")
+        }
+    } else if has_token && !has_approle {
+        .Token
+    } else if has_approle && !has_token {
+        .AppRole
+    } else if has_token && has_approle {
+        fail bad_vault("`[vault]` cannot combine token and AppRole authentication settings")
+    } else {
+        fail bad_vault("`[vault]` requires either token (`token_env`/`token_file`) or AppRole (`role_id_*` and `secret_id_*`) authentication")
+    }
+
+    let token = Vec.new<u8>()
+    let approle_mount = vault.DEFAULT_APPROLE_MOUNT
+    let role_id = Vec.new<u8>()
+    let secret_id = Vec.new<u8>()
+
+    match auth_method {
+        .Token => {
+            if has_approle {
+                fail bad_vault("`[vault]` token authentication cannot be combined with AppRole settings")
+            }
+            token = read_vault_cred(t, "token_env", "token_file", "vault token", get_env)?
+            if !vault.valid_token(token.view_of()) {
+                vault.wipe_vec(mut token)
+                fail bad_vault("`[vault]` token must be 1 to ${vault.MAX_TOKEN_BYTES} printable ASCII characters without spaces")
+            }
+        }
+        .AppRole => {
+            if has_token {
+                fail bad_vault("`[vault]` AppRole authentication cannot be combined with token_env/token_file")
+            }
+            approle_mount = text(t, "approle_mount", vault.DEFAULT_APPROLE_MOUNT)?
+            if !vault.valid_mount(approle_mount) {
+                fail bad_vault("`vault.approle_mount` must be a valid Vault auth mount path")
+            }
+            role_id = read_vault_cred(t, "role_id_env", "role_id_file", "vault role_id", get_env)?
+            if !vault.valid_approle_cred(role_id.view_of()) {
+                vault.wipe_vec(mut role_id)
+                fail bad_vault("`[vault]` role_id must be 1 to ${vault.MAX_TOKEN_BYTES} printable ASCII characters")
+            }
+            secret_id = read_vault_cred(t, "secret_id_env", "secret_id_file", "vault secret_id", get_env) catch {
+                e => { vault.wipe_vec(mut role_id); fail e }
+            }
+            if !vault.valid_approle_cred(secret_id.view_of()) {
+                vault.wipe_vec(mut role_id)
+                vault.wipe_vec(mut secret_id)
+                fail bad_vault("`[vault]` secret_id must be 1 to ${vault.MAX_TOKEN_BYTES} printable ASCII characters")
+            }
+        }
+    }
+
+    .Some(vault.VaultConfig {
+        url, url_raw, allow_insecure_http, ca_pem, vault_namespace, mount, kv_version,
+        timeout_ms, cache_ttl_s, max_response_bytes, auth_method, token, approle_mount, role_id, secret_id,
+    })
+}
+
+/// Resolves a [[vault.SecretRef]] through `fetch_secret`, applying defense-in-depth redaction
+/// to every error so tokens, credentials, and secret payloads never reach diagnostics or logs.
+priv fn resolve_vault_secret(
+    vault_cfg: Option<vault.VaultConfig>,
+    spec: vault.SecretRef,
+    what: str,
+    fetch_secret: |vault.VaultConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
+) -> Vec<u8> fails { ConfigError } {
+    let .Some(cfg) = vault_cfg else {
+        fail bad_vault("$what requires a `[vault]` configuration section")
+    }
+    match fetch_secret(cfg, spec) {
+        .Ok(val) => move val
+        .Err(err) => {
+            let redacted = vault.redact(err.message(), [cfg.token, cfg.role_id, cfg.secret_id])
+            fail bad_vault("$what: $redacted")
+        }
+    }
+}
+
+priv fn parse_and_resolve_vault_ref(
+    vault_cfg: Option<vault.VaultConfig>,
+    raw_ref: str,
+    default_field: str,
+    what: str,
+    fetch_secret: |vault.VaultConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
+) -> Vec<u8> fails { ConfigError } {
+    let .Some(cfg) = vault_cfg else {
+        fail bad_vault("$what requires a `[vault]` configuration section")
+    }
+    let spec = vault.parse_secret_ref(raw_ref, cfg.mount, cfg.kv_version, default_field) catch {
+        e => fail bad_vault("$what: ${e.message()}")
+    }
+    resolve_vault_secret(vault_cfg, spec, what, fetch_secret)?
+}
+
+priv struct VaultState {
+    priv has_fp: bool = false
+    priv config_fp: [u8; 32] = [0u8; 32]
+    priv lease: vault.TokenLease = vault.TokenLease.new()
+    priv cache: vault.SecretCache = vault.SecretCache.new()
+}
+
+/// Shareable runtime state holding the active AppRole lease and TTL-bounded in-memory
+/// secret cache. Spawns zero background threads and allocates no network resources when unused.
+pub struct VaultRuntime {
+    priv state: std.sync.Shared<std.sync.Mutex<VaultState>>
+    priv refs: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn VaultRuntime.new() -> VaultRuntime {
+    VaultRuntime {
+        state: std.sync.Shared.new_mutex(VaultState {}),
+        refs: std.sync.Shared.new_atomic(1u64),
+    }
+}
+
+pub fn VaultRuntime.share(rt: VaultRuntime) -> VaultRuntime {
+    rt.refs.with({ c => let _ = c.fetch_add(1, .Relaxed) })
+    VaultRuntime { state: rt.state.share(), refs: rt.refs.share() }
+}
+
+/// Explicitly invalidates and volatile-zeros all cached secrets (called before live reload).
+pub fn VaultRuntime.invalidate_cache(rt: VaultRuntime) {
+    std.sync.Shared.with_mutex(rt.state, { mut st => st.cache.invalidate_all() })
+}
+
+/// Releases this handle; the final handle volatile-zeros the cached lease token and all secrets.
+pub fn VaultRuntime.release(move rt: VaultRuntime) {
+    let prev = rt.refs.with({ c => c.fetch_sub(1, .AcqRel) })
+    if prev == 1 {
+        std.sync.Shared.with_mutex(rt.state, { mut st =>
+            st.lease.wipe()
+            st.cache.invalidate_all()
+        })
+    }
+    let VaultRuntime { state, refs } = move rt
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move refs)
+}
+
+priv fn vault_now_s() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000
+}
+
+priv fn vault_is_retry(kind: std.sys.IoKind) -> bool {
+    kind is .WouldBlock || kind.is_interrupted()
+}
+
+priv fn vault_is_loopback(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.addr >> 24 == 127
+        .V6 { ip, .. } => ip.hi == 0 && ip.lo == 1
+    }
+}
+
+priv fn vault_poll_fd(fd: std.os.Fd, what: std.sys.InterestFlag, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Poll, std.sys.Clock } fails { vault.Error } {
+    let poller = std.sys.Poll.open() catch { _ => fail .Network { why: "cannot open Vault socket poller" } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what)) catch {
+        _ => fail .Network { why: "cannot poll Vault socket" }
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    while events.is_empty() {
+        if stop.load(.Acquire) { fail .Network { why: "Vault request cancelled during shutdown" } }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .Network { why: "Vault request timed out" } }
+        let left = std.num.min(deadline_ns - now, 100_000_000)
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left)) catch {
+            e => {
+                if e.kind.is_interrupted() { continue }
+                fail .Network { why: "Vault socket poll failed" }
+            }
+        }
+    }
+}
+
+priv fn vault_write_all(fd: std.os.Fd, data: [u8], deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vault.Error } {
+    let buf = std.bytes.Bytes.with_capacity(data.len)
+    defer vault.wipe_bytes(mut buf)
+    buf.push_bytes(data)
+    let sent = 0u64
+    while sent < buf.len() {
+        match try std.sys.Net.send_from(fd, buf, sent) {
+            .Ok(n) => {
+                if n == 0 { fail .Network { why: "Vault connection closed during write" } }
+                sent += n
+            }
+            .Err(e) => {
+                if vault_is_retry(e.kind) { vault_poll_fd(fd, .Writable, deadline_ns, stop)? }
+                else { fail .Network { why: "Vault socket write failed: ${e.kind.message()}" } }
+            }
+        }
+    }
+}
+
+priv fn vault_recv_some(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vault.Error } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut into, 16_384) {
+            .Ok(n) => return n
+            .Err(e) => {
+                if vault_is_retry(e.kind) { vault_poll_fd(fd, .Readable, deadline_ns, stop)? }
+                else { fail .Network { why: "Vault socket read failed: ${e.kind.message()}" } }
+            }
+        }
+    }
+}
+
+priv fn vault_resolve_addrs(
+    url: vault.VaultUrl,
+    resolver: dns.ResolverConfig,
+    deadline_ns: u64,
+    timeout_ms: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vault.Error } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    if url.is_ip {
+        if (try std.sys.Ipv4Addr.parse(url.host)) is .Ok(v4) {
+            out.push(std.sys.SocketAddr.v4(v4, url.port))
+            return out
+        }
+        if (try std.sys.Ipv6Addr.parse(url.host)) is .Ok(v6) {
+            out.push(std.sys.SocketAddr.v6(v6, url.port))
+            return out
+        }
+        fail .InvalidConfig { why: "invalid IP address in vault.address" }
+    }
+    if url.host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, url.port))
+        out.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0, lo: 1 }, url.port))
+        return out
+    }
+    let cache = dns.Cache.new(16) catch { _ => fail .Network { why: "cannot initialize DNS cache for Vault" } }
+    let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u32()
+    let why = "no address found"
+    provide { SocketTransport(stop) } {
+        for kind in [dns.Kind.A, dns.Kind.Aaaa] {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= deadline_ns {
+                if !out.is_empty() { break }
+                fail .Network { why: "Vault DNS lookup timed out" }
+            }
+            let left_ms = (deadline_ns - now_ns) / 1_000_000
+            if kind == .Aaaa && !out.is_empty() && left_ms < std.num.max(500u64, timeout_ms / 2) { break }
+            let query_ms = std.num.max(200u64, std.num.min(left_ms, resolver.timeout_ms.to_u64())).to_u32()
+            let bounded = dns.ResolverConfig {
+                timeout_ms: query_ms,
+                deadline_ms: std.num.max(1u64, std.num.min(left_ms, resolver.deadline_ms.to_u64())).to_u32(),
+                ..resolver.clone()
+            }
+            match try dns.resolve(mut cache, bounded, url.host, kind, now_s) {
+                .Ok(.Found { data, .. }) => for d in data {
+                    if d is .Address { address } {
+                        let sock: std.sys.SocketAddr = match address {
+                            .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, url.port)
+                            .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, url.port)
+                        }
+                        if !url.https && !vault_is_loopback(sock) { continue }
+                        if out.len() < 8 { out.push(sock) }
+                    }
+                }
+                .Ok(_) => {}
+                .Err(e) => why = e.why
+            }
+        }
+    }
+    if out.is_empty() { fail .Network { why: "Vault DNS lookup failed: $why" } }
+    out
+}
+
+priv fn vault_exchange_over_tls(
+    addrs: [std.sys.SocketAddr],
+    cfg: vault.VaultConfig,
+    request: [u8],
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> vault.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { vault.Error } {
+    let last_err = "cannot connect to Vault server"
+    for addr in addrs {
+        if stop.load(.Acquire) { fail .Network { why: "Vault request cancelled during shutdown" } }
+        if std.sys.Clock.now() >= deadline_ns { fail .Network { why: "Vault connect timed out" } }
+        if !cfg.url.https && !vault_is_loopback(addr) {
+            fail .InvalidConfig { why: "plain HTTP Vault connection refused for non-loopback address" }
+        }
+        let started = std.sys.Net.connect_start(addr) catch {
+            e => { last_err = "Vault connect failed: ${e.kind.message()}"; continue }
+        }
+        let (fd, waiting): (std.os.Fd, bool) = match move started {
+            .Connected { fd } => (move fd, false)
+            .InProgress { fd } => (move fd, true)
+        }
+        let conn_ok = true
+        if waiting {
+            if (try vault_poll_fd(fd, .Writable, deadline_ns, stop)) is .Err(e) { last_err = e.message(); conn_ok = false }
+            else if (try std.sys.Net.connect_finish(fd)) is .Err(e) { last_err = "Vault connect failed: ${e.kind.message()}"; conn_ok = false }
+        }
+        if !conn_ok {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+
+        let tls_id: Option<secure.Id> = .None
+        let raw = std.bytes.Bytes.new()
+        let wire = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let parser = vault.ResponseParser.new(cfg.max_response_bytes)
+        defer {
+            parser.wipe()
+            vault.wipe_bytes(mut plain)
+            vault.wipe_bytes(mut raw)
+            vault.wipe_bytes(mut wire)
+            if tls_id is .Some(id) { secure.Tls.close(id) }
+            std.sys.Net.close_quiet(move fd)
+        }
+
+        if cfg.url.https {
+            // Strict certificate chain, SNI, and hostname/IP SAN verification.
+            let id = secure.Tls.connect(cfg.url.host, true) catch {
+                e => fail .Network { why: "Vault TLS setup failed: ${e.why}" }
+            }
+            tls_id = .Some(id)
+            let progress = secure.Tls.handshake(id, b"", mut wire) catch {
+                e => fail .Network { why: "Vault TLS handshake failed: ${e.why}" }
+            }
+            while progress == .NeedInput {
+                if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) {
+                    fail .Network { why: "Vault TLS handshake timed out" }
+                }
+                if !wire.is_empty() {
+                    vault_write_all(fd, wire.view_of(), deadline_ns, stop)?
+                    wire.clear()
+                }
+                raw.clear()
+                let n = vault_recv_some(fd, mut raw, deadline_ns, stop)?
+                if n == 0 { fail .Network { why: "Vault TLS peer closed during handshake" } }
+                progress = secure.Tls.handshake(id, raw.view_of(), mut wire) catch {
+                    e => fail .Network { why: "Vault TLS handshake failed: ${e.why}" }
+                }
+            }
+            if !wire.is_empty() {
+                vault_write_all(fd, wire.view_of(), deadline_ns, stop)?
+                wire.clear()
+            }
+            secure.Tls.seal(id, request, mut wire) catch {
+                e => fail .Network { why: "Vault TLS write failed: ${e.why}" }
+            }
+            vault_write_all(fd, wire.view_of(), deadline_ns, stop)?
+            wire.clear()
+        } else {
+            vault_write_all(fd, request, deadline_ns, stop)?
+        }
+
+        loop {
+            if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) {
+                fail .Network { why: "Vault response timed out" }
+            }
+            vault.wipe_bytes(mut raw)
+            let n = vault_recv_some(fd, mut raw, deadline_ns, stop)?
+            if n == 0 {
+                if tls_id is .Some(_) {
+                    fail .Protocol { why: "truncated TLS stream from Vault server" }
+                }
+                match parser.eof() {
+                    .Done { response } => return response
+                    .Failed { error } => fail error
+                    .NeedMore => fail .Protocol { why: "unexpected EOF from Vault server" }
+                }
+            }
+            let tls_eof = false
+            let chunk: [u8] = if tls_id is .Some(id) {
+                vault.wipe_bytes(mut plain)
+                wire.clear()
+                let more = secure.Tls.open(id, raw.view_of(), mut plain, mut wire) catch {
+                    e => fail .Network { why: "Vault TLS read failed: ${e.why}" }
+                }
+                if !wire.is_empty() {
+                    let _ = try vault_write_all(fd, wire.view_of(), deadline_ns, stop)
+                    wire.clear()
+                }
+                tls_eof = !more
+                plain.view_of()
+            } else {
+                raw.view_of()
+            }
+            if !chunk.is_empty() {
+                match parser.feed(chunk) {
+                    .NeedMore => {}
+                    .Done { response } => return response
+                    .Failed { error } => fail error
+                }
+            }
+            if tls_eof {
+                match parser.eof() {
+                    .Done { response } => return response
+                    .Failed { error } => fail error
+                    .NeedMore => fail .Protocol { why: "Vault TLS peer closed before HTTP response completed" }
+                }
+            }
+        }
+    }
+    fail .Network { why: last_err }
+}
+
+priv fn vault_exchange_live(
+    cfg: vault.VaultConfig,
+    resolver: dns.ResolverConfig,
+    request: [u8],
+    stop: std.sync.Atomic<bool>,
+) -> vault.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls } fails { vault.Error } {
+    let deadline_ns = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+    let addrs = vault_resolve_addrs(cfg.url, resolver, deadline_ns, cfg.timeout_ms, stop)?
+    if cfg.url.https {
+        let ca = cfg.ca_pem.clone()
+        let inner: Result<vault.HttpResponse, vault.Error> = provide { ossl.ClientTls(move ca) } {
+            try vault_exchange_over_tls(addrs.view_of(), cfg, request, deadline_ns, stop)
+        } catch {
+            secure.Failed { why } => fail .Network { why: "Vault TLS context failed: $why" }
+        }
+        inner?
+    } else {
+        provide { secure.NoTls } {
+            vault_exchange_over_tls(addrs.view_of(), cfg, request, deadline_ns, stop)?
+        }
+    }
+}
+
+priv fn vault_approle_login(
+    cfg: vault.VaultConfig,
+    resolver: dns.ResolverConfig,
+    stop: std.sync.Atomic<bool>,
+) -> vault.AuthLease needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls } fails { vault.Error } {
+    let req = vault.build_approle_login_request(
+        cfg.url, cfg.approle_mount, cfg.role_id.view_of(), cfg.secret_id.view_of(), cfg.vault_namespace,
+    )?
+    defer vault.wipe_bytes(mut req)
+    let resp = vault_exchange_live(cfg, resolver, req.view_of(), stop)?
+    defer vault.wipe_vec(mut resp.body)
+    if resp.status != 200 { fail vault.classify_http_status(resp.status) }
+    vault.parse_auth_lease(resp.body.view_of())?
+}
+
+priv fn vault_renew_token(
+    cfg: vault.VaultConfig,
+    token: [u8],
+    resolver: dns.ResolverConfig,
+    stop: std.sync.Atomic<bool>,
+) -> vault.AuthLease needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls } fails { vault.Error } {
+    let req = vault.build_token_renew_request(cfg.url, token, cfg.vault_namespace)
+    defer vault.wipe_bytes(mut req)
+    let resp = vault_exchange_live(cfg, resolver, req.view_of(), stop)?
+    defer vault.wipe_vec(mut resp.body)
+    if resp.status != 200 { fail vault.classify_http_status(resp.status) }
+    vault.parse_auth_lease(resp.body.view_of())?
+}
+
+priv fn store_lease_if_fp(rt: VaultRuntime, fp: [u8; 32], move lease: vault.AuthLease, now_s: u64) {
+    let opt: Option<vault.AuthLease> = .Some(move lease)
+    std.sync.Shared.with_mutex(rt.state, { mut st =>
+        let taken = std.mem.replace(mut opt, .None)
+        if move taken is .Some(val) {
+            if st.has_fp && st.config_fp == fp {
+                st.lease.apply(move val, now_s)
+            } else {
+                vault.wipe_vec(mut val.token)
+            }
+        }
+    })
+}
+
+/// Fetches a secret from Vault using the runtime's TTL-bounded in-memory cache and
+/// lease-aware AppRole token manager. Never writes secret material to disk.
+priv fn vault_fetch_live(
+    rt: VaultRuntime,
+    cfg: vault.VaultConfig,
+    resolver: dns.ResolverConfig,
+    spec: vault.SecretRef,
+    stop: std.sync.Atomic<bool>,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls } fails { vault.Error } {
+    let fp = cfg.fingerprint()
+    let now_s = vault_now_s()
+    let cache_key = spec.cache_key()
+
+    // 1. Check config fingerprint and TTL-bounded in-memory cache.
+    let cached: Option<Vec<u8>> = std.sync.Shared.with_mutex(rt.state, { mut st =>
+        if !st.has_fp || st.config_fp != fp {
+            st.lease.wipe()
+            st.cache.invalidate_all()
+            st.config_fp = fp
+            st.has_fp = true
+            return .None
+        }
+        if cfg.cache_ttl_s > 0 { st.cache.get(cache_key, now_s) } else { .None }
+    })
+    if move cached is .Some(hit) { return move hit }
+
+    // 2. Obtain an active Vault token (static token or lease-aware AppRole login/renewal).
+    let did_fresh_login = false
+    let active_token = Vec.new<u8>()
+    defer vault.wipe_vec(mut active_token)
+    match cfg.auth_method {
+        .Token => {
+            active_token = cfg.token.clone()
+        }
+        .AppRole => {
+            let (need_login, need_renew, cur_tok) = std.sync.Shared.with_mutex(rt.state, { st =>
+                (st.lease.needs_login(now_s), st.lease.needs_renewal(now_s), st.lease.token.clone())
+            })
+            defer vault.wipe_vec(mut cur_tok)
+            if need_login {
+                let fresh = vault_approle_login(cfg, resolver, stop)?
+                active_token = fresh.token.clone()
+                store_lease_if_fp(rt, fp, move fresh, vault_now_s())
+                did_fresh_login = true
+            } else if need_renew {
+                let renewed = vault_renew_token(cfg, cur_tok.view_of(), resolver, stop) catch {
+                    vault.Error.AuthFailed { .. } | vault.Error.Protocol { .. } | vault.Error.NotFound { .. } => {
+                        // Vault explicitly rejected token renewal (e.g. max TTL reached or revoked): re-login.
+                        did_fresh_login = true
+                        vault_approle_login(cfg, resolver, stop)?
+                    }
+                    e => fail e
+                }
+                active_token = renewed.token.clone()
+                store_lease_if_fp(rt, fp, move renewed, vault_now_s())
+            } else {
+                active_token = cur_tok.clone()
+            }
+        }
+    }
+
+    // 3. Read secret via KV v1 or KV v2 HTTP GET, retrying once on AppRole 403 revocation.
+    let resp = {
+        let req = vault.build_kv_get_request(cfg.url, spec, active_token.view_of(), cfg.vault_namespace)
+        defer vault.wipe_bytes(mut req)
+        vault_exchange_live(cfg, resolver, req.view_of(), stop)?
+    }
+    if resp.status == 403 && cfg.auth_method == .AppRole && !did_fresh_login {
+        vault.wipe_vec(mut resp.body)
+        std.sync.Shared.with_mutex(rt.state, { mut st =>
+            if st.has_fp && st.config_fp == fp { st.lease.wipe() }
+        })
+        let fresh = vault_approle_login(cfg, resolver, stop)?
+        vault.wipe_vec(mut active_token)
+        active_token = fresh.token.clone()
+        store_lease_if_fp(rt, fp, move fresh, vault_now_s())
+        let retry_req = vault.build_kv_get_request(cfg.url, spec, active_token.view_of(), cfg.vault_namespace)
+        defer vault.wipe_bytes(mut retry_req)
+        resp = vault_exchange_live(cfg, resolver, retry_req.view_of(), stop)?
+    }
+    defer vault.wipe_vec(mut resp.body)
+    if resp.status != 200 {
+        fail vault.classify_http_status(resp.status)
+    }
+
+    // 4. Parse KV v1 or KV v2 JSON response and populate TTL-bounded cache.
+    let secret = if spec.kv_version == 1 {
+        vault.parse_kv_v1_secret(resp.body.view_of(), spec.field)?
+    } else {
+        vault.parse_kv_v2_secret(resp.body.view_of(), spec.field)?
+    }
+    let ttl = vault.effective_ttl(cfg.cache_ttl_s, secret.lease_duration_s)
+    if ttl > 0 {
+        let store_now = vault_now_s()
+        std.sync.Shared.with_mutex(rt.state, { mut st =>
+            if st.has_fp && st.config_fp == fp {
+                st.cache.put(cache_key, secret.value.view_of(), store_now, ttl, secret.version)
+            }
+        })
+    }
+    move secret.value
+}

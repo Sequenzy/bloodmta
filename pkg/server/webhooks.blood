@@ -428,17 +428,27 @@ priv fn convert_detail(move d: mta.DetailedEvent, sources: [webhook.SourceAddres
         attempt: d.attempt,
         next_attempt_ms: d.until_ms,
         meta,
+        client_ip: d.client_ip,
+        proxy_ip: d.proxy_ip,
     }
 }
 
 /// Publishes newly committed events to the webhook WAL or retained-journal watermark
 /// and wakes background endpoint workers. No-op when webhooks are not configured.
 priv fn publish_webhooks(mut s: Server) needs { std.sys.Fs } {
-    if s.webhooks is .None { return }
+    if s.webhooks is .None {
+        s.extra_webhook_events.clear()
+        return
+    }
     let .Some(wh) = std.mem.replace(mut s.webhooks, .None) else { return }
     defer {
         let prev = std.mem.replace(mut s.webhooks, .Some(move wh))
         match move prev { .Some(old) => release_webhook_state(move old), .None => {} }
+    }
+    if !s.extra_webhook_events.is_empty() {
+        for ev in move std.mem.replace(mut s.extra_webhook_events, Vec.new<webhook.Event>()) {
+            if wh.wal_retry.len() < 4096 { wh.wal_retry.push(move ev) }
+        }
     }
     let details = s.engine.take_detailed()
     if details.is_empty() && wh.wal_retry.is_empty() && !wh.journal_mode { return }
@@ -691,7 +701,8 @@ priv fn resolve_endpoint(mut cache: dns.Cache, resolver: dns.ResolverConfig, url
         // If IPv4 already succeeded and less than half the attempt timeout remains, dial immediately.
         if kind == .Aaaa && !out.is_empty() && left_ms < std.num.max(500u64, timeout_ms / 2) { break }
         let query_timeout_ms = std.num.max(200u64, std.num.min(left_ms, resolver.timeout_ms.to_u64())).to_u32()
-        let bounded = dns.ResolverConfig { timeout_ms: query_timeout_ms, ..resolver.clone() }
+        let bounded = dns.ResolverConfig { timeout_ms: query_timeout_ms,
+            deadline_ms: std.num.max(1u64, std.num.min(left_ms, resolver.deadline_ms.to_u64())).to_u32(), ..resolver.clone() }
         match try dns.resolve(mut cache, bounded, url.host, kind, now_s) {
             .Ok(.Found { data, .. }) => for d in data {
                 if d is .Address { address } {
@@ -768,7 +779,7 @@ priv fn recv_some_polled(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline_ns: 
     }
 }
 
-priv fn dial_webhook(addrs: [std.sys.SocketAddr], url: webhook.EndpointUrl, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> WebhookConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+priv fn dial_webhook(addrs: [std.sys.SocketAddr], url: webhook.EndpointUrl, policy_host: bool, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> WebhookConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
     let last_err = "no address"
     for addr in addrs {
         if stop.load(.Acquire) { fail net_err("shutting down") }
@@ -798,8 +809,10 @@ priv fn dial_webhook(addrs: [std.sys.SocketAddr], url: webhook.EndpointUrl, dead
         let wire = std.bytes.Bytes.new()
         let raw = std.bytes.Bytes.new()
         let hs_res = try {
+            if policy_host { secure.Tls.smtp_policy(tls_id, url.host, []) catch { e => fail net_err(e.why) } }
             let progress = secure.Tls.handshake(tls_id, b"", mut wire) catch { e => fail net_err("TLS handshake failed: ${e.why}") }
             while progress == .NeedInput {
+                if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) { fail net_err("TLS handshake timeout") }
                 if !wire.is_empty() {
                     write_all_polled(fd, wire.view_of(), deadline_ns, stop)?
                     wire.clear()
@@ -825,7 +838,7 @@ priv fn dial_webhook(addrs: [std.sys.SocketAddr], url: webhook.EndpointUrl, dead
     fail net_err(last_err)
 }
 
-priv fn exchange_http(mut conn: WebhookConn, request: [u8], deadline_ns: u64, now_s: u64, stop: std.sync.Atomic<bool>) -> webhook.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+priv fn exchange_http(mut conn: WebhookConn, request: [u8], capture: bool, deadline_ns: u64, now_s: u64, stop: std.sync.Atomic<bool>) -> webhook.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
     if conn.tls is .Some(id) {
         conn.wire.clear()
         secure.Tls.seal(id, request, mut conn.wire) catch { e => fail net_err("TLS write failed: ${e.why}") }
@@ -834,11 +847,22 @@ priv fn exchange_http(mut conn: WebhookConn, request: [u8], deadline_ns: u64, no
     } else {
         write_all_polled(conn.fd, request, deadline_ns, stop)?
     }
-    let parser = webhook.ResponseParser.new()
+    read_http_response(mut conn, capture, deadline_ns, now_s, stop)?
+}
+
+priv fn read_http_response(mut conn: WebhookConn, capture: bool, deadline_ns: u64, now_s: u64, stop: std.sync.Atomic<bool>) -> webhook.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let parser = if capture { webhook.ResponseParser.policy() } else { webhook.ResponseParser.new() }
+    let received = 0u64
     let plain = std.bytes.Bytes.new()
     loop {
+        if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) { fail net_err("response timed out") }
         conn.raw.clear()
         let n = recv_some_polled(conn.fd, mut conn.raw, deadline_ns, stop)?
+        if capture {
+            received += n
+            if received > 65_536 || std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) { fail net_err("policy response limit") }
+            if n == 0 { fail net_err("truncated policy TLS stream") }
+        }
         if n == 0 {
             match parser.eof() {
                 .Done { response } => return response
@@ -1065,9 +1089,16 @@ pub fn run_webhook_endpoint(hub: WebhookHub, config: webhook.EndpointConfig, idx
         if frozen is .Some(batch) {
             let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
             let (idem, sig) = webhook.sign_body(cfg.secret, now_s, batch.body.view_of())
-            let req = webhook.build_request(cfg.url, cfg.name, now_s, idem, sig, batch.count, batch.body.view_of())
+            let req = webhook.build_request_with_auth(
+                cfg.url, cfg.name, now_s, idem, sig, batch.count,
+                cfg.auth_header_name, cfg.auth_header.view_of(), batch.body.view_of(),
+            )
             let deadline_ns = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
             let outcome: webhook.DeliveryOutcome = deliver_once(mut conn, mut cache, resolver, cfg.url, req.view_of(), deadline_ns, cfg.timeout_ms, now_s, stop)
+            if !cfg.auth_header.is_empty() {
+                let raw_req = req.slice_mut(0, req.len())
+                std.mem.volatile_zero(mut raw_req)
+            }
             match outcome {
                 .Success => {
                     // Always persist a confirmed 2xx before checking `stop` so graceful shutdown does not redeliver.
@@ -1361,7 +1392,7 @@ priv fn deliver_once(mut conn: Option<WebhookConn>, mut cache: dns.Cache, resolv
     -> webhook.DeliveryOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } {
     // Try existing keep-alive connection first; on stale-socket failure reconnect once.
     if std.mem.replace(mut conn, .None) is .Some(existing) {
-        match try exchange_http(mut existing, req, deadline_ns, now_s, stop) {
+        match try exchange_http(mut existing, req, false, deadline_ns, now_s, stop) {
             .Ok(resp) => {
                 if resp.keep_alive {
                     let prev = std.mem.replace(mut conn, .Some(move existing))
@@ -1380,10 +1411,10 @@ priv fn deliver_once(mut conn: Option<WebhookConn>, mut cache: dns.Cache, resolv
     let addrs = resolve_endpoint(mut cache, resolver, url, now_s.to_u32(), deadline_ns, timeout_ms) catch {
         e => return .Temporary { retry_after_ms: .None, reason: e.why }
     }
-    let fresh = dial_webhook(addrs.view_of(), url, deadline_ns, stop) catch {
+    let fresh = dial_webhook(addrs.view_of(), url, false, deadline_ns, stop) catch {
         e => return .Temporary { retry_after_ms: .None, reason: e.why }
     }
-    match try exchange_http(mut fresh, req, deadline_ns, now_s, stop) {
+    match try exchange_http(mut fresh, req, false, deadline_ns, now_s, stop) {
         .Ok(resp) => {
             if resp.keep_alive {
                 let prev = std.mem.replace(mut conn, .Some(move fresh))

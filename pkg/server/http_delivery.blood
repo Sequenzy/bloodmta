@@ -1,0 +1,320 @@
+/// One scheduled connection is one POST. Only the socket loop can retire a spool ID.
+namespace server
+
+pub struct HttpDelivery {
+    pub domain: str
+    pub url: webhook.EndpointUrl
+    pub concurrency: u32 = 1
+    pub timeout_ms: u64 = 10_000
+    pub allow_loopback: bool = false
+    pub bearer: Vec<u8> = []
+    pub secret: Vec<u8> = []
+}
+
+pub fn Config.delivery_workers(c: Config) -> u64 {
+    let count = 0u64
+    for route in c.http_delivery { count += route.concurrency.to_u64() }
+    count
+}
+
+/// RFC 6750 b64token or empty when omitted. Validate before building any headers.
+pub fn valid_delivery_bearer(token: [u8]) -> bool {
+    if token.len > 4096 { return false }
+    let padding = false
+    for i in 0..token.len {
+        let c = token[i]
+        if c == '=' && i > 0 { padding = true; continue }
+        if padding || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/') { return false }
+    }
+    true
+}
+
+priv fn valid_delivery_routes(c: Config) -> bool {
+    if c.http_delivery.len() > 32 || c.delivery_workers() > 32 { return false }
+    let domains = std.Set.new<str>()
+    for r in c.http_delivery {
+        if !dns.is_host_name(r.domain) || dns.to_lower(r.domain) != r.domain || !domains.insert(r.domain.clone()) ||
+            r.concurrency == 0 || r.concurrency > 16 || r.timeout_ms < 100 || r.timeout_ms > 120_000 ||
+            !valid_delivery_bearer(r.bearer.view_of()) || r.secret.len() > 4096 ||
+            (!r.secret.is_empty() && r.secret.len() < webhook.MIN_SECRET_BYTES) ||
+            (r.url.is_loopback && !r.allow_loopback) || (!r.url.is_loopback && !r.url.https) { return false }
+    }
+    true
+}
+
+priv struct DeliveryJob { priv site: u32, priv index: u64, priv item: mta.Next }
+priv struct DeliveryDone { priv job: DeliveryJob, priv status: u16 }
+
+priv linear struct DeliveryPool {
+    priv jobs: std.sync.Sink<DeliveryJob>
+    priv answers: std.sync.Shared<std.sync.Mutex<Vec<DeliveryDone>>>
+}
+
+priv fn release_delivery_pool(move pool: Option<DeliveryPool>) {
+    if move pool is .Some(p) {
+        let DeliveryPool { jobs, answers } = move p
+        std.sync.Sink.release(move jobs)
+        std.sync.Shared.release_mutex(move answers)
+    }
+}
+
+pub struct DeliveryWorkers {
+    pub width: u64
+    priv jobs: std.sync.Channel<DeliveryJob>
+    priv answers: std.sync.Shared<std.sync.Mutex<Vec<DeliveryDone>>>
+    priv wake: std.sys.Waker
+    priv routes: Vec<HttpDelivery>
+    priv live: LiveConfig
+}
+
+pub fn Server.delivery_workers(mut s: Server) -> Option<DeliveryWorkers> fails { std.sys.IoError } {
+    let width = s.config.delivery_workers()
+    if width == 0 { return .None }
+    let wake = s.waker()?
+    let live = ensure_live_config(mut s)
+    let jobs = std.sync.Channel.new<DeliveryJob>(width)
+    let answers = std.sync.Shared.new_mutex<Vec<DeliveryDone>>([])
+    let pool = DeliveryPool { jobs: jobs.sink(), answers: answers.share() }
+    release_delivery_pool(std.mem.replace(mut s.delivery_pool, .Some(move pool)))
+    .Some(DeliveryWorkers {
+        width, jobs, answers, wake, routes: s.config.http_delivery.clone(),
+        live: move live,
+    })
+}
+
+pub fn DeliveryWorkers.stop(w: DeliveryWorkers) { std.sync.Channel.close(w.jobs) }
+
+pub fn DeliveryWorkers.release(move w: DeliveryWorkers) {
+    let DeliveryWorkers { jobs, answers, wake, live, .. } = move w
+    release_live_config_val(move live)
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move answers)
+    wake.release()
+}
+
+priv fn bind_delivery(mut s: Server, queue: u32, domain: str) -> bool {
+    for i in 0..s.config.http_delivery.len() {
+        let target = s.config.http_delivery[i]
+        if target.domain == domain {
+            s.engine.route_http(queue, i, domain, target.concurrency)
+            return true
+        }
+    }
+    false
+}
+
+priv const MAX_DELIVERY_SUPPRESS_BATCH: u64 = 64
+
+priv fn start_delivery(mut s: Server, site: u32, index: u64, now: u64) needs { spool.Hardware, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(pool) = s.delivery_pool else { fail std.sys.io(.Invalid, "HTTP delivery worker pool") }
+    s.engine.connected(site)
+    let check_supp = s.suppression is .Some(_) && s.config.suppression_check_on_delivery()
+    let suppressed_in_turn = 0u64
+    let item = loop {
+        if suppressed_in_turn >= MAX_DELIVERY_SUPPRESS_BATCH {
+            s.engine.closed_and_park(site, now + 1)
+            return
+        }
+        let taken = s.engine.take(site, now)
+        match move taken {
+            .Empty => { s.engine.closed(site); return }
+            .Wait { until_ms } => { s.engine.closed_and_park(site, until_ms); return }
+            .Send { message } => {
+                if check_supp {
+                    if s.suppression is .Some(supp) && supp.check(message.message.recipient, now) is .Some(entry) {
+                        supp.record_hit("delivery")
+                        s.engine.suppress(move message, entry.reason, entry.source, seconds(now))
+                        suppressed_in_turn += 1
+                        continue
+                    }
+                }
+                break mta.Next.Send { message }
+            }
+            .Sign { job } => {
+                if check_supp {
+                    if s.suppression is .Some(supp) && supp.check(job.recipient(), now) is .Some(entry) {
+                        supp.record_hit("delivery")
+                        s.engine.suppress_unsigned(move job, entry.reason, entry.source, seconds(now))
+                        suppressed_in_turn += 1
+                        continue
+                    }
+                }
+                break mta.Next.Sign { job }
+            }
+        }
+    }
+    if pool.jobs.try_send(DeliveryJob { site, index, item }) is .Err(_) {
+        fail std.sys.io(.Invalid, "HTTP delivery worker queue")
+    }
+    s.outbound_bytes += s.outbound_slot
+    s.total_out_connections = s.total_out_connections.saturating_add(1)
+    s.delivering += 1
+}
+
+priv fn delivery_code(status: u16) -> u16 {
+    if status >= 200 && status < 300 { 250 }
+    else if status >= 400 && status < 500 && status != 429 { 550 }
+    else { 451 }
+}
+
+priv fn drain_deliveries(mut s: Server, now: u64) needs { policy.Policy } {
+    let .Some(pool) = s.delivery_pool else { return }
+    let ready = Vec.new<DeliveryDone>()
+    std.sync.Shared.with_mutex(pool.answers, { mut q =>
+        if !q.is_empty() { ready = std.mem.replace(mut q, Vec.new<DeliveryDone>()) }
+    })
+    for done in move ready {
+        let DeliveryDone { job, status } = move done
+        s.delivering -= 1
+        s.outbound_bytes -= s.outbound_slot
+        let host = s.config.http_delivery[job.index].url.host
+        match move job.item {
+            .Sign { job: unsigned } => s.engine.sign_failed(move unsigned, seconds(now))
+            .Send { message } => {
+                if status == 0 {
+                    s.engine.interrupted(move message, host, "HTTP delivery failed", seconds(now))
+                } else {
+                    let code = delivery_code(status)
+                    let reply = smtp.Reply { code, enhanced: "", lines: ["HTTP $status"] }
+                    if code == 250 { let _ = s.engine.delivered_buffer_from(move message, host, "", reply) }
+                    else { s.engine.refused(move message, host, reply, seconds(now)) }
+                }
+            }
+            _ => {}
+        }
+        s.engine.closed(job.site)
+    }
+}
+
+priv fn allowed_delivery_address(target: HttpDelivery, addr: std.sys.SocketAddr) -> bool {
+    if is_loopback_sockaddr(addr) { return target.allow_loopback && target.url.is_loopback }
+    if !target.url.https || target.url.is_loopback { return false }
+    match addr {
+        .V4 { ip, .. } => !dns.is_local(.V4 { bits: ip.addr })
+        .V6 { ip, .. } => !dns.is_local(.V6 { high: ip.hi, low: ip.lo })
+    }
+}
+
+priv fn post_chunk(mut conn: WebhookConn, data: [u8], deadline: u64, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if std.sys.Clock.now() >= deadline || stop.load(.Acquire) { fail net_err("delivery timed out") }
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        secure.Tls.seal(id, data, mut conn.wire) catch { _ => fail net_err("TLS write failed") }
+        write_all_polled(conn.fd, conn.wire.view_of(), deadline, stop)?
+    } else { write_all_polled(conn.fd, data, deadline, stop)? }
+}
+
+/// Non-final chunks must have no padding. Use identical boundaries for MAC and wire.
+priv fn encoded_part(body: [u8], mut at: u64) -> str {
+    let end = std.num.min(at + 48 * 1024, body.len)
+    let encoded = std.enc.base64_str(body[at..end], .Standard)
+    at = end
+    encoded
+}
+
+priv fn delivery_signature(secret: [u8], timestamp: u64, prefix: [u8], body: [u8], deadline: u64, stop: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Clock } fails { NetProblem } {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(std.bytes.of_str("$timestamp."))
+    mac.update(prefix)
+    let at = 0u64
+    while at < body.len {
+        if std.sys.Clock.now() >= deadline || stop.load(.Acquire) { fail net_err("delivery timed out") }
+        mac.update(std.bytes.of_str(encoded_part(body, mut at)))
+    }
+    mac.update(b"\"}")
+    "sha256=${std.enc.hex_32(mac.finish())}"
+}
+
+priv fn post_message(target: HttpDelivery, message: mta.Outbound, mut cache: dns.Cache, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } fails { NetProblem } {
+    let url = target.url
+    let now = now_ms() / 1000
+    let deadline = std.sys.Clock.now() + target.timeout_ms * 1_000_000
+    let addrs = resolve_endpoint(mut cache, resolver, url, now.to_u32(), deadline, target.timeout_ms)?
+    for addr in addrs {
+        if !allowed_delivery_address(target, addr) { fail net_err("HTTP delivery address not permitted") }
+    }
+    let conn = dial_webhook(addrs.view_of(), url, false, deadline, stop)?
+    defer close_conn(move conn)
+    let json = std.bytes.Bytes.new()
+    let id = message.id
+    json.push_str("{\"id\":\"$id\",\"sender\":")
+    std.json.push_str(mut json, message.envelope.sender)
+    json.push_str(",\"recipient\":")
+    std.json.push_str(mut json, message.envelope.recipient)
+    json.push_str(",\"routing_domain\":")
+    std.json.push_str(mut json, target.domain)
+    json.push_str(",\"meta\":{")
+    for i in 0..message.envelope.meta.len() {
+        if i > 0 { json.push_byte(',') }
+        std.json.push_str(mut json, message.envelope.meta[i].key)
+        json.push_byte(':')
+        std.json.push_str(mut json, message.envelope.meta[i].value)
+    }
+    json.push_str("},\"mime_base64\":\"")
+    let body = message.bytes.view_range(message.body_from, message.bytes.len())
+    let length = json.len() + (body.len + 2) / 3 * 4 + 2
+    let host = url.host_header
+    let path = url.target
+    let request = std.bytes.Bytes.with_capacity(path.len() + host.len() + target.bearer.len() + 512)
+    defer {
+        let header = request.slice_mut(0, request.len())
+        std.mem.volatile_zero(mut header)
+    }
+    request.push_str("POST $path HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nContent-Length: $length\r\nIdempotency-Key: $id\r\n")
+    if !target.secret.is_empty() {
+        let sig = delivery_signature(target.secret.view_of(), now, json.view_of(), body, deadline, stop)?
+        request.push_str("X-BloodMTA-Timestamp: $now\r\nX-BloodMTA-Signature: $sig\r\n")
+    }
+    if !target.bearer.is_empty() {
+        request.push_str("Authorization: Bearer ")
+        request.push_bytes(target.bearer.view_of())
+        request.push_str("\r\n")
+    }
+    request.push_str("Connection: close\r\n\r\n")
+    post_chunk(mut conn, request.view_of(), deadline, stop)?
+    post_chunk(mut conn, json.view_of(), deadline, stop)?
+    let at = 0u64
+    while at < body.len {
+        let encoded = encoded_part(body, mut at)
+        post_chunk(mut conn, std.bytes.of_str(encoded), deadline, stop)?
+    }
+    post_chunk(mut conn, b"\"}", deadline, stop)?
+    read_http_response(mut conn, false, deadline, now, stop)?.status
+}
+
+/// Run with a separate TLS layer per worker. Failed local initialization defers mail.
+pub fn DeliveryWorkers.run(w: DeliveryWorkers, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { dkim.Signer, policy.Policy, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } {
+    let (pin, snap) = live_register_pin(w.live)
+    defer {
+        live_end_job(pin)
+        std.sync.Shared.release_atomic(move pin)
+    }
+    while !stop.load(.Acquire) {
+        let job = w.jobs.recv() catch { _ => return }
+        if stop.load(.Acquire) { return }
+        let status: u16 = 0
+        job.item = match std.mem.replace(mut job.item, .Empty) {
+            .Sign { job: unsigned } => {
+                live_begin_job(w.live, pin, mut snap)
+                let res = match unsigned.sign_allowing(snap.config.signing, snap.config.signing_policy, snap.prior_policies.view_of()) {
+                    .Ok(message) => mta.Next.Send { message }
+                    .Err(original) => mta.Next.Sign { job: original }
+                }
+                live_end_job(pin)
+                move res
+            }
+            other => move other
+        }
+        if job.item is .Send { message } && (try dns.Cache.new(8)) is .Ok(fresh) {
+            let c = fresh
+            status = post_message(w.routes[job.index], message, mut c, resolver, stop) catch { _ => 0 }
+        }
+        std.sync.Shared.with_mutex(w.answers, { mut answers => answers.push(DeliveryDone { job, status }) })
+        w.wake.wake()
+    }
+}
