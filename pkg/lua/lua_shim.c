@@ -95,6 +95,7 @@ typedef struct {
     uint64_t instructions_used;
     uint64_t hook_step;
     uint64_t deadline_ns;
+    uint32_t egc_count;
     int limit_hit;
     int timeout_hit;
     int oom_pending;
@@ -172,6 +173,20 @@ static int buf_push_cstr(blua_buf *b, const char *s) {
 
 /* ---------------- Bounded custom allocator ---------------- */
 
+static void blua_step_hook(lua_State *L, lua_Debug *ar);
+
+static void blua_charge_egc_recovery(blua_vm *vm) {
+    /* Charge completed emergency GC proportional to live heap so tight alloc loops cannot thrash. */
+    vm->instructions_used += (uint64_t)(vm->mem_used / 128);
+    if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
+        vm->timeout_hit = 1;
+        if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+    } else if (vm->max_instructions > 0 && vm->instructions_used >= vm->max_instructions) {
+        vm->limit_hit = 1;
+        if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+    }
+}
+
 static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     blua_vm *vm = (blua_vm *)ud;
     if (nsize == 0) {
@@ -185,11 +200,20 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     if (ptr == NULL) {
         /* Note: when ptr == NULL, Lua passes object type tag in osize, NOT old size. */
         if (vm->enforcing_mem && (nsize > vm->mem_limit || vm->mem_used > vm->mem_limit - nsize)) {
+            if (vm->limit_hit || vm->timeout_hit) {
+                vm->oom_pending = 0;
+                return NULL;
+            }
             if (vm->oom_pending || !blodmta_lua_can_retry_gc(vm->L)) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
                 vm->oom_pending = 0;
+            } else if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
+                vm->timeout_hit = 1;
+                vm->oom_pending = 0;
+                if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
             } else {
+                vm->egc_count++;
                 vm->oom_pending = 1;
             }
             return NULL;
@@ -202,19 +226,31 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             return NULL;
         }
         vm->mem_used += nsize;
-        /* Post-emergency-GC retry succeeded; never clear sticky oom_hit once set. */
-        vm->oom_pending = 0;
+        /* Post-emergency-GC retry succeeded; charge GC work and never clear sticky oom_hit. */
+        if (vm->oom_pending) {
+            vm->oom_pending = 0;
+            blua_charge_egc_recovery(vm);
+        }
         return p;
     }
     /* Reallocation */
     if (nsize > osize) {
         size_t delta = nsize - osize;
         if (vm->enforcing_mem && (delta > vm->mem_limit || vm->mem_used > vm->mem_limit - delta)) {
+            if (vm->limit_hit || vm->timeout_hit) {
+                vm->oom_pending = 0;
+                return NULL;
+            }
             if (vm->oom_pending || !blodmta_lua_can_retry_gc(vm->L)) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
                 vm->oom_pending = 0;
+            } else if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
+                vm->timeout_hit = 1;
+                vm->oom_pending = 0;
+                if (vm->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
             } else {
+                vm->egc_count++;
                 vm->oom_pending = 1;
             }
             return NULL;
@@ -227,7 +263,10 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             return NULL;
         }
         vm->mem_used += delta;
-        vm->oom_pending = 0;
+        if (vm->oom_pending) {
+            vm->oom_pending = 0;
+            blua_charge_egc_recovery(vm);
+        }
         return p;
     }
     /* Shrinking or same-size realloc (e.g. luaD_shrinkstack): NEVER clear oom_pending or oom_hit. */
@@ -297,6 +336,7 @@ static void blua_step_hook(lua_State *L, lua_Debug *ar) {
 
 static void arm_sandbox(blua_vm *vm) {
     vm->instructions_used = 0;
+    vm->egc_count = 0;
     vm->limit_hit = 0;
     vm->timeout_hit = 0;
     vm->oom_pending = 0;
@@ -320,6 +360,7 @@ static void close_lua_bounded(blua_vm *vm) {
     if (!vm || !vm->L) return;
     /* Bound any __gc finalizers during lua_close so a hostile script can never hang or OOM teardown. */
     vm->instructions_used = 0;
+    vm->egc_count = 0;
     vm->limit_hit = 0;
     vm->timeout_hit = 0;
     vm->oom_pending = 0;
@@ -335,6 +376,10 @@ static void close_lua_bounded(blua_vm *vm) {
 static void rethrow_if_aborted(lua_State *L) {
     blua_vm *vm = get_vm(L);
     if (!vm) return;
+    if (vm->oom_hit || vm->timeout_hit || vm->limit_hit) {
+        lua_sethook(L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+    }
     if (vm->oom_hit) {
         vm->poisoned = 1;
         luaL_error(L, "lua memory limit exceeded");
@@ -575,6 +620,858 @@ static int blua_safe_collectgarbage(lua_State *L) {
         return 1;
     }
     return luaL_error(L, "collectgarbage('%s') is disabled in sandboxed Lua policy mode", opt);
+}
+
+/* ---------------- Bounded stdlib overrides (table.*, string.*, utf8.*) ---------------- */
+
+/* Generic wrapper for linear-time C string/utf8 operations (lower, upper, reverse, byte, format, pack, unpack, utf8.*). */
+static int blua_bounded_str_op(lua_State *L) {
+    int nargs = lua_gettop(L);
+    size_t len1 = 0, len2 = 0;
+    if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) (void)lua_tolstring(L, 1, &len1);
+    if (nargs >= 2 && lua_type(L, 2) == LUA_TSTRING) (void)lua_tolstring(L, 2, &len2);
+    charge_and_check_budget(L, 32ULL + (uint64_t)((len1 + len2) / 64));
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    charge_and_check_budget(L, 0);
+    return lua_gettop(L);
+}
+
+/* Bounded string.rep: short-circuits empty (s, sep) in O(1) and enforces memory, instruction, and timeout limits. */
+static int blua_safe_str_rep(lua_State *L) {
+    size_t l = 0, lsep = 0;
+    const char *s = luaL_checklstring(L, 1, &l);
+    lua_Integer n = luaL_checkinteger(L, 2);
+    const char *sep = luaL_optlstring(L, 3, "", &lsep);
+    charge_and_check_budget(L, 8);
+    if (n <= 0 || (l == 0 && lsep == 0)) {
+        lua_pushliteral(L, "");
+        return 1;
+    }
+    size_t unit = l + lsep;
+    size_t maxsz = (size_t)INT_MAX;
+    if (unit < l || (size_t)n > maxsz / unit) {
+        return luaL_error(L, "resulting string too large");
+    }
+    size_t totallen = (size_t)n * l + (size_t)(n - 1) * lsep;
+    blua_vm *vm = get_vm(L);
+    if (vm && vm->enforcing_mem && totallen > vm->mem_limit) {
+        vm->oom_hit = 1;
+        vm->poisoned = 1;
+        return luaL_error(L, "lua memory limit exceeded");
+    }
+    charge_and_check_budget(L, (uint64_t)(totallen / 256));
+    luaL_Buffer b;
+    char *p = luaL_buffinitsize(L, &b, totallen);
+    uint64_t copies = 0;
+    while (n-- > 1) {
+        if ((++copies & 4095ULL) == 0) charge_and_check_budget(L, 16);
+        if (l > 0) { memcpy(p, s, l); p += l; }
+        if (lsep > 0) { memcpy(p, sep, lsep); p += lsep; }
+    }
+    if (l > 0) memcpy(p, s, l);
+    luaL_pushresultsize(&b, totallen);
+    charge_and_check_budget(L, 0);
+    return 1;
+}
+
+/* Bounded Lua 5.4 pattern matching (string.find, string.match, string.gmatch, string.gsub). */
+#define BLUA_PM_CAP_UNFINISHED (-1)
+#define BLUA_PM_CAP_POSITION   (-2)
+#define BLUA_PM_MAXCCALLS      200
+#define BLUA_PM_MAXCAPTURES    32
+#define BLUA_PM_ESC            '%'
+#define BLUA_PM_SPECIALS       "^$*+?.([%-"
+
+typedef struct {
+    const char *src_init;
+    const char *src_end;
+    const char *p_end;
+    lua_State *L;
+    int matchdepth;
+    unsigned char level;
+    uint64_t steps;
+    struct {
+        const char *init;
+        ptrdiff_t len;
+    } capture[BLUA_PM_MAXCAPTURES];
+} BluaMatchState;
+
+static void pm_tick(BluaMatchState *ms, uint64_t cost) {
+    ms->steps += cost;
+    if (ms->steps >= 256) {
+        uint64_t c = ms->steps;
+        ms->steps = 0;
+        charge_and_check_budget(ms->L, c);
+    }
+}
+
+static size_t pm_posrelatI(lua_Integer pos, size_t len) {
+    if (pos > 0) return (size_t)pos;
+    else if (pos == 0) return 1;
+    else if (pos < -(lua_Integer)len) return 1;
+    else return len + (size_t)pos + 1;
+}
+
+static const char *pm_match(BluaMatchState *ms, const char *s, const char *p);
+
+static int pm_check_capture(BluaMatchState *ms, int l) {
+    l -= '1';
+    if (l < 0 || l >= ms->level || ms->capture[l].len == BLUA_PM_CAP_UNFINISHED) {
+        return luaL_error(ms->L, "invalid capture index %%%d", l + 1);
+    }
+    return l;
+}
+
+static int pm_capture_to_close(BluaMatchState *ms) {
+    int level = ms->level;
+    for (level--; level >= 0; level--) {
+        if (ms->capture[level].len == BLUA_PM_CAP_UNFINISHED) return level;
+    }
+    return luaL_error(ms->L, "invalid pattern capture");
+}
+
+static const char *pm_classend(BluaMatchState *ms, const char *p) {
+    switch (*p++) {
+        case BLUA_PM_ESC:
+            if (p == ms->p_end) luaL_error(ms->L, "malformed pattern (ends with '%%')");
+            return p + 1;
+        case '[':
+            if (*p == '^') p++;
+            do {
+                if (p == ms->p_end) luaL_error(ms->L, "malformed pattern (missing ']')");
+                if (*(p++) == BLUA_PM_ESC && p < ms->p_end) p++;
+            } while (*p != ']');
+            return p + 1;
+        default:
+            return p;
+    }
+}
+
+static int pm_match_class(int c, int cl) {
+    int res;
+    switch (tolower(cl)) {
+        case 'a': res = isalpha(c); break;
+        case 'c': res = iscntrl(c); break;
+        case 'd': res = isdigit(c); break;
+        case 'g': res = isgraph(c); break;
+        case 'l': res = islower(c); break;
+        case 'p': res = ispunct(c); break;
+        case 's': res = isspace(c); break;
+        case 'u': res = isupper(c); break;
+        case 'w': res = isalnum(c); break;
+        case 'x': res = isxdigit(c); break;
+        case 'z': res = (c == 0); break;
+        default:  return (cl == c);
+    }
+    return (islower(cl) ? res : !res);
+}
+
+static int pm_matchbracketclass(BluaMatchState *ms, int c, const char *p, const char *ec) {
+    int sig = 1;
+    if (*(p + 1) == '^') {
+        sig = 0;
+        p++;
+    }
+    while (++p < ec) {
+        pm_tick(ms, 1);
+        if (*p == BLUA_PM_ESC) {
+            p++;
+            if (pm_match_class(c, (unsigned char)(*p))) return sig;
+        } else if ((*(p + 1) == '-') && (p + 2 < ec)) {
+            p += 2;
+            if ((unsigned char)(*(p - 2)) <= c && c <= (unsigned char)(*p)) return sig;
+        } else if ((unsigned char)(*p) == c) {
+            return sig;
+        }
+    }
+    return !sig;
+}
+
+static int pm_singlematch(BluaMatchState *ms, const char *s, const char *p, const char *ep) {
+    if (s >= ms->src_end) return 0;
+    int c = (unsigned char)(*s);
+    switch (*p) {
+        case '.': return 1;
+        case BLUA_PM_ESC: return pm_match_class(c, (unsigned char)(*(p + 1)));
+        case '[': return pm_matchbracketclass(ms, c, p, ep - 1);
+        default:  return ((unsigned char)(*p) == c);
+    }
+}
+
+static const char *pm_matchbalance(BluaMatchState *ms, const char *s, const char *p) {
+    if (p >= ms->p_end - 1) luaL_error(ms->L, "malformed pattern (missing arguments to '%%b')");
+    if (*s != *p) return NULL;
+    int b = *p;
+    int e = *(p + 1);
+    int cont = 1;
+    while (++s < ms->src_end) {
+        pm_tick(ms, 2);
+        if (*s == e) {
+            if (--cont == 0) return s + 1;
+        } else if (*s == b) {
+            cont++;
+        }
+    }
+    return NULL;
+}
+
+static const char *pm_max_expand(BluaMatchState *ms, const char *s, const char *p, const char *ep) {
+    ptrdiff_t i = 0;
+    while (pm_singlematch(ms, s + i, p, ep)) {
+        i++;
+        pm_tick(ms, 2);
+    }
+    while (i >= 0) {
+        pm_tick(ms, 4);
+        const char *res = pm_match(ms, s + i, ep + 1);
+        if (res) return res;
+        i--;
+    }
+    return NULL;
+}
+
+static const char *pm_min_expand(BluaMatchState *ms, const char *s, const char *p, const char *ep) {
+    for (;;) {
+        pm_tick(ms, 4);
+        const char *res = pm_match(ms, s, ep + 1);
+        if (res != NULL) return res;
+        else if (pm_singlematch(ms, s, p, ep)) s++;
+        else return NULL;
+    }
+}
+
+static const char *pm_start_capture(BluaMatchState *ms, const char *s, const char *p, int what) {
+    int level = ms->level;
+    if (level >= BLUA_PM_MAXCAPTURES) luaL_error(ms->L, "too many captures");
+    ms->capture[level].init = s;
+    ms->capture[level].len = what;
+    ms->level = (unsigned char)(level + 1);
+    const char *res = pm_match(ms, s, p);
+    if (res == NULL) ms->level--;
+    return res;
+}
+
+static const char *pm_end_capture(BluaMatchState *ms, const char *s, const char *p) {
+    int l = pm_capture_to_close(ms);
+    ms->capture[l].len = s - ms->capture[l].init;
+    const char *res = pm_match(ms, s, p);
+    if (res == NULL) ms->capture[l].len = BLUA_PM_CAP_UNFINISHED;
+    return res;
+}
+
+static const char *pm_match_capture(BluaMatchState *ms, const char *s, int l) {
+    l = pm_check_capture(ms, l);
+    size_t len = (size_t)ms->capture[l].len;
+    pm_tick(ms, 4ULL + (uint64_t)(len / 64));
+    if ((size_t)(ms->src_end - s) >= len && memcmp(ms->capture[l].init, s, len) == 0) {
+        return s + len;
+    }
+    return NULL;
+}
+
+static const char *pm_match(BluaMatchState *ms, const char *s, const char *p) {
+    if (ms->matchdepth-- == 0) luaL_error(ms->L, "pattern too complex");
+    init:
+    pm_tick(ms, 4);
+    if (p != ms->p_end) {
+        switch (*p) {
+            case '(':
+                if (*(p + 1) == ')') s = pm_start_capture(ms, s, p + 2, BLUA_PM_CAP_POSITION);
+                else s = pm_start_capture(ms, s, p + 1, BLUA_PM_CAP_UNFINISHED);
+                break;
+            case ')':
+                s = pm_end_capture(ms, s, p + 1);
+                break;
+            case '$':
+                if ((p + 1) != ms->p_end) goto dflt;
+                s = (s == ms->src_end) ? s : NULL;
+                break;
+            case BLUA_PM_ESC:
+                switch (*(p + 1)) {
+                    case 'b':
+                        s = pm_matchbalance(ms, s, p + 2);
+                        if (s != NULL) { p += 4; goto init; }
+                        break;
+                    case 'f': {
+                        p += 2;
+                        if (*p != '[') luaL_error(ms->L, "missing '[' after '%%f' in pattern");
+                        const char *ep = pm_classend(ms, p);
+                        char previous = (s == ms->src_init) ? '\0' : *(s - 1);
+                        if (!pm_matchbracketclass(ms, (unsigned char)previous, p, ep - 1) &&
+                            pm_matchbracketclass(ms, (unsigned char)(*s), p, ep - 1)) {
+                            p = ep;
+                            goto init;
+                        }
+                        s = NULL;
+                        break;
+                    }
+                    case '0': case '1': case '2': case '3':
+                    case '4': case '5': case '6': case '7':
+                    case '8': case '9':
+                        s = pm_match_capture(ms, s, (unsigned char)(*(p + 1)));
+                        if (s != NULL) { p += 2; goto init; }
+                        break;
+                    default:
+                        goto dflt;
+                }
+                break;
+            default: dflt: {
+                const char *ep = pm_classend(ms, p);
+                if (!pm_singlematch(ms, s, p, ep)) {
+                    if (*ep == '*' || *ep == '?' || *ep == '-') {
+                        p = ep + 1;
+                        goto init;
+                    }
+                    s = NULL;
+                } else {
+                    switch (*ep) {
+                        case '?': {
+                            const char *res = pm_match(ms, s + 1, ep + 1);
+                            if (res != NULL) s = res;
+                            else { p = ep + 1; goto init; }
+                            break;
+                        }
+                        case '+':
+                            s++;
+                            /* fallthrough */
+                        case '*':
+                            s = pm_max_expand(ms, s, p, ep);
+                            break;
+                        case '-':
+                            s = pm_min_expand(ms, s, p, ep);
+                            break;
+                        default:
+                            s++;
+                            p = ep;
+                            goto init;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    ms->matchdepth++;
+    return s;
+}
+
+static const char *pm_lmemfind(lua_State *L, const char *s1, size_t l1, const char *s2, size_t l2) {
+    if (l2 == 0) return s1;
+    if (l2 > l1) return NULL;
+    const char *init;
+    l2--;
+    l1 = l1 - l2;
+    uint64_t probes = 0;
+    while (l1 > 0 && (init = (const char *)memchr(s1, *s2, l1)) != NULL) {
+        init++;
+        probes++;
+        if (l2 >= 1024 || (probes & 63ULL) == 0) {
+            charge_and_check_budget(L, 16ULL + (uint64_t)(l2 / 32));
+        }
+        int matched = 1;
+        if (l2 <= 4096) {
+            matched = (memcmp(init, s2 + 1, l2) == 0);
+        } else {
+            size_t off = 0;
+            while (off < l2) {
+                size_t chunk = (l2 - off > 4096) ? 4096 : (l2 - off);
+                if (memcmp(init + off, s2 + 1 + off, chunk) != 0) {
+                    matched = 0;
+                    break;
+                }
+                off += chunk;
+                charge_and_check_budget(L, 128);
+            }
+        }
+        if (matched) return init - 1;
+        l1 -= (size_t)(init - s1);
+        s1 = init;
+    }
+    return NULL;
+}
+
+static ptrdiff_t pm_get_onecapture(BluaMatchState *ms, int i, const char *s, const char *e, const char **cap) {
+    if (i >= ms->level) {
+        if (i != 0) luaL_error(ms->L, "invalid capture index %%%d", i + 1);
+        *cap = s;
+        return e - s;
+    }
+    ptrdiff_t capl = ms->capture[i].len;
+    *cap = ms->capture[i].init;
+    if (capl == BLUA_PM_CAP_UNFINISHED) luaL_error(ms->L, "unfinished capture");
+    else if (capl == BLUA_PM_CAP_POSITION) {
+        lua_pushinteger(ms->L, (ms->capture[i].init - ms->src_init) + 1);
+    }
+    return capl;
+}
+
+static void pm_push_onecapture(BluaMatchState *ms, int i, const char *s, const char *e) {
+    const char *cap = NULL;
+    ptrdiff_t l = pm_get_onecapture(ms, i, s, e, &cap);
+    if (l != BLUA_PM_CAP_POSITION) lua_pushlstring(ms->L, cap, (size_t)l);
+}
+
+static int pm_push_captures(BluaMatchState *ms, const char *s, const char *e) {
+    int nlevels = (ms->level == 0 && s) ? 1 : ms->level;
+    luaL_checkstack(ms->L, nlevels, "too many captures");
+    for (int i = 0; i < nlevels; i++) pm_push_onecapture(ms, i, s, e);
+    return nlevels;
+}
+
+static int pm_nospecials(const char *p, size_t l) {
+    size_t upto = 0;
+    do {
+        if (strpbrk(p + upto, BLUA_PM_SPECIALS)) return 0;
+        upto += strlen(p + upto) + 1;
+    } while (upto <= l);
+    return 1;
+}
+
+static void pm_prepstate(BluaMatchState *ms, lua_State *L, const char *s, size_t ls, const char *p, size_t lp) {
+    ms->L = L;
+    ms->matchdepth = BLUA_PM_MAXCCALLS;
+    ms->src_init = s;
+    ms->src_end = s + ls;
+    ms->p_end = p + lp;
+    ms->level = 0;
+    ms->steps = 0;
+}
+
+static int blua_str_find_aux(lua_State *L, int find) {
+    size_t ls = 0, lp = 0;
+    const char *s = luaL_checklstring(L, 1, &ls);
+    const char *p = luaL_checklstring(L, 2, &lp);
+    charge_and_check_budget(L, 32);
+    size_t init = pm_posrelatI(luaL_optinteger(L, 3, 1), ls) - 1;
+    if (init > ls) {
+        luaL_pushfail(L);
+        return 1;
+    }
+    if (find && (lua_toboolean(L, 4) || pm_nospecials(p, lp))) {
+        const char *s2 = pm_lmemfind(L, s + init, ls - init, p, lp);
+        if (s2) {
+            lua_pushinteger(L, (lua_Integer)((s2 - s) + 1));
+            lua_pushinteger(L, (lua_Integer)((s2 - s) + (ptrdiff_t)lp));
+            return 2;
+        }
+    } else {
+        BluaMatchState ms;
+        const char *s1 = s + init;
+        int anchor = (lp > 0 && *p == '^');
+        if (anchor) { p++; lp--; }
+        pm_prepstate(&ms, L, s, ls, p, lp);
+        do {
+            ms.level = 0;
+            pm_tick(&ms, 2);
+            const char *res = pm_match(&ms, s1, p);
+            if (res != NULL) {
+                if (find) {
+                    lua_pushinteger(L, (lua_Integer)((s1 - s) + 1));
+                    lua_pushinteger(L, (lua_Integer)(res - s));
+                    return pm_push_captures(&ms, NULL, 0) + 2;
+                }
+                return pm_push_captures(&ms, s1, res);
+            }
+        } while (s1++ < ms.src_end && !anchor);
+    }
+    luaL_pushfail(L);
+    return 1;
+}
+
+static int blua_safe_str_find(lua_State *L)  { return blua_str_find_aux(L, 1); }
+static int blua_safe_str_match(lua_State *L) { return blua_str_find_aux(L, 0); }
+
+typedef struct {
+    const char *src;
+    const char *p;
+    const char *lastmatch;
+    BluaMatchState ms;
+} BluaGMatchState;
+
+static int blua_gmatch_aux(lua_State *L) {
+    BluaGMatchState *gm = (BluaGMatchState *)lua_touserdata(L, lua_upvalueindex(3));
+    charge_and_check_budget(L, 16);
+    gm->ms.L = L;
+    for (const char *src = gm->src; src <= gm->ms.src_end; src++) {
+        gm->ms.level = 0;
+        pm_tick(&gm->ms, 2);
+        const char *e = pm_match(&gm->ms, src, gm->p);
+        if (e != NULL && e != gm->lastmatch) {
+            gm->src = gm->lastmatch = e;
+            return pm_push_captures(&gm->ms, src, e);
+        }
+    }
+    return 0;
+}
+
+static int blua_safe_str_gmatch(lua_State *L) {
+    size_t ls = 0, lp = 0;
+    const char *s = luaL_checklstring(L, 1, &ls);
+    const char *p = luaL_checklstring(L, 2, &lp);
+    charge_and_check_budget(L, 32);
+    size_t init = pm_posrelatI(luaL_optinteger(L, 3, 1), ls) - 1;
+    lua_settop(L, 2);
+    BluaGMatchState *gm = (BluaGMatchState *)lua_newuserdatauv(L, sizeof(BluaGMatchState), 0);
+    if (init > ls) init = ls + 1;
+    pm_prepstate(&gm->ms, L, s, ls, p, lp);
+    gm->src = s + init;
+    gm->p = p;
+    gm->lastmatch = NULL;
+    lua_pushcclosure(L, blua_gmatch_aux, 3);
+    return 1;
+}
+
+static void pm_add_s(BluaMatchState *ms, luaL_Buffer *b, const char *s, const char *e) {
+    size_t l = 0;
+    lua_State *L = ms->L;
+    const char *news = lua_tolstring(L, 3, &l);
+    const char *p;
+    while ((p = (const char *)memchr(news, BLUA_PM_ESC, l)) != NULL) {
+        pm_tick(ms, 4ULL + (uint64_t)((size_t)(p - news) / 64));
+        luaL_addlstring(b, news, (size_t)(p - news));
+        p++;
+        if ((size_t)(p - news) >= l) luaL_error(L, "invalid use of '%c' in replacement string", BLUA_PM_ESC);
+        if (*p == BLUA_PM_ESC) luaL_addchar(b, *p);
+        else if (*p == '0') luaL_addlstring(b, s, (size_t)(e - s));
+        else if (isdigit((unsigned char)(*p))) {
+            const char *cap = NULL;
+            ptrdiff_t resl = pm_get_onecapture(ms, *p - '1', s, e, &cap);
+            if (resl == BLUA_PM_CAP_POSITION) luaL_addvalue(b);
+            else luaL_addlstring(b, cap, (size_t)resl);
+        } else {
+            luaL_error(L, "invalid use of '%c' in replacement string", BLUA_PM_ESC);
+        }
+        l -= (size_t)(p + 1 - news);
+        news = p + 1;
+    }
+    pm_tick(ms, 2ULL + (uint64_t)(l / 64));
+    luaL_addlstring(b, news, l);
+}
+
+static int pm_add_value(BluaMatchState *ms, luaL_Buffer *b, const char *s, const char *e, int tr) {
+    lua_State *L = ms->L;
+    switch (tr) {
+        case LUA_TFUNCTION: {
+            lua_pushvalue(L, 3);
+            int n = pm_push_captures(ms, s, e);
+            lua_call(L, n, 1);
+            break;
+        }
+        case LUA_TTABLE:
+            pm_push_onecapture(ms, 0, s, e);
+            lua_gettable(L, 3);
+            break;
+        default:
+            pm_add_s(ms, b, s, e);
+            return 1;
+    }
+    if (!lua_toboolean(L, -1)) {
+        lua_pop(L, 1);
+        luaL_addlstring(b, s, (size_t)(e - s));
+        return 0;
+    }
+    if (!lua_isstring(L, -1)) {
+        return luaL_error(L, "invalid replacement value (a %s)", luaL_typename(L, -1));
+    }
+    luaL_addvalue(b);
+    return 1;
+}
+
+static int blua_safe_str_gsub(lua_State *L) {
+    size_t srcl = 0, lp = 0;
+    const char *src = luaL_checklstring(L, 1, &srcl);
+    const char *p = luaL_checklstring(L, 2, &lp);
+    charge_and_check_budget(L, 32);
+    const char *lastmatch = NULL;
+    int tr = lua_type(L, 3);
+    lua_Integer max_s = luaL_optinteger(L, 4, (lua_Integer)srcl + 1);
+    int anchor = (lp > 0 && *p == '^');
+    lua_Integer n = 0;
+    int changed = 0;
+    BluaMatchState ms;
+    luaL_Buffer b;
+    luaL_argexpected(L, tr == LUA_TNUMBER || tr == LUA_TSTRING || tr == LUA_TFUNCTION || tr == LUA_TTABLE,
+                     3, "string/function/table");
+    luaL_buffinit(L, &b);
+    if (anchor) { p++; lp--; }
+    pm_prepstate(&ms, L, src, srcl, p, lp);
+    while (n < max_s) {
+        ms.level = 0;
+        pm_tick(&ms, 4);
+        const char *e = pm_match(&ms, src, p);
+        if (e != NULL && e != lastmatch) {
+            n++;
+            changed = pm_add_value(&ms, &b, src, e, tr) | changed;
+            src = lastmatch = e;
+        } else if (src < ms.src_end) {
+            luaL_addchar(&b, *src++);
+        } else {
+            break;
+        }
+        if (anchor) break;
+    }
+    if (!changed) {
+        lua_pushvalue(L, 1);
+    } else {
+        luaL_addlstring(&b, src, (size_t)(ms.src_end - src));
+        luaL_pushresult(&b);
+    }
+    lua_pushinteger(L, n);
+    return 2;
+}
+
+/* Bounded table.* overrides: table.insert, table.remove, table.move, table.concat, table.sort. */
+#define BLUA_TAB_R  1
+#define BLUA_TAB_W  2
+#define BLUA_TAB_L  4
+#define BLUA_TAB_RW (BLUA_TAB_R | BLUA_TAB_W | BLUA_TAB_L)
+
+static int blua_tab_checkfield(lua_State *L, const char *key, int n) {
+    lua_pushstring(L, key);
+    return (lua_rawget(L, -n) != LUA_TNIL);
+}
+
+static void blua_tab_checktab(lua_State *L, int arg, int what) {
+    if (lua_type(L, arg) != LUA_TTABLE) {
+        int n = 1;
+        if (lua_getmetatable(L, arg) &&
+            (!(what & BLUA_TAB_R) || blua_tab_checkfield(L, "__index", ++n)) &&
+            (!(what & BLUA_TAB_W) || blua_tab_checkfield(L, "__newindex", ++n)) &&
+            (!(what & BLUA_TAB_L) || blua_tab_checkfield(L, "__len", ++n))) {
+            lua_pop(L, n);
+        } else {
+            luaL_checktype(L, arg, LUA_TTABLE);
+        }
+    }
+}
+
+static lua_Integer blua_tab_aux_getn(lua_State *L, int n, int w) {
+    blua_tab_checktab(L, n, w | BLUA_TAB_L);
+    return luaL_len(L, n);
+}
+
+static int blua_safe_tinsert(lua_State *L) {
+    charge_and_check_budget(L, 32);
+    lua_Integer pos;
+    lua_Integer e = blua_tab_aux_getn(L, 1, BLUA_TAB_RW);
+    e = (lua_Integer)((lua_Unsigned)e + 1u);
+    switch (lua_gettop(L)) {
+        case 2:
+            pos = e;
+            break;
+        case 3: {
+            pos = luaL_checkinteger(L, 2);
+            luaL_argcheck(L, (lua_Unsigned)pos - 1u < (lua_Unsigned)e, 2, "position out of bounds");
+            uint64_t moved = 0;
+            for (lua_Integer i = e; i > pos; i--) {
+                if ((++moved & 255ULL) == 0) charge_and_check_budget(L, 256);
+                lua_geti(L, 1, i - 1);
+                lua_seti(L, 1, i);
+            }
+            break;
+        }
+        default:
+            return luaL_error(L, "wrong number of arguments to 'insert'");
+    }
+    lua_seti(L, 1, pos);
+    return 0;
+}
+
+static int blua_safe_tremove(lua_State *L) {
+    charge_and_check_budget(L, 32);
+    lua_Integer size = blua_tab_aux_getn(L, 1, BLUA_TAB_RW);
+    lua_Integer pos = luaL_optinteger(L, 2, size);
+    if (pos != size) {
+        luaL_argcheck(L, (lua_Unsigned)pos - 1u <= (lua_Unsigned)size, 2, "position out of bounds");
+    }
+    lua_geti(L, 1, pos);
+    uint64_t moved = 0;
+    for (; pos < size; pos++) {
+        if ((++moved & 255ULL) == 0) charge_and_check_budget(L, 256);
+        lua_geti(L, 1, pos + 1);
+        lua_seti(L, 1, pos);
+    }
+    lua_pushnil(L);
+    lua_seti(L, 1, pos);
+    return 1;
+}
+
+static int blua_safe_tmove(lua_State *L) {
+    charge_and_check_budget(L, 32);
+    lua_Integer f = luaL_checkinteger(L, 2);
+    lua_Integer e = luaL_checkinteger(L, 3);
+    lua_Integer t = luaL_checkinteger(L, 4);
+    int tt = !lua_isnoneornil(L, 5) ? 5 : 1;
+    blua_tab_checktab(L, 1, BLUA_TAB_R);
+    blua_tab_checktab(L, tt, BLUA_TAB_W);
+    if (e >= f) {
+        luaL_argcheck(L, f > 0 || e < LUA_MAXINTEGER + f, 3, "too many elements to move");
+        lua_Integer n = e - f + 1;
+        luaL_argcheck(L, t <= LUA_MAXINTEGER - n + 1, 4, "destination wrap around");
+        uint64_t moved = 0;
+        if (t > e || t <= f || (tt != 1 && !lua_compare(L, 1, tt, LUA_OPEQ))) {
+            for (lua_Integer i = 0; i < n; i++) {
+                if ((++moved & 255ULL) == 0) charge_and_check_budget(L, 256);
+                lua_geti(L, 1, f + i);
+                lua_seti(L, tt, t + i);
+            }
+        } else {
+            for (lua_Integer i = n - 1; i >= 0; i--) {
+                if ((++moved & 255ULL) == 0) charge_and_check_budget(L, 256);
+                lua_geti(L, 1, f + i);
+                lua_seti(L, tt, t + i);
+            }
+        }
+    }
+    lua_pushvalue(L, tt);
+    return 1;
+}
+
+static void blua_tconcat_addfield(lua_State *L, luaL_Buffer *b, lua_Integer i, uint64_t *steps) {
+    lua_geti(L, 1, i);
+    if (!lua_isstring(L, -1)) {
+        luaL_error(L, "invalid value (%s) at index %lld in table for 'concat'",
+                   luaL_typename(L, -1), (long long)i);
+    }
+    size_t slen = 0;
+    (void)lua_tolstring(L, -1, &slen);
+    *steps += 2ULL + (uint64_t)(slen / 64);
+    if (*steps >= 256) {
+        uint64_t c = *steps;
+        *steps = 0;
+        charge_and_check_budget(L, c);
+    }
+    luaL_addvalue(b);
+}
+
+static int blua_safe_tconcat(lua_State *L) {
+    charge_and_check_budget(L, 32);
+    luaL_Buffer b;
+    lua_Integer last = blua_tab_aux_getn(L, 1, BLUA_TAB_R);
+    size_t lsep = 0;
+    const char *sep = luaL_optlstring(L, 2, "", &lsep);
+    lua_Integer i = luaL_optinteger(L, 3, 1);
+    last = luaL_optinteger(L, 4, last);
+    luaL_buffinit(L, &b);
+    uint64_t steps = 0;
+    for (; i < last; i++) {
+        blua_tconcat_addfield(L, &b, i, &steps);
+        if (lsep > 0) {
+            steps += (uint64_t)(lsep / 64);
+            if (steps >= 256) {
+                uint64_t c = steps;
+                steps = 0;
+                charge_and_check_budget(L, c);
+            }
+            luaL_addlstring(&b, sep, lsep);
+        }
+    }
+    if (i == last) blua_tconcat_addfield(L, &b, i, &steps);
+    luaL_pushresult(&b);
+    charge_and_check_budget(L, 0);
+    return 1;
+}
+
+/* Bounded table.sort (quicksort using public Lua C API with periodic budget/deadline checks). */
+static void blua_sort_set2(lua_State *L, unsigned int i, unsigned int j) {
+    lua_seti(L, 1, (lua_Integer)i);
+    lua_seti(L, 1, (lua_Integer)j);
+}
+
+static int blua_sort_comp(lua_State *L, int a, int b, uint64_t *steps) {
+    (*steps)++;
+    if ((*steps & 127ULL) == 0) charge_and_check_budget(L, 128);
+    if (lua_isnil(L, 2)) {
+        return lua_compare(L, a, b, LUA_OPLT);
+    }
+    lua_pushvalue(L, 2);
+    lua_pushvalue(L, a - 1);
+    lua_pushvalue(L, b - 2);
+    lua_call(L, 2, 1);
+    int res = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    return res;
+}
+
+static unsigned int blua_sort_partition(lua_State *L, unsigned int lo, unsigned int up, uint64_t *steps) {
+    unsigned int i = lo;
+    unsigned int j = up - 1;
+    for (;;) {
+        while ((void)lua_geti(L, 1, (lua_Integer)(++i)), blua_sort_comp(L, -1, -2, steps)) {
+            if (i == up - 1) luaL_error(L, "invalid order function for sorting");
+            lua_pop(L, 1);
+        }
+        while ((void)lua_geti(L, 1, (lua_Integer)(--j)), blua_sort_comp(L, -3, -1, steps)) {
+            if (j < i) luaL_error(L, "invalid order function for sorting");
+            lua_pop(L, 1);
+        }
+        if (j < i) {
+            lua_pop(L, 1);
+            blua_sort_set2(L, up - 1, i);
+            return i;
+        }
+        blua_sort_set2(L, i, j);
+    }
+}
+
+static void blua_auxsort(lua_State *L, unsigned int lo, unsigned int up, unsigned int rnd, uint64_t *steps) {
+    while (lo < up) {
+        unsigned int p, n;
+        lua_geti(L, 1, (lua_Integer)lo);
+        lua_geti(L, 1, (lua_Integer)up);
+        if (blua_sort_comp(L, -1, -2, steps)) blua_sort_set2(L, lo, up);
+        else lua_pop(L, 2);
+        if (up - lo == 1) return;
+        if (up - lo < 100u || rnd == 0) {
+            p = lo + (up - lo) / 2u;
+        } else {
+            unsigned int r4 = (up - lo) / 4u;
+            p = (rnd % (r4 * 2u)) + (lo + r4);
+        }
+        lua_geti(L, 1, (lua_Integer)p);
+        lua_geti(L, 1, (lua_Integer)lo);
+        if (blua_sort_comp(L, -2, -1, steps)) {
+            blua_sort_set2(L, p, lo);
+        } else {
+            lua_pop(L, 1);
+            lua_geti(L, 1, (lua_Integer)up);
+            if (blua_sort_comp(L, -1, -2, steps)) blua_sort_set2(L, p, up);
+            else lua_pop(L, 2);
+        }
+        if (up - lo == 2) return;
+        lua_geti(L, 1, (lua_Integer)p);
+        lua_pushvalue(L, -1);
+        lua_geti(L, 1, (lua_Integer)(up - 1));
+        blua_sort_set2(L, p, up - 1);
+        p = blua_sort_partition(L, lo, up, steps);
+        if (p - lo < up - p) {
+            blua_auxsort(L, lo, p - 1, rnd, steps);
+            n = p - lo;
+            lo = p + 1;
+        } else {
+            blua_auxsort(L, p + 1, up, rnd, steps);
+            n = up - p;
+            up = p - 1;
+        }
+        if ((up - lo) / 128u > n) {
+            rnd = (unsigned int)(monotonic_ns() ^ (uintptr_t)L ^ (uintptr_t)(*steps)) | 1u;
+        }
+    }
+}
+
+static int blua_safe_tsort(lua_State *L) {
+    charge_and_check_budget(L, 64);
+    lua_Integer n = blua_tab_aux_getn(L, 1, BLUA_TAB_RW);
+    if (n > 1) {
+        luaL_argcheck(L, n < INT_MAX, 1, "array too big");
+        if (!lua_isnoneornil(L, 2)) luaL_checktype(L, 2, LUA_TFUNCTION);
+        lua_settop(L, 2);
+        uint64_t steps = 0;
+        blua_auxsort(L, 1u, (unsigned int)n, 0u, &steps);
+        charge_and_check_budget(L, 0);
+    }
+    return 0;
 }
 
 /* In sandbox mode, forbid registering __gc finalizers on tables so scripts cannot run code during GC/close. */
@@ -1083,7 +1980,10 @@ static int jp_parse_number(lua_State *L, json_parser *p) {
     if (p->s[p->pos] == '0') {
         p->pos++;
     } else {
-        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) {
+            p->pos++;
+            if (p->pos - start >= 128) { p->err = "number too long"; return 0; }
+        }
     }
     if (p->pos < p->len && p->s[p->pos] == '.') {
         is_float = 1;
@@ -1092,7 +1992,10 @@ static int jp_parse_number(lua_State *L, json_parser *p) {
             p->err = "invalid fractional number";
             return 0;
         }
-        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) {
+            p->pos++;
+            if (p->pos - start >= 128) { p->err = "number too long"; return 0; }
+        }
     }
     if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
         is_float = 1;
@@ -1102,7 +2005,10 @@ static int jp_parse_number(lua_State *L, json_parser *p) {
             p->err = "invalid exponent";
             return 0;
         }
-        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) {
+            p->pos++;
+            if (p->pos - start >= 128) { p->err = "number too long"; return 0; }
+        }
     }
     size_t nlen = p->pos - start;
     if (nlen >= 128) { p->err = "number too long"; return 0; }
@@ -1790,10 +2696,50 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
         lua_setglobal(L, "collectgarbage");
     }
 
-    /* Always-safe libraries */
-    luaL_requiref(L, LUA_TABLIBNAME, luaopen_table, 1); lua_pop(L, 1);
-    luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1); lua_pop(L, 1);
-    luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1); lua_pop(L, 1);
+    /* Always-safe libraries with bounded C-loop overrides */
+    luaL_requiref(L, LUA_TABLIBNAME, luaopen_table, 1);
+    lua_pushcfunction(L, blua_safe_tinsert); lua_setfield(L, -2, "insert");
+    lua_pushcfunction(L, blua_safe_tremove); lua_setfield(L, -2, "remove");
+    lua_pushcfunction(L, blua_safe_tmove);   lua_setfield(L, -2, "move");
+    lua_pushcfunction(L, blua_safe_tconcat); lua_setfield(L, -2, "concat");
+    lua_pushcfunction(L, blua_safe_tsort);   lua_setfield(L, -2, "sort");
+    lua_pop(L, 1);
+
+    luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1);
+    lua_pushcfunction(L, blua_safe_str_rep);    lua_setfield(L, -2, "rep");
+    lua_pushcfunction(L, blua_safe_str_find);   lua_setfield(L, -2, "find");
+    lua_pushcfunction(L, blua_safe_str_match);  lua_setfield(L, -2, "match");
+    lua_pushcfunction(L, blua_safe_str_gmatch); lua_setfield(L, -2, "gmatch");
+    lua_pushcfunction(L, blua_safe_str_gsub);   lua_setfield(L, -2, "gsub");
+    {
+        static const char *const bounded_str_fns[] = {
+            "lower", "upper", "reverse", "byte", "format", "pack", "unpack", "dump"
+        };
+        for (size_t i = 0; i < sizeof(bounded_str_fns) / sizeof(bounded_str_fns[0]); ++i) {
+            if (lua_getfield(L, -1, bounded_str_fns[i]) == LUA_TFUNCTION) {
+                lua_pushcclosure(L, blua_bounded_str_op, 1);
+                lua_setfield(L, -2, bounded_str_fns[i]);
+            } else {
+                lua_pop(L, 1);
+            }
+        }
+    }
+    lua_pop(L, 1);
+
+    luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1);
+    {
+        static const char *const bounded_utf8_fns[] = { "len", "codepoint", "offset" };
+        for (size_t i = 0; i < sizeof(bounded_utf8_fns) / sizeof(bounded_utf8_fns[0]); ++i) {
+            if (lua_getfield(L, -1, bounded_utf8_fns[i]) == LUA_TFUNCTION) {
+                lua_pushcclosure(L, blua_bounded_str_op, 1);
+                lua_setfield(L, -2, bounded_utf8_fns[i]);
+            } else {
+                lua_pop(L, 1);
+            }
+        }
+    }
+    lua_pop(L, 1);
+
     luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1); lua_pop(L, 1);
     luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
     /* Wrap coroutine.create/resume/wrap/close so coroutines cannot bypass limits or swallow OOM/aborts. */
@@ -2108,6 +3054,7 @@ static void write_reject_json(blua_vm *vm, lua_Integer code, const char *msg, si
     char hdr[64];
     int n = snprintf(hdr, sizeof(hdr), "{\"code\":%lld,\"message\":", (long long)code);
     if (n > 0 && (size_t)n < sizeof(hdr)) buf_push_bytes(&vm->out_buf, hdr, (size_t)n);
+    if (msg_len > 4096) msg_len = 4096;
     json_push_escaped(&vm->out_buf, msg ? msg : "Rejected by policy", msg ? msg_len : 18, NULL);
     buf_push_char(&vm->out_buf, '}');
 }
