@@ -1,0 +1,368 @@
+/// Global memory accounting and soft/hard memory pressure limits (KumoMTA parity).
+///
+/// Tracks inbound buffers, outbound message/flight buffers, active TLS session
+/// state + wire buffers, spool/scheduler index structures, first-delivery body
+/// cache, and Linux process RSS (`/proc/self/status`) + glibc heap (`mallinfo2`).
+///
+/// Zero overhead when unconfigured (`soft_limit == 0 && hard_limit == 0`).
+namespace server
+
+/// Conservative per-session OpenSSL SSL + BIO state overhead in bytes.
+priv const TLS_SESSION_OVERHEAD: u64 = 32_768
+priv const DEFAULT_MEM_CHECK_MS: u64 = 100
+priv const DEFAULT_SOFT_READY_CAP: u32 = 4
+
+/// Global memory pressure configuration (`[memory]`).
+@derive(Copy, Eq, Show)
+pub struct MemoryConfig {
+    /// Soft limit in bytes (0 = disabled). Above this, evict body caches & shed ready prefetch.
+    pub soft_limit: u64 = 0
+    /// Hard limit in bytes (0 = disabled). Above this, apply intake backpressure (421/452/503).
+    pub hard_limit: u64 = 0
+    /// Hysteresis recovery threshold in bytes (defaults to 75% of soft_limit or hard_limit).
+    pub low_thresh: u64 = 0
+    /// When true (default), effective memory is `max(tracked_bytes, process_rss_bytes)`.
+    pub use_rss: bool = true
+    /// Sampling interval in ms for `/proc/self/status` RSS reads (10..5000, default 100).
+    pub check_interval_ms: u64 = DEFAULT_MEM_CHECK_MS
+    /// Per-queue active ready cap while under soft memory pressure (default 4).
+    pub soft_ready_cap: u32 = DEFAULT_SOFT_READY_CAP
+}
+
+pub fn MemoryConfig.enabled(c: MemoryConfig) -> bool {
+    c.soft_limit > 0 || c.hard_limit > 0
+}
+
+pub fn MemoryConfig.effective_low_thresh(c: MemoryConfig) -> u64 {
+    if c.low_thresh > 0 { return c.low_thresh }
+    let base = if c.soft_limit > 0 { c.soft_limit } else { c.hard_limit }
+    (base / 4) * 3
+}
+
+@derive(Copy, Eq, Show)
+pub enum MemoryPressure {
+    Normal,
+    Soft,
+    Hard,
+}
+
+pub fn MemoryPressure.as_str(p: MemoryPressure) -> str {
+    match p { .Normal => "normal", .Soft => "soft", .Hard => "hard" }
+}
+
+pub fn MemoryPressure.level(p: MemoryPressure) -> u64 {
+    match p { .Normal => 0, .Soft => 1, .Hard => 2 }
+}
+
+priv struct MemoryState {
+    priv pressure: MemoryPressure = .Normal
+    priv shedding: bool = false
+    priv last_sample_ms: u64 = 0
+    priv last_eval_ms: u64 = 0
+    priv last_heap_ms: u64 = 0
+    priv last_trim_ms: u64 = 0
+    priv rss_bytes: u64 = 0
+    priv heap_bytes: u64 = 0
+    priv inbound_bytes: u64 = 0
+    priv outbound_bytes: u64 = 0
+    priv tls_bytes: u64 = 0
+    priv queue_index_bytes: u64 = 0
+    priv recent_cache_bytes: u64 = 0
+    priv tracked_bytes: u64 = 0
+    priv soft_evictions: u64 = 0
+    priv hard_rejections: u64 = 0
+    priv need_trim: bool = false
+    priv has_mallinfo: bool = false
+}
+
+/// Parses a KiB field (such as `VmRSS:` or `VmData:`) from `/proc/self/status`.
+priv fn parse_proc_kib(text: str, prefix: str) -> u64 {
+    for line in text.split("\n") {
+        let .Ok(rest) = try line.strip_prefix(prefix) else { continue }
+        let trimmed = rest.trim()
+        let end = 0u64
+        while end < trimmed.len() && trimmed.byte(end) >= '0' && trimmed.byte(end) <= '9' { end += 1 }
+        if end == 0 { return 0 }
+        let kib = std.num.parse_u64(trimmed[0..end]) ?? 0
+        return kib.saturating_mul(1024)
+    }
+    0
+}
+
+/// Reads Linux process RSS (`VmRSS`) and data segment (`VmData`) from `/proc/self/status`.
+/// Returns `(0, 0)` on platforms without `/proc/self/status`.
+priv fn read_proc_memory() -> (u64, u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return (0, 0) }
+    (parse_proc_kib(text, "VmRSS:"), parse_proc_kib(text, "VmData:"))
+}
+
+/// Recomputes exact tracked subsystem bytes across inbound, outbound, TLS,
+/// spool/scheduler index, and first-delivery body cache, plus optional OS RSS.
+priv fn sample_memory(mut s: Server, now: u64, read_os: bool) needs { std.sys.Fs } {
+    let tls_bytes = 0u64
+    let inbound_extra = s.buf.cap().saturating_add(s.raw.cap())
+    for c in s.inbound {
+        if !c.link.live { continue }
+        inbound_extra = inbound_extra.saturating_add(c.link.out.cap())
+        if c.link.tls is .Some(_) {
+            tls_bytes = tls_bytes.saturating_add(TLS_SESSION_OVERHEAD).saturating_add(c.link.wire.cap())
+        }
+    }
+    for c in s.api_clients {
+        if !c.link.live { continue }
+        inbound_extra = inbound_extra.saturating_add(c.input.cap()).saturating_add(c.link.out.cap())
+        if c.link.tls is .Some(_) {
+            tls_bytes = tls_bytes.saturating_add(TLS_SESSION_OVERHEAD).saturating_add(c.link.wire.cap())
+        }
+    }
+    let outbound_live = 0u64
+    for c in s.outbound {
+        if !c.link.live { continue }
+        outbound_live = outbound_live.saturating_add(c.link.out.cap())
+        if c.flight is .Some(m) { outbound_live = outbound_live.saturating_add(m.bytes.cap()) }
+        if c.following is .Some(m) { outbound_live = outbound_live.saturating_add(m.bytes.cap()) }
+        if c.link.tls is .Some(_) {
+            tls_bytes = tls_bytes.saturating_add(TLS_SESSION_OVERHEAD).saturating_add(c.link.wire.cap())
+        }
+    }
+    let em = s.engine.memory_stats()
+    let inbound_total = s.inbound_bytes.saturating_add(inbound_extra)
+    let outbound_total = std.num.max(s.outbound_bytes, outbound_live)
+    let tracked = inbound_total
+        .saturating_add(outbound_total)
+        .saturating_add(tls_bytes)
+        .saturating_add(em.queue_index_bytes)
+        .saturating_add(em.recent_cache_bytes)
+        .saturating_add(s.engine.staged_bytes())
+    s.memory.inbound_bytes = inbound_total
+    s.memory.outbound_bytes = outbound_total
+    s.memory.tls_bytes = tls_bytes
+    s.memory.queue_index_bytes = em.queue_index_bytes
+    s.memory.recent_cache_bytes = em.recent_cache_bytes
+    s.memory.tracked_bytes = tracked
+    if read_os {
+        let (rss, vmdata) = read_proc_memory()
+        s.memory.rss_bytes = rss
+        // Use VmData when glibc mallinfo2() has not reported heap bytes (e.g. non-glibc or unconfigured [memory]).
+        if !s.memory.has_mallinfo && vmdata > 0 { s.memory.heap_bytes = vmdata }
+    }
+    s.memory.last_sample_ms = now
+}
+
+priv fn effective_memory_bytes(cfg: MemoryConfig, st: MemoryState) -> u64 {
+    if cfg.use_rss && st.rss_bytes > st.tracked_bytes { st.rss_bytes } else { st.tracked_bytes }
+}
+
+priv fn quick_tracked_bytes(s: Server) -> u64 {
+    s.inbound_bytes
+        .saturating_add(s.outbound_bytes)
+        .saturating_add(s.memory.tls_bytes)
+        .saturating_add(s.memory.queue_index_bytes)
+        .saturating_add(s.memory.recent_cache_bytes)
+        .saturating_add(s.engine.staged_bytes())
+}
+
+/// Pure non-mutating check used by batch admission gates (`submission_count`).
+priv fn memory_quick_over_hard(s: Server) -> bool {
+    let cfg = s.config.memory
+    if cfg.hard_limit == 0 { return false }
+    s.memory.pressure == .Hard || quick_tracked_bytes(s) >= cfg.hard_limit
+}
+
+/// Evaluates memory pressure transitions with hysteresis (`low_thresh`) and
+/// executes soft-pressure eviction/shedding when needed.
+priv fn evaluate_memory_pressure(mut s: Server, now: u64, force: bool) needs { std.sys.Fs } {
+    let cfg = s.config.memory
+    if !cfg.enabled() { return }
+    let interval = std.num.clamp(cfg.check_interval_ms, 10, 5000)
+    if !force && now < s.memory.last_eval_ms.saturating_add(interval) { return }
+    s.memory.last_eval_ms = now
+    sample_memory(mut s, now, cfg.use_rss)
+    let eff = effective_memory_bytes(cfg, s.memory)
+    let low = cfg.effective_low_thresh()
+    let prev = s.memory.pressure
+    let next = prev
+    if cfg.hard_limit > 0 && eff >= cfg.hard_limit {
+        next = .Hard
+    } else if cfg.soft_limit > 0 && eff >= cfg.soft_limit {
+        next = .Soft
+    } else if prev == .Hard {
+        if eff <= low { next = .Normal }
+        else if cfg.soft_limit > 0 { next = .Soft }
+    } else if prev == .Soft {
+        if eff <= low { next = .Normal }
+    }
+    if (next == .Soft || next == .Hard) && (!s.memory.shedding || s.memory.recent_cache_bytes > 0) {
+        let cap = std.num.max(cfg.soft_ready_cap, 1)
+        let _ = s.engine.evict_memory_caches(cap)
+        if s.buf.cap() > READ_SIZE { s.buf = std.bytes.Bytes.new() }
+        if s.raw.cap() > READ_SIZE { s.raw = std.bytes.Bytes.new() }
+        s.memory.soft_evictions = s.memory.soft_evictions.saturating_add(1)
+        s.memory.shedding = true
+        s.memory.need_trim = true
+        // Re-sample tracked bytes after eviction to recompute pressure cleanly.
+        sample_memory(mut s, now, false)
+        let after = effective_memory_bytes(cfg, s.memory)
+        if cfg.hard_limit > 0 && after >= cfg.hard_limit { next = .Hard }
+        else if cfg.soft_limit > 0 && after >= cfg.soft_limit { next = .Soft }
+        else if after <= low { next = .Normal }
+        else if cfg.soft_limit > 0 { next = .Soft }
+    }
+    if next == .Normal && s.memory.shedding {
+        s.engine.resume_memory_caches()
+        s.memory.shedding = false
+    }
+    s.memory.pressure = next
+}
+
+/// Pure fast-path intake check (no OS syscalls) for SMTP `MAIL FROM`.
+priv fn memory_intake_blocked_fast(mut s: Server) -> bool {
+    let cfg = s.config.memory
+    if cfg.hard_limit == 0 { return false }
+    if s.memory.pressure == .Hard {
+        s.memory.hard_rejections = s.memory.hard_rejections.saturating_add(1)
+        return true
+    }
+    if quick_tracked_bytes(s) >= cfg.hard_limit {
+        s.memory.pressure = .Hard
+        s.memory.hard_rejections = s.memory.hard_rejections.saturating_add(1)
+        return true
+    }
+    false
+}
+
+/// Fast intake gate called before accepting SMTP/HTTP mail. Zero cost when `[memory]` is off.
+priv fn memory_intake_blocked(mut s: Server, now: u64) -> bool needs { std.sys.Fs } {
+    let cfg = s.config.memory
+    if cfg.hard_limit == 0 { return false }
+    let interval = std.num.clamp(cfg.check_interval_ms, 10, 5000)
+    if s.memory.pressure == .Hard {
+        // Re-evaluate if enough time passed so recovery is prompt once load drops.
+        if now >= s.memory.last_eval_ms.saturating_add(interval) {
+            evaluate_memory_pressure(mut s, now, true)
+        }
+    } else {
+        // Fast burst check: if live tracked buffers alone crossed hard_limit between samples, sample now.
+        if quick_tracked_bytes(s) >= cfg.hard_limit || now >= s.memory.last_eval_ms.saturating_add(interval) {
+            evaluate_memory_pressure(mut s, now, true)
+        }
+    }
+    if s.memory.pressure == .Hard {
+        s.memory.hard_rejections = s.memory.hard_rejections.saturating_add(1)
+        return true
+    }
+    false
+}
+
+/// Performs throttled glibc heap accounting + `malloc_trim(0)` from `run_ready` (where `Placement` is available).
+priv fn service_memory_trim(mut s: Server, now: u64) needs { Placement } {
+    let cfg = s.config.memory
+    if !cfg.enabled() { return }
+    let interval = std.num.clamp(cfg.check_interval_ms, 10, 5000)
+    if now >= s.memory.last_heap_ms.saturating_add(interval) {
+        let heap = Placement.heap_bytes()
+        if heap > 0 {
+            s.memory.has_mallinfo = true
+            s.memory.heap_bytes = heap
+        }
+        s.memory.last_heap_ms = now
+    }
+    if s.memory.need_trim && now >= s.memory.last_trim_ms.saturating_add(1000) {
+        let _ = Placement.malloc_trim()
+        s.memory.last_trim_ms = now
+        s.memory.need_trim = false
+    }
+}
+
+/// Handles `GET /api/admin/memory/stats` (KumoMTA compatibility).
+priv fn admin_memory_stats(mut s: Server, now: u64) -> Answer needs { std.sys.Fs } {
+    sample_memory(mut s, now, true)
+    let cfg = s.config.memory
+    let st = s.memory
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, st.pressure.as_str())
+    out.push_str(",\"rss_bytes\":${st.rss_bytes}")
+    out.push_str(",\"heap_bytes\":${st.heap_bytes}")
+    out.push_str(",\"tracked_bytes\":${st.tracked_bytes}")
+    out.push_str(",\"inbound_bytes\":${st.inbound_bytes}")
+    out.push_str(",\"outbound_bytes\":${st.outbound_bytes}")
+    out.push_str(",\"tls_bytes\":${st.tls_bytes}")
+    out.push_str(",\"queue_index_bytes\":${st.queue_index_bytes}")
+    out.push_str(",\"recent_cache_bytes\":${st.recent_cache_bytes}")
+    out.push_str(",\"soft_limit_bytes\":${cfg.soft_limit}")
+    out.push_str(",\"hard_limit_bytes\":${cfg.hard_limit}")
+    out.push_str(",\"low_thresh_bytes\":${if cfg.enabled() { cfg.effective_low_thresh() } else { 0u64 }}")
+    out.push_str(",\"soft_evictions\":${st.soft_evictions}")
+    out.push_str(",\"hard_rejections\":${st.hard_rejections}}")
+    Answer { status: 200, body: out.to_str() ?? "{}" }
+}
+
+/// Appends global memory gauges/counters (when `[memory]` is enabled) and per-tenant
+/// budget metrics (when per-tenant budgets are enabled) to Prometheus output, keeping
+/// `/v1/metrics` byte-compatible with strict gauge-only monitors when unconfigured.
+priv fn append_memory_and_tenant_metrics(mut out: std.bytes.Bytes, s: Server) {
+    let cfg = s.config.memory
+    if cfg.enabled() {
+        let st = s.memory
+        let low = cfg.effective_low_thresh()
+        let em = s.engine.memory_stats()
+        let inbound_now = if st.last_sample_ms > 0 { st.inbound_bytes } else { s.inbound_bytes }
+        let outbound_now = if st.last_sample_ms > 0 { st.outbound_bytes } else { s.outbound_bytes }
+        let tls_now = st.tls_bytes
+        let tracked_now = inbound_now
+            .saturating_add(outbound_now)
+            .saturating_add(tls_now)
+            .saturating_add(em.queue_index_bytes)
+            .saturating_add(em.recent_cache_bytes)
+            .saturating_add(s.engine.staged_bytes())
+        out.push_str("# TYPE blodmta_memory_pressure_state gauge\nblodmta_memory_pressure_state ${st.pressure.level()}\n")
+        out.push_str("# TYPE blodmta_memory_rss_bytes gauge\nblodmta_memory_rss_bytes ${st.rss_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_heap_bytes gauge\nblodmta_memory_heap_bytes ${st.heap_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_tracked_bytes gauge\nblodmta_memory_tracked_bytes $tracked_now\n")
+        out.push_str("# TYPE blodmta_memory_inbound_bytes gauge\nblodmta_memory_inbound_bytes $inbound_now\n")
+        out.push_str("# TYPE blodmta_memory_outbound_bytes gauge\nblodmta_memory_outbound_bytes $outbound_now\n")
+        out.push_str("# TYPE blodmta_memory_tls_bytes gauge\nblodmta_memory_tls_bytes $tls_now\n")
+        out.push_str("# TYPE blodmta_memory_queue_index_bytes gauge\nblodmta_memory_queue_index_bytes ${em.queue_index_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_recent_cache_bytes gauge\nblodmta_memory_recent_cache_bytes ${em.recent_cache_bytes}\n")
+        out.push_str("# TYPE blodmta_memory_soft_limit_bytes gauge\nblodmta_memory_soft_limit_bytes ${cfg.soft_limit}\n")
+        out.push_str("# TYPE blodmta_memory_hard_limit_bytes gauge\nblodmta_memory_hard_limit_bytes ${cfg.hard_limit}\n")
+        out.push_str("# TYPE blodmta_memory_low_thresh_bytes gauge\nblodmta_memory_low_thresh_bytes $low\n")
+        out.push_str("# TYPE blodmta_memory_soft_evictions_total counter\nblodmta_memory_soft_evictions_total ${st.soft_evictions}\n")
+        out.push_str("# TYPE blodmta_memory_hard_rejections_total counter\nblodmta_memory_hard_rejections_total ${st.hard_rejections}\n")
+    }
+
+    // Emit bounded per-tenant gauges/counters only when per-tenant budgets are enabled.
+    let snaps = Vec.new<mta.TenantSnapshot>()
+    s.engine.visit_tenant_usage { snap =>
+        if snaps.len() < MAX_METRIC_LABELS { snaps.push(snap.clone()); true } else { false }
+    }
+    if !snaps.is_empty() {
+        out.push_str("# TYPE blodmta_tenant_queued_messages gauge\n")
+        for t in snaps {
+            let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            out.push_str("blodmta_tenant_queued_messages{tenant=\"$lbl\"} ${t.queued_messages}\n")
+        }
+        out.push_str("# TYPE blodmta_tenant_queued_bytes gauge\n")
+        for t in snaps {
+            let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            out.push_str("blodmta_tenant_queued_bytes{tenant=\"$lbl\"} ${t.queued_bytes}\n")
+        }
+        out.push_str("# TYPE blodmta_tenant_ready_messages gauge\n")
+        for t in snaps {
+            let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            out.push_str("blodmta_tenant_ready_messages{tenant=\"$lbl\"} ${t.ready_messages}\n")
+        }
+        out.push_str("# TYPE blodmta_tenant_active_connections gauge\n")
+        for t in snaps {
+            let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            out.push_str("blodmta_tenant_active_connections{tenant=\"$lbl\"} ${t.active_connections}\n")
+        }
+        out.push_str("# TYPE blodmta_tenant_rejected_total counter\n")
+        for t in snaps {
+            let lbl = t.name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            out.push_str("blodmta_tenant_rejected_total{tenant=\"$lbl\",reason=\"max_queued\"} ${t.rejected_queue}\n")
+            out.push_str("blodmta_tenant_rejected_total{tenant=\"$lbl\",reason=\"max_queued_bytes\"} ${t.rejected_bytes}\n")
+        }
+    }
+}

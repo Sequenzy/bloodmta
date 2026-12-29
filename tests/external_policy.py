@@ -18,6 +18,7 @@ Verifies:
    JSON-lines event log and retained v8 events (live feed + offline export).
 """
 
+import base64
 import hashlib
 import http.client
 import http.server
@@ -54,6 +55,19 @@ class PolicyHelperServer(http.server.ThreadingHTTPServer):
 class PolicyHelperHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/scan":
+            self.server.scans.append(body)
+        elif self.path == "/forward":
+            self.server.forwards.append(json.loads(body))
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         if "slow" in self.path or self.path == "/msg":
@@ -524,6 +538,32 @@ def main() -> int:
         finally:
             stop_custom(proc2, reader2)
 
+        helper.scans, helper.forwards = [], []
+        scan_env = {**base_env, "CUSTOM_SCAN": "1", "CUSTOM_SPOOL": os.path.join(work, "spool-scan")}
+        scan, log, _, thread = start_custom(binary, scan_env)
+        try:
+            wire = "From: a@example.org\r\nX-Scan: yes\r\n\r\nscan this body\r\n"
+            with smtplib.SMTP("127.0.0.1", smtp_port, timeout=10) as client:
+                client.sendmail("a@example.org", ["smtp@example.org"], wire)
+            st, _ = http_post(api_port, "/api/inject/v1", api_token, "scan", {
+                "envelope_sender": "a@example.org", "template_dialect": "Static", "content": wire,
+                "recipients": [{"email": "api@example.org", "metadata": {"job": 42, "via": "untrusted"}}],
+            })
+            assert st == 200
+            wait_for(lambda: sum(e.get("event") == "delivered" for e in log) == 2)
+            assert helper.scans == [wire.encode(), wire.encode()]
+            forwarded = {item["recipient"]: item for item in helper.forwards}
+            smtp = forwarded["smtp@example.org"]
+            assert smtp["meta"]["authserv"] == "mx.example.org"
+            assert b"Authentication-Results: mx.example.org" in base64.b64decode(smtp["mime_base64"])
+            assert forwarded["api@example.org"]["meta"] == {"env": "example", "via": "http", "job": "42"}
+            for item in forwarded.values():
+                assert item["routing_domain"] == "scan.example.org"
+                assert base64.b64decode(item["mime_base64"]).endswith(b"\r\n\r\nscan this body\r\n")
+            print("ok   async_scan_trusted_auth_metadata_http_forward")
+        finally:
+            stop_custom(scan, thread)
+
         # 7. Retained v8 event journal: metadata appears in live feed AND offline export-events.
         ret_spool = os.path.join(work, "spool-retained")
         ret_api_port = free_port()
@@ -535,17 +575,18 @@ def main() -> int:
         }
         proc3, _, _, reader3 = start_custom(binary, ret_env)
         try:
-            st, _ = http_post(ret_api_port, "/v1/submissions", api_token, "k-ret-1", {
+            st, _ = http_post(ret_api_port, "/api/inject/v1", api_token, "k-ret-1", {
+                "template_dialect": "Static",
                 "envelope_sender": "a@example.org",
-                "recipients": [{"email": "ret@example.net"}],
+                "recipients": [{"email": "ret@example.net", "metadata": {"job": "original"}}],
                 "content": "From: a@example.org\r\nX-Trace-Id: retained-99\r\n\r\nretained body\r\n",
             })
-            assert st == 201
+            assert st == 200
             wait_for(lambda: any("ret@example.net" in m["rcpts"][0] for m in sink.messages), msg="expected retained delivery")
             # Wait briefly for delivery commit to flush to journal.
             def feed_has_delivered():
                 st_f, body_f = http_get(ret_api_port, "/api/admin/events/v1/0", admin_token)
-                return st_f == 200 and '"delivered"' in body_f and '"retained-99"' in body_f
+                return st_f == 200 and '"delivered"' in body_f and '"retained-99"' in body_f and '"original"' in body_f
             wait_for(feed_has_delivered, timeout=10.0, msg="expected metadata in live event feed")
         finally:
             stop_custom(proc3, reader3)
@@ -553,8 +594,8 @@ def main() -> int:
         exported = subprocess.check_output([binary, "export-events"], env=ret_env).decode("utf-8")
         exp_lines = [json.loads(l) for l in exported.strip().splitlines() if l.strip()]
         assert len(exp_lines) == 2
-        assert exp_lines[0]["event"] == "accepted" and exp_lines[0]["meta"] == {"env": "example", "trace": "retained-99", "via": "http"}
-        assert exp_lines[1]["event"] == "delivered" and exp_lines[1]["meta"] == {"env": "example", "trace": "retained-99", "via": "http"}
+        assert exp_lines[0]["event"] == "accepted" and exp_lines[0]["meta"] == {"env": "example", "job": "original", "trace": "retained-99", "via": "http"}
+        assert exp_lines[1]["event"] == "delivered" and exp_lines[1]["meta"] == {"env": "example", "job": "original", "trace": "retained-99", "via": "http"}
         print("ok   metadata_in_retained_feed_and_offline_export")
 
         sink.close()

@@ -46,7 +46,7 @@ reviewed on `main`. Nothing else counts as done.
 ### Signing and TLS
 - [x] DKIM relaxed/relaxed canonicalization, multiple signatures
 - [x] Ed25519 (RFC 8463)
-- [x] RSA-SHA256 with OpenSSL, including optimized RSA-2048 signing on Arm64 and x86-64. The new signer has had no independent cryptographic audit.
+- [x] RSA-SHA256 with OpenSSL, including optimized RSA-2048 signing on Arm64 and x86-64 ([internal engineering review](docs/security/rsa-signing-review.md); no independent external cryptographic firm audit yet).
 - [x] STARTTLS in and out, TLS 1.2 and 1.3, opportunistic or required
 
 ### Operations
@@ -59,20 +59,22 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Weighted source IP pools, EHLO name for each source
 - [x] Shaping: connections, connection rate and message rate by provider and source
 - [x] Login selects a queue tenant with a per-account recipient rate shared across SMTP workers
-- [ ] Header-selected tenants, separate queue and connection budgets
+- [x] [Header-selected tenants, separate queue, rate and connection budgets](docs/tenant-budgets-memory.md)
 - [x] Provider defaults (Gmail, Microsoft, Yahoo, Apple)
 - [x] TLS-only SMTP AUTH (PLAIN, LOGIN), IPv4 CIDR relay rules and IPv6 host matches
 - [x] Local submission API for raw UTF-8 mail, subject and text, batch recipients, validation and receipts
 - [x] Loopback setup, JSON config diagnostics and a client with receipt and queue lookup
 - [x] Client-side MIME attachment builder
 - [x] [Single-recipient structured MIME](docs/kumo-builder.md) and [simple placeholders](docs/kumo-substitutions.md) through the adapter
-- [ ] Full templates, multi-recipient personalization and deferred generation
+- [x] [Full templates, multi-recipient personalization and deferred generation](docs/templates.md)
 - [x] [Bounce classification, VERP and bounce email parsing](docs/bounces-feedback.md)
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
 - [x] [Built-in ARF feedback collection and tracking headers](docs/bounces-feedback.md)
-- [ ] Automated complaint handling and suppression
-- [x] [Native Static injection](docs/kumo-native.md) with a journal receipt and required idempotency key
+- [x] [Automated complaint and hard-bounce suppression](docs/arc-and-complaints.md) (durable crash-safe store, TTL, O(1) intake & delivery enforcement, `/api/admin/suppression/v1`, explicit `suppressed` events)
+- [x] [Native Static injection](docs/kumo-native.md) with durable per-recipient metadata, a journal receipt and required idempotency key
+- [x] [Large HTTP submissions](docs/configuration.md#large-http-submissions) with shared upload backpressure
+- [x] [HTTP queue delivery](docs/configuration.md#http-queue-delivery) with per-domain workers, retry, bounce and expiry
 - [x] [Separate Static adapter](docs/kumo-static.md) for migration tests
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
@@ -87,30 +89,31 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
 - [x] [Receipt expiry and capacity checks](docs/receipt-capacity.md) for indefinite journal operation (`v12`–`v16`, up to 10,000,000 concurrent receipts) and offline event recovery
 - [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
-- [ ] Global memory accounting including outbound mail, TLS and queues
+- [x] [Global memory accounting](docs/tenant-budgets-memory.md#3-global-memory-accounting-and-softhard-limits-memory) including inbound, outbound mail, TLS, queues, body cache, and Linux RSS with soft/hard backpressure
 - [x] [Static recipient suppression](API.md#http-recipient-suppression) for new HTTP submissions
 - [x] [Static SMTP recipient suppression](docs/configuration.md#smtp-recipient-suppression) at RCPT time
-- [ ] Live policy updates and cancellation of already queued mail by recipient
+- [x] [Durable cancellation of already queued mail by recipient](docs/tenant-budgets-memory.md#4-cancel-queued-mail-by-recipient) (`POST /api/admin/cancel/v1`, recipient-scoped `/api/admin/bounce/v1`, and `tools/queue_cli.py cancel`)
+- [x] [Zero-downtime live configuration reload](docs/configuration.md#live-configuration-reload) (`POST /api/admin/reload/v1` and `SIGHUP`) for DKIM domains/keys (`[[dkim]]` and `dkim_files`), egress sources/pools, suppression/relay/auth tables, traffic shaping, and compiled `policy.Policy.on_reload` notifications with strict rollback
 
 ## M3: KumoMTA parity
 
 - [x] [Compiled policy hooks](docs/policy-hooks.md) in Blood (external consumer build, durable metadata, async slow hooks, runtime per-site settings)
 - [ ] Lua policy scripting
 - [x] [Automatic shaping from provider responses](docs/traffic-shaping.md) (KumoMTA-compatible TOML rules, linear-time regex triggers, automatic slowdown/suspension and TTL recovery, live reload, admin inspection and metrics)
-- [ ] Shared throttles (Redis), moving queues between nodes
-- [ ] MTA-STS, TLS-RPT, DANE with DNSSEC
+- [x] [Shared throttles (Redis), moving queues between nodes](docs/multi-node.md) (pooled non-blocking Redis client with local lease batching, `fail_local`/`strict_hold` degraded modes, `pkg/policy`/`pkg/shaping` composition, and crash-safe HTTPS queue transfer & node drain)
+- [ ] [MTA-STS, TLS-RPT daily export and DANE with a validating resolver](docs/transport-security.md) (implemented on the feature branch, pending main review)
 - [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
-- [ ] ARC (Authenticated Received Chain)
-- [ ] HAProxy PROXY protocol and SOCKS5 egress
-- [ ] Log sinks: Kafka, AMQP, NATS
-- [ ] Secrets from Vault
+- [x] [ARC (RFC 8617) verification & sealing and DMARC `rua`/`ruf` reporting](docs/arc-and-complaints.md)
+- [x] [HAProxy PROXY protocol and SOCKS5 egress](docs/proxy-protocol-socks5.md) (per-listener inbound PROXY v1/v2 with fail-closed `trusted_proxies` CIDRs and per-source non-blocking outbound RFC 1928/1929 SOCKS5 with auth, remote DNS, and STARTTLS)
+- [x] [External log sinks: Kafka, AMQP 0-9-1, and NATS](docs/external-log-sinks.md) (native pure-Blood Kafka binary producer with RecordBatch v2/CRC32C/SASL PLAIN & SCRAM-SHA-256, AMQP 0-9-1 with publisher confirms, NATS Core + JetStream acked publish, TLS/Vault secret loading, durable `sink.<name>` retained-journal cursors, Prometheus metrics, and zero overhead when disabled)
+- [x] [Secrets from Vault](docs/vault-secrets.md) (HashiCorp Vault KV v1/v2 over verified HTTPS, token and lease-aware AppRole auth, redirect refusal, TTL cache with live-reload invalidation, atomic DKIM key rotation with outage rollback, and secret-source integration for DKIM, TLS, webhooks, HTTP delivery, SOCKS5, and Redis)
 - [ ] LMTP delivery
 
 ## Proof
 
 - [x] Crash simulations check acknowledged messages against modeled failures. Physical power loss remains untested.
-- [ ] Network simulation: resets, partitions and slow peers never lose or corrupt mail
-- [ ] Fuzzing for every parser that reads network bytes
+- [x] [Network simulation](docs/testing-proof.md): resets, partitions and slow peers never lose or corrupt mail
+- [x] [Fuzzing](docs/testing-proof.md) for every parser that reads network bytes
 - [x] Real-disk SIGKILL tests for the spool and live SMTP server
 - [x] [Endurance driver](docs/endurance.md) and restart capacity regression on a retained journal
 - [x] Reproducible benchmark against KumoMTA: DKIM on, durable mode, same hardware

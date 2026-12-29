@@ -1,0 +1,249 @@
+namespace vault
+
+test "parse_vault_url enforces HTTPS by default and allows HTTP only for loopback opt-in" {
+    let u = parse_vault_url("https://vault.example.org:8200", false)?
+    assert u.https
+    assert u.host == "vault.example.org"
+    assert u.port == 8200
+    assert u.host_header == "vault.example.org:8200"
+    assert u.base_path == ""
+    assert !u.is_ip
+    assert !u.is_loopback
+
+    let u2 = parse_vault_url("https://vault.example.org/prefix/", false)?
+    assert u2.port == 443
+    assert u2.host_header == "vault.example.org"
+    assert u2.base_path == "/prefix"
+
+    let v6 = parse_vault_url("https://[::1]:8200", false)?
+    assert v6.https && v6.is_ip && v6.is_loopback
+    assert v6.host == "::1"
+    assert v6.host_header == "[::1]:8200"
+
+    // Plain HTTP is refused by default, even for loopback.
+    assert (try parse_vault_url("http://127.0.0.1:8200", false)) is .Err(.InvalidConfig { .. })
+    // Plain HTTP is accepted for loopback when explicitly enabled.
+    let lo = parse_vault_url("http://127.0.0.1:8200", true)?
+    assert !lo.https && lo.is_loopback && lo.is_ip && lo.port == 8200
+    // Plain HTTP is STILL refused for non-loopback even when allow_insecure_http = true.
+    assert (try parse_vault_url("http://vault.example.org:8200", true)) is .Err(.InvalidConfig { .. })
+    assert (try parse_vault_url("http://192.0.2.10:8200", true)) is .Err(.InvalidConfig { .. })
+
+    // Embedded credentials, query strings, fragments, traversal segments, and bad schemes are rejected.
+    assert (try parse_vault_url("https://user:pass@vault.example.org:8200", false)) is .Err(.InvalidConfig { .. })
+    assert (try parse_vault_url("https://vault.example.org:8200?foo=1", false)) is .Err(.InvalidConfig { .. })
+    assert (try parse_vault_url("https://vault.example.org:8200#frag", false)) is .Err(.InvalidConfig { .. })
+    assert (try parse_vault_url("https://vault.example.org:8200/a/../b", false)) is .Err(.InvalidConfig { .. })
+    assert (try parse_vault_url("ftp://vault.example.org:8200", false)) is .Err(.InvalidConfig { .. })
+}
+
+test "parse_secret_ref and build_secret_ref validate paths, mounts, KV versions, and fields" {
+    let r1 = parse_secret_ref("vault:dkim/example.org/s1#private_key", "secret", 2, "value")?
+    assert r1.mount == "secret"
+    assert r1.path == "dkim/example.org/s1"
+    assert r1.field == "private_key"
+    assert r1.kv_version == 2
+    assert r1.api_path("") == "/v1/secret/data/dkim/example.org/s1"
+
+    let r2 = parse_secret_ref("vault:webhooks/billing?mount=kv1&kv=1#hmac", "secret", 2, "value")?
+    assert r2.mount == "kv1"
+    assert r2.path == "webhooks/billing"
+    assert r2.field == "hmac"
+    assert r2.kv_version == 1
+    assert r2.api_path("/vault") == "/vault/v1/kv1/webhooks/billing"
+
+    // Default field used when fragment omitted.
+    let r3 = parse_secret_ref("vault:smtp/socks5", "secret", 2, "password")?
+    assert r3.field == "password"
+
+    // Reject missing prefix, traversal, empty fragment, unknown query param, bad kv version.
+    assert (try parse_secret_ref("dkim/example.org/s1#key", "secret", 2, "key")) is .Err(.InvalidRef { .. })
+    assert (try parse_secret_ref("vault:dkim/../secret#key", "secret", 2, "key")) is .Err(.InvalidRef { .. })
+    assert (try parse_secret_ref("vault:dkim/key#", "secret", 2, "key")) is .Err(.InvalidRef { .. })
+    assert (try parse_secret_ref("vault:dkim/key?foo=bar#key", "secret", 2, "key")) is .Err(.InvalidRef { .. })
+    assert (try parse_secret_ref("vault:dkim/key?kv=3#key", "secret", 2, "key")) is .Err(.InvalidRef { .. })
+
+    // Structured build_secret_ref rejects `vault:` prefix in vault_path.
+    assert (try build_secret_ref("", "vault:dkim/a", "", 0, "secret", 2, "key")) is .Err(.InvalidRef { .. })
+    let r4 = build_secret_ref("mail-kv", "dkim/example.org/s1", "pem", 2, "secret", 2, "key")?
+    assert r4.api_path("") == "/v1/mail-kv/data/dkim/example.org/s1"
+}
+
+test "HTTP response parser refuses redirects, handles chunked/fixed bodies, and enforces size limits" {
+    // Redirects (301, 302, 307, 308) MUST be refused immediately so Vault tokens are never forwarded.
+    for code in ["301", "302", "307", "308"] {
+        let p = ResponseParser.new(DEFAULT_MAX_RESPONSE_BYTES)
+        let raw = "HTTP/1.1 $code Redirect\r\nLocation: https://attacker.example.net/steal\r\nContent-Length: 0\r\n\r\n"
+        assert p.feed(std.bytes.of_str(raw)) is .Failed { error: .RedirectRefused { .. } }
+    }
+
+    // Fixed-length JSON body.
+    let p2 = ResponseParser.new(4096)
+    let body = "{\"data\":{\"key\":\"val\"}}"
+    let req2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let .Done { response: resp2 } = p2.feed(std.bytes.of_str(req2)) else { assert false; return }
+    assert resp2.status == 200
+    assert resp2.body == std.bytes.of_str(body)
+
+    // Chunked JSON body split across multiple feeds.
+    let p3 = ResponseParser.new(4096)
+    assert p3.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"data\"") is .NeedMore
+    let .Done { response: resp3 } = p3.feed(b"\r\n5\r\n:123}\r\n0\r\n\r\n") else { assert false; return }
+    assert resp3.status == 200
+    assert resp3.body == b"{\"data\":123}"
+
+    // Reject smuggling (both Transfer-Encoding and Content-Length).
+    let p4 = ResponseParser.new(4096)
+    assert p4.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n") is .Failed { error: .Protocol { .. } }
+
+    // Reject oversized Content-Length before reading body.
+    let p5 = ResponseParser.new(4096)
+    assert p5.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n") is .Failed { error: .Protocol { .. } }
+
+    // Reject unsupported Content-Encoding.
+    let p6 = ResponseParser.new(4096)
+    assert p6.feed(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}") is .Failed { error: .Protocol { .. } }
+}
+
+test "parse_kv_v2_secret and parse_kv_v1_secret parse secrets and reject destroyed/deleted/missing fields" {
+    let v2_json = b"{\"request_id\":\"r1\",\"lease_duration\":600,\"data\":{\"data\":{\"key\":\"secret-pem-v2\",\"other\":\"abc\"},\"metadata\":{\"version\":3,\"destroyed\":false,\"deletion_time\":\"\"}}}"
+    let s2 = parse_kv_v2_secret(v2_json, "key")?
+    assert s2.value == b"secret-pem-v2"
+    assert s2.lease_duration_s == 600
+    assert s2.version == 3
+
+    // Missing field fails cleanly.
+    assert (try parse_kv_v2_secret(v2_json, "missing")) is .Err(.NotFound { .. })
+
+    // Destroyed or deleted version fails cleanly.
+    let destroyed_json = b"{\"data\":{\"data\":null,\"metadata\":{\"version\":1,\"destroyed\":true,\"deletion_time\":\"\"}}}"
+    assert (try parse_kv_v2_secret(destroyed_json, "key")) is .Err(.NotFound { .. })
+    let deleted_json = b"{\"data\":{\"data\":{\"key\":\"x\"},\"metadata\":{\"version\":1,\"destroyed\":false,\"deletion_time\":\"2026-01-01T00:00:00Z\"}}}"
+    assert (try parse_kv_v2_secret(deleted_json, "key")) is .Err(.NotFound { .. })
+
+    // Non-string field type fails cleanly.
+    let non_str = b"{\"data\":{\"data\":{\"key\":12345},\"metadata\":{\"version\":1,\"destroyed\":false,\"deletion_time\":\"\"}}}"
+    assert (try parse_kv_v2_secret(non_str, "key")) is .Err(.Parse { .. })
+
+    // KV v1 parsing.
+    let v1_json = b"{\"lease_duration\":120,\"data\":{\"password\":\"hunter-test-secret\"}}"
+    let s1 = parse_kv_v1_secret(v1_json, "password")?
+    assert s1.value == b"hunter-test-secret"
+    assert s1.lease_duration_s == 120
+    assert (try parse_kv_v1_secret(v1_json, "other")) is .Err(.NotFound { .. })
+}
+
+test "AppRole auth lease parsing, renewal window, TTL cache invalidation, and redaction" {
+    let auth_json = b"{\"auth\":{\"client_token\":\"hvs.testtoken1234567890\",\"lease_duration\":100,\"renewable\":true,\"policies\":[\"default\"]}}"
+    let auth = parse_auth_lease(auth_json)?
+    assert auth.token == b"hvs.testtoken1234567890"
+    assert auth.lease_duration_s == 100
+    assert auth.renewable
+
+    let lease = TokenLease.new()
+    assert lease.needs_login(1000)
+    lease.apply(move auth, 1000)
+    assert !lease.needs_login(1000)
+    assert !lease.needs_renewal(1050)
+    // Margin is min(30, 100/4) = 25s -> renewal starts at 1075.
+    assert lease.needs_renewal(1075)
+    assert !lease.needs_login(1099)
+    assert lease.needs_login(1100)
+    lease.wipe()
+    assert lease.token.is_empty()
+    assert lease.needs_login(1000)
+
+    // TTL cache hit, expiry, and explicit invalidation on reload.
+    let cache = SecretCache.new()
+    cache.put("v2:secret:dkim/a#key", b"pem-bytes-1", 100, effective_ttl(300, 60), 1)
+    assert cache.len() == 1
+    assert cache.get("v2:secret:dkim/a#key", 159) == .Some(b"pem-bytes-1")
+    // Expired at 160 -> scrubbed and evicted.
+    assert cache.get("v2:secret:dkim/a#key", 160) is .None
+    assert cache.len() == 0 && cache.bytes() == 0
+
+    cache.put("v2:secret:dkim/a#key", b"pem-bytes-2", 200, 300, 2)
+    assert cache.len() == 1
+    cache.invalidate_all()
+    assert cache.len() == 0 && cache.bytes() == 0
+
+    // Defense-in-depth redaction scrubs tokens, raw secrets, and PEM private keys.
+    let redacted = redact(
+        "Vault error with token hvs.SuperSecretToken9999 and val my-secret-value-42",
+        [b"my-secret-value-42"],
+    )
+    assert !redacted.contains("hvs.SuperSecretToken9999")
+    assert !redacted.contains("my-secret-value-42")
+    assert redacted.contains("[REDACTED]")
+    let pem_redacted = redact("bad pem -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", [])
+    assert !pem_redacted.contains("BEGIN PRIVATE KEY")
+}
+
+test "request builders include namespace, token, and AppRole JSON payloads, and status classifier redacts errors" {
+    let url = parse_vault_url("https://vault.example.org:8200/prefix", false)?
+    let spec_v2 = parse_secret_ref("vault:dkim/example.org/s1#key", "secret", 2, "key")?
+    let req_v2 = build_kv_get_request(url, spec_v2, b"hvs.tok123", "mail-ns")
+    let req_v2_str = std.text.from_utf8_slice(req_v2.view_of())?
+    assert req_v2_str.starts_with("GET /prefix/v1/secret/data/dkim/example.org/s1 HTTP/1.1\r\n")
+    assert req_v2_str.contains("Host: vault.example.org:8200\r\n")
+    assert req_v2_str.contains("X-Vault-Token: hvs.tok123\r\n")
+    assert req_v2_str.contains("X-Vault-Namespace: mail-ns\r\n")
+    assert req_v2_str.contains("Connection: close\r\n")
+    wipe_bytes(mut req_v2)
+    assert req_v2.is_empty()
+
+    let login = build_approle_login_request(url, "approle", b"rid-1", b"sid-2", "mail-ns")?
+    let login_str = std.text.from_utf8_slice(login.view_of())?
+    assert login_str.starts_with("POST /prefix/v1/auth/approle/login HTTP/1.1\r\n")
+    assert login_str.contains("X-Vault-Namespace: mail-ns\r\n")
+    assert login_str.ends_with("{\"role_id\":\"rid-1\",\"secret_id\":\"sid-2\"}")
+    wipe_bytes(mut login)
+
+    let renew = build_token_renew_request(url, b"hvs.tok123", "")
+    let renew_str = std.text.from_utf8_slice(renew.view_of())?
+    assert renew_str.starts_with("POST /prefix/v1/auth/token/renew-self HTTP/1.1\r\n")
+    assert !renew_str.contains("X-Vault-Namespace:")
+    assert renew_str.ends_with("\r\n\r\n{}")
+    wipe_bytes(mut renew)
+
+    assert classify_http_status(302) is .RedirectRefused { status: 302 }
+    assert classify_http_status(403) is .AuthFailed { .. }
+    assert classify_http_status(404) is .NotFound { .. }
+    assert classify_http_status(429) is .RateLimited { .. }
+    assert classify_http_status(503) is .ServerError { status: 503, .. }
+}
+
+test "strict RFC 9112 framing, duplicate JSON key rejection, and fail-closed metadata parsing" {
+    // Reject HTTP 101 Switching Protocols, space in header name, and bare LF/CR.
+    let p1 = ResponseParser.new(4096)
+    assert p1.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n") is .Failed { error: .Protocol { .. } }
+
+    let p2 = ResponseParser.new(4096)
+    assert p2.feed(b"HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\n{}") is .Failed { error: .Protocol { .. } }
+
+    let p3 = ResponseParser.new(4096)
+    assert p3.feed(b"HTTP/1.1 200 OK\r\nX-Test: a\nb\r\nContent-Length: 2\r\n\r\n{}") is .Failed { error: .Protocol { .. } }
+
+    // Reject duplicate keys in KV v2, KV v1, and AppRole auth responses.
+    let dup_meta = b"{\"data\":{\"data\":{\"key\":\"ok\"},\"metadata\":{\"destroyed\":true},\"metadata\":{\"destroyed\":false}}}"
+    assert (try parse_kv_v2_secret(dup_meta, "key")) is .Err(.Parse { .. })
+
+    let dup_data = b"{\"data\":{\"data\":{\"key\":\"ok\"}},\"data\":null}"
+    assert (try parse_kv_v2_secret(dup_data, "key")) is .Err(.Parse { .. })
+
+    let dup_field = b"{\"data\":{\"data\":{\"key\":\"first\",\"key\":\"second\"}}}"
+    assert (try parse_kv_v2_secret(dup_field, "key")) is .Err(.Parse { .. })
+
+    let dup_v1 = b"{\"data\":{\"k\":\"a\"},\"data\":{\"k\":\"b\"}}"
+    assert (try parse_kv_v1_secret(dup_v1, "k")) is .Err(.Parse { .. })
+
+    let dup_auth = b"{\"auth\":{\"client_token\":\"hvs.tok11111111\",\"client_token\":\"hvs.tok22222222\"}}"
+    assert (try parse_auth_lease(dup_auth)) is .Err(.Parse { .. })
+
+    // Fail closed on malformed destroyed/deletion_time metadata types.
+    let bad_destroyed = b"{\"data\":{\"data\":{\"key\":\"ok\"},\"metadata\":{\"destroyed\":\"yes\"}}}"
+    assert (try parse_kv_v2_secret(bad_destroyed, "key")) is .Err(.Parse { .. })
+
+    let bad_deletion = b"{\"data\":{\"data\":{\"key\":\"ok\"},\"metadata\":{\"deletion_time\":123}}}"
+    assert (try parse_kv_v2_secret(bad_deletion, "key")) is .Err(.Parse { .. })
+}

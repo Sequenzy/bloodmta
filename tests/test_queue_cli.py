@@ -207,6 +207,27 @@ class QueueClient(unittest.TestCase):
         self.cli(*HOLD, token=TOKEN+"\r\n", status=2)
         self.sent([])
 
+    def test_cancel_by_recipient(self):
+        reply = {"cancelled": 2, "ids": ["10", "11"], "by_queue": {"acme@target.test": 2}, "truncated": False}
+        self.peer.responses = [(200, reply)]
+        got = self.cli("cancel", "alice@target.test", "opt-out", "--tenant", "acme", "--suppress-logging")
+        self.assertEqual(got, reply)
+        self.sent([("POST", "/api/admin/cancel/v1", {
+            "recipient": "alice@target.test", "reason": "opt-out", "tenant": "acme", "suppress_logging": True,
+        })])
+        # RFC 5321 quoted local parts containing spaces are accepted.
+        self.peer.responses = [(200, reply)]
+        got_q = self.cli("cancel", '"alice smith"@target.test', "opt-out")
+        self.assertEqual(got_q, reply)
+        self.sent([("POST", "/api/admin/cancel/v1", {
+            "recipient": '"alice smith"@target.test', "reason": "opt-out",
+        })])
+        for bad in (("cancel", "not-an-email", "reason"), ("cancel", "a@b.test", " "),
+                    ("cancel", "alice smith@target.test", "reason"),
+                    ("cancel", "a@b.test", TOKEN), ("cancel", "a@b.test", "ok", "--tenant", "bad/tenant")):
+            self.cli(*bad, status=2)
+        self.sent([])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
         let Work { client, worker, round, now, sender, recipients, recipient, tenant, campaign, meta, body } = move job
         let at = client.at
         let (top, tracking_id): (Result<std.bytes.Bytes, mta.Rejection>, str) = match prepare_with_dkim_policy_tracking(
-            config, message_tag(worker, round, at), sender, recipients, recipient, tenant, campaign, meta, body.view_of(), now,
+            config, message_tag(worker, round, at), sender, recipients, [], recipient, tenant, campaign, meta, body.view_of(), now,
         ) {
             .Ok((bytes, tid)) => (.Ok(move bytes), tid)
             .Err(why) => (.Err(why), "")
@@ -45,9 +45,38 @@ priv fn sign_forever(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepar
     }
 }
 
-priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, config: Config, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement, policy.Policy } {
+priv fn sign_forever_live(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, live: LiveConfig, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>) needs { dkim.Signer, policy.Policy } {
+    let (pin, snap) = live_register_pin(live)
+    defer {
+        live_end_job(pin)
+        std.sync.Shared.release_atomic(move pin)
+    }
+    while !stopping.load(.Acquire) {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        live_begin_job(live, pin, mut snap)
+        let Work { client, worker, round, now, sender, recipients, recipient, tenant, campaign, meta, body } = move job
+        let at = client.at
+        let (top, tracking_id): (Result<std.bytes.Bytes, mta.Rejection>, str) = match prepare_with_dkim_policy_tracking(
+            snap.config, message_tag(worker, round, at), sender, recipients, [], recipient, tenant, campaign, meta, body.view_of(), now,
+        ) {
+            .Ok((bytes, tid)) => (.Ok(move bytes), tid)
+            .Err(why) => (.Err(why), "")
+        }
+        live_end_job(pin)
+        // The channel is unbounded, with at most max_inbound jobs charged
+        // across both channels. The receiver stays open until workers join.
+        if done.send(Prepared { client, top, tracking_id, body }) is .Err(_) { return }
+        let need = threshold.load(.SeqCst)
+        if need != 0 && wake is .Some(signal) && done.len() >= need {
+            let (_, claimed) = threshold.compare_exchange(need, 0, .AcqRel, .Relaxed)
+            if claimed { signal.wake() }
+        }
+    }
+}
+
+priv fn run_signer(jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, live: LiveConfig, stopping: std.sync.Atomic<bool>, threshold: std.sync.Atomic<u64>, wake: Option<std.sys.Waker>, fast_only: bool, ready: std.sync.Barrier, failed: std.sync.Atomic<bool>) needs { dkim.Signer, Placement, policy.Policy } {
     let pinned = pin_fast_worker(ready, fast_only)
-    sign_forever(jobs, done, config, stopping, threshold, wake)
+    sign_forever_live(jobs, done, live, stopping, threshold, wake)
     if pinned && !Placement.unpin() { failed.store(true, .Release) }
 }
 
@@ -94,14 +123,20 @@ priv fn signer_room_for(budget: u64, http: u64, sealers: u64, policy_width: u64,
     let budget = signing_budget(reserved)
     let (cpus, spare) = delivery_layout(s.config, reserved)
     if !cpus.is_empty() { budget = cpus.len() - 1 }
-    let late = s.config.api is .Some(a) && a.sign_on_delivery
+    let deferred_async = policy.Policy.active().async_inbound && policy.Policy.active().message &&
+        ((s.config.api is .Some(a) && a.templates) || s.engine.held() > 0)
+    let late = (s.config.api is .Some(a) && a.sign_on_delivery) || deferred_async
+    let eff_budget = if deferred_async { std.num.max(budget, 1) } else { budget }
     let extra: u64 = if spare is .Some(_) { 1 } else { 0 }
     let smtp_admit = !s.config.relay_from.is_empty() || !s.config.auth.is_empty()
     let (http_workers, fast_http) = if use_async_policy() { (0u64, false) } else { http_plan(s.config, budget) }
     let (sealers, policy_width) = plan_async_workers(
         late, cpus.is_empty(), !s.config.signing.is_empty() && smtp_admit, use_async_policy(),
-        budget, std.tasks.Tasks.carrier_limit(), reserved, http_workers, extra,
+        eff_budget, std.tasks.Tasks.carrier_limit(), reserved, http_workers, extra,
     )
+    if deferred_async && (sealers == 0 || policy_width == 0) {
+        fail std.sys.io(.Invalid, "insufficient carrier budget for async_inbound deferred templates")
+    }
     let armed = std.sync.Atomic.new(false)
     let sign_threshold = std.sync.Atomic.new(0u64)
     let to_sign = new_crew(sealers)
@@ -160,9 +195,12 @@ priv fn signer_room_for(budget: u64, http: u64, sealers: u64, policy_width: u64,
                     if result is .Ok(_) && !server.pending_api.is_empty() && disk_wake is .Some(signal) {
                         result = try pipeline(mut server, to_sign, sealed, armed, signal)
                     }
-                    if ahead && result is .Ok(_) && !server.stopping {
+                    if ahead && result is .Ok(_) && !server.stopping && server.memory.pressure == .Normal {
                         let committed = server.receipt_count > before
                         service_prefill(mut server, prefill, committed)
+                    }
+                    if result is .Ok(_) && server.config.memory.enabled() {
+                        service_memory_trim(mut server, now_ms())
                     }
                     if extra != 0 && server.receipt_count > before {
                         let now = std.sys.Clock.now()
@@ -197,7 +235,7 @@ priv fn disarm_sign(threshold: std.sync.Atomic<u64>) {
     if threshold.load(.Relaxed) != 0 { threshold.store(0, .Release) }
 }
 
-priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
+priv fn prepare_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
     if s.signers == 0 { store_arrived(mut s, now) } else { sign_arrivals(mut s, jobs, done, now) }
 }
 
@@ -235,7 +273,8 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     let wake: Option<std.sys.Waker> = if width == 0 { .None } else { .Some(s.poller.waker(std.sys.WAKE_TOKEN)?) }
     s.reserved = reserved + width
     s.signers = width
-    let config = s.config.clone()
+    let live = ensure_live_config(mut s)
+    defer release_live_config_val(move live)
     let jobs = std.sync.Channel.new<Work>(0)
     let done = std.sync.Channel.new<Prepared>(0)
     let stopping = std.sync.Atomic.new(false)
@@ -244,7 +283,9 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     let result: Result<(), std.sys.IoError> = .Ok(())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..width { workers.push_linear(fork { run_signer(jobs, done, config, stopping, threshold, wake, fast_only, ready, failed) }) }
+        for _ in 0..width {
+            workers.push_linear(fork { run_signer(jobs, done, live, stopping, threshold, wake, fast_only, ready, failed) })
+        }
         let bound = wait_fast_loop(ready, fast_only, width)
         result = run(mut s, jobs, done)
         if bound && !Placement.unpin() { failed.store(true, .Release) }
@@ -256,7 +297,7 @@ priv fn finish_signers(mut s: Server, move wake: Option<std.sys.Waker>, move job
     finish_signers(mut s, move wake, move jobs, move done, failed.load(.Acquire), result)?
 }
 
-priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dkim.Signer, policy.Policy } {
+priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.sync.Channel<Prepared>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dkim.Signer, policy.Policy } {
     let ticks = std.sys.Clock.now() / 1_000_000
     if s.preparing == 0 { s.sign_by = ticks + 8 }
     let active = policy.Policy.active()
@@ -266,6 +307,7 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
         let has_tracking = s.config.tracking is .Some(_)
         for w in arrived {
             if !is_there(s, w) { continue }
+            if s.config.tenant_headers.enabled && !apply_smtp_tenant_headers(mut s, w, now) { continue }
             if active.message && !evaluate_smtp_message_sync(mut s, w, now) { continue }
             if has_tracking { strip_client_tracking(mut s, w.at) }
             let sender = s.inbound[w.at].session.sender().address
@@ -278,7 +320,8 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
                 }
                 let res = try mta.prepare_with_tracking(
                     s.config.signing, s.config.hostname, message_tag(s.config.worker, s.rounds, w.at),
-                    sender, single_recipient(s.inbound[w.at].session), s.inbound[w.at].session.identity(), "",
+                    sender, single_recipient(s.inbound[w.at].session),
+                    resolved_smtp_tenant(s.inbound[w.at]), resolved_smtp_campaign(s.inbound[w.at]),
                     s.inbound[w.at].session.body(), seconds(now), s.config.worker, s.config.tracking,
                 )
                 match res {
@@ -294,8 +337,8 @@ priv fn sign_arrivals(mut s: Server, jobs: std.sync.Channel<Work>, done: std.syn
             // sessions, independent of how fast the socket slots are reused.
             if s.preparing >= s.config.max_inbound { store_prepared(mut s, w, .Err(.Busy), now); continue }
             let recipient = if has_tracking { single_recipient(s.inbound[w.at].session) } else { "" }
-            let tenant = if active.dkim || has_tracking { match s.inbound[w.at].policy_tenant { .Some(t) => t.clone(), .None => s.inbound[w.at].session.identity() } } else { "" }
-            let campaign = if active.dkim || has_tracking { match s.inbound[w.at].policy_campaign { .Some(c) => c.clone(), .None => "" } } else { "" }
+            let tenant = if active.dkim || has_tracking { resolved_smtp_tenant(s.inbound[w.at]) } else { "" }
+            let campaign = if active.dkim || has_tracking { resolved_smtp_campaign(s.inbound[w.at]) } else { "" }
             let meta = if active.dkim { s.inbound[w.at].policy_meta.clone() } else { [] }
             let recipients = if active.dkim { s.inbound[w.at].session.recipients().to_vec() } else { [] }
             let body = s.inbound[w.at].session.exchange_body(std.bytes.Bytes.new())

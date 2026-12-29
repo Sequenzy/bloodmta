@@ -25,21 +25,49 @@ priv fn add_client(mut s: Server, raw: i32) needs { std.sys.Net, std.sys.Poll, s
 
 priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, peer.Peers } {
     let count = s.connections().0
+    let ip = peer.Peers.address(raw)
+    if !s.config.proxy_protocol.is_empty() {
+        if listener_proxy_config(s.config, listener) is .Some(pp) {
+            if !is_trusted_proxy(pp.trusted_proxies.view_of(), ip) {
+                s.proxy_rejected_untrusted += 1
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                return
+            }
+            s.total_in_connections += 1
+            let place = s.free_inbound.pop() ?? s.inbound.len()
+            if count >= s.config.max_inbound || place > 0xFF_FFFF || s.xfer_draining || s.stopping {
+                if place < s.inbound.len() { s.free_inbound.push(place) }
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                return
+            }
+            s.serial = s.serial.wrapping_add(1)
+            let link = new_link(raw, s.serial, now_ms() + pp.timeout_ms)
+            let session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
+            let fresh = Inbound { link, session, ip: ip.clone(), may_relay: false, waiting: false, listener }
+            if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
+            set_proxy_slot(mut s, place, listener, ip, true)
+            if s.config.has_inbound_auth() || s.auth_pool is .Some(_) { set_auth_slot(mut s, place, listener) }
+            if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
+                close_inbound(mut s, place)
+            }
+            return
+        }
+    }
     s.total_in_connections += 1
     let place = s.free_inbound.pop() ?? s.inbound.len()
     s.serial = s.serial.wrapping_add(1)
     let link = new_link(raw, s.serial, now_ms() + INBOUND_IDLE_MS)
-    let ip = peer.Peers.address(raw)
     let session = smtp.Session.new(smtp.ServerConfig { hostname: s.config.hostname.clone(), max_message: s.config.max_message, starttls: secure.Tls.can_accept(), auth: !s.config.auth.is_empty() }, false, mut link.out)
-    if count >= s.config.max_inbound || place > 0xFF_FFFF {
+    let refuse_conn = count >= s.config.max_inbound || place > 0xFF_FFFF || s.xfer_draining
+    if refuse_conn {
         link.out.clear()
-        session.shut_down(mut link.out, "Too many connections")
+        session.shut_down(mut link.out, if s.xfer_draining { "Node is draining" } else { "Too many connections" })
     }
     let may_relay = is_allowed(s.config.relay_from, ip)
-    let fresh = Inbound { link, session, ip, may_relay, waiting: false }
+    let fresh = Inbound { link, session, ip, may_relay, waiting: false, listener }
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
-    if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
-    if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
+    if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, place) }
+    if s.config.has_inbound_auth() || s.auth_pool is .Some(_) { set_auth_slot(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
         close_inbound(mut s, place)
         return
@@ -52,13 +80,13 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
         let greet = s.inbound[place].link.out.clone()
         trace_inbound_write(mut s, place, greet.view_of(), now)
     }
-    if !flush_link(mut s.inbound[place].link, mut s.poller, INBOUND, place) || count >= s.config.max_inbound { close_inbound(mut s, place) }
+    if !flush_link(mut s.inbound[place].link, mut s.poller, INBOUND, place) || refuse_conn { close_inbound(mut s, place) }
 }
 
 /// Closes a client's connection and lets go of all it held: a half-sent message can be large.
 priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock } {
     if !s.inbound[i].link.live { return }
-    if s.trace_in > 0 {
+    if s.trace_in > 0 && !is_awaiting_proxy(s, i) {
         let serial = s.inbound[i].link.serial
         let peer_ip = s.inbound[i].ip.clone()
         emit_inbound_event(mut s, serial, peer_ip, "Closed", "", false, 0, now_ms())
@@ -70,7 +98,9 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
+    s.inbound[i].tx_report = .None
     clear_inbound_policy(mut s.inbound[i])
+    if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, i) }
     if !s.auth_slots.is_empty() { clear_auth_slot(mut s, i) }
     if !s.tracking_ids.is_empty() && i < s.tracking_ids.len() { s.tracking_ids[i] = "" }
     s.free_inbound.push(i)
@@ -78,18 +108,23 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
 
 priv fn clear_inbound_policy(mut c: Inbound) {
     c.pending_rcpt = ""
+    c.policy_route = ""
     c.policy_meta.clear()
     c.policy_tenant = .None
     c.policy_campaign = .None
     c.policy_pool = ""
     c.policy_eight_bit = false
     c.policy_checked = false
+    c.header_tenant = ""
+    c.header_campaign = ""
+    c.header_checked = false
 }
 
 priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
     // A terminal event also fires when the poller has suspended reads for
     // backpressure. Drain queued input while possible, otherwise retire it.
     if (ev.error || ev.hangup) && (!ev.readable || !s.inbound[i].link.reading || s.inbound[i].link.closing) {
+        if !s.proxy_slots.is_empty() && is_awaiting_proxy(s, i) { s.proxy_rejected_invalid += 1 }
         close_inbound(mut s, i)
         return
     }
@@ -102,6 +137,10 @@ priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.
     // While a message waits for its commit, or our answers pile up, the client's next words can
     // wait in the kernel.
     if !ev.readable || s.inbound[i].waiting || !s.inbound[i].link.reading { return }
+    if !s.proxy_slots.is_empty() && is_awaiting_proxy(s, i) {
+        handle_inbound_proxy(mut s, i, now)
+        return
+    }
     match read_link(mut s.inbound[i].link, mut s.buf, mut s.raw) {
         .Nothing => {
             // A step of a handshake can have an answer.
@@ -174,9 +213,21 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
                 if !secure_link(mut s.inbound[i].link, false, "", false) { close_inbound(mut s, i); return }
                 break
             }
-            .Mail => judge_sender(mut s, i)
+            .Mail => {
+                if s.xfer_draining {
+                    s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 421, enhanced: "4.3.2", text: "Node is draining, try again later" })
+                    s.inbound[i].link.closing = true
+                    break
+                }
+                if s.config.memory.hard_limit > 0 && memory_intake_blocked_fast(mut s) {
+                    s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 421, enhanced: "4.3.2", text: "Memory limit exceeded, try again later" })
+                    s.inbound[i].link.closing = true
+                    break
+                }
+                judge_sender(mut s, i)
+            }
             .Rcpt { to } => {
-                judge_recipient(mut s, i, to)
+                judge_recipient(mut s, i, to, now)
                 if s.inbound[i].waiting { break }
             }
             .Message => {
@@ -213,21 +264,20 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
     if !healthy || (s.inbound[i].link.closing && is_flushed(s.inbound[i].link)) { close_inbound(mut s, i) }
 }
 
-priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } {
-    if !s.config.report_receivers.is_empty() {
-        let listener = report_listener_of(s, i)
-        let rx = match_report_receiver(s.config.report_receivers, listener, to)
-        let existing = s.inbound[i].session.recipients()
-        if existing.len > 0 {
-            let prev_rx = match_report_receiver(s.config.report_receivers, listener, existing[0])
-            if rx != prev_rx {
+priv fn judge_recipient(mut s: Server, i: u64, to: str, now: u64) needs { policy.Policy } {
+    let existing = s.inbound[i].session.recipients()
+    if existing.len == 0 {
+        s.inbound[i].tx_report = .None
+    }
+    let listener = report_listener_of(s, i)
+    match s.inbound[i].tx_report {
+        .Some(.Some(pinned_rx)) => {
+            if !report_receiver_matches(pinned_rx, listener, to) {
                 s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
                     code: 451, enhanced: "4.5.3", text: "Report recipients cannot be mixed with relay or different report receivers",
                 })
                 return
             }
-        }
-        if rx is .Some(_) {
             if existing.len >= MAX_REPORT_RCPTS {
                 s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
                     code: 452, enhanced: "4.5.3", text: "Too many report recipients",
@@ -237,6 +287,29 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
             s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
             return
         }
+        .Some(.None) => {
+            if !s.config.report_receivers.is_empty() && match_report_receiver(s.config.report_receivers, listener, to) is .Some(_) {
+                s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                    code: 451, enhanced: "4.5.3", text: "Report recipients cannot be mixed with relay or different report receivers",
+                })
+                return
+            }
+        }
+        .None => {
+            if !s.config.report_receivers.is_empty() {
+                if match_report_receiver(s.config.report_receivers, listener, to) is .Some(idx) {
+                    if existing.len >= MAX_REPORT_RCPTS {
+                        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                            code: 452, enhanced: "4.5.3", text: "Too many report recipients",
+                        })
+                        return
+                    }
+                    s.inbound[i].tx_report = .Some(.Some(s.config.report_receivers[idx].clone()))
+                    s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+                    return
+                }
+            }
+        }
     }
     if !s.inbound[i].may_relay && !s.inbound[i].session.authenticated() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Relaying denied" })
@@ -244,16 +317,24 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.1.1", text: "No local mailboxes here" })
     } else if s.config.smtp_suppressed_recipients is .Some(policy_list) && recipient_blocked(policy_list, to) {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Recipient suppressed" })
+    } else if s.suppression is .Some(supp) && s.config.suppression_action() == .Reject && supp.check(to, now) is .Some(entry) {
+        let sender = s.inbound[i].session.sender().address
+        emit_suppressed_event(mut s, "smtp_intake", "reject", sender, to, entry, now)
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Recipient suppressed" })
     } else if !policy.Policy.active().rcpt {
+        s.inbound[i].tx_report = .Some(.None)
         s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
     } else if s.async_policy {
         s.inbound[i].pending_rcpt = to.clone()
         s.inbound[i].waiting = true
         s.rcpt_pending.push(Waiting { at: i, serial: s.inbound[i].link.serial })
     } else {
-        let ctx = build_rcpt_context(s.inbound[i], to)
+        let ctx = build_rcpt_context(s.inbound[i], to, inbound_client_port(s, i), inbound_proxy_ip(s, i))
         match policy.Policy.on_rcpt(ctx) {
-            .Accept => s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            .Accept => {
+                s.inbound[i].tx_report = .Some(.None)
+                s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            }
             .Reject { code, enhanced, text } => s.inbound[i].session.refuse(mut s.inbound[i].link.out, policy_smtp_refusal(code, enhanced, text))
         }
     }
@@ -290,9 +371,18 @@ priv fn take_tracking_id(mut s: Server, at: u64) -> str {
 }
 
 /// Inline preparation for the unsigned server or a single turn without workers.
-priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
+priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
     let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
     if arrived.is_empty() { return }
+    if s.config.tenant_headers.enabled {
+        let kept = Vec.with_capacity<Waiting>(arrived.len())
+        for w in arrived {
+            if !is_there(s, w) { continue }
+            if s.inbound[w.at].policy_checked || apply_smtp_tenant_headers(mut s, w, now) { kept.push(w) }
+        }
+        arrived = move kept
+        if arrived.is_empty() { return }
+    }
     let active = policy.Policy.active()
     if active.message {
         let kept = Vec.with_capacity<Waiting>(arrived.len())
@@ -330,15 +420,15 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
                 try mta.prepare_with_tracking(
                     config.signing, config.hostname, message_tag(config.worker, round, w.at),
                     client.session.sender().address, single_recipient(client.session),
-                    client.session.identity(), "", client.session.body(), seconds(now),
+                    resolved_smtp_tenant(client), resolved_smtp_campaign(client), client.session.body(), seconds(now),
                     config.worker, config.tracking,
                 )
             } else {
-                let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => client.session.identity() }
-                let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
+                let tenant = resolved_smtp_tenant(client)
+                let campaign = resolved_smtp_campaign(client)
                 prepare_with_dkim_policy_tracking(
                     config, message_tag(config.worker, round, w.at), client.session.sender().address,
-                    client.session.recipients().to_vec(), single_recipient(client.session),
+                    client.session.recipients().to_vec(), [], single_recipient(client.session),
                     tenant, campaign, client.policy_meta.clone(), client.session.body(), seconds(now),
                 )
             }
@@ -371,15 +461,15 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
             try mta.prepare_with_tracking(
                 s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at),
                 session.sender().address, single_recipient(session),
-                session.identity(), "", session.body(), seconds(now),
+                resolved_smtp_tenant(client), resolved_smtp_campaign(client), session.body(), seconds(now),
                 s.config.worker, s.config.tracking,
             )
         } else {
-            let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => session.identity() }
-            let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
+            let tenant = resolved_smtp_tenant(client)
+            let campaign = resolved_smtp_campaign(client)
             prepare_with_dkim_policy_tracking(
                 s.config, message_tag(s.config.worker, round, w.at), session.sender().address,
-                session.recipients().to_vec(), single_recipient(session),
+                session.recipients().to_vec(), [], single_recipient(session),
                 tenant, campaign, client.policy_meta, session.body(), seconds(now),
             )
         }
@@ -393,16 +483,54 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
     }
 }
 
-priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
+priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
     // A failed job may no longer own a body. Refuse it immediately, even
     // when the next successfully prepared message must wait for a new batch.
     if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
+    // When dynamic suppression is configured with `action = "drop"`, partition recipients ONCE
+    // before spooling/quota and emit explicit `suppressed` events only once the outcome is accepted.
+    let kept = Vec.new<str>()
+    let dropped = Vec.new<DroppedRecipient>()
+    if top is .Ok(_) {
+        if s.suppression is .Some(supp) && s.config.suppression_action() == .Drop {
+            let sender = s.inbound[w.at].session.sender().address
+            for rcpt in s.inbound[w.at].session.recipients() {
+                match supp.check(rcpt, now) {
+                    .Some(entry) => dropped.push(DroppedRecipient { sender: sender.clone(), recipient: rcpt.clone(), entry })
+                    .None => kept.push(rcpt.clone())
+                }
+            }
+            if kept.is_empty() {
+                if s.event_log_failed || worker_log_failed(s) {
+                    if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+                    if !s.tracking_ids.is_empty() && w.at < s.tracking_ids.len() { s.tracking_ids[w.at] = "" }
+                    clear_inbound_policy(mut s.inbound[w.at])
+                    s.inbound[w.at].waiting = false
+                    s.inbound[w.at].session.refuse(mut s.inbound[w.at].link.out, refusal_for(.Busy))
+                    pump_inbound(mut s, w.at, now)
+                    return
+                }
+                for item in dropped {
+                    emit_suppressed_event(mut s, "smtp_intake", "drop", item.sender, item.recipient, item.entry, now)
+                }
+                if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+                if !s.tracking_ids.is_empty() && w.at < s.tracking_ids.len() { s.tracking_ids[w.at] = "" }
+                clear_inbound_policy(mut s.inbound[w.at])
+                s.inbound[w.at].waiting = false
+                s.inbound[w.at].session.accept(mut s.inbound[w.at].link.out, "Suppressed")
+                pump_inbound(mut s, w.at, now)
+                return
+            }
+        } else {
+            kept = s.inbound[w.at].session.recipients().to_vec()
+        }
+    }
     let result: Result<(), smtp.Refusal> = match top {
         .Ok(bytes) => {
-            if s.auth_slots.is_empty() {
-                store_for_login(mut s, w.at, bytes.view_of(), now)
+            if s.auth_slots.is_empty() && s.config.arc.is_empty() {
+                store_for_login(mut s, w.at, move kept, bytes.view_of(), now)
             } else {
-                store_with_auth_header(mut s, w.at, bytes.view_of(), now)
+                store_with_auth_and_arc(mut s, w.at, move kept, bytes.view_of(), now)
             }
         }
         .Err(why) => {
@@ -413,7 +541,10 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     }
     clear_inbound_policy(mut s.inbound[w.at])
     match result {
-        .Ok(_) => s.waiting.push(w)
+        .Ok(_) => {
+            if !dropped.is_empty() { s.pending_smtp_drops.push((w, move dropped)) }
+            s.waiting.push(w)
+        }
         .Err(why) => {
             s.inbound[w.at].waiting = false
             let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
@@ -428,21 +559,22 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     }
 }
 
-priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
+priv fn store_message(mut s: Server, i: u64, move recipients: Vec<str>, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let tid = take_tracking_id(mut s, i)
-    stage_client(mut s.engine, s.inbound[i], top, tid, now)
+    stage_client(mut s.engine, s.inbound[i], move recipients, top, tid, inbound_client_port(s, i), inbound_proxy_ip(s, i), now)
 }
 
-priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], tracking_id: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, move recipients: Vec<str>, top: [u8], tracking_id: str, client_port: u16, proxy_ip: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let c = client.session
-    let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => c.identity() }
-    let campaign = match client.policy_campaign { .Some(v) => v.clone(), .None => "" }
+    let tenant = resolved_smtp_tenant(client)
+    let campaign = resolved_smtp_campaign(client)
     let m = mta.Incoming {
-        sender: c.sender().address, recipients: c.recipients().to_vec(),
+        sender: c.sender().address, recipients,
         eight_bit: c.body_is_eight_bit() || client.policy_eight_bit,
         utf8: c.sender().utf8 || client.policy_eight_bit,
-        tenant, campaign, pool: client.policy_pool.clone(), meta: client.policy_meta.clone(),
+        tenant, campaign, pool: client.policy_pool.clone(), routing_domain: client.policy_route.clone(), meta: client.policy_meta.clone(),
         tracking_id: tracking_id.clone(), helo: c.helo_name(), client_ip: client.ip.clone(), protocol: c.protocol(),
+        client_port, proxy_ip: proxy_ip.clone(),
     }
     try engine.accept(m, top, c.body(), seconds(now))
 }
@@ -454,36 +586,22 @@ priv fn refusal_for(why: mta.Rejection) -> smtp.Refusal {
         .BadHeaders => smtp.Refusal { code: 550, enhanced: "5.6.0", text: "The header needs exactly one From field, and valid lines" }
         .BadEnvelope => smtp.Refusal { code: 550, enhanced: "5.5.4", text: "Address too long" }
         .Busy => smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Cannot take the message now, try again later" }
+        .TenantQueueFull => smtp.Refusal { code: 452, enhanced: "4.7.1", text: "Tenant queue limit exceeded, try again later" }
+        .TenantBytesFull => smtp.Refusal { code: 452, enhanced: "4.7.1", text: "Tenant byte budget exceeded, try again later" }
     }
 }
 
-/// The two parts of an IPv4 range such as `10.0.0.0/8`: its fixed bits and their mask.
-priv fn parse_range(text: str) -> Option<(u32, u32)> {
-    let parts = text.split("/")
-    if parts.len() != 2 { return .None }
-    let net = std.sys.Ipv4Addr.parse(parts[0]) catch { std.Malformed { .. } => return .None }
-    let bits = std.num.parse_u64(parts[1]) ?? 99
-    if bits > 32 { return .None }
-    let mask: u32 = if bits == 0 { 0 } else { std.u32.MAX << (32 - bits).to_u32() }
-    .Some((net.addr & mask, mask))
-}
-
-/// Whether an entry of [[Config]]'s `relay_from` means something.
+/// Whether an entry of [[Config]]'s `relay_from` is a valid IPv4/IPv6 address or CIDR range.
 pub fn is_relay_entry(text: str) -> bool {
-    parse_range(text) is .Some(_) || (try std.sys.Ipv4Addr.parse(text)) is .Ok(_) || (try std.sys.Ipv6Addr.parse(text)) is .Ok(_)
+    parse_proxy_cidr(text) is .Some(_)
 }
 
-/// Whether `ip` is in the list, as itself or in an IPv4 range.
+/// Whether `ip` matches any IPv4/IPv6 address or CIDR entry in `list`.
 priv fn is_allowed(list: Vec<str>, ip: str) -> bool {
-    if ip.is_empty() { return false }
+    if ip.is_empty() || list.is_empty() { return false }
     for entry in list {
-        if parse_range(entry) is .Some((net, mask)) {
-            if (try std.sys.Ipv4Addr.parse(ip)) is .Ok(own) && own.addr & mask == net { return true }
-        } else if entry == ip {
-            return true
-        } else if (try std.sys.Ipv6Addr.parse(entry)) is .Ok(a) {
-            // One address can be written in several ways.
-            if (try std.sys.Ipv6Addr.parse(ip)) is .Ok(b) && a == b { return true }
+        if parse_proxy_cidr(entry) is .Some(cidr) {
+            if is_trusted_proxy([cidr], ip) { return true }
         }
     }
     false

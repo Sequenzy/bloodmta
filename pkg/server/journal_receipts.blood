@@ -17,18 +17,32 @@ priv fn journal_lookup(s: Server, request: HttpRequest, digest: str) -> Option<R
     .Some(Receipt { hash: move proof.binding.hash, ids, slots: move proof.slots })
 }
 
-priv fn stage_journal(mut s: Server, intent: Intent, now: u32) -> Vec<u64> needs { spool.Hardware, policy.Policy } fails { Answer } {
+priv fn stage_journal(mut s: Server, move intent: Intent, now: u32) -> Vec<u64> needs { spool.Hardware, std.sys.Fs, std.sys.Clock, policy.Policy } fails { Answer } {
     if s.receipt_error { fail unknown() }
     // A worker may have started before a write failure or before an earlier
     // member of this group filled the retained journal. Check every new key.
     require_events(event_status(s))?
-    let ids = s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now) catch {
+    let tenant_debits = check_intent_tenant_intake_quotas(mut s, intent) catch {
+        over => fail tenant_quota_http_answer(over)
+    }
+    let ids = try {
+        if !intent.many.is_empty() {
+            s.engine.accept_many_with_ids(intent.incoming.binding, intent.incoming.sender, "localhost", intent.incoming.client_ip, "HTTP", move intent.many, now, intent.incoming.proxy_ip)?
+        } else if !intent.deferred_recipients.is_empty() {
+            let eff_now = if intent.deferred_now != 0 { intent.deferred_now } else { now }
+            s.engine.accept_deferred_with_ids(intent.incoming.binding, intent.incoming.sender, "localhost", intent.incoming.client_ip, "HTTP", intent.deferred_sign, move intent.deferred_recipients, intent.deferred_shared.view_of(), eff_now, intent.incoming.proxy_ip)?
+        } else {
+            s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now)?
+        }
+    } catch {
         why => {
+            if tenant_rejection_http_answer(why) is .Some(ans) { fail ans }
             if why == .Busy { fail problem(503, "queue_busy", "request", true) }
             fail problem(422, "cannot_store_message", "content", false)
         }
     }
     charge_quota(mut s.quotas, intent.debit)
+    charge_tenant_debits(mut s, tenant_debits)
     ids
 }
 
@@ -66,24 +80,27 @@ priv fn commit_journal(mut s: Server, now: u64) -> bool needs { spool.Hardware, 
 
 /// A committed replay and a newly staged Static request both return 200.
 /// Track only the new writes, independently of their wire status.
-priv fn resolve_journal(mut replies: Vec<Answer>, pending: Vec<u64>, committed: bool) {
+priv fn resolve_journal(mut s: Server, mut replies: Vec<Answer>, pending: Vec<u64>, dropped: Vec<DroppedRecipient>, committed: bool, now: u64) {
     if !committed {
         for i in pending { replies[i] = unknown() }
+    } else {
+        emit_dropped_suppressions(mut s, dropped, now)
     }
 }
 
-priv fn submit_journal(mut s: Server, move prepared: Vec<Result<Intent, Answer>>, now: u64) -> Vec<Answer> needs { spool.Hardware, std.sys.Fs, policy.Policy } {
-    let (replies, pending) = stage_journal_tail(mut s, move prepared, now)
-    if !pending.is_empty() { resolve_journal(mut replies, pending, commit_journal(mut s, now)) }
+priv fn submit_journal(mut s: Server, move prepared: Vec<Result<Intent, Answer>>, now: u64) -> Vec<Answer> needs { spool.Hardware, std.sys.Fs, std.sys.Clock, policy.Policy } {
+    let (replies, pending, dropped) = stage_journal_tail(mut s, move prepared, now)
+    if !pending.is_empty() { resolve_journal(mut s, mut replies, pending, dropped, commit_journal(mut s, now), now) }
     replies
 }
 
 /// Commit any oversized prefixes synchronously. The last group, if any,
 /// may use socket overlap without changing fanout limits or prior replies.
-priv fn stage_journal_tail(mut s: Server, move prepared: Vec<Result<Intent, Answer>>, now: u64) -> (Vec<Answer>, Vec<u64>) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
+priv fn stage_journal_tail(mut s: Server, move prepared: Vec<Result<Intent, Answer>>, now: u64) -> (Vec<Answer>, Vec<u64>, Vec<DroppedRecipient>) needs { spool.Hardware, std.sys.Fs, std.sys.Clock, policy.Policy } {
     let replies = Vec.with_capacity<Answer>(prepared.len())
     let cost = 0u64
     let pending = Vec.with_capacity<u64>(prepared.len())
+    let pending_dropped = Vec.new<DroppedRecipient>()
     for result in move prepared {
         match move result {
             .Err(answer) => replies.push(move answer)
@@ -92,28 +109,34 @@ priv fn stage_journal_tail(mut s: Server, move prepared: Vec<Result<Intent, Answ
                 // each actual debit on the previous successful stages, in
                 // request order, before it can consume credit or assign IDs.
                 if intent.debit is .Some(d) {
-                    let account = s.quotas[d.index].username
-                    intent.debit = check_quota(s.quotas, account, intent.incoming.recipients.len(), d.at_ms) catch {
-                        over => { replies.push(quota_answer(over)); continue }
-                    }
+                    if s.config.api is .Some(api) {
+                        intent.debit = check_quota(s.quotas, api.login.username, intent_recipient_count(intent), d.at_ms) catch {
+                            over => { replies.push(quota_answer(over)); continue }
+                        }
+                    } else { intent.debit = .None }
                 }
-                let bytes = (intent.body.len() + intent.top.len()) * intent.incoming.recipients.len()
+                let bytes = intent_fanout_bytes(intent)
                 if cost > 0 && cost + bytes > MAX_FANOUT_BYTES {
-                    resolve_journal(mut replies, pending, commit_journal(mut s, now))
+                    let batch_dropped = std.mem.replace(mut pending_dropped, Vec.new<DroppedRecipient>())
+                    resolve_journal(mut s, mut replies, pending, batch_dropped, commit_journal(mut s, now), now)
                     pending.clear()
                     cost = 0
                 }
-                match try stage_journal(mut s, intent, seconds(now)) {
+                let kumo_cnt = intent.kumo_success
+                let hash = intent.hash.clone()
+                let item_dropped = std.mem.replace(mut intent.dropped_suppressions, Vec.new<DroppedRecipient>())
+                match try stage_journal(mut s, move intent, seconds(now)) {
                     .Ok(ids) => {
                         cost += bytes
                         pending.push(replies.len())
-                        if intent.kumo_success is .Some(count) { replies.push(kumo_accepted(count)) }
-                        else { replies.push(queued(201, ids, intent.hash)) }
+                        for dr in item_dropped { pending_dropped.push(dr.clone()) }
+                        if kumo_cnt is .Some(count) { replies.push(kumo_accepted(count)) }
+                        else { replies.push(queued(201, ids, hash)) }
                     }
                     .Err(answer) => replies.push(move answer)
                 }
             }
         }
     }
-    (move replies, move pending)
+    (move replies, move pending, move pending_dropped)
 }
