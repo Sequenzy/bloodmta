@@ -867,17 +867,30 @@ static void test_security_regressions(void) {
         blodmta_lua_free(vm);
     }
 
-    /* 24. R7 edge cases: string.byte float/string/nil indices, malformed %..s format, NUL/invalid pack formats */
+    /* 24. R7/R8 edge cases: string.byte float/string/nil indices, malformed %..s format, pcall-safe pack & sub */
     static const char s_pack_valid_and_pcall[] =
         "kumo.on('smtp_server_rcpt_to', function()\n"
         "  assert(string.pack('\\0c99999999') == '')\n"
-        "  local ok1 = pcall(string.pack, 'Xc99999999')\n"
-        "  local ok2 = pcall(string.pack, '%c99999999', '')\n"
-        "  local ok3 = pcall(string.pack, 'c99999999')\n"
-        "  assert(not ok1 and not ok2 and not ok3)\n"
+        "  local cases = {\n"
+        "    { 'Xc99999999' }, { '%c99999999', '' }, { 'c99999999' },\n"
+        "    { 'c99999999', '' }, { 'c9999999999999999999999', '' },\n"
+        "    { 'X c99999999', '' }, { 'X<c99999999', '' },\n"
+        "    { 'i99c99999999', 1, '' }, { '!99c99999999', '' },\n"
+        "    { 'c99999999', {} }, { 'c99999999%', '' }, { 'c99999999z', '' },\n"
+        "  }\n"
+        "  for _, c in ipairs(cases) do\n"
+        "    local ok = pcall(string.pack, table.unpack(c))\n"
+        "    assert(not ok)\n"
+        "  end\n"
         "  local big = string.rep('A', 100000)\n"
         "  assert(string.sub(big, 1.0, 5.0) == 'AAAAA')\n"
         "  assert(string.sub(big, '1', '5') == 'AAAAA')\n"
+        "  assert(not pcall(string.sub, big, 'bad'))\n"
+        "  local called = 0\n"
+        "  local obj = setmetatable({}, { __tostring = function() called = called + 1; return 'x' end })\n"
+        "  assert(not pcall(string.format, '%' .. string.rep('0', 21) .. 's', obj))\n"
+        "  assert(not pcall(string.format, '%z %s', 1, obj))\n"
+        "  assert(called == 0)\n"
         "  return { accept = true }\n"
         "end)\n";
     assert(blodmta_lua_new((const uint8_t *)s_pack_valid_and_pcall, sizeof(s_pack_valid_and_pcall) - 1,
