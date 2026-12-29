@@ -79,7 +79,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Signed loopback notifications](docs/notifications.md) with durable retries for offline exports
 - [x] [Live signed loopback feed](docs/live-events.md) with ordered replay and offline export comparison
 - [x] [Remote webhook delivery](docs/webhooks.md) with HTTPS verification, HMAC signing, batching, durable per-endpoint positions and retries
-- [ ] Downstream reconciliation and automatic event retention
+- [x] [Downstream reconciliation and automatic event retention](docs/live-events.md) (`v10`/`v11` journal compaction, `event-ack-v1` consumer cursors, and `410 Gone` retention bounds)
 - [x] [Queue API](docs/queue-admin.md) for inspection, suspend, resume, bounce, label changes, log suppression and KumoMTA compatibility
 - [x] [Queue CLI](docs/queue-cli.md) for counts, holds and exact removal
 - [x] [Routing changes and live trace](docs/queue-admin.md#rebind-routing-changes-and-expire)
@@ -98,10 +98,9 @@ reviewed on `main`. Nothing else counts as done.
 ## M3: KumoMTA parity
 
 - [x] [Compiled policy hooks](docs/policy-hooks.md) in Blood (external consumer build, durable metadata, async slow hooks, runtime per-site settings)
-- [x] [Optional Lua policy scripting](docs/lua-scripting.md) (vendored Lua 5.4.7 `pkg/lua` layer over `pkg/policy`, KumoMTA-compatible `kumo.on(...)` hooks & helpers, per-call instruction/timeout/memory sandbox, live reload with rollback, and zero overhead when disabled)
 - [x] [Automatic shaping from provider responses](docs/traffic-shaping.md) (KumoMTA-compatible TOML rules, linear-time regex triggers, automatic slowdown/suspension and TTL recovery, live reload, admin inspection and metrics)
 - [x] [Shared throttles (Redis), moving queues between nodes](docs/multi-node.md) (pooled non-blocking Redis client with local lease batching, `fail_local`/`strict_hold` degraded modes, `pkg/policy`/`pkg/shaping` composition, and crash-safe HTTPS queue transfer & node drain)
-- [ ] [MTA-STS, TLS-RPT daily export and DANE with a validating resolver](docs/transport-security.md) (implemented on the feature branch, pending main review)
+- [x] [MTA-STS, TLS-RPT daily export and DANE with a validating resolver](docs/transport-security.md)
 - [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
 - [x] [ARC (RFC 8617) verification & sealing and DMARC `rua`/`ruf` reporting](docs/arc-and-complaints.md)
 - [x] [HAProxy PROXY protocol and SOCKS5 egress](docs/proxy-protocol-socks5.md) (per-listener inbound PROXY v1/v2 with fail-closed `trusted_proxies` CIDRs and per-source non-blocking outbound RFC 1928/1929 SOCKS5 with auth, remote DNS, and STARTTLS)

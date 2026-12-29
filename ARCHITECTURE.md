@@ -25,7 +25,6 @@ real sockets.
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
 | `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
-| `pkg/lua` | FFI: vendored Lua 5.4.7 optional sandboxed policy scripting layer over `pkg/policy` | FFI, `[.Fs, .Clock, .Stdio, .Random]` |
 | `pkg/template` | bounded safe MiniJinja-subset template compiler/evaluator, structured MIME builder, and `BLODTPL1` deferred codec | `[]` |
 | `pkg/shaping` | KumoMTA-compatible TOML traffic shaping, bounded Thompson NFA regex, dynamic slowdown/suspension layer | `[.Fs, .Clock, .Random]` |
 | `pkg/cluster` | Redis RESP codec, bounded local-lease shared throttle state machine, and crash-safe queue transfer framing | `[.Random]` |
