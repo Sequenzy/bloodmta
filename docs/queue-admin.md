@@ -173,7 +173,7 @@ one non-null deadline. Both `duration` and `expires` treat null as omitted.
   discards fractions smaller than one millisecond before checking the deadline.
 
 Active rules keep their IDs, deadlines, suppression flags and order across
-a restart. At most 128 can be active. A rule that expires during downtime
+a restart. At most 2048 can be active. A rule that expires during downtime
 does not resume on restart.
 
 While the server runs, its rule clock keeps the latest wall time it has
