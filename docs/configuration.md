@@ -165,13 +165,16 @@ The SMTP and HTTP lists are independent. Set both to enforce the same
 policy on both paths. Neither changes message headers, recalls queued
 mail, filters internally generated bounces or updates from feedback.
 
-## Inbound authentication (SPF, DKIM and DMARC)
+## Inbound authentication (SPF, DKIM, DMARC and ARC)
 
-Inbound SPF, DKIM and DMARC checks are off by default and configured per
-listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
-`"reject"`). See [inbound authentication](inbound-auth.md) for all settings,
-Public Suffix List setup and license notes, `Authentication-Results` handling
-and event log fields.
+Inbound SPF, DKIM, DMARC, and ARC (RFC 8617) checks are off by default and
+configured per listener with `[[inbound_auth]]` sections (`mode = "off"`,
+`"check"`, or `"reject"`). Outbound/relay ARC sealing (`[[arc]]`), DMARC
+aggregate/forensic reporting (`[dmarc_reporting]`), and automated
+complaint/hard-bounce suppression (`[suppression]`) are also off by default.
+See [inbound authentication](inbound-auth.md) and
+[ARC, DMARC reporting, and automated suppression](arc-and-complaints.md) for
+full settings, Public Suffix List notes, admin API controls, and event schemas.
 
 ## Inbound PROXY protocol and outbound SOCKS5 egress
 

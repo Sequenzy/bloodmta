@@ -20,6 +20,25 @@ pub struct ListenerAuth {
     pub config: mailauth.CheckConfig = mailauth.CheckConfig { authserv_id: "" }
 }
 
+/// Optional outbound / relay ARC sealing configuration (`[[arc]]`).
+@derive(Eq, Show)
+pub struct ArcSealConfig {
+    /// Optional index into `Config.listen`. `.None` seals mail from any listener.
+    pub listener: Option<u64> = .None
+    pub setup: mailauth.ArcSealSetup
+}
+
+@derive(Copy, Eq, Show)
+priv struct ArcMetrics {
+    priv verified_pass: u64 = 0
+    priv verified_fail: u64 = 0
+    priv verified_none: u64 = 0
+    priv sealed_none: u64 = 0
+    priv sealed_pass: u64 = 0
+    priv sealed_fail: u64 = 0
+    priv dmarc_overrides: u64 = 0
+}
+
 /// One message handed to a background auth worker.
 pub struct AuthRequest {
     pub at: u64
@@ -27,6 +46,8 @@ pub struct AuthRequest {
     pub listener: u64
     pub config: mailauth.CheckConfig
     pub ctx: mailauth.MessageContext
+    pub check_dmarc_rua: bool = false
+    pub check_dmarc_ruf: bool = false
     pub body: std.bytes.Bytes
 }
 
@@ -37,6 +58,9 @@ pub struct AuthDone {
     pub listener: u64
     pub body: std.bytes.Bytes
     pub result: mailauth.MessageAuth
+    pub authorized_rua: Vec<str> = []
+    pub authorized_ruf: Vec<mailauth.DmarcReportUri> = []
+    pub ruf_failure: str = ""
 }
 
 /// Per-connection inbound auth state stored in a side table on `Server`.
@@ -83,22 +107,69 @@ pub fn run_auth_request(
     psl: mailauth.Psl,
     move req: AuthRequest,
 ) -> AuthDone needs { dns.Transport, dkim.Verifier } {
-    let AuthRequest { at, serial, listener, config, ctx, body } = move req
+    let AuthRequest { at, serial, listener, config, ctx, check_dmarc_rua, check_dmarc_ruf, body } = move req
     let result = mailauth.check_message(mut cache, resolver, psl, config, ctx, body.view_of())
+    let authorized_rua = Vec.new<str>()
+    let authorized_ruf = Vec.new<mailauth.DmarcReportUri>()
+    let ruf_failure = ""
+    let pol_dom = if !result.dmarc.policy_domain.is_empty() { result.dmarc.policy_domain } else { result.dmarc.from_domain }
+    if check_dmarc_rua && result.dmarc.policy is .Some(_) && !result.dmarc.rua.is_empty() && !pol_dom.is_empty() {
+        for u in mailauth.authorize_report_uris(mut cache, resolver, psl, pol_dom, result.dmarc.rua.view_of(), ctx.now, 8, std.num.min(config.timeout_ms, 2000)) {
+            authorized_rua.push(u.email.clone())
+        }
+    }
+    if check_dmarc_ruf && !pol_dom.is_empty() {
+        if mailauth.should_generate_ruf(result) is .Some(kind) {
+            ruf_failure = kind
+            authorized_ruf = mailauth.authorize_report_uris(mut cache, resolver, psl, pol_dom, result.dmarc.ruf.view_of(), ctx.now, 8, std.num.min(config.timeout_ms, 2000))
+        }
+    }
     let _ = mailauth.strip_forged_auth_results_in_place(mut body, result.authserv_id)
-    AuthDone { at, serial, listener, body, result }
+    AuthDone { at, serial, listener, body, result, authorized_rua, authorized_ruf, ruf_failure }
 }
 
-priv fn store_with_auth_header(mut s: Server, at: u64, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock, policy.Policy } {
-    if at >= s.auth_slots.len() || s.auth_slots[at].header.is_empty() {
-        return store_for_login(mut s, at, top, now)
+priv fn match_arc_sealer(arcs: Vec<ArcSealConfig>, listener: u64) -> Option<mailauth.ArcSealSetup> {
+    for entry in arcs {
+        if entry.listener is .Some(want) && want != listener { continue }
+        return .Some(entry.setup.clone())
     }
-    let auth_hdr = std.mem.replace(mut s.auth_slots[at].header, std.bytes.Bytes.new())
-    let combined = std.bytes.Bytes.with_capacity(auth_hdr.len() + top.len)
-    combined.push_bytes(auth_hdr.view_of())
-    combined.push_bytes(top)
-    s.auth_slots[at].result = .None
-    store_for_login(mut s, at, combined.view_of(), now)
+    .None
+}
+
+priv fn store_with_auth_and_arc(mut s: Server, at: u64, move recipients: Vec<str>, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock, dkim.Signer, policy.Policy } {
+    let has_auth = at < s.auth_slots.len() && !s.auth_slots[at].header.is_empty()
+    let listener = if at < s.auth_slots.len() { s.auth_slots[at].listener } else { report_listener_of(s, at) }
+    let arc_setup: Option<mailauth.ArcSealSetup> = if s.config.arc.is_empty() { .None } else { match_arc_sealer(s.config.arc, listener) }
+    if !has_auth && arc_setup is .None {
+        return store_for_login(mut s, at, move recipients, top, now)
+    }
+    let auth_hdr = if has_auth {
+        std.mem.replace(mut s.auth_slots[at].header, std.bytes.Bytes.new())
+    } else { std.bytes.Bytes.new() }
+    let auth_res: Option<mailauth.MessageAuth> = if at < s.auth_slots.len() {
+        std.mem.replace(mut s.auth_slots[at].result, .None)
+    } else { .None }
+
+    let prefix = std.bytes.Bytes.with_capacity(auth_hdr.len() + top.len + if arc_setup is .Some(_) { 1536 } else { 0 })
+    if arc_setup is .Some(setup) {
+        let hdr_prefix = std.bytes.Bytes.with_capacity(auth_hdr.len() + top.len)
+        hdr_prefix.push_bytes(auth_hdr.view_of())
+        hdr_prefix.push_bytes(top)
+        let arc_hdr = std.bytes.Bytes.with_capacity(1024)
+        match try mailauth.seal_arc_split(hdr_prefix.view_of(), s.inbound[at].session.body(), setup, auth_res, seconds(now), mut arc_hdr) {
+            .Ok(.Sealed { cv, .. }) => {
+                if cv == "pass" { s.arc_metrics.sealed_pass = s.arc_metrics.sealed_pass.saturating_add(1) }
+                else if cv == "fail" { s.arc_metrics.sealed_fail = s.arc_metrics.sealed_fail.saturating_add(1) }
+                else { s.arc_metrics.sealed_none = s.arc_metrics.sealed_none.saturating_add(1) }
+                prefix.push_bytes(arc_hdr.view_of())
+            }
+            .Ok(.Skipped { .. }) => {}
+            .Err(_) => return .Err(smtp.Refusal { code: 451, enhanced: "4.3.0", text: "ARC sealing failed, try again later" })
+        }
+    }
+    prefix.push_bytes(auth_hdr.view_of())
+    prefix.push_bytes(top)
+    store_for_login(mut s, at, move recipients, prefix.view_of(), now)
 }
 
 priv linear struct AuthPool {
@@ -173,6 +244,10 @@ priv fn start_inbound_auth(mut s: Server, i: u64, now: u64) {
     s.auth_counter = s.auth_counter.wrapping_add(1)
     let random = std.hash.mix64(s.rounds ^ s.auth_counter ^ s.inbound[i].link.serial.to_u64())
     let listener = if i < s.auth_slots.len() { s.auth_slots[i].listener } else { 0 }
+    let (check_rua, check_ruf): (bool, bool) = match s.config.dmarc_reporting {
+        .Some(dr) => (true, dr.ruf_enabled)
+        .None => (false, false)
+    }
     let req = AuthRequest {
         at: i,
         serial: s.inbound[i].link.serial,
@@ -185,6 +260,8 @@ priv fn start_inbound_auth(mut s: Server, i: u64, now: u64) {
             now: seconds(now),
             random,
         },
+        check_dmarc_rua: check_rua,
+        check_dmarc_ruf: check_ruf,
         body: move body,
     }
     match pool.jobs.try_send(move req) {
@@ -203,7 +280,7 @@ priv fn start_inbound_auth(mut s: Server, i: u64, now: u64) {
     }
 }
 
-priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
+priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, Journal, policy.Policy } {
     let ready = Vec.new<AuthDone>()
     if s.auth_pool is .Some(pool) {
         std.sync.Shared.with_mutex(pool.answers, { mut q =>
@@ -211,12 +288,20 @@ priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys
         })
     } else { return }
     for done in move ready {
-        let AuthDone { at, serial, body, result, .. } = move done
+        let AuthDone { at, serial, body, result, authorized_rua, authorized_ruf, ruf_failure, .. } = move done
         s.authenticating = s.authenticating.saturating_sub(1)
         let w = Waiting { at, serial }
         if !is_there(s, w) {
             s.inbound_bytes -= body.cap()
             continue
+        }
+        match result.arc.status {
+            .Pass => s.arc_metrics.verified_pass = s.arc_metrics.verified_pass.saturating_add(1)
+            .Fail => s.arc_metrics.verified_fail = s.arc_metrics.verified_fail.saturating_add(1)
+            .None => s.arc_metrics.verified_none = s.arc_metrics.verified_none.saturating_add(1)
+        }
+        if result.dmarc_arc_override {
+            s.arc_metrics.dmarc_overrides = s.arc_metrics.dmarc_overrides.saturating_add(1)
         }
         let mode = if at < s.auth_slots.len() { s.auth_slots[at].mode } else { InboundAuthMode.Off }
         let proxy_ip = inbound_proxy_ip(s, at)
@@ -235,8 +320,11 @@ priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys
             pump_inbound(mut s, at, now)
             continue
         }
-        if mode == .Reject && result.dmarc.result == .Fail && result.dmarc.disposition == .Reject {
+        if mode == .Reject && result.dmarc.result == .Fail && result.dmarc.disposition == .Reject && !result.dmarc_arc_override {
             write_auth_event(result, "reject", proxy_ip, now, s.config.worker, mut s.event_log_failed)
+            if s.dmarc_rpt is .Some(_) {
+                record_dmarc_outcome(mut s, result, authorized_rua, authorized_ruf, ruf_failure, "reject", body.view_of(), now)
+            }
             s.inbound[at].held_bytes += body.cap()
             let _ = s.inbound[at].session.exchange_body(move body)
             s.inbound[at].waiting = false
@@ -273,6 +361,9 @@ priv fn drain_inbound_auth(mut s: Server, now: u64) needs { std.sys.Net, std.sys
             continue
         }
         write_auth_event(result, "accept", proxy_ip, now, s.config.worker, mut s.event_log_failed)
+        if s.dmarc_rpt is .Some(_) {
+            record_dmarc_outcome(mut s, result, authorized_rua, authorized_ruf, ruf_failure, "accept", body.view_of(), now)
+        }
         // Forged Authentication-Results headers were already stripped in place on the worker thread.
         s.inbound[at].held_bytes += body.cap()
         let _ = s.inbound[at].session.exchange_body(move body)
@@ -314,7 +405,24 @@ priv fn write_auth_event(auth: mailauth.MessageAuth, action: str, proxy_ip: str,
     field(mut out, "dmarc", auth.dmarc.result.label())
     if !auth.dmarc.from_domain.is_empty() { field(mut out, "dmarc_from", auth.dmarc.from_domain) }
     if auth.dmarc.policy is .Some(pol) { field(mut out, "dmarc_policy", pol.label()) }
-    field(mut out, "dmarc_disposition", auth.dmarc.disposition.label())
+    field(mut out, "dmarc_disposition", if auth.dmarc_arc_override { "none" } else { auth.dmarc.disposition.label() })
+    if auth.dmarc_arc_override { field(mut out, "dmarc_override", "arc") }
+    field(mut out, "arc", auth.arc.status.label())
+    if auth.arc.max_instance > 0 {
+        out.push_str(",\"arc_instance\":")
+        out.push_u64(auth.arc.max_instance.to_u64())
+    }
+    if !auth.arc.sets.is_empty() {
+        out.push_str(",\"arc_sealers\":[")
+        let sfirst = true
+        for set in auth.arc.sets {
+            if set.seal_domain.is_empty() { continue }
+            if !sfirst { out.push_byte(',') }
+            sfirst = false
+            std.json.push_str(mut out, set.seal_domain)
+        }
+        out.push_byte(']')
+    }
     field(mut out, "action", action)
     if worker > 0 {
         out.push_str(",\"worker\":")
