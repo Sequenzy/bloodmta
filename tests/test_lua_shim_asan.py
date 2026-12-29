@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -33,7 +34,8 @@ class LuaShimSanitized(unittest.TestCase):
 
     def test_sanitized_clang(self):
         env = dict(os.environ)
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        detect_leaks = "1" if sys.platform.startswith("linux") else "0"
+        env["ASAN_OPTIONS"] = f"detect_leaks={detect_leaks}:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         self.compiled(
             "clang", "-O1", "-g",

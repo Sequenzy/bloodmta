@@ -171,9 +171,141 @@ static void test_error_paths_no_leaks(void) {
     blodmta_lua_free(0);
 }
 
+static void test_security_regressions(void) {
+    uint8_t err[256];
+    uint64_t err_len = 0, vm = 0;
+    uint64_t olen = 0, llen = 0;
+
+    /* 1. pcall(kumo.reject) + hostile __index metamethod (infinite loop / error) must NOT execute outside pcall */
+    static const char s_reject_mt[] =
+        "kumo.on('smtp_server_rcpt_to', function(rcpt)\n"
+        "  local ok, e = pcall(function() kumo.reject(550, '5.7.1 Safe') end)\n"
+        "  assert(not ok and type(e) == 'table')\n"
+        "  e.code = nil; e.message = nil\n"
+        "  setmetatable(e, { __index = function() while true do end end })\n"
+        "  error(e)\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_reject_mt, sizeof(s_reject_mt) - 1,
+                           (const uint8_t *)"rmt.lua", 7, 50000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    int64_t rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 2 && olen > 0 && blodmta_lua_is_poisoned(vm) == 0);
+    uint8_t obuf[512];
+    int64_t got = blodmta_lua_read_out(vm, obuf, sizeof(obuf) - 1);
+    assert(got > 0);
+    obuf[got] = '\0';
+    assert(strstr((const char *)obuf, "550") != NULL && strstr((const char *)obuf, "Safe") != NULL);
+    blodmta_lua_free(vm);
+
+    /* 2. Non-string error object (error(12345)) near memory limit must NOT panic/abort */
+    static const char s_num_err[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  error(12345)\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_num_err, sizeof(s_num_err) - 1,
+                           (const uint8_t *)"ne.lua", 6, 50000, 512 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -2 && olen > 0);
+    blodmta_lua_free(vm);
+
+    /* 3. __gc finalizer rejected by setmetatable, and post-hoc mt.__gc never runs during GC/close */
+    static const char s_gc_sandbox[] =
+        "setmetatable({}, { __gc = function() while true do end end })\n";
+    assert(blodmta_lua_new((const uint8_t *)s_gc_sandbox, sizeof(s_gc_sandbox) - 1,
+                           (const uint8_t *)"gc1.lua", 7, 50000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == -2);
+    assert(vm == 0);
+
+    static const char s_gc_posthoc[] =
+        "local mt = {}\n"
+        "local t = setmetatable({}, mt)\n"
+        "mt.__gc = function() while true do end end\n"
+        "t = nil\n";
+    assert(blodmta_lua_new((const uint8_t *)s_gc_posthoc, sizeof(s_gc_posthoc) - 1,
+                           (const uint8_t *)"gc2.lua", 7, 5000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    assert(vm != 0);
+    blodmta_lua_free(vm);
+
+    /* 4. coroutine.resume and coroutine.wrap MUST NOT swallow instruction-limit aborts */
+    static const char s_coro[] =
+        "kumo.on('smtp_server_rcpt_to', function(rcpt)\n"
+        "  if rcpt == 'resume@example.net' then\n"
+        "    local co = coroutine.create(function() while true do end end)\n"
+        "    local ok, _ = coroutine.resume(co)\n"
+        "    return { accept = true, swallowed = not ok }\n"
+        "  else\n"
+        "    local w = coroutine.wrap(function() while true do end end)\n"
+        "    pcall(w)\n"
+        "    return { accept = true }\n"
+        "  end\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_coro, sizeof(s_coro) - 1,
+                           (const uint8_t *)"co.lua", 6, 10000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    static const char c1[] = "{\"recipient\":\"resume@example.net\"}";
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)c1, sizeof(c1) - 1, NULL, 0, &olen, &llen);
+    assert(rc == -3);
+    static const char c2[] = "{\"recipient\":\"wrap@example.net\"}";
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)c2, sizeof(c2) - 1, NULL, 0, &olen, &llen);
+    assert(rc == -3);
+    blodmta_lua_free(vm);
+
+    /* 5. kumo.json_encode hitting Lua OOM during lua_pushlstring must NOT leak host heap */
+    static const char s_joom[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local hold = {}\n"
+        "  for i = 1, 50 do hold[i] = string.rep(tostring(i % 10), 3000) end\n"
+        "  local t = {}\n"
+        "  local chunk = string.rep('A', 4096)\n"
+        "  for i = 1, 60 do t[i] = chunk end\n"
+        "  return { s = kumo.json_encode(t), n = #hold }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_joom, sizeof(s_joom) - 1,
+                           (const uint8_t *)"joom.lua", 8, 500000, 400 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -5 && blodmta_lua_is_poisoned(vm) == 1);
+    blodmta_lua_free(vm);
+
+    /* 6. Emergency-GC recovery: allocating transient garbage near mem_limit must NOT false-positive OOM */
+    static const char s_egc[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 400 do\n"
+        "    local tmp = string.rep('B', 4096)\n"
+        "    assert(#tmp == 4096)\n"
+        "  end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_egc, sizeof(s_egc) - 1,
+                           (const uint8_t *)"egc.lua", 7, 500000, 384 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 0 && blodmta_lua_is_poisoned(vm) == 0);
+    blodmta_lua_free(vm);
+
+    /* 7. Non-UTF-8 bytes in Lua hook return table are sanitized to \uFFFD in JSON */
+    static const char s_badutf8[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  return { reject = true, code = 550, text = 'bad\\xffbyte' }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_badutf8, sizeof(s_badutf8) - 1,
+                           (const uint8_t *)"u8.lua", 6, 50000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 0 && olen > 0);
+    got = blodmta_lua_read_out(vm, obuf, sizeof(obuf) - 1);
+    assert(got > 0);
+    obuf[got] = '\0';
+    assert(strstr((const char *)obuf, "\\uFFFD") != NULL);
+    blodmta_lua_free(vm);
+}
+
 int main(void) {
     test_lifecycle_and_hooks();
     test_error_paths_no_leaks();
+    test_security_regressions();
     printf("lua_shim_asan: ALL PASSED\n");
     return 0;
 }

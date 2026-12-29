@@ -125,13 +125,24 @@ end)
 
 ## Sandboxing, Isolation, and Live Reload
 
-- **Runaway script isolation:** `pcall` and `xpcall` are wrapped so user scripts
-  cannot catch or swallow instruction-limit, wall-clock timeout, or OOM aborts.
-  A runaway script fails closed with `451` (SMTP) or `503` (HTTP) by default
-  (or accepts if `on_error = "accept"`). Any VM that hits `max_memory_bytes` is
+- **Runaway script isolation:** `pcall`, `xpcall`, `coroutine.resume`, and
+  `coroutine.wrap` are wrapped so user scripts cannot catch or swallow
+  instruction-limit, wall-clock timeout, or OOM aborts. `__gc` table finalizers
+  are disallowed in sandbox mode and bounded during GC and VM teardown. A
+  runaway script fails closed with `451` (SMTP) or `503` (HTTP) by default (or
+  accepts if `on_error = "accept"`). Any VM that hits `max_memory_bytes` is
   marked poisoned, discarded, and replaced with a fresh VM on the next call.
   With `async_inbound = true` (the default), inbound hooks run on background
   policy workers so a slow or runaway hook never stalls concurrent connections.
+  (Note: background policy workers are spawned at startup when `async_inbound`
+  is enabled and `on_rcpt` or `on_message` is registered; if a script initially
+  registers neither and adds one via hot reload, those hooks run inline until
+  restart.)
+- **VM pool state isolation:** when `pool_size > 1` (default `4`), pooled VMs
+  are independent Lua states and do not share Lua globals or upvalues across
+  concurrent workers. Scripts that keep mutable Lua globals shared across hooks
+  should set `pool_size = 1`, or use TOML [`shaping_files`](traffic-shaping.md)
+  for shared cross-hook traffic shaping.
 - **Zero-downtime live reload with rollback:** triggering
   `POST /api/admin/reload/v1` or `SIGHUP` reads and evaluates the updated Lua
   file in a fresh candidate VM before swapping anything. If the file cannot be
@@ -139,4 +150,7 @@ end)
   in `on_reload`, BloodMTA destroys the candidate VM, returns HTTP `422`
   (`lua_reload_failed` or `policy_rejected`), and keeps serving traffic with the
   previous VM pool untouched. Enabling/disabling `[lua]`, changing
-  `async_inbound`, or changing `allow_unsafe_stdlib` requires a restart.
+  `async_inbound`, or changing `allow_unsafe_stdlib` requires a restart. Custom
+  compiled binaries stacking outer `policy.Policy` layers above `lua.Layer`
+  should drive 2-phase reload via `Handle.stage_reload`, `commit_staged_reload`,
+  and `abort_staged_reload` for coordinated multi-layer rollback.
