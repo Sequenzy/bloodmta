@@ -34,6 +34,44 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   name = "example"
     #   mx = ["mx.example.net"]     # the domain of its mail servers, or `domains` of recipients
 
+## Live configuration reload
+
+Trigger an atomic, zero-downtime configuration reload with `SIGHUP` or
+`POST /api/admin/reload/v1` (authenticated with `api.admin_token_sha256` and an
+empty `{}` JSON body). BloodMTA reads, parses, and validates every updated file
+before swapping any active state:
+
+- **Strict rollback guarantee:** if any configuration file, external `dkim_files`
+  entry, DKIM private key PEM/permission check, `shaping_files` entry, restart-only
+  check, or compiled `policy.Policy.on_reload` hook fails, BloodMTA returns HTTP
+  `422` with structured diagnostics, emits a `config_reload_failed` JSON-lines
+  event, increments `bloodmta_config_reload_errors_total`, and leaves the previous
+  valid snapshot untouched while active mail continues flowing.
+- **Zero dropped connections:** in-flight SMTP and HTTP sessions drain cleanly;
+  new submissions and outbound connections immediately observe reloaded keys,
+  pools, sources, limits, and access tables. Open outbound connections whose
+  source IP or EHLO changed finish their current delivery and close cleanly so
+  the next delivery dials with the new source identity.
+- **Observability:** successful reloads emit `config_reloaded` (with `trigger`,
+  `epoch`, counts, `shaping_reloaded`, and `policy_notified`) and update
+  `bloodmta_config_reload_epoch`, `bloodmta_config_reloads_total`,
+  `bloodmta_config_reload_errors_total`, and
+  `bloodmta_config_last_reload_timestamp_seconds` on `/metrics` and `/v1/metrics`.
+- **Multi-worker mode (`workers = 2..8`):** `SIGHUP` validates and stages keys
+  once on the dispatcher, commits the shared atomic-refcounted key ring, updates
+  shared login quotas, and broadcasts the validated snapshot to every worker.
+
+### Hot-reloadable vs restart-only settings
+
+| Category | Hot-reloadable (`POST /api/admin/reload/v1` / `SIGHUP`) | Restart-only (rejected with HTTP `422` `restart_required`) |
+|---|---|---|
+| **DKIM & keys** | Inline `[[dkim]]`, external `dkim_files`, PEM rotation on disk (private keys must not be group-writable or world-accessible: use `0600` or `0640`) | — |
+| **Egress & routing** | `[[source]]` (`ipv4`, `ipv6`, `ehlo`), `[[pool]]` (names, weights, `sender_domains`, `default`), `[limits]`, `[[provider]]`, `default_providers`, `[retry]`, `outbound_tls` | `smart_host`, `smart_host_name`, `remote_port`, `[dns]` |
+| **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]` |
+| **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver` |
+| **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
+| **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[api]` spool/journal/receipt/async flags |
+
 ## Automatic traffic shaping
 
 Set `shaping_files` at the top level (single-worker mode) to load one or more
@@ -48,6 +86,33 @@ before startup. Omit `shaping_files` (or set `[]`) to stay on the zero-overhead
 `policy.Default` fast path. Reload files at runtime with `SIGHUP` or
 `POST /api/admin/shaping/reload/v1` and inspect active slowdowns or suspensions
 with `GET /api/admin/shaping/v1`. See [Automatic Traffic Shaping](traffic-shaping.md).
+
+## Multi-node coordination (Redis throttles and queue transfer)
+
+Configure `[cluster]`, `[cluster.redis]`, and `[[cluster.throttle]]` (single-worker
+mode) to share message and connection rate limits across nodes via Redis with local
+lease batching and to move or drain queued mail between nodes with durable
+confirm-before-retire handoff.
+
+```toml
+[cluster]
+node_id = "node-a"
+xfer_listen = "192.0.2.10:8443"
+xfer_token_sha256 = "<64-hex-sha256>"
+xfer_token_file = "/etc/bloodmta/xfer.tok"
+xfer_ca_file = "/etc/bloodmta/cluster-ca.pem"
+allowed_peers = ["https://node-b.example.org:8443"]
+
+[cluster.redis]
+url = "rediss://redis.example.org:6379/0"
+password_file = "/etc/bloodmta/redis.pass"
+ca_file = "/etc/bloodmta/redis-ca.pem"
+degraded_mode = "fail_local"
+```
+
+Omit `[cluster]` to disable all multi-node workers with zero runtime overhead.
+See [Multi-Node Coordination](multi-node.md) for all settings, degraded-mode
+behavior, transfer endpoints, and Prometheus metrics.
 
 ## Direct MX isolation
 
@@ -67,6 +132,25 @@ Up to 16 resolver workers divide a total cache budget of 20,000 answers.
 This limit counts entries, not bytes. The fixed relay bypasses this pool.
 The [loopback drill](../tests/mx_budget.py) exercises 512 stalled domains,
 the filter, restart and delivery through an explicit local override.
+
+## Direct MX transport security
+
+All options default to disabled. A fixed smart host and disabled outbound
+TLS are incompatible with enabled transport policies. Both DANE modes
+require explicit loopback DNSSEC validators.
+
+```toml
+[dns]
+servers = ["127.0.0.1"]
+
+[transport_security]
+mta_sts = true
+dane = "validating"  # off, validating, strict
+tls_rpt = true
+```
+
+See [transport security](transport-security.md) for AD trust, strict mode,
+cache limits, test-only HTTPS settings and daily report export.
 
 ## Verify a fixed SMTP relay
 
@@ -94,8 +178,9 @@ The `required` mode requires encryption but does not check the peer identity.
 
 ## SMTP recipient suppression
 
-Set this optional list at the top level, before any tables. Restart after
-editing it. Omit the setting to disable the check.
+Set this optional list at the top level, before any tables. Omit the setting to
+disable the check. Changes take effect without restart on `POST /api/admin/reload/v1`
+or `SIGHUP`.
 
 ```toml
 smtp_suppressed_recipients = ["blocked@example.test", "other@example.test"]
@@ -127,6 +212,15 @@ listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
 Public Suffix List setup and license notes, `Authentication-Results` handling
 and event log fields.
 
+## Inbound PROXY protocol and outbound SOCKS5 egress
+
+Per-listener HAProxy PROXY protocol v1/v2 (`[[proxy_protocol]]` for SMTP
+listeners and `[api.proxy_protocol]` for the local HTTP API) and per-source
+outbound SOCKS5 egress (`socks5_proxy_server` and related keys on `[[source]]`)
+are off by default with zero runtime overhead when unconfigured. See
+[PROXY protocol and SOCKS5 egress](proxy-protocol-socks5.md) for trust-boundary
+rules, authentication options, STARTTLS compatibility, and Prometheus metrics.
+
 ## Bounce classification, VERP, and report processing
 
 Bounce classification (`[bounce_classifier]`), VERP return-path rewriting and
@@ -136,16 +230,44 @@ are all off by default. See [bounce classification and report processing](bounce
 for rule file syntax, forgery protection, unparseable mail handling, event
 schemas, and spool compatibility.
 
-## SMTP memory limits
+## Inbound memory limits
 
-Set `max_inbound_bytes` at the top level to limit total SMTP input and message buffer capacity
+Set `max_inbound_bytes` at the top level to limit SMTP buffer capacity and HTTP upload reservations
 across connections. The default is 268,435,456 bytes (256 MiB). Size it above `max_message` to
 leave room for socket reads and concurrent senders. The limit includes unused buffer capacity.
-TLS state, envelope addresses, replies, queued messages and HTTP requests use separate memory.
+TLS state, envelope addresses, replies, queued messages and fixed HTTP read buffers use separate memory.
 
 When a body no longer fits, the server discards it through the DATA terminator or the end of
 the current BDAT chunk and replies `452`. If even the incoming read cannot fit, it replies
 `421` and closes the connection. In both cases the client can retry later.
+
+### Large HTTP submissions
+
+The top-level `max_message` (alias `max_message_size`) limits normalized MIME,
+default 50 MiB. Specify only one spelling. In `[api]`, `max_request_bytes`
+limits the complete JSON body for validation, submission and Static injection
+(default 1 MiB, range 1024–41943040 bytes). Other routes retain their 1 MiB
+limit. Size the request for Base64 wrapping, escaped line breaks and JSON
+fields. A 25 MiB binary attachment fits in a 35 MiB message with room for
+ordinary headers. For example, add the first two settings before any tables
+and the third inside the existing API section.
+
+```toml
+max_message_size = 36700160
+max_inbound_bytes = 268435456
+
+[api]
+max_request_bytes = 41943040
+```
+
+The listener reserves six times Content-Length from `max_inbound_bytes` for
+request bytes and preparation work through completion or disconnect. A worker
+keeps its reservation until it returns. A 40 MiB upload reserves 240 MiB.
+A request over its individual limit gets 413. Insufficient shared space gives
+retryable 503 `inbound_busy`. The 16 initial 64 KiB reads are separately bounded.
+Leave additional RAM for the spool, signing, transport workers and the runtime.
+The existing 32 MiB packing ceiling is unchanged. Larger MIME stays byte-exact
+in ordinary records. Multi-recipient submissions still share a 32 MiB total.
 
 ### Aggregate outbound limits
 
@@ -233,6 +355,78 @@ shares quotas, suppression, keys and receipt storage across both POST routes.
 [Queue controls](queue-admin.md) and [monitoring](kumo-monitor.md) use a
 separate admin credential and work independently of this setting.
 
+### HTTP failure reporting
+
+Set `suppress_dsn = true` in `[api]` when you monitor terminal failures through
+JSONL or [webhooks](webhooks.md). The default is `false`. The setting applies
+to new `/v1/submissions` and `/api/inject/v1` recipients. It leaves SMTP mail
+unchanged. A bounced or expired recipient still produces the normal event
+and accounting, without queuing a separate delivery status notification to
+the envelope sender. With webhooks enabled and no retained journal, the
+webhook WAL provides durable retries. Monitor its backlog.
+
+This boolean works with either receipt mode and does not require DKIM.
+Retained event journals already suppress HTTP DSNs regardless of this
+setting. Otherwise the choice is stored per envelope and survives retries
+and restarts, including later configuration changes.
+
+## HTTP queue delivery
+
+Use a single worker. Each `[[http_delivery]]` selects an exact recipient
+domain, or the effective routing domain when a [policy](policy-hooks.md) or
+admin override sets one. Matching queues bypass SMTP and MX lookup. The
+URL always comes from configuration. Unmatched domains use ordinary SMTP
+routing. Keep the route configured until the queue drains, including across
+restarts. Removing it changes the transport for outstanding mail.
+
+```toml
+[[http_delivery]]
+domain = "scan.example.org"
+url = "https://receive.example.org/mail"
+bearer_token_env = "FORWARD_TOKEN"
+secret_env = "FORWARD_SIGNING_SECRET"
+concurrency = 2
+timeout_ms = 10000
+```
+
+The default concurrency is one per configured domain (1–16, at most 32
+workers total). Attempts count against `max_outbound` and `max_outbound_bytes`
+when set. The timeout covers DNS, connection, TLS, upload and response
+(default 10000 ms, range 100–120000). HTTPS checks the system CA chain and
+hostname. Local and special-use addresses are blocked after resolution.
+For a synthetic test with `http://127.0.0.1:8080/mail`, set
+`allow_loopback = true` explicitly. Only a loopback literal or `localhost`
+can use that exemption. Redirects are never followed.
+
+Both authentication options are optional and can be combined. Set their
+environment variables before starting the process. Missing, empty or
+multiline values fail startup. Neither value can exceed 4096 bytes.
+
+- `bearer_token_env` names an RFC 6750 bearer token. The worker sends it
+  in `Authorization` on every attempt.
+- `secret_env` names an HMAC key of at least 32 bytes. Use an independent
+  random secret per receiver. As with [webhooks](webhooks.md), verify
+  `X-BloodMTA-Signature` as `sha256=` followed by the lowercase hexadecimal
+  HMAC-SHA256 of the ASCII `X-BloodMTA-Timestamp`, a literal period and
+  the exact request body bytes. The timestamp is Unix seconds. Check its
+  freshness, compare in constant time and reject invalid requests before
+  using any supplied data. New attempts can have new signatures.
+
+Each POST carries JSON with string fields `id`, `sender`, `recipient`,
+`routing_domain` and `mime_base64`, plus the string map `meta`. Decode
+standard Base64 to get the complete signed MIME, including the locally added
+`Authentication-Results` when inbound verification ran. The worker streams
+Base64 in chunks. It signs pending messages before posting. The receiver
+must durably accept the message before replying 2xx. Deduplicate using the
+`Idempotency-Key` (the same decimal `id`) scoped to the originating spool.
+
+A 2xx response delivers, 4xx except 429 bounces, and other outcomes including
+429, 5xx, redirects, malformed responses, timeouts and network errors defer.
+The scheduler uses the usual jittered retry and expiry policy. Logs include
+the HTTP status in the reply or reason. Recovery can repeat a POST if a
+receiver accepted it before the local finish record synced. This transport
+delivers messages independently of [event webhooks](webhooks.md).
+
 ## Submission rates
 
 Set `message_rate = "100/min"` inside an individual `[[auth]]` or `[api]` section to
@@ -309,9 +503,10 @@ with the spool. Older executables may ignore holds and cancellations.
 files under `<spool>/webhooks/` without altering existing spool segment layouts.
 
 Existing spools remain readable with [compiled policy hooks](policy-hooks.md).
-Messages without policy `pool` or `meta` keep the original on-disk envelope
-encoding; messages that attach durable policy `pool` or `meta` set envelope
-flag bits 8 and 16, which older executables reject as `BadEnvelope`.
+The optional envelope fields `pool`, `meta`, `routing_domain`, `suppress_dsn`,
+and `expires_at` use flag bits 8, 16, 32, 64, and 128 respectively. Unset fields
+leave the encoding unchanged. Drain messages using a new flag before downgrading
+to a binary that rejects it as `BadEnvelope`.
 
 An optional `name` key on `[[pool]]` names a pool so compiled policy hooks can
 select it explicitly without matching `sender_domains`.

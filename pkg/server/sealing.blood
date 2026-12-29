@@ -7,8 +7,12 @@ priv struct Seal { priv socket: Waiting, priv job: mta.Unsigned }
 priv struct Sealed { priv socket: Waiting, priv result: Result<mta.Outbound, mta.Unsigned>, priv status: SplitStatus = .Ordinary }
 
 priv fn seal_work(move work: Seal, signing: Vec<dkim.Setup>, policy_hash: str) -> Sealed needs { dkim.Signer, policy.Policy } {
+    seal_work_allowing(move work, signing, policy_hash, [])
+}
+
+priv fn seal_work_allowing(move work: Seal, signing: Vec<dkim.Setup>, policy_hash: str, prior_policies: [str]) -> Sealed needs { dkim.Signer, policy.Policy } {
     let Seal { socket, job } = move work
-    Sealed { socket, result: job.sign(signing, policy_hash) }
+    Sealed { socket, result: job.sign_allowing(signing, policy_hash, prior_policies) }
 }
 
 priv fn finish_seal(mut s: Server, move answer: Sealed, now: u64, running: bool) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
@@ -22,7 +26,7 @@ priv fn finish_seal(mut s: Server, move answer: Sealed, now: u64, running: bool)
     match move result {
         .Err(job) => s.engine.sign_failed(move job, seconds(now))
         .Ok(message) => {
-            if valid && running && !s.stopping { send_envelope(mut s, i, move message, now) }
+            if valid && running && !s.stopping && !s.outbound[i].draining { send_envelope(mut s, i, move message, now) }
             else { s.engine.put_back(move message, seconds(now)) }
         }
     }
@@ -35,7 +39,7 @@ priv fn finish_seal(mut s: Server, move answer: Sealed, now: u64, running: bool)
 priv fn sign_inline(mut s: Server, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer, policy.Policy } {
     if s.seals.is_empty() { return }
     for job in move std.mem.replace(mut s.seals, Vec.new<Seal>()) {
-        let sealed = seal_work(move job, s.config.signing, s.config.signing_policy)
+        let sealed = seal_work_allowing(move job, s.config.signing, s.config.signing_policy, s.prior_policies.view_of())
         finish_seal(mut s, move sealed, now, true)
     }
 }
@@ -164,9 +168,29 @@ priv fn sealer(crew: Crew, at: u64, done: std.sync.Channel<Sealed>, armed: std.s
     }
 }
 
-priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
+priv fn sealer_live(crew: Crew, at: u64, done: std.sync.Channel<Sealed>, armed: std.sync.Atomic<bool>, wake: Option<std.sys.Waker>, live: LiveConfig) needs { dkim.Signer, std.sys.Clock, policy.Policy } {
+    let (pin, snap) = live_register_pin(live)
+    defer {
+        live_end_job(pin)
+        std.sync.Shared.release_atomic(move pin)
+    }
+    loop {
+        let .Some(job) = next_job(crew, at) else { return }
+        live_begin_job(live, pin, mut snap)
+        let answer_opt = perform_live(crew, move job, snap.config.signing, snap.config.signing_policy, snap.prior_policies.view_of(), snap.generation, live)
+        live_end_job(pin)
+        let .Some(answer) = move answer_opt else { continue }
+        if done.try_send(move answer) is .Err(_) { return }
+        if wake is .Some(signal) && claim_wake(armed) { signal.wake() }
+    }
+}
+
+priv fn dispatch_seals(mut s: Server, crew: Crew) needs { policy.Policy } fails { std.sys.IoError } {
     if s.seals.is_empty() { return }
-    let split = crew.parallel && allow_pair(mut s)
+    let parallel_ok = if crew.lanes.len() >= 2 && s.config.api is .Some(a) && a.parallel_dkim {
+        s.parallel_signing_ready
+    } else { crew.parallel }
+    let split = parallel_ok && allow_pair(mut s)
     for job in move std.mem.replace(mut s.seals, Vec.new<Seal>()) {
         if split && claim_lone(crew) {
             if assign(crew.lanes[0], move job, true) is .Some(back) { s.seals.push(move back) }
@@ -179,8 +203,8 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
 @inline priv fn with_sealers(mut s: Server, width: u64, cpus: Vec<u32>, warmer: Warmer, crew: Crew, armed: std.sync.Atomic<bool>, ahead: bool, run: |mut Server, std.sync.Channel<Sealed>, Option<std.sys.Waker>, Prefiller| -> Result<(), std.sys.IoError>) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, std.tasks.Tasks, peer.Peers, Placement, policy.Policy } fails { std.sys.IoError } {
     let wake: Option<std.sys.Waker> = if width > 0 { .Some(s.waker()?) } else { .None }
     let done = std.sync.Channel.new<Sealed>(0)
-    let signing = s.config.signing.clone()
-    let policy = s.config.signing_policy.clone()
+    let live = ensure_live_config(mut s)
+    defer release_live_config_val(move live)
     // An explicit list must be applied in full. An automatic one is a hint.
     let strict = s.config.api is .Some(api) && !api.delivery_cpus.is_empty()
     s.async_seals = width > 0
@@ -195,7 +219,9 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
         let bound = false
         if ahead { workers.push_linear(fork { run_prefiller(prefill) }) }
         if cpus.is_empty() {
-            for i in 0..width { workers.push_linear(fork { sealer(crew, i, done, armed, wake, signing, policy) }) }
+            for i in 0..width {
+                workers.push_linear(fork { sealer_live(crew, i, done, armed, wake, live) })
+            }
         } else {
             if warmer.cpu is .Some(cpu) {
                 workers.push_linear(fork {
@@ -219,7 +245,7 @@ priv fn dispatch_seals(mut s: Server, crew: Crew) fails { std.sys.IoError } {
                     if !pinned && strict { failed.store(true, .Release) }
                     let _ = ready.wait()
                     if pinned || !strict {
-                        sealer(crew, i, done, armed, wake, signing, policy)
+                        sealer_live(crew, i, done, armed, wake, live)
                         if pinned && !Placement.unpin() { failed.store(true, .Release) }
                     }
                 })

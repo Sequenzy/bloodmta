@@ -28,12 +28,14 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     if s.looking > 0 {
         for found in Lookup.finished() {
             s.looking = s.looking.saturating_sub(1)
+            if !found.policy_events.is_empty() { s.tls_events.push_bytes(found.policy_events.view_of()) }
             match found.result {
                 .Ok(route) => s.engine.routed(found.queue, route, seconds(now))
                 .Err(why) => s.engine.unroutable(found.queue, why, seconds(now))
             }
         }
     }
+    if s.delivering > 0 { drain_deliveries(mut s, now) }
     if s.authenticating > 0 { drain_inbound_auth(mut s, now) }
     if !s.config.report_receivers.is_empty() && !s.arrived.is_empty() { drain_report_arrivals(mut s, now) }
     if s.config.worker == 0 && !s.config.reuse_relay { resume_paused(mut s, now) }
@@ -41,6 +43,8 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     if !s.api_active && !s.api_ready.is_empty() { run_api(mut s, now_ms()) }
     if s.engine.pipeline_failed() { fail std.sys.io(.Invalid, "journal requires recovery") }
     now = now_ms()
+    if s.throttle is .Some(th) && th.take_wake_ready() { s.engine.unpark_throttled() }
+    if s.config.cluster is .Some(_) { pump_xfer(mut s, now) }
     if s.config.api is .Some(admin) && admin.admin_token_sha256 is .Some(_) {
         s.engine.admin_tick(now) catch { why => {
             s.disk_error = true
@@ -54,15 +58,19 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
         // unresolved() must receive an answer, so reserve room before taking it.
         while can_lookup(s) {
             let .Some((queue, domain)) = s.engine.unresolved() else { break }
+            if !s.config.http_delivery.is_empty() && bind_delivery(mut s, queue, domain) { continue }
             s.looking += 1
             Lookup.start(queue, domain)
         }
         // Check before taking a connection or spending any rate tokens.
         while can_dial(s) {
             let .Some((site, way)) = s.engine.connect(now) else { break }
-            dial_site(mut s, site, way)
+            if way.http_delivery is .Some(index) { start_delivery(mut s, site, index, now)? }
+            else { dial_site(mut s, site, way) }
         }
     }
+    notify_redis_if_needed(s)
+    sweep_handshakes(mut s, now)
     if now >= s.next_second_ms { s.next_second_ms = now + 1000; every_second(mut s, now) }
     else if s.shaping is .Some(sh) && sh.next_expiry_ms() is .Some(exp) && now >= exp {
         let expired = sh.expire(now)
@@ -117,7 +125,9 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
     let events = s.engine.take_events()
     let had_events = !events.is_empty()
     write_events(events, now, s.config.worker, mut s.event_log_failed)
+    if !s.tls_events.is_empty() { flush_tls_events(mut s) }
     if s.shaping is .Some(_) { flush_shaping_events(mut s) }
+    if !s.reload_events.is_empty() { flush_reload_events(mut s) }
     if had_events {
         let need_refresh = match s.shaping {
             .Some(sh) => {
@@ -138,7 +148,7 @@ pub fn Server.turn(mut s: Server, longest_ms: u64) needs { spool.Hardware, std.s
 priv fn can_lookup(s: Server) -> bool { s.config.lookup_slots == 0 || s.looking < s.config.lookup_slots }
 
 priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
-    if !s.seals.is_empty() || !s.waiting.is_empty() || !s.arrived.is_empty() ||
+    if s.reload_requested || !s.seals.is_empty() || !s.waiting.is_empty() || !s.arrived.is_empty() ||
         !s.rcpt_pending.is_empty() || !s.msg_pending.is_empty() || !s.api_policy_pending.is_empty() ||
         (!s.api_active && !s.api_ready.is_empty()) { return 0 }
     let wake = std.num.min(s.next_second_ms, s.next_tidy_ms)
@@ -156,6 +166,8 @@ priv fn time_to_wait(s: Server, now: u64) -> u64 needs { std.sys.Clock } {
         wake = std.num.min(wake, now.saturating_add(left))
     } else if s.engine.has_pending() { wake = std.num.min(wake, s.last_commit_ms + LINGER_MS) }
     if s.looking > 0 || s.authenticating > 0 { wake = std.num.min(wake, now + LOOKUP_MS) }
+    if s.xfer_inflight > 0 || s.xfer_jobs.any({ j => j.status == .Running }) { wake = std.num.min(wake, now + 50) }
+    if handshake_deadline(s) is .Some(dl) { wake = std.num.min(wake, dl) }
     for p in s.paused {
         if !is_paused(s, p) { continue }
         if can_resume(s, p, now) { return 0 }
@@ -248,6 +260,7 @@ priv fn poll_sockets(mut s: Server, wait_ns: u64) -> bool needs { std.tasks.Task
         let serial = (ev.token.raw & 0xFFFF_FFFF).to_u32()
         if kind == LISTENER { take_clients(mut s, at) }
         else if kind == API_LISTENER { accept_api(mut s, at) }
+        else if kind == XFER_LISTENER { accept_xfer(mut s, at) }
         else if kind == API && at < s.api_clients.len() && s.api_clients[at].link.live && s.api_clients[at].link.serial == serial {
             if s.api_clients[at].request is .Some(_) || s.api_clients[at].working {
                 if s.api_clients[at].link.reading {
@@ -369,6 +382,77 @@ priv fn answer_senders(mut s: Server, move answered: Vec<Waiting>, now: u64, saf
     }
 }
 
+/// Earliest active PROXY or SOCKS5 handshake deadline (O(1) no-op when unconfigured).
+priv fn handshake_deadline(s: Server) -> Option<u64> {
+    let api_pp = s.config.api is .Some(a) && a.proxy_protocol is .Some(_)
+    if s.proxy_slots.is_empty() && s.socks5_slots.is_empty() && !api_pp { return .None }
+    let earliest: Option<u64> = .None
+    if api_pp {
+        for i in 0..s.api_clients.len() {
+            if s.api_clients[i].link.live && s.api_clients[i].awaiting_proxy {
+                let d = s.api_clients[i].link.deadline_ms
+                earliest = .Some(std.num.min(earliest ?? d, d))
+            }
+        }
+    }
+    if !s.proxy_slots.is_empty() {
+        for i in 0..s.inbound.len() {
+            if s.inbound[i].link.live && is_awaiting_proxy(s, i) {
+                let d = s.inbound[i].link.deadline_ms
+                earliest = .Some(std.num.min(earliest ?? d, d))
+            }
+        }
+    }
+    if !s.socks5_slots.is_empty() {
+        for i in 0..s.outbound.len() {
+            if s.outbound[i].link.live && (is_socks5_handshaking(s, i) || (s.outbound[i].dialing && has_socks5_config(s, i))) {
+                let d = s.outbound[i].link.deadline_ms
+                earliest = .Some(std.num.min(earliest ?? d, d))
+            }
+        }
+    }
+    earliest
+}
+
+/// Enforces sub-second PROXY and SOCKS5 handshake deadlines promptly on every turn
+/// (zero overhead when neither feature is configured).
+priv fn sweep_handshakes(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, policy.Policy } {
+    let api_pp = s.config.api is .Some(a) && a.proxy_protocol is .Some(_)
+    if s.proxy_slots.is_empty() && s.socks5_slots.is_empty() && !api_pp { return }
+    if api_pp {
+        for i in 0..s.api_clients.len() {
+            if s.api_clients[i].link.live && s.api_clients[i].awaiting_proxy && now >= s.api_clients[i].link.deadline_ms {
+                s.proxy_rejected_timeout += 1
+                close_api(mut s, i)
+            }
+        }
+    }
+    if !s.proxy_slots.is_empty() {
+        for i in 0..s.inbound.len() {
+            if s.inbound[i].link.live && is_awaiting_proxy(s, i) && now >= s.inbound[i].link.deadline_ms {
+                s.proxy_rejected_timeout += 1
+                close_inbound(mut s, i)
+            }
+        }
+    }
+    if !s.socks5_slots.is_empty() {
+        for i in 0..s.outbound.len() {
+            if !s.outbound[i].link.live || now < s.outbound[i].link.deadline_ms { continue }
+            if is_socks5_handshaking(s, i) {
+                if s.socks5_slots[i].sent_auth { wipe_link_out(mut s.outbound[i].link) }
+                s.socks5_slots[i].active = false
+                s.socks5_slots[i].sent_auth = false
+                s.socks5_slots[i].client.wipe()
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 handshake timed out", true, now)
+            } else if s.outbound[i].dialing && has_socks5_config(s, i) {
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy connect timed out", true, now)
+            }
+        }
+    }
+}
+
 /// Ends connections that have been idle for too long.
 priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, Journal, policy.Policy } {
     if s.shaping is .Some(sh) {
@@ -383,10 +467,18 @@ priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs
         s.refresh_site_policies()
     }
     for i in 0..s.api_clients.len() {
-        if s.api_clients[i].link.live && !s.api_clients[i].working && now >= s.api_clients[i].link.deadline_ms { close_api(mut s, i) }
+        if s.api_clients[i].link.live && !s.api_clients[i].working && now >= s.api_clients[i].link.deadline_ms {
+            if s.api_clients[i].awaiting_proxy { s.proxy_rejected_timeout += 1 }
+            close_api(mut s, i)
+        }
     }
     for i in 0..s.inbound.len() {
         if !s.inbound[i].link.live || now < s.inbound[i].link.deadline_ms { continue }
+        if !s.proxy_slots.is_empty() && is_awaiting_proxy(s, i) {
+            s.proxy_rejected_timeout += 1
+            close_inbound(mut s, i)
+            continue
+        }
         let from = if s.trace_in > 0 { s.inbound[i].link.out.len() } else { 0 }
         s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Idle for too long")
         if s.trace_in > 0 && s.inbound[i].link.out.len() > from {
@@ -398,7 +490,23 @@ priv fn every_second(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs
         close_inbound(mut s, i)
     }
     for i in 0..s.outbound.len() {
-        if s.outbound[i].link.live && now >= s.outbound[i].link.deadline_ms { lose_outbound(mut s, i, "timed out", now) }
+        if s.outbound[i].link.live && now >= s.outbound[i].link.deadline_ms {
+            if !s.socks5_slots.is_empty() && is_socks5_handshaking(s, i) {
+                if s.socks5_slots[i].sent_auth { wipe_link_out(mut s.outbound[i].link) }
+                s.socks5_slots[i].active = false
+                s.socks5_slots[i].sent_auth = false
+                s.socks5_slots[i].client.wipe()
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 handshake timed out", true, now)
+                continue
+            }
+            if s.outbound[i].dialing && !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy connect timed out", true, now)
+                continue
+            }
+            lose_outbound(mut s, i, "timed out", now)
+        }
     }
     for i in 0..s.tracers.len() {
         if s.tracers[i].link.live && s.tracers[i].link.deadline_ms != 0 && now >= s.tracers[i].link.deadline_ms {
@@ -415,10 +523,20 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
     close_listeners(mut s)
     s.api_ready.clear()
     s.api_active = false
+    s.reload_requested = false
+    if s.reload_pending_client is .Some(_) {
+        finish_parked_reload(mut s, problem(503, "shutting_down", "request", true))
+    }
     close_all_tracers(mut s)
     // Flush replies for work already completed. Do not start new submissions.
     for i in 0..s.api_clients.len() {
         if !s.api_clients[i].link.live || s.api_clients[i].link.closing || s.api_clients[i].working { continue }
+        if s.api_clients[i].sending {
+            s.api_clients[i].reuse = false
+            s.api_clients[i].link.closing = true
+            flush_api(mut s, i)
+            continue
+        }
         if s.api_clients[i].request is .Some(_) {
             s.api_clients[i].request = .None
             reply_api(mut s, i, problem(503, "shutting_down", "request", true))
@@ -427,6 +545,10 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
     for i in 0..s.inbound.len() {
         // Those with a message on its way in get their answer first: see `pump_inbound`.
         if !s.inbound[i].link.live || s.inbound[i].waiting { continue }
+        if !s.proxy_slots.is_empty() && is_awaiting_proxy(s, i) {
+            close_inbound(mut s, i)
+            continue
+        }
         s.inbound[i].session.shut_down(mut s.inbound[i].link.out, "Shutting down")
         let _ = flush_link(mut s.inbound[i].link, mut s.poller, INBOUND, i)
         close_inbound(mut s, i)
@@ -436,6 +558,7 @@ pub fn Server.stop(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.Tls,
 pub fn Server.is_idle(s: Server) -> bool {
     let (a, b) = s.connections()
     a + b == 0 && s.preparing == 0 && s.sealing == 0 && s.authenticating == 0 && s.policy_in_flight == 0 &&
+        s.xfer_inflight == 0 &&
         s.rcpt_pending.is_empty() && s.msg_pending.is_empty() && s.api_policy_pending.is_empty() &&
         !s.api_clients.any({ c => c.link.live }) && s.waiting.is_empty() && s.arrived.is_empty() && !s.engine.has_pending()
 }
@@ -467,9 +590,20 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
     publish_webhooks(mut s)
     sync_webhook_acks(mut s)
     write_events(s.engine.take_events(), now, s.config.worker, mut s.event_log_failed)
+    if !s.tls_events.is_empty() { flush_tls_events(mut s) }
     if s.shaping is .Some(_) { flush_shaping_events(mut s) }
-    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, shaping, .. } = move s
+    if !s.reload_events.is_empty() { flush_reload_events(mut s) }
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, delivery_pool, shaping, live_config, throttle, redis_wake, redis_rx, xfer_work_tx, xfer_work_rx, xfer_done_rx, xfer_done_tx, .. } = move s
+    release_live_config(move live_config)
     if move shaping is .Some(sh) { sh.release() }
+    if move throttle is .Some(th) { th.release() }
+    if move redis_wake is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move redis_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_work_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_work_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_done_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_done_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    release_delivery_pool(move delivery_pool)
     release_auth_pool(move auth_pool)
     match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
@@ -482,8 +616,17 @@ pub fn Server.finish(move s: Server) -> u64 needs { spool.Hardware, std.sys.Fs, 
 /// Closes everything without a commit, as a crash would.
 pub fn Server.stop_now(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     close_sockets(mut s)
-    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, shaping, .. } = move s
+    let Server { engine, webhooks, worker_quotas, worker_log_failure, auth_pool, delivery_pool, shaping, live_config, throttle, redis_wake, redis_rx, xfer_work_tx, xfer_work_rx, xfer_done_rx, xfer_done_tx, .. } = move s
+    release_live_config(move live_config)
     if move shaping is .Some(sh) { sh.release() }
+    if move throttle is .Some(th) { th.release() }
+    if move redis_wake is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move redis_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_work_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_work_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    if move xfer_done_tx is .Some(sk) { std.sync.Sink.release(move sk) }
+    if move xfer_done_rx is .Some(ch) { std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    release_delivery_pool(move delivery_pool)
     release_auth_pool(move auth_pool)
     match move webhooks { .Some(wh) => release_webhook_state(move wh), .None => {} }
     match move worker_log_failure { .Some(failed) => std.sync.Shared.release_atomic(move failed), .None => {} }
@@ -495,8 +638,18 @@ priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.T
     close_listeners(mut s)
     close_all_tracers(mut s)
     for i in 0..s.api_clients.len() { close_api(mut s, i) }
-    for client in mut s.inbound { client.session.wipe_input(); close_link(mut client.link, mut s.poller) }
-    for i in 0..s.outbound.len() { close_link(mut s.outbound[i].link, mut s.poller) }
+    for i in 0..s.inbound.len() {
+        s.inbound[i].session.wipe_input()
+        close_link(mut s.inbound[i].link, mut s.poller)
+        if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, i) }
+    }
+    for i in 0..s.outbound.len() {
+        if !s.socks5_slots.is_empty() && i < s.socks5_slots.len() && s.socks5_slots[i].sent_auth {
+            wipe_link_out(mut s.outbound[i].link)
+        }
+        close_link(mut s.outbound[i].link, mut s.poller)
+        if !s.socks5_slots.is_empty() { clear_socks5_slot(mut s, i) }
+    }
     let _ = try std.sys.Poll.close(mut s.poller)
 }
 
@@ -504,6 +657,7 @@ priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Poll, secure.T
 /// in commits. A persistent HTTP client needs time to return with its next
 /// POST before the loop starts a blocking signature.
 priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, dkim.Signer, policy.Policy } {
+    if policy.Policy.active().async_inbound && policy.Policy.active().message { return }
     let width = crew.lanes.len()
     if s.sealing <= width || now < s.last_commit_ms + 3 || s.stopping { return }
     let .Some(api) = s.config.api else { return }
@@ -517,7 +671,7 @@ priv fn help_sign(mut s: Server, crew: Crew, now: u64) needs { std.sys.Fs, spool
         s.sealing < width * 2 || crew.backlog.len() < width ||
         s.engine.has_pending() && now + 2 >= s.last_commit_ms + LINGER_MS) { return }
     if crew.backlog.try_recv() is .Ok(job) {
-        let answer = seal_work(move job, s.config.signing, s.config.signing_policy)
+        let answer = seal_work_allowing(move job, s.config.signing, s.config.signing_policy, s.prior_policies.view_of())
         finish_seal(mut s, move answer, now, true)
     }
 }
