@@ -866,6 +866,53 @@ static void test_security_regressions(void) {
         assert(rc == -3 || rc == -4 || rc == -5);
         blodmta_lua_free(vm);
     }
+
+    /* 24. R7 edge cases: string.byte float/string/nil indices, malformed %..s format, NUL/invalid pack formats */
+    static const char s_pack_valid_and_pcall[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  assert(string.pack('\\0c99999999') == '')\n"
+        "  local ok1 = pcall(string.pack, 'Xc99999999')\n"
+        "  local ok2 = pcall(string.pack, '%c99999999', '')\n"
+        "  local ok3 = pcall(string.pack, 'c99999999')\n"
+        "  assert(not ok1 and not ok2 and not ok3)\n"
+        "  local big = string.rep('A', 100000)\n"
+        "  assert(string.sub(big, 1.0, 5.0) == 'AAAAA')\n"
+        "  assert(string.sub(big, '1', '5') == 'AAAAA')\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_pack_valid_and_pcall, sizeof(s_pack_valid_and_pcall) - 1,
+                           (const uint8_t *)"r7a.lua", 7, 200000, 16 * 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 0 && blodmta_lua_is_poisoned(vm) == 0);
+    blodmta_lua_free(vm);
+
+    static const char s_r7_byte_float[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local big = string.rep('A', 120000)\n"
+        "  for i = 1, 20 do string.byte(big, 1, 100000.0) end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_r7_byte_float, sizeof(s_r7_byte_float) - 1,
+                           (const uint8_t *)"r7b.lua", 7, 200000, 16 * 1024 * 1024, 0, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3);
+    blodmta_lua_free(vm);
+
+    static const char s_r7_fmt_malformed[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local big = string.rep('x', 2000000)\n"
+        "  local obj = setmetatable({}, { __tostring = function() return big end })\n"
+        "  for i = 1, 20 do pcall(string.format, '%..s', obj) end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_r7_fmt_malformed, sizeof(s_r7_fmt_malformed) - 1,
+                           (const uint8_t *)"r7c.lua", 7, 200000, 16 * 1024 * 1024, 0, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3);
+    blodmta_lua_free(vm);
 }
 
 int main(void) {
