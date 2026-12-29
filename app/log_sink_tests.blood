@@ -1,0 +1,85 @@
+namespace bloodmta
+
+priv fn log_sink_base_toml() -> str {
+    "hostname = \"mx.example.org\"\nlisten = [\"127.0.0.1:2525\"]\nrelay_from = [\"127.0.0.1\"]\nspool = \"/tmp/spool\"\n"
+}
+
+test "parse_config parses Kafka, AMQP, and NATS [[log_sink]] sections" {
+    provide { std.sys.MemFs } {
+        let cfg = "${log_sink_base_toml()}\n[[log_sink]]\nname = \"k1\"\nkind = \"kafka\"\nbrokers = [\"127.0.0.1:9092\", \"192.0.2.10:9093\"]\ntopic = \"mail.events\"\nacks = \"all\"\npartition_key = \"domain\"\nsasl_mechanism = \"scram-sha-256\"\nusername = \"mta\"\npassword_env = \"KAFKA_PW\"\nevents = [\"delivered\", \"bounced\"]\nbatch_size = 50\nflush_ms = 250\n\n[[log_sink]]\nname = \"a1\"\nkind = \"amqp\"\nurl = \"amqp://127.0.0.1:5672/%2f\"\nexchange = \"mail\"\nrouting_key = \"events.{type}\"\nconfirm = true\nusername = \"mta\"\npassword_env = \"AMQP_PW\"\n\n[[log_sink]]\nname = \"n1\"\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"mail.{type}\"\njetstream = true\ntoken_env = \"NATS_TOK\"\n"
+        let s = parse_config_env(cfg, { name =>
+            if name == "KAFKA_PW" { .Some("kafka-pass-123") }
+            else if name == "AMQP_PW" { .Some("amqp-pass-456") }
+            else if name == "NATS_TOK" { .Some("nats-token-789") }
+            else { .None }
+        })?
+        assert s.server.log_sinks.len() == 3
+        let k = s.server.log_sinks[0]
+        assert k.name == "k1" && k.kind == .Kafka && k.brokers.len() == 2 && k.topic == "mail.events"
+        assert k.acks == .All && k.partition_key == .Domain && k.sasl_mechanism == .ScramSha256
+        assert k.batch_size == 50 && k.flush_ms == 250 && k.events.len() == 2
+        assert std.bytes.eq(k.password.view_of(), b"kafka-pass-123")
+
+        let a = s.server.log_sinks[1]
+        assert a.name == "a1" && a.kind == .Amqp && a.vhost == "/" && a.exchange == "mail" && a.confirm
+        assert std.bytes.eq(a.password.view_of(), b"amqp-pass-456")
+
+        let n = s.server.log_sinks[2]
+        assert n.name == "n1" && n.kind == .Nats && n.subject == "mail.{type}" && n.jetstream
+        assert std.bytes.eq(n.token.view_of(), b"nats-token-789")
+    }
+}
+
+test "[[log_sink]] resolves Vault secrets and redacts errors" {
+    provide { std.sys.MemFs } {
+        let cfg = "${log_sink_base_toml()}\n[vault]\naddress = \"https://vault.example.org:8200\"\ntoken_env = \"VAULT_TOK\"\n\n[[log_sink]]\nname = \"nats-v\"\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"mail.events\"\ntoken_vault = \"vault:mta/nats#token\"\n"
+        let ok_settings = parse_config_env_vault(cfg, { name =>
+            if name == "VAULT_TOK" { .Some("hvs.super-secret-vault-token") } else { .None }
+        }, false, { _, _, spec =>
+            assert spec.path == "mta/nats" && spec.field == "token"
+            .Ok(std.bytes.of_str("vault-nats-token-value"))
+        })?
+        assert ok_settings.server.log_sinks.len() == 1
+        assert std.bytes.eq(ok_settings.server.log_sinks[0].token.view_of(), b"vault-nats-token-value")
+
+        // Vault error containing raw Vault token must be redacted.
+        let err_res = try parse_config_env_vault(cfg, { name =>
+            if name == "VAULT_TOK" { .Some("hvs.super-secret-vault-token") } else { .None }
+        }, false, { _, _, _ =>
+            .Err(.Network { why: "failed with hvs.super-secret-vault-token" })
+        })
+        let .Err(ConfigError { why, vault: is_v, .. }) = err_res else { assert false; return }
+        assert is_v
+        assert !why.contains("hvs.super-secret-vault-token")
+    }
+}
+
+test "[[log_sink]] rejects invalid configs, embedded URL credentials, and reload mutations" {
+    provide { std.sys.MemFs } {
+        let bad_cases = [
+            // Unknown kind
+            "${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"sqs\"\n",
+            // Embedded AMQP credentials
+            "${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"amqp\"\nurl = \"amqp://user:pass@127.0.0.1:5672/\"\nrouting_key = \"q\"\n",
+            // Embedded NATS credentials
+            "${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"nats\"\nurl = \"nats://tok@127.0.0.1:4222\"\nsubject = \"ev\"\n",
+            // Kafka SASL missing password
+            "${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"kafka\"\nbrokers = [\"127.0.0.1:9092\"]\ntopic = \"ev\"\nsasl_mechanism = \"plain\"\nusername = \"u\"\n",
+            // NATS combining token and username
+            "${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"ev\"\nusername = \"u\"\npassword_env = \"P\"\ntoken_env = \"T\"\n",
+            // TLS=false conflicting with amqps://
+            "${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"amqp\"\nurl = \"amqps://127.0.0.1:5671/\"\ntls = false\nrouting_key = \"q\"\n",
+            // Multi-worker + log_sink rejected
+            "workers = 2\nsmart_host = \"127.0.0.1\"\n${log_sink_base_toml()}\n[[log_sink]]\nname = \"x\"\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"ev\"\n",
+        ]
+        for bad in bad_cases {
+            assert (try parse_config_env(bad, { _ => .Some("val") })) is .Err(_)
+        }
+
+        // RestartBaseline rejects changing [[log_sink]] on live reload.
+        let c1 = parse_config("${log_sink_base_toml()}\n[[log_sink]]\nname = \"n1\"\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"mail.a\"\n")?
+        let c2 = parse_config("${log_sink_base_toml()}\n[[log_sink]]\nname = \"n1\"\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"mail.b\"\n")?
+        let diff = check_restart_only(c1.baseline, c2.baseline)
+        assert diff is .Some((field, _)) && field == "log_sink"
+    }
+}

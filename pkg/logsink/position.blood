@@ -1,0 +1,126 @@
+/// Durable per-sink consumer positions under `<spool>/log-sinks/consumers/<name>.json`.
+///
+/// Mirrors `webhook.ConsumerPosition` and registers `sink.<name>` with BloodMTA's
+/// retained-journal `event-ack-v1` table so compaction and cleanup never reclaim
+/// events still unacknowledged by any configured external log sink.
+namespace logsink
+
+pub const SOURCE_JOURNAL: str = "event_journal"
+pub const SOURCE_WAL: str = "sink_wal"
+
+@derive(Eq, Show, std.Json)
+pub struct ConsumerPosition {
+    pub version: u32 = 1
+    pub sink: str
+    /// Consumer ID registered with journal cleanup (`"sink.<name>"`).
+    pub consumer: str = ""
+    /// Either `"event_journal"` (retained spool segments) or `"sink_wal"`.
+    pub source: str
+    pub stream: str = ""
+    /// Segment ID (1-based) containing the last acknowledged event, or 0 if none yet.
+    pub acknowledged_segment: u64 = 0
+    /// Byte offset immediately after the last acknowledged record within `acknowledged_segment`.
+    pub acknowledged_offset: u64 = 0
+    /// Total raw records acknowledged (matches `HistoryCursor.position()` and `Store.ack_position()`).
+    pub acknowledged_cursor: u64 = 0
+    /// Total events acknowledged by this sink.
+    pub acknowledged_event_seq: u64 = 0
+    /// Byte offset acknowledged in the optional retained-journal admin-action sidecar.
+    pub acknowledged_admin_offset: u64 = 0
+    /// Unix milliseconds when this checkpoint was last updated.
+    pub updated_ms: u64 = 0
+}
+
+pub fn sinks_dir(spool_dir: str) -> str { std.path.join(spool_dir, "log-sinks") }
+pub fn consumers_dir(spool_dir: str) -> str { std.path.join(sinks_dir(spool_dir), "consumers") }
+pub fn wal_dir(spool_dir: str) -> str { std.path.join(sinks_dir(spool_dir), "wal") }
+pub fn consumer_path(spool_dir: str, name: str) -> str {
+    std.path.join(consumers_dir(spool_dir), "$name.json")
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.create_dir_mode(path, 448)) is .Err(why) && why.kind != .Exists { fail why }
+}
+
+/// Ensures `<spool>/log-sinks` and its private subdirectories exist.
+pub fn ensure_sink_dirs(spool_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_private_dir(sinks_dir(spool_dir))?
+    ensure_private_dir(consumers_dir(spool_dir))?
+}
+
+/// Durably saves one sink's acknowledged position using atomic temp-file replacement + sync.
+pub fn save_consumer_position(spool_dir: str, pos: ConsumerPosition) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_sink_dirs(spool_dir)?
+    let normalized = if pos.consumer.is_empty() {
+        ConsumerPosition { consumer: consumer_name(pos.sink), ..pos.clone() }
+    } else { pos.clone() }
+    let path = consumer_path(spool_dir, normalized.sink)
+    let json = "${std.json.encode(normalized)}\n"
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(std.bytes.of_str(json)) catch { why => { file.abort(); fail why } }
+    file.commit_durable(.Stable)?
+}
+
+/// Loads one sink's durable acknowledged position, or `.None` if it has not been created yet.
+pub fn load_consumer_position(spool_dir: str, name: str) -> Option<ConsumerPosition> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = consumer_path(spool_dir, name)
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Err(why) {
+        if why.kind == .NotFound { return .None }
+        fail why.clone()
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536)?
+    let text = raw.to_str() catch { _ => fail std.sys.io(.Invalid, path) }
+    let pos = std.json.decode<ConsumerPosition>(text) catch { _ => fail std.sys.io(.Invalid, path) }
+    if pos.version != 1 || pos.sink != name { fail std.sys.io(.Invalid, path) }
+    .Some(move pos)
+}
+
+/// Reads all persisted log sink consumer positions under `<spool>/log-sinks/consumers/`.
+pub fn read_consumer_positions(spool_dir: str) -> Vec<ConsumerPosition> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = consumers_dir(spool_dir)
+    let entries = std.sys.Fs.list(dir) catch {
+        why => {
+            if why.kind == .NotFound { return [] }
+            fail why
+        }
+    }
+    let out = Vec.new<ConsumerPosition>()
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let name = entry.name[0..entry.name.len() - 5]
+        if !valid_sink_name(name) { continue }
+        if load_consumer_position(spool_dir, name)? is .Some(pos) {
+            out.push(move pos)
+        }
+    }
+    out
+}
+
+/// Returns the lowest `acknowledged_segment` across all `expected_sinks` consuming
+/// the retained event journal (`source == "event_journal"`).
+pub fn journal_ack_floor(spool_dir: str, expected_sinks: [str]) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected_sinks.is_empty() { return .None }
+    let floor = std.u64.MAX
+    for name in expected_sinks {
+        let .Some(pos) = load_consumer_position(spool_dir, name)? else { return .Some(0) }
+        if pos.source != SOURCE_JOURNAL { continue }
+        floor = std.num.min(floor, pos.acknowledged_segment)
+    }
+    if floor == std.u64.MAX { return .None }
+    .Some(floor)
+}
+
+/// Returns the lowest `acknowledged_cursor` across all `expected_sinks` consuming
+/// the retained event journal (`source == "event_journal"`).
+pub fn journal_ack_cursor_floor(spool_dir: str, expected_sinks: [str]) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected_sinks.is_empty() { return .None }
+    let floor = std.u64.MAX
+    for name in expected_sinks {
+        let .Some(pos) = load_consumer_position(spool_dir, name)? else { return .Some(0) }
+        if pos.source != SOURCE_JOURNAL { continue }
+        floor = std.num.min(floor, pos.acknowledged_cursor)
+    }
+    if floor == std.u64.MAX { return .None }
+    .Some(floor)
+}

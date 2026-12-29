@@ -33,6 +33,7 @@ real sockets.
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
 | `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer`, `dkim.Verifier` and `secure.Tls` | FFI |
 | `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs, .Random]` |
+| `pkg/logsink` | External log sink config, durable `sink.<name>` positions, and pure-Blood Kafka, AMQP 0-9-1, and NATS/JetStream codecs | `[.Fs, .Random]` |
 | `pkg/vault` | HashiCorp Vault URL/reference validation, strict HTTP/1.1 framing (redirect refusal), KV v1/v2 and AppRole JSON parsers, lease tracking, TTL cache, and redaction | `[]` |
 | `pkg/mta` | engine and scheduling without sockets | `[.Fs, .Random]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
