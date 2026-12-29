@@ -105,7 +105,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
 - [x] [ARC (RFC 8617) verification & sealing and DMARC `rua`/`ruf` reporting](docs/arc-and-complaints.md)
 - [x] [HAProxy PROXY protocol and SOCKS5 egress](docs/proxy-protocol-socks5.md) (per-listener inbound PROXY v1/v2 with fail-closed `trusted_proxies` CIDRs and per-source non-blocking outbound RFC 1928/1929 SOCKS5 with auth, remote DNS, and STARTTLS)
-- [ ] Log sinks: Kafka, AMQP, NATS
+- [x] [External log sinks: Kafka, AMQP 0-9-1, and NATS](docs/external-log-sinks.md) (native pure-Blood Kafka binary producer with RecordBatch v2/CRC32C/SASL PLAIN & SCRAM-SHA-256, AMQP 0-9-1 with publisher confirms, NATS Core + JetStream acked publish, TLS/Vault secret loading, durable `sink.<name>` retained-journal cursors, Prometheus metrics, and zero overhead when disabled)
 - [x] [Secrets from Vault](docs/vault-secrets.md) (HashiCorp Vault KV v1/v2 over verified HTTPS, token and lease-aware AppRole auth, redirect refusal, TTL cache with live-reload invalidation, atomic DKIM key rotation with outage rollback, and secret-source integration for DKIM, TLS, webhooks, HTTP delivery, SOCKS5, and Redis)
 - [ ] LMTP delivery
 
