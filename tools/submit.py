@@ -169,6 +169,10 @@ def decode(command, status, data, token, keys=None):
                 if type(result["kumo_static"]) is not bool:
                     invalid_response()
                 capabilities["kumo_static"] = result["kumo_static"]
+            if "templates" in result:
+                if type(result["templates"]) is not bool:
+                    invalid_response()
+                capabilities["templates"] = result["templates"]
             return capabilities
     invalid_response()
 

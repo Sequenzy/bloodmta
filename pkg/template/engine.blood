@@ -1,0 +1,1259 @@
+/// Bounded safe MiniJinja / KumoMTA-compatible template compiler and evaluator.
+/// Supports variables, dotted & bracket access, defaults, conditionals, loops,
+/// safe filters, HTML escaping, and strict header-injection protection.
+namespace template
+
+pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144
+pub const DEFAULT_MAX_AST_NODES: u64 = 2048
+pub const DEFAULT_MAX_PARSE_DEPTH: u64 = 16
+pub const DEFAULT_MAX_STEPS: u64 = 10_000
+pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 1_000
+pub const DEFAULT_MAX_NESTING_DEPTH: u64 = 16
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 262_144
+pub const DEFAULT_MAX_LOCALS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_source_bytes: u64 = DEFAULT_MAX_SOURCE_BYTES
+    pub max_ast_nodes: u64 = DEFAULT_MAX_AST_NODES
+    pub max_parse_depth: u64 = DEFAULT_MAX_PARSE_DEPTH
+    pub max_steps: u64 = DEFAULT_MAX_STEPS
+    pub max_loop_iterations: u64 = DEFAULT_MAX_LOOP_ITERATIONS
+    pub max_nesting_depth: u64 = DEFAULT_MAX_NESTING_DEPTH
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+}
+
+@derive(Copy, Eq, Show)
+pub enum EscapeMode {
+    /// Plain text output (e.g. text/plain bodies).
+    None,
+    /// MiniJinja HtmlEscape (`&`, `<`, `>`, `"`, `'`, `/`) unless `| safe`.
+    Html,
+    /// Single header value (Subject, custom header value, display name):
+    /// rejects CR, LF, NUL, DEL, and ASCII control chars in both literals and values.
+    HeaderValue,
+    /// Raw MIME header section before blank line: preserves literal header CRLFs
+    /// in template source while rejecting CR, LF, NUL, DEL, and ASCII control chars
+    /// in all substituted expressions so user data cannot inject headers.
+    RawHeaderBlock,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub escape: EscapeMode = .None
+    pub limits: Limits = Limits {}
+    pub strict_undefined: bool = false
+}
+
+@derive(Eq, Show)
+pub enum TemplateError {
+    SourceTooLarge,
+    Syntax { detail: str },
+    DepthLimit,
+    NodeLimit,
+    StepLimit,
+    LoopLimit,
+    OutputLimit,
+    HeaderInjection,
+    Undefined { name: str },
+    BadFilter { name: str },
+    BadValue { detail: str },
+}
+
+/// Sanitizes an untrusted string for safe single-line header use by replacing
+/// CR, LF, NUL, DEL, and other ASCII control characters with spaces.
+/// Note: BloodMTA's HTTP submission pipeline strictly rejects header injection
+/// rather than silently rewriting; this helper is provided for callers needing sanitization.
+pub fn sanitize_header_value(value: str) -> str {
+    let bytes: [u8] = value
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for c in bytes {
+        if c == '\r' || c == '\n' || c == 0u8 || c < 32u8 || c == 127u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Checks that `s` contains no header-injection bytes (CR, LF, NUL, DEL, or controls < 0x20).
+pub fn check_header_safe(s: str) fails { TemplateError } {
+    let bytes: [u8] = s
+    for c in bytes {
+        if c == '\r' || c == '\n' || c == 0u8 || c < 32u8 || c == 127u8 {
+            fail .HeaderInjection
+        }
+    }
+}
+
+/// Appends MiniJinja-compatible HTML-escaped bytes (`&`, `<`, `>`, `"`, `'`, `/`).
+pub fn push_html_escaped(mut out: std.bytes.Bytes, s: str, max_out: u64) fails { TemplateError } {
+    let bytes: [u8] = s
+    let from = 0u64
+    for i in 0..bytes.len {
+        let repl = match bytes[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#x27;"
+            '/' => "&#x2f;"
+            _ => continue
+        }
+        let plain = i - from
+        if out.len() + plain + repl.len() > max_out { fail .OutputLimit }
+        if plain > 0 { out.push_bytes(bytes[from..i]) }
+        out.push_str(repl)
+        from = i + 1
+    }
+    let tail = bytes.len - from
+    if out.len() + tail > max_out { fail .OutputLimit }
+    if tail > 0 { out.push_bytes(bytes[from..bytes.len]) }
+}
+
+/// Percent-encodes UTF-8 bytes per RFC 3986 unreserved set for safe URL query values.
+pub fn push_url_encoded(mut out: std.bytes.Bytes, s: str, max_out: u64) fails { TemplateError } {
+    let hex: [u8] = "0123456789ABCDEF"
+    let bytes: [u8] = s
+    for c in bytes {
+        let unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            if out.len() + 1 > max_out { fail .OutputLimit }
+            out.push_byte(c)
+        } else {
+            if out.len() + 3 > max_out { fail .OutputLimit }
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15u8).to_u64()])
+        }
+    }
+}
+
+// ---------- Lexer (template chunks) ----------
+
+priv enum Chunk {
+    Text { s: str },
+    Var { body: str, trim_left: bool, trim_right: bool },
+    Tag { body: str, trim_left: bool, trim_right: bool },
+    Comment { trim_left: bool, trim_right: bool },
+}
+
+priv fn trim_trailing_ws(s: str) -> str {
+    let bytes: [u8] = s
+    let end = bytes.len
+    while end > 0 {
+        let c = bytes[end - 1]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { end -= 1 } else { break }
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_leading_ws(s: str) -> str {
+    let bytes: [u8] = s
+    let start = 0u64
+    while start < bytes.len {
+        let c = bytes[start]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { start += 1 } else { break }
+    }
+    s[start..bytes.len].clone()
+}
+
+/// Finds the matching closing delimiter (`}}`, `%}`, or `#}`) outside quoted strings.
+priv fn find_tag_close(bytes: [u8], from: u64, close_first: u8) -> Option<u64> {
+    let i = from
+    let quote: u8 = 0u8
+    while i + 1 < bytes.len {
+        let c = bytes[i]
+        if quote != 0u8 {
+            if c == '\\' && i + 2 < bytes.len { i += 2; continue }
+            if c == quote { quote = 0u8 }
+            i += 1
+            continue
+        }
+        if close_first != '#' && (c == '"' || c == '\'') {
+            quote = c
+            i += 1
+            continue
+        }
+        if c == close_first && bytes[i + 1] == '}' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_raw_tag(body: str) -> bool { body.trim() == "raw" }
+
+/// Matches `{%[-]? [ \t\r\n]* endraw [ \t\r\n]* [-]?%}` at `at` in O(1) bounded steps
+/// without scanning ahead or allocating, preventing quadratic behavior inside raw blocks.
+priv fn match_endraw_at(bytes: [u8], at: u64) -> Option<(u64, bool, bool)> {
+    if at + 10 > bytes.len || bytes[at] != '{' || bytes[at + 1] != '%' { return .None }
+    let i = at + 2
+    let trim_l = i < bytes.len && bytes[i] == '-'
+    if trim_l { i += 1 }
+    let ws_limit = std.num.min(bytes.len, i + 64)
+    while i < ws_limit && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+    if i + 6 > bytes.len || !std.bytes.eq(bytes[i..i + 6], b"endraw") { return .None }
+    i += 6
+    let ws2_limit = std.num.min(bytes.len, i + 64)
+    while i < ws2_limit && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') { i += 1 }
+    let trim_r = i < bytes.len && bytes[i] == '-'
+    if trim_r { i += 1 }
+    if i + 1 < bytes.len && bytes[i] == '%' && bytes[i + 1] == '}' {
+        return .Some((i + 2, trim_l, trim_r))
+    }
+    .None
+}
+
+priv fn tokenize_template(source: str, limits: Limits) -> Vec<Chunk> fails { TemplateError } {
+    let bytes: [u8] = source
+    if bytes.len > limits.max_source_bytes { fail .SourceTooLarge }
+    let raw_chunks = Vec.new<Chunk>()
+    let at = 0u64
+    let text_start = 0u64
+    let in_raw = false
+    while at < bytes.len {
+        if raw_chunks.len() > limits.max_ast_nodes * 2 { fail .NodeLimit }
+        if bytes[at] == '{' && at + 1 < bytes.len {
+            let next = bytes[at + 1]
+            if in_raw {
+                if next == '%' {
+                    if match_endraw_at(bytes, at) is .Some((after, trim_l, trim_r)) {
+                        if at > text_start {
+                            raw_chunks.push(.Text { s: source[text_start..at].clone() })
+                        }
+                        raw_chunks.push(.Comment { trim_left: trim_l, trim_right: trim_r })
+                        in_raw = false
+                        at = after
+                        text_start = at
+                        continue
+                    }
+                    at += 2
+                    continue
+                }
+                at += 1
+                continue
+            }
+            if next == '{' || next == '%' || next == '#' {
+                let close_first: u8 = if next == '{' { '}' } else { next }
+                if at > text_start {
+                    raw_chunks.push(.Text { s: source[text_start..at].clone() })
+                }
+                let .Some(end_pos) = find_tag_close(bytes, at + 2, close_first) else {
+                    fail .Syntax { detail: "unclosed template delimiter" }
+                }
+                let inner_start = at + 2
+                let inner_end = end_pos
+                let trim_l = inner_start < inner_end && bytes[inner_start] == '-'
+                if trim_l { inner_start += 1 }
+                let trim_r = inner_end > inner_start && bytes[inner_end - 1] == '-'
+                if trim_r { inner_end -= 1 }
+                let body = source[inner_start..inner_end].clone()
+                if next == '{' {
+                    raw_chunks.push(.Var { body, trim_left: trim_l, trim_right: trim_r })
+                } else if next == '%' {
+                    if is_raw_tag(body) {
+                        raw_chunks.push(.Comment { trim_left: trim_l, trim_right: trim_r })
+                        in_raw = true
+                    } else {
+                        raw_chunks.push(.Tag { body, trim_left: trim_l, trim_right: trim_r })
+                    }
+                } else {
+                    raw_chunks.push(.Comment { trim_left: trim_l, trim_right: trim_r })
+                }
+                at = end_pos + 2
+                text_start = at
+                continue
+            }
+        }
+        at += 1
+    }
+    if in_raw { fail .Syntax { detail: "unclosed raw block" } }
+    if text_start < bytes.len {
+        raw_chunks.push(.Text { s: source[text_start..bytes.len].clone() })
+    }
+    // Apply Jinja whitespace trimming markers (`{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}`).
+    let out = Vec.with_capacity<Chunk>(raw_chunks.len())
+    let pending_trim_right = false
+    for chunk in move raw_chunks {
+        match move chunk {
+            .Text { s } => {
+                let text = if pending_trim_right { trim_leading_ws(s) } else { s }
+                pending_trim_right = false
+                if !text.is_empty() { out.push(.Text { s: text }) }
+            }
+            .Var { body, trim_left, trim_right } => {
+                if trim_left && !out.is_empty() {
+                    let last = out.len() - 1
+                    if out[last] is .Text { s } {
+                        let trimmed = trim_trailing_ws(s)
+                        if trimmed.is_empty() { let _ = try out.pop() }
+                        else { out[last] = .Text { s: trimmed } }
+                    }
+                }
+                out.push(.Var { body, trim_left, trim_right })
+                pending_trim_right = trim_right
+            }
+            .Tag { body, trim_left, trim_right } => {
+                if trim_left && !out.is_empty() {
+                    let last = out.len() - 1
+                    if out[last] is .Text { s } {
+                        let trimmed = trim_trailing_ws(s)
+                        if trimmed.is_empty() { let _ = try out.pop() }
+                        else { out[last] = .Text { s: trimmed } }
+                    }
+                }
+                out.push(.Tag { body, trim_left, trim_right })
+                pending_trim_right = trim_right
+            }
+            .Comment { trim_left, trim_right } => {
+                if trim_left && !out.is_empty() {
+                    let last = out.len() - 1
+                    if out[last] is .Text { s } {
+                        let trimmed = trim_trailing_ws(s)
+                        if trimmed.is_empty() { let _ = try out.pop() }
+                        else { out[last] = .Text { s: trimmed } }
+                    }
+                }
+                pending_trim_right = trim_right
+            }
+        }
+    }
+    out
+}
+
+// ---------- Expression Lexer ----------
+
+@derive(Eq, Show)
+priv enum Tok {
+    Ident { s: str },
+    Str { s: str },
+    Int { n: i64 },
+    Dot,
+    Comma,
+    Pipe,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Eq,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Tilde,
+    End,
+}
+
+priv fn lex_expr(src: str) -> Vec<Tok> fails { TemplateError } {
+    let bytes: [u8] = src
+    let out = Vec.new<Tok>()
+    let i = 0u64
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue }
+        if c == '.' { out.push(.Dot); i += 1; continue }
+        if c == ',' { out.push(.Comma); i += 1; continue }
+        if c == '|' { out.push(.Pipe); i += 1; continue }
+        if c == '(' { out.push(.LParen); i += 1; continue }
+        if c == ')' { out.push(.RParen); i += 1; continue }
+        if c == '[' { out.push(.LBracket); i += 1; continue }
+        if c == ']' { out.push(.RBracket); i += 1; continue }
+        if c == '~' { out.push(.Tilde); i += 1; continue }
+        if c == '=' {
+            if i + 1 < bytes.len && bytes[i + 1] == '=' { out.push(.EqEq); i += 2 }
+            else { out.push(.Eq); i += 1 }
+            continue
+        }
+        if c == '!' {
+            if i + 1 < bytes.len && bytes[i + 1] == '=' { out.push(.NotEq); i += 2; continue }
+            fail .Syntax { detail: "unexpected '!'" }
+        }
+        if c == '<' {
+            if i + 1 < bytes.len && bytes[i + 1] == '=' { out.push(.Le); i += 2 }
+            else { out.push(.Lt); i += 1 }
+            continue
+        }
+        if c == '>' {
+            if i + 1 < bytes.len && bytes[i + 1] == '=' { out.push(.Ge); i += 2 }
+            else { out.push(.Gt); i += 1 }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let quote = c
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < bytes.len {
+                let ch = bytes[i]
+                if ch == quote { i += 1; closed = true; break }
+                if ch == '\\' {
+                    if i + 1 >= bytes.len { fail .Syntax { detail: "unterminated escape in string" } }
+                    let esc = bytes[i + 1]
+                    match esc {
+                        'n' => buf.push_byte('\n')
+                        'r' => buf.push_byte('\r')
+                        't' => buf.push_byte('\t')
+                        '\\' => buf.push_byte('\\')
+                        '"' => buf.push_byte('"')
+                        '\'' => buf.push_byte('\'')
+                        _ => fail .Syntax { detail: "unsupported escape sequence" }
+                    }
+                    i += 2
+                    continue
+                }
+                if ch == 0u8 { fail .Syntax { detail: "NUL in string literal" } }
+                buf.push_byte(ch)
+                i += 1
+            }
+            if !closed { fail .Syntax { detail: "unterminated string literal" } }
+            let text = buf.to_str() catch { _ => fail .Syntax { detail: "invalid UTF-8 in string literal" } }
+            out.push(.Str { s: text })
+            continue
+        }
+        if (c >= '0' && c <= '9') || (c == '-' && i + 1 < bytes.len && bytes[i + 1] >= '0' && bytes[i + 1] <= '9') {
+            let start = i
+            if c == '-' { i += 1 }
+            while i < bytes.len && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+            let n = std.num.parse_i64(src[start..i]) catch { _ => fail .Syntax { detail: "integer literal out of range" } }
+            out.push(.Int { n })
+            continue
+        }
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+            let start = i
+            while i < bytes.len {
+                let ch = bytes[i]
+                if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+                    i += 1
+                } else { break }
+            }
+            let ident = src[start..i].clone()
+            if ident.len() > 64 || ident.starts_with("__") {
+                fail .Syntax { detail: "disallowed identifier" }
+            }
+            out.push(.Ident { s: ident })
+            continue
+        }
+        fail .Syntax { detail: "unexpected character in expression" }
+    }
+    out.push(.End)
+    out
+}
+
+// ---------- Flat Index-Based AST ----------
+
+@derive(Copy, Eq, Show)
+priv enum BinOp { Or, And, Eq, NotEq, Lt, Le, Gt, Ge, In, NotIn, Concat }
+
+@derive(Eq, Show)
+priv enum ExprNode {
+    Lit { val: Value },
+    Var { name: str },
+    Attr { base: u32, name: str },
+    Index { base: u32, key: u32 },
+    Not { inner: u32 },
+    Bin { op: BinOp, left: u32, right: u32 },
+    Test { inner: u32, name: str, negated: bool },
+    Filter { inner: u32, name: str, args: Vec<u32> },
+    Ternary { cond: u32, then_e: u32, else_e: u32 },
+}
+
+@derive(Eq, Show)
+priv struct IfBranch {
+    priv cond: u32
+    priv body: Vec<u32>
+}
+
+@derive(Eq, Show)
+priv enum StmtNode {
+    Text { s: str },
+    Emit { expr: u32 },
+    If { branches: Vec<IfBranch>, else_body: Vec<u32> },
+    For { var: str, val_var: str, iter: u32, body: Vec<u32>, else_body: Vec<u32> },
+    Set { name: str, expr: u32 },
+}
+
+/// A compiled, immutable template AST ready for fast multi-recipient rendering.
+@derive(Eq, Show)
+pub struct Template {
+    priv exprs: Vec<ExprNode>
+    priv stmts: Vec<StmtNode>
+    priv root: Vec<u32>
+}
+
+priv struct Arena {
+    priv exprs: Vec<ExprNode> = []
+    priv stmts: Vec<StmtNode> = []
+    priv max_nodes: u64
+    priv max_depth: u64
+}
+
+priv fn Arena.add_expr(mut a: Arena, node: ExprNode) -> u32 fails { TemplateError } {
+    if a.exprs.len() + a.stmts.len() >= a.max_nodes { fail .NodeLimit }
+    let id = a.exprs.len().to_u32()
+    a.exprs.push(node.clone())
+    id
+}
+
+priv fn Arena.add_stmt(mut a: Arena, node: StmtNode) -> u32 fails { TemplateError } {
+    if a.exprs.len() + a.stmts.len() >= a.max_nodes { fail .NodeLimit }
+    let id = a.stmts.len().to_u32()
+    a.stmts.push(node.clone())
+    id
+}
+
+priv struct ExprParser {
+    priv toks: Vec<Tok>
+    priv pos: u64 = 0
+}
+
+priv fn ExprParser.peek(p: ExprParser) -> Tok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { .End }
+}
+
+priv fn ExprParser.is_kw(p: ExprParser, kw: str) -> bool {
+    if p.pos < p.toks.len() {
+        if p.toks[p.pos] is .Ident { s } { return s == kw }
+    }
+    false
+}
+
+priv fn ExprParser.eat_kw(mut p: ExprParser, kw: str) -> bool {
+    if p.is_kw(kw) { p.pos += 1; true } else { false }
+}
+
+priv fn parse_expr_all(src: str, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let p = ExprParser { toks: lex_expr(src)? }
+    let id = parse_ternary(mut p, mut a, depth)?
+    if p.peek() != .End { fail .Syntax { detail: "unexpected trailing tokens in expression" } }
+    id
+}
+
+priv fn parse_ternary(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    if depth > a.max_depth { fail .DepthLimit }
+    let left = parse_or(mut p, mut a, depth + 1)?
+    if p.eat_kw("if") {
+        let cond = parse_or(mut p, mut a, depth + 1)?
+        let else_e = if p.eat_kw("else") {
+            parse_ternary(mut p, mut a, depth + 1)?
+        } else {
+            a.add_expr(.Lit { val: .Str { v: "" } })?
+        }
+        return a.add_expr(.Ternary { cond, then_e: left, else_e })?
+    }
+    left
+}
+
+priv fn parse_or(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let left = parse_and(mut p, mut a, depth)?
+    while p.eat_kw("or") {
+        let right = parse_and(mut p, mut a, depth)?
+        left = a.add_expr(.Bin { op: .Or, left, right })?
+    }
+    left
+}
+
+priv fn parse_and(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let left = parse_not(mut p, mut a, depth)?
+    while p.eat_kw("and") {
+        let right = parse_not(mut p, mut a, depth)?
+        left = a.add_expr(.Bin { op: .And, left, right })?
+    }
+    left
+}
+
+priv fn parse_not(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    if depth > a.max_depth { fail .DepthLimit }
+    if p.eat_kw("not") {
+        let inner = parse_not(mut p, mut a, depth + 1)?
+        return a.add_expr(.Not { inner })?
+    }
+    parse_compare(mut p, mut a, depth)?
+}
+
+priv fn parse_compare(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let left = parse_concat(mut p, mut a, depth)?
+    loop {
+        if p.eat_kw("is") {
+            let negated = p.eat_kw("not")
+            let .Ident { s: name } = p.peek() else { fail .Syntax { detail: "expected test name after 'is'" } }
+            p.pos += 1
+            if name != "defined" && name != "undefined" && name != "none" && name != "true" && name != "false" {
+                fail .Syntax { detail: "unsupported test '$name'" }
+            }
+            left = a.add_expr(.Test { inner: left, name, negated })?
+            continue
+        }
+        if p.eat_kw("in") {
+            let right = parse_concat(mut p, mut a, depth)?
+            left = a.add_expr(.Bin { op: .In, left, right })?
+            continue
+        }
+        if p.is_kw("not") && p.pos + 1 < p.toks.len() {
+            if p.toks[p.pos + 1] is .Ident { s } && s == "in" {
+                p.pos += 2
+                let right = parse_concat(mut p, mut a, depth)?
+                left = a.add_expr(.Bin { op: .NotIn, left, right })?
+                continue
+            }
+        }
+        let op: Option<BinOp> = match p.peek() {
+            .EqEq => .Some(.Eq)
+            .NotEq => .Some(.NotEq)
+            .Lt => .Some(.Lt)
+            .Le => .Some(.Le)
+            .Gt => .Some(.Gt)
+            .Ge => .Some(.Ge)
+            _ => .None
+        }
+        let .Some(bin) = op else { break }
+        p.pos += 1
+        let right = parse_concat(mut p, mut a, depth)?
+        left = a.add_expr(.Bin { op: bin, left, right })?
+    }
+    left
+}
+
+priv fn parse_concat(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let left = parse_filter(mut p, mut a, depth)?
+    while p.peek() == .Tilde {
+        p.pos += 1
+        let right = parse_filter(mut p, mut a, depth)?
+        left = a.add_expr(.Bin { op: .Concat, left, right })?
+    }
+    left
+}
+
+priv fn parse_filter(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let expr = parse_postfix(mut p, mut a, depth)?
+    while p.peek() == .Pipe {
+        p.pos += 1
+        let .Ident { s: name } = p.peek() else { fail .Syntax { detail: "expected filter name after '|'" } }
+        p.pos += 1
+        let args = Vec.new<u32>()
+        if p.peek() == .LParen {
+            p.pos += 1
+            if p.peek() != .RParen {
+                loop {
+                    if args.len() >= 4 { fail .Syntax { detail: "too many filter arguments" } }
+                    // Support optional keyword form e.g. `default("x", boolean=true)`.
+                    if p.pos + 1 < p.toks.len() && p.toks[p.pos + 1] == .Eq {
+                        if p.peek() is .Ident { s: kw } && kw == "boolean" {
+                            p.pos += 2
+                        } else { fail .Syntax { detail: "unsupported keyword argument in filter" } }
+                    }
+                    args.push(parse_ternary(mut p, mut a, depth + 1)?)
+                    if p.peek() == .Comma { p.pos += 1; continue }
+                    break
+                }
+            }
+            if p.peek() != .RParen { fail .Syntax { detail: "expected ')' after filter arguments" } }
+            p.pos += 1
+        }
+        expr = a.add_expr(.Filter { inner: expr, name, args })?
+    }
+    expr
+}
+
+priv fn parse_postfix(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    let expr = parse_primary(mut p, mut a, depth)?
+    loop {
+        if p.peek() == .Dot {
+            p.pos += 1
+            match p.peek() {
+                .Ident { s: name } => {
+                    p.pos += 1
+                    expr = a.add_expr(.Attr { base: expr, name })?
+                }
+                .Int { n } => {
+                    if n < 0 { fail .Syntax { detail: "negative dot index" } }
+                    p.pos += 1
+                    let key = a.add_expr(.Lit { val: .Int { v: n } })?
+                    expr = a.add_expr(.Index { base: expr, key })?
+                }
+                _ => fail .Syntax { detail: "expected attribute name after '.'" }
+            }
+        } else if p.peek() == .LBracket {
+            p.pos += 1
+            let key = parse_ternary(mut p, mut a, depth + 1)?
+            if p.peek() != .RBracket { fail .Syntax { detail: "expected ']'" } }
+            p.pos += 1
+            expr = a.add_expr(.Index { base: expr, key })?
+        } else { break }
+    }
+    expr
+}
+
+priv fn parse_primary(mut p: ExprParser, mut a: Arena, depth: u64) -> u32 fails { TemplateError } {
+    if depth > a.max_depth { fail .DepthLimit }
+    match p.peek() {
+        .Str { s } => { p.pos += 1; a.add_expr(.Lit { val: .Str { v: s } })? }
+        .Int { n } => { p.pos += 1; a.add_expr(.Lit { val: .Int { v: n } })? }
+        .Ident { s } => {
+            p.pos += 1
+            if s == "true" || s == "True" { a.add_expr(.Lit { val: .Bool { v: true } })? }
+            else if s == "false" || s == "False" { a.add_expr(.Lit { val: .Bool { v: false } })? }
+            else if s == "none" || s == "None" || s == "null" { a.add_expr(.Lit { val: .Null })? }
+            else { a.add_expr(.Var { name: s })? }
+        }
+        .LParen => {
+            p.pos += 1
+            let inner = parse_ternary(mut p, mut a, depth + 1)?
+            if p.peek() != .RParen { fail .Syntax { detail: "expected ')'" } }
+            p.pos += 1
+            inner
+        }
+        _ => fail .Syntax { detail: "expected expression" }
+    }
+}
+
+// ---------- Block / Statement Parser ----------
+
+priv struct StmtParser {
+    priv chunks: Vec<Chunk>
+    priv pos: u64 = 0
+}
+
+priv fn split_first_word(s: str) -> (str, str) {
+    let t = s.trim()
+    let bytes: [u8] = t
+    let i = 0u64
+    while i < bytes.len && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' && bytes[i] != '\n' { i += 1 }
+    (t[0..i].clone(), t[i..bytes.len].trim().clone())
+}
+
+priv fn parse_block(mut p: StmtParser, mut a: Arena, depth: u64, stop: [str]) -> (Vec<u32>, str, str) fails { TemplateError } {
+    if depth > a.max_depth { fail .DepthLimit }
+    let body = Vec.new<u32>()
+    while p.pos < p.chunks.len() {
+        let chunk = p.chunks[p.pos].clone()
+        match move chunk {
+            .Text { s } => {
+                p.pos += 1
+                body.push(a.add_stmt(.Text { s })?)
+            }
+            .Var { body: expr_src, .. } => {
+                p.pos += 1
+                let expr = parse_expr_all(expr_src, mut a, depth + 1)?
+                body.push(a.add_stmt(.Emit { expr })?)
+            }
+            .Comment { .. } => { p.pos += 1 }
+            .Tag { body: tag_src, .. } => {
+                let (kw, rest) = split_first_word(tag_src)
+                if stop.any({ s => s == kw }) {
+                    p.pos += 1
+                    return (move body, kw, rest)
+                }
+                if kw == "if" {
+                    p.pos += 1
+                    let cond = parse_expr_all(rest, mut a, depth + 1)?
+                    let branches = Vec.new<IfBranch>()
+                    let (first_body, next_kw, next_rest) = parse_block(mut p, mut a, depth + 1, ["elif", "else", "endif"])?
+                    branches.push(IfBranch { cond, body: move first_body })
+                    let else_body = Vec.new<u32>()
+                    loop {
+                        if next_kw == "endif" {
+                            if !next_rest.is_empty() { fail .Syntax { detail: "unexpected text after endif" } }
+                            break
+                        }
+                        if next_kw == "elif" {
+                            let c = parse_expr_all(next_rest, mut a, depth + 1)?
+                            let (b, nk, nr) = parse_block(mut p, mut a, depth + 1, ["elif", "else", "endif"])?
+                            branches.push(IfBranch { cond: c, body: move b })
+                            next_kw = nk
+                            next_rest = nr
+                            continue
+                        }
+                        if next_kw == "else" {
+                            if !next_rest.is_empty() { fail .Syntax { detail: "unexpected text after else" } }
+                            let (eb, nk, nr) = parse_block(mut p, mut a, depth + 1, ["endif"])?
+                            if nk != "endif" || !nr.is_empty() { fail .Syntax { detail: "expected endif" } }
+                            else_body = move eb
+                            break
+                        }
+                        fail .Syntax { detail: "unclosed if block" }
+                    }
+                    body.push(a.add_stmt(.If { branches, else_body })?)
+                } else if kw == "for" {
+                    p.pos += 1
+                    let ep = ExprParser { toks: lex_expr(rest)? }
+                    let .Ident { s: var } = ep.peek() else { fail .Syntax { detail: "expected loop variable" } }
+                    ep.pos += 1
+                    let val_var = ""
+                    if ep.peek() == .Comma {
+                        ep.pos += 1
+                        let .Ident { s: v2 } = ep.peek() else { fail .Syntax { detail: "expected second loop variable" } }
+                        ep.pos += 1
+                        val_var = v2
+                    }
+                    if !ep.eat_kw("in") { fail .Syntax { detail: "expected 'in' in for loop" } }
+                    let iter = parse_ternary(mut ep, mut a, depth + 1)?
+                    if ep.peek() != .End { fail .Syntax { detail: "unexpected trailing tokens in for loop" } }
+                    let (loop_body, next_kw, next_rest) = parse_block(mut p, mut a, depth + 1, ["else", "endfor"])?
+                    let else_body = Vec.new<u32>()
+                    if next_kw == "else" {
+                        if !next_rest.is_empty() { fail .Syntax { detail: "unexpected text after else" } }
+                        let (eb, nk, nr) = parse_block(mut p, mut a, depth + 1, ["endfor"])?
+                        if nk != "endfor" || !nr.is_empty() { fail .Syntax { detail: "expected endfor" } }
+                        else_body = move eb
+                    } else if next_kw != "endfor" || !next_rest.is_empty() {
+                        fail .Syntax { detail: "unclosed for block" }
+                    }
+                    body.push(a.add_stmt(.For { var, val_var, iter, body: move loop_body, else_body })?)
+                } else if kw == "set" {
+                    p.pos += 1
+                    let ep = ExprParser { toks: lex_expr(rest)? }
+                    let .Ident { s: name } = ep.peek() else { fail .Syntax { detail: "expected variable name in set" } }
+                    ep.pos += 1
+                    if ep.peek() != .Eq { fail .Syntax { detail: "expected '=' in set" } }
+                    ep.pos += 1
+                    let expr = parse_ternary(mut ep, mut a, depth + 1)?
+                    if ep.peek() != .End { fail .Syntax { detail: "unexpected trailing tokens in set" } }
+                    body.push(a.add_stmt(.Set { name, expr })?)
+                } else {
+                    fail .Syntax { detail: "unsupported tag '$kw'" }
+                }
+            }
+        }
+    }
+    if !stop.is_empty() { fail .Syntax { detail: "unclosed control block" } }
+    (move body, "", "")
+}
+
+/// Compiles `source` into a reusable bounded AST.
+pub fn Template.compile(source: str, limits: Limits) -> Template fails { TemplateError } {
+    let chunks = tokenize_template(source, limits)?
+    let a = Arena { max_nodes: limits.max_ast_nodes, max_depth: limits.max_parse_depth }
+    let p = StmtParser { chunks }
+    let (root, _, _) = parse_block(mut p, mut a, 0, [])?
+    Template { exprs: a.exprs, stmts: a.stmts, root }
+}
+
+/// Convenience one-shot compile + render.
+pub fn render_str(source: str, vars: [Entry], opts: RenderOptions) -> str fails { TemplateError } {
+    let tpl = Template.compile(source, opts.limits)?
+    tpl.render(vars, opts)?
+}
+
+// ---------- Evaluator ----------
+
+priv struct EvalState {
+    priv steps: u64 = 0
+    priv loops: u64 = 0
+    priv opts: RenderOptions
+    priv scopes: Vec<Vec<Entry>>
+}
+
+priv fn EvalState.step(mut st: EvalState) fails { TemplateError } {
+    st.steps += 1
+    if st.steps > st.opts.limits.max_steps { fail .StepLimit }
+}
+
+priv fn EvalState.lookup(st: EvalState, name: str) -> Value {
+    let i = st.scopes.len()
+    while i > 0 {
+        i -= 1
+        if lookup_entry(st.scopes[i].view_of(), name) is .Some(v) { return move v }
+    }
+    .Undefined
+}
+
+priv fn EvalState.set_local(mut st: EvalState, name: str, val: Value) fails { TemplateError } {
+    let top = st.scopes.len() - 1
+    for i in 0..st.scopes[top].len() {
+        if st.scopes[top][i].key == name {
+            st.scopes[top][i].value = val.clone()
+            return
+        }
+    }
+    if st.scopes[top].len() >= DEFAULT_MAX_LOCALS { fail .StepLimit }
+    st.scopes[top].push(Entry { key: name.clone(), value: val.clone() })
+}
+
+priv fn value_to_plain_str(v: Value, max_out: u64) -> str fails { TemplateError } {
+    let buf = std.bytes.Bytes.new()
+    push_value_text(mut buf, v, max_out)?
+    buf.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for c in bytes { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for c in bytes { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+priv fn bounded_replace(src: str, old: str, repl: str, max_out: u64, mut st: EvalState) -> str fails { TemplateError } {
+    if old.is_empty() {
+        if src.len() > max_out { fail .OutputLimit }
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(src.len(), max_out))
+    let from = 0u64
+    while from < src.len() {
+        st.step()?
+        let .Ok(hit) = try src.find_from(old, from) else { break }
+        let seg = hit - from
+        if out.len() + seg + repl.len() > max_out { fail .OutputLimit }
+        out.push_str(src[from..hit])
+        out.push_str(repl)
+        from = hit + old.len()
+    }
+    let tail = src.len() - from
+    if out.len() + tail > max_out { fail .OutputLimit }
+    out.push_str(src[from..src.len()])
+    out.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } }
+}
+
+priv fn apply_filter(name: str, val: Value, args: Vec<Value>, mut st: EvalState) -> Value fails { TemplateError } {
+    let max_out = st.opts.limits.max_output_bytes
+    if name == "default" || name == "d" {
+        let fallback: Value = if args.is_empty() { .Str { v: "" } } else { args[0].clone() }
+        let bool_mode = args.len() >= 2 && args[1].is_truthy()
+        if !val.is_defined() || (bool_mode && !val.is_truthy()) { return fallback }
+        return val.clone()
+    }
+    if name == "escape" || name == "e" {
+        let plain = value_to_plain_str(val, max_out)?
+        let buf = std.bytes.Bytes.with_capacity(std.num.min(plain.len() + 32, max_out))
+        push_html_escaped(mut buf, plain, max_out)?
+        let escaped = buf.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } }
+        return .SafeStr { v: escaped }
+    }
+    if name == "safe" {
+        let plain = value_to_plain_str(val, max_out)?
+        return .SafeStr { v: plain }
+    }
+    if name == "upper" {
+        return .Str { v: ascii_upper(value_to_plain_str(val, max_out)?) }
+    }
+    if name == "lower" {
+        return .Str { v: ascii_lower(value_to_plain_str(val, max_out)?) }
+    }
+    if name == "trim" {
+        return .Str { v: value_to_plain_str(val, max_out)?.trim().clone() }
+    }
+    if name == "length" || name == "count" {
+        return match val {
+            .Str { v: s } | .SafeStr { v: s } => .Int { v: s.len().to_i64() }
+            .List { items } => .Int { v: items.len().to_i64() }
+            .Object { entries } => .Int { v: entries.len().to_i64() }
+            .Undefined | .Null => .Int { v: 0 }
+            _ => .Int { v: 0 }
+        }
+    }
+    if name == "first" {
+        return match val {
+            .List { items } => if items.is_empty() { .Undefined } else { items[0].clone() }
+            _ => .Undefined
+        }
+    }
+    if name == "last" {
+        return match val {
+            .List { items } => if items.is_empty() { .Undefined } else { items[items.len() - 1].clone() }
+            _ => .Undefined
+        }
+    }
+    if name == "replace" {
+        if args.len() != 2 { fail .BadFilter { name: name.clone() } }
+        let src = value_to_plain_str(val, max_out)?
+        let old = value_to_plain_str(args[0], max_out)?
+        let repl = value_to_plain_str(args[1], max_out)?
+        return .Str { v: bounded_replace(src, old, repl, max_out, mut st)? }
+    }
+    if name == "urlencode" {
+        let plain = value_to_plain_str(val, max_out)?
+        let buf = std.bytes.Bytes.with_capacity(std.num.min(plain.len() * 2, max_out))
+        push_url_encoded(mut buf, plain, max_out)?
+        let encoded = buf.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } }
+        return .Str { v: encoded }
+    }
+    if name == "join" {
+        let sep = if args.is_empty() { "" } else { value_to_plain_str(args[0], max_out)? }
+        let .List { items } = val else { return .Str { v: "" } }
+        let buf = std.bytes.Bytes.new()
+        for i in 0..items.len() {
+            st.step()?
+            if i > 0 {
+                if buf.len() + sep.len() > max_out { fail .OutputLimit }
+                buf.push_str(sep)
+            }
+            push_value_text(mut buf, items[i], max_out)?
+        }
+        return .Str { v: buf.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } } }
+    }
+    fail .BadFilter { name: name.clone() }
+}
+
+priv fn eval_expr(tpl: Template, id: u32, mut st: EvalState, depth: u64) -> Value fails { TemplateError } {
+    if depth > st.opts.limits.max_nesting_depth { fail .DepthLimit }
+    st.step()?
+    match tpl.exprs[id.to_u64()] {
+        .Lit { val } => val.clone()
+        .Var { name } => st.lookup(name)
+        .Attr { base, name } => {
+            let obj = eval_expr(tpl, base, mut st, depth + 1)?
+            match obj {
+                .Object { entries } => lookup_entry(entries.view_of(), name) ?? .Undefined
+                _ => .Undefined
+            }
+        }
+        .Index { base, key } => {
+            let obj = eval_expr(tpl, base, mut st, depth + 1)?
+            let k = eval_expr(tpl, key, mut st, depth + 1)?
+            match (obj, k) {
+                (.List { items }, .Int { v: idx }) => {
+                    if idx >= 0 && idx.to_u64() < items.len() { items[idx.to_u64()].clone() }
+                    else { .Undefined }
+                }
+                (.Object { entries }, .Str { v: name }) | (.Object { entries }, .SafeStr { v: name }) => {
+                    lookup_entry(entries.view_of(), name) ?? .Undefined
+                }
+                _ => .Undefined
+            }
+        }
+        .Not { inner } => {
+            let v = eval_expr(tpl, inner, mut st, depth + 1)?
+            .Bool { v: !v.is_truthy() }
+        }
+        .Ternary { cond, then_e, else_e } => {
+            let c = eval_expr(tpl, cond, mut st, depth + 1)?
+            if c.is_truthy() { eval_expr(tpl, then_e, mut st, depth + 1)? }
+            else { eval_expr(tpl, else_e, mut st, depth + 1)? }
+        }
+        .Test { inner, name, negated } => {
+            let v = eval_expr(tpl, inner, mut st, depth + 1)?
+            let hit = match name {
+                "defined" => v.is_defined()
+                "undefined" => !v.is_defined()
+                "none" => v.is_none()
+                "true" => v is .Bool { v: true }
+                "false" => v is .Bool { v: false }
+                _ => false
+            }
+            .Bool { v: if negated { !hit } else { hit } }
+        }
+        .Bin { op, left, right } => {
+            match op {
+                .Or => {
+                    let l = eval_expr(tpl, left, mut st, depth + 1)?
+                    if l.is_truthy() { return l }
+                    eval_expr(tpl, right, mut st, depth + 1)?
+                }
+                .And => {
+                    let l = eval_expr(tpl, left, mut st, depth + 1)?
+                    if !l.is_truthy() { return l }
+                    eval_expr(tpl, right, mut st, depth + 1)?
+                }
+                .Eq => {
+                    let l = eval_expr(tpl, left, mut st, depth + 1)?
+                    let r = eval_expr(tpl, right, mut st, depth + 1)?
+                    .Bool { v: values_equal(l, r) }
+                }
+                .NotEq => {
+                    let l = eval_expr(tpl, left, mut st, depth + 1)?
+                    let r = eval_expr(tpl, right, mut st, depth + 1)?
+                    .Bool { v: !values_equal(l, r) }
+                }
+                .Lt | .Le | .Gt | .Ge => {
+                    let l = eval_expr(tpl, left, mut st, depth + 1)?
+                    let r = eval_expr(tpl, right, mut st, depth + 1)?
+                    let .Some(cmp) = values_compare(l, r) else { return .Bool { v: false } }
+                    .Bool { v: match op { .Lt => cmp < 0, .Le => cmp <= 0, .Gt => cmp > 0, _ => cmp >= 0 } }
+                }
+                .In | .NotIn => {
+                    let needle = eval_expr(tpl, left, mut st, depth + 1)?
+                    let hay = eval_expr(tpl, right, mut st, depth + 1)?
+                    let found = match hay {
+                        .List { items } => {
+                            let hit = false
+                            for item in items {
+                                st.step()?
+                                if values_equal(needle, item) { hit = true; break }
+                            }
+                            hit
+                        }
+                        .Object { entries } => match needle {
+                            .Str { v: k } | .SafeStr { v: k } => lookup_entry(entries.view_of(), k) is .Some(_)
+                            _ => false
+                        }
+                        .Str { v: s } | .SafeStr { v: s } => match needle {
+                            .Str { v: sub } | .SafeStr { v: sub } => s.contains(sub)
+                            _ => false
+                        }
+                        _ => false
+                    }
+                    .Bool { v: if op == .NotIn { !found } else { found } }
+                }
+                .Concat => {
+                    let max_out = st.opts.limits.max_output_bytes
+                    let l = eval_expr(tpl, left, mut st, depth + 1)?
+                    let r = eval_expr(tpl, right, mut st, depth + 1)?
+                    let buf = std.bytes.Bytes.new()
+                    push_value_text(mut buf, l, max_out)?
+                    push_value_text(mut buf, r, max_out)?
+                    .Str { v: buf.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8" } } }
+                }
+            }
+        }
+        .Filter { inner, name, args } => {
+            let v = eval_expr(tpl, inner, mut st, depth + 1)?
+            let evaluated = Vec.with_capacity<Value>(args.len())
+            for arg_id in args { evaluated.push(eval_expr(tpl, arg_id, mut st, depth + 1)?) }
+            apply_filter(name, v, evaluated, mut st)?
+        }
+    }
+}
+
+priv fn emit_value(v: Value, mut out: std.bytes.Bytes, opts: RenderOptions) fails { TemplateError } {
+    let max_out = opts.limits.max_output_bytes
+    if v is .Undefined {
+        if opts.strict_undefined { fail .Undefined { name: "" } }
+        return
+    }
+    match opts.escape {
+        .None => push_value_text(mut out, v, max_out)?
+        .Html => match v {
+            .SafeStr { v: s } => {
+                if out.len() + s.len() > max_out { fail .OutputLimit }
+                out.push_str(s)
+            }
+            other => {
+                let plain = value_to_plain_str(other, max_out)?
+                push_html_escaped(mut out, plain, max_out)?
+            }
+        }
+        .HeaderValue | .RawHeaderBlock => {
+            let plain = value_to_plain_str(v, max_out)?
+            check_header_safe(plain)?
+            if out.len() + plain.len() > max_out { fail .OutputLimit }
+            out.push_str(plain)
+        }
+    }
+}
+
+priv fn make_loop_var(index0: u64, length: u64) -> Value {
+    .Object { entries: [
+        Entry { key: "index", value: .Int { v: (index0 + 1).to_i64() } },
+        Entry { key: "index0", value: .Int { v: index0.to_i64() } },
+        Entry { key: "first", value: .Bool { v: index0 == 0 } },
+        Entry { key: "last", value: .Bool { v: index0 + 1 == length } },
+        Entry { key: "length", value: .Int { v: length.to_i64() } },
+    ] }
+}
+
+priv fn eval_stmts(tpl: Template, ids: [u32], mut st: EvalState, mut out: std.bytes.Bytes, depth: u64) fails { TemplateError } {
+    if depth > st.opts.limits.max_nesting_depth { fail .DepthLimit }
+    let max_out = st.opts.limits.max_output_bytes
+    for id in ids {
+        st.step()?
+        match tpl.stmts[id.to_u64()] {
+            .Text { s } => {
+                if st.opts.escape == .HeaderValue { check_header_safe(s)? }
+                if out.len() + s.len() > max_out { fail .OutputLimit }
+                out.push_str(s)
+            }
+            .Emit { expr } => {
+                let v = eval_expr(tpl, expr, mut st, depth + 1)?
+                if v is .Undefined && st.opts.strict_undefined {
+                    let name = match tpl.exprs[expr.to_u64()] {
+                        .Var { name: n } => n.clone()
+                        .Attr { name: n, .. } => n.clone()
+                        _ => ""
+                    }
+                    fail .Undefined { name }
+                }
+                emit_value(v, mut out, st.opts)?
+            }
+            .Set { name, expr } => {
+                let v = eval_expr(tpl, expr, mut st, depth + 1)?
+                st.set_local(name.clone(), v)?
+            }
+            .If { branches, else_body } => {
+                let ran = false
+                for br in branches {
+                    let c = eval_expr(tpl, br.cond, mut st, depth + 1)?
+                    if c.is_truthy() {
+                        st.scopes.push([])
+                        eval_stmts(tpl, br.body.view_of(), mut st, mut out, depth + 1)?
+                        let _ = try st.scopes.pop()
+                        ran = true
+                        break
+                    }
+                }
+                if !ran && !else_body.is_empty() {
+                    st.scopes.push([])
+                    eval_stmts(tpl, else_body.view_of(), mut st, mut out, depth + 1)?
+                    let _ = try st.scopes.pop()
+                }
+            }
+            .For { var, val_var, iter, body, else_body } => {
+                let seq = eval_expr(tpl, iter, mut st, depth + 1)?
+                if seq is .Undefined && st.opts.strict_undefined { fail .Undefined { name: "" } }
+                let ran = false
+                match seq {
+                    .List { items } => {
+                        let n = items.len()
+                        for i in 0..n {
+                            st.loops += 1
+                            if st.loops > st.opts.limits.max_loop_iterations { fail .LoopLimit }
+                            ran = true
+                            let frame = Vec.with_capacity<Entry>(3)
+                            frame.push(Entry { key: var.clone(), value: items[i].clone() })
+                            if !val_var.is_empty() {
+                                frame.push(Entry { key: val_var.clone(), value: .Undefined })
+                            }
+                            frame.push(Entry { key: "loop", value: make_loop_var(i, n) })
+                            st.scopes.push(frame)
+                            eval_stmts(tpl, body.view_of(), mut st, mut out, depth + 1)?
+                            let _ = try st.scopes.pop()
+                        }
+                    }
+                    .Object { entries } => {
+                        let n = entries.len()
+                        for i in 0..n {
+                            st.loops += 1
+                            if st.loops > st.opts.limits.max_loop_iterations { fail .LoopLimit }
+                            ran = true
+                            let frame = Vec.with_capacity<Entry>(3)
+                            frame.push(Entry { key: var.clone(), value: .Str { v: entries[i].key.clone() } })
+                            if !val_var.is_empty() {
+                                frame.push(Entry { key: val_var.clone(), value: entries[i].value.clone() })
+                            }
+                            frame.push(Entry { key: "loop", value: make_loop_var(i, n) })
+                            st.scopes.push(frame)
+                            eval_stmts(tpl, body.view_of(), mut st, mut out, depth + 1)?
+                            let _ = try st.scopes.pop()
+                        }
+                    }
+                    _ => {}
+                }
+                if !ran && !else_body.is_empty() {
+                    st.scopes.push([])
+                    eval_stmts(tpl, else_body.view_of(), mut st, mut out, depth + 1)?
+                    let _ = try st.scopes.pop()
+                }
+            }
+        }
+    }
+}
+
+/// Renders a compiled template against `vars` under the configured escape mode and limits.
+pub fn Template.render(tpl: Template, vars: [Entry], opts: RenderOptions) -> str fails { TemplateError } {
+    let base = Vec.with_capacity<Entry>(vars.len)
+    for e in vars { base.push(e.clone()) }
+    let st = EvalState { opts, scopes: [base, []] }
+    let out = std.bytes.Bytes.new()
+    eval_stmts(tpl, tpl.root.view_of(), mut st, mut out, 0)?
+    out.to_str() catch { _ => fail .BadValue { detail: "invalid UTF-8 in rendered output" } }
+}

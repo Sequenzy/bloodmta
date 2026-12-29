@@ -169,6 +169,8 @@ pub linear struct Store {
     priv sealed_event_bytes: u64 = 0
     priv event_reclaimable: bool = false
     priv receipt_expirable: bool = false
+    priv versioned: bool = false
+    priv deferred_marked: bool = false
     priv has_stream: bool = false
     priv stream_salt: u64 = 0
     priv floor: EventFloor = EventFloor {}
@@ -251,6 +253,32 @@ priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Messages held, including staged ones. A finished message counts until its commit.
 pub fn Store.len(s: Store) -> u64 { s.live }
+
+/// Whether `LOCK/deferred-v1` is present and durable for this spool.
+pub fn Store.has_deferred_marker(s: Store) -> bool { s.deferred_marked }
+
+/// Durably writes `LOCK/deferred-v1` before the first deferred template record
+/// is staged so older binaries without deferred-envelope decoding fail closed
+/// on open instead of quarantining acknowledged deferred messages.
+pub fn Store.mark_deferred(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    if s.deferred_marked { return }
+    if !s.versioned { fail .BadOption }
+    let root = std.path.join(s.dir, "LOCK")
+    let path = std.path.join(root, DEFERRED_MARKER)
+    try {
+        let fd = if std.sys.Fs.exists(path)? {
+            check_deferred_marker(path)?
+            std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        } else {
+            std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        }
+        defer std.sys.close_quiet(move fd)
+        check_deferred_marker(path)?
+        std.sys.Fs.sync(fd, .Stable)?
+        sync_dir(root)?
+    } catch { e => fail io_error(e) }
+    s.deferred_marked = true
+}
 
 /// Both recovery and rotation add a sealed segment to the total exactly
 /// once. The last segment can still grow, so always charge it separately.
@@ -377,10 +405,20 @@ priv fn stage(mut s: Store, kind: Kind, slot: u32, first: [u8], prefix: [u8], se
 /// Stages a message and names it. It is NOT safe yet: answer the sender only after
 /// [[Store.commit]] returns. If that commit fails, the returned [[Ref]] is dead.
 pub fn Store.append(mut s: Store, envelope: [u8], body: [u8], due: u32) -> Ref fails { Error } {
-    append_one(mut s, envelope, b"", body, due)?
+    append_one_with_attempts(mut s, envelope, b"", body, due, 0)?
+}
+
+/// Stages a message transferred from another BloodMTA node, preserving its exact
+/// `due` time and `attempts` retry count durably in the segment record header.
+pub fn Store.append_transferred(mut s: Store, envelope: [u8], body: [u8], due: u32, attempts: u16) -> Ref fails { Error } {
+    append_one_with_attempts(mut s, envelope, b"", body, due, attempts)?
 }
 
 priv fn append_one(mut s: Store, envelope: [u8], prefix: [u8], body: [u8], due: u32) -> Ref fails { Error } {
+    append_one_with_attempts(mut s, envelope, prefix, body, due, 0)?
+}
+
+priv fn append_one_with_attempts(mut s: Store, envelope: [u8], prefix: [u8], body: [u8], due: u32, attempts: u16) -> Ref fails { Error } {
     if s.pipeline_error is .Some(_) { fail .Corrupt }
     let size = prefix.len + body.len
     if s.options.event_journal_bytes != 0 && envelope.len > MAX_EVENT_BYTES { fail .TooLarge }
@@ -391,7 +429,7 @@ priv fn append_one(mut s: Store, envelope: [u8], prefix: [u8], body: [u8], due: 
     let id = s.next_id
     let entry = Entry {
         id, offset: 0, env_len: envelope.len.to_u32(), body_len: size.to_u32(),
-        segment: 0, due, attempts: 0, state: .Fresh,
+        segment: 0, due, attempts, state: .Fresh,
     }
     if s.free.is_empty() && s.entries.len() >= std.u32.MAX.to_u64() { fail .BatchFull }
     let slot = add_entry(mut s, entry)
@@ -451,6 +489,83 @@ pub fn Store.append_bulk(mut s: Store, envelopes: [std.bytes.Bytes], prefix: [u8
     else if start > 0 && !tenant.is_empty() {
         if s.sources.len() == SOURCE_LIMIT { let _ = try s.sources.remove(0) }
         s.sources.push(Source { tenant: tenant.clone(), start, len: tail.len, sample, checksum_at: prior })
+    }
+    out
+}
+
+/// One distinct message to stage atomically as part of a multi-recipient personalized batch.
+pub struct MessagePart {
+    pub envelope: std.bytes.Bytes
+    pub prefix: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+}
+
+/// Stages distinct per-recipient messages atomically. Preflights every record
+/// before allocating any IDs or mutating the staging buffer.
+pub fn Store.append_many(mut s: Store, items: [MessagePart], due: u32) -> Vec<Ref> fails { Error } {
+    if s.pipeline_error is .Some(_) { fail .Corrupt }
+    if items.len == 0 { return [] }
+    let total = s.buf.len()
+    for item in items {
+        let env_len = item.envelope.len()
+        let size = item.prefix.len() + item.body.len()
+        if s.options.event_journal_bytes != 0 && env_len > MAX_EVENT_BYTES { fail .TooLarge }
+        if env_len > s.options.max_message || size > s.options.max_message - env_len { fail .TooLarge }
+        total += RECORD_HEADER + env_len + size
+        if total > batch_limit(s) { fail .BatchFull }
+    }
+    if s.live + items.len > std.u32.MAX.to_u64() { fail .BatchFull }
+    let out = Vec.with_capacity<Ref>(items.len)
+    for item in items {
+        out.push(append_one(mut s, item.envelope.view_of(), item.prefix.view_of(), item.body.view_of(), due)?)
+    }
+    out
+}
+
+/// Stages distinct per-recipient envelopes and prefixes sharing one byte-identical
+/// suffix (e.g. a deferred template payload). Automatically uses `Shared` backward
+/// references when the shared suffix meets `MIN_SUFFIX` and prefixes fit u16.
+pub fn Store.append_many_shared(mut s: Store, envelopes: [std.bytes.Bytes], prefixes: [std.bytes.Bytes], shared_body: [u8], tenant: str, due: u32) -> Vec<Ref> fails { Error } {
+    if s.pipeline_error is .Some(_) { fail .Corrupt }
+    if envelopes.len != prefixes.len { fail .BadOption }
+    if envelopes.len == 0 { return [] }
+    let eligible_body = s.shared && shared_body.len >= MIN_SUFFIX && tenant.len() <= 512
+    let sample = if eligible_body { std.bytes.load_u64_le(shared_body, shared_body.len / 2) } else { 0u64 }
+    let source: Option<u64> = if eligible_body { find_source(s, shared_body, tenant, sample) } else { .None }
+    let total = s.buf.len()
+    let ready = source is .Some(_)
+    for i in 0..envelopes.len {
+        let e_len = envelopes[i].len()
+        let p_len = prefixes[i].len()
+        let size = p_len + shared_body.len
+        if s.options.event_journal_bytes != 0 && e_len > MAX_EVENT_BYTES { fail .TooLarge }
+        if e_len > s.options.max_message || size > s.options.max_message - e_len { fail .TooLarge }
+        let can_share = eligible_body && e_len <= 65535 && p_len <= 65535
+        let payload = if ready && can_share { p_len + 8 } else { size }
+        total += RECORD_HEADER + e_len + payload
+        if total > batch_limit(s) { fail .BatchFull }
+        if can_share { ready = true }
+    }
+    if s.live + envelopes.len > std.u32.MAX.to_u64() { fail .BatchFull }
+    let out = Vec.with_capacity<Ref>(envelopes.len)
+    let start: u64 = 0
+    let prior: u32 = 0
+    if source is .Some(idx) { start = s.sources[idx].start; prior = s.sources[idx].checksum_at }
+    for i in 0..envelopes.len {
+        let env = envelopes[i].view_of()
+        let pref = prefixes[i].view_of()
+        let can_share = eligible_body && env.len <= 65535 && pref.len <= 65535
+        if start > 0 && can_share {
+            out.push(append_shared(mut s, env, pref, shared_body, 0, due, start, mut prior)?)
+        } else {
+            out.push(append_one(mut s, env, pref, shared_body, due)?)
+            if can_share { start = s.buf.len() - shared_body.len }
+        }
+    }
+    if source is .Some(idx) { s.sources[idx].checksum_at = prior }
+    else if start > 0 && !tenant.is_empty() {
+        if s.sources.len() == SOURCE_LIMIT { let _ = try s.sources.remove(0) }
+        s.sources.push(Source { tenant: tenant.clone(), start, len: shared_body.len, sample, checksum_at: prior })
     }
     out
 }

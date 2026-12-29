@@ -17,6 +17,7 @@ pub struct Settings {
     /// DNS identity for a fixed TLS peer. Never used to resolve its address.
     pub smart_host_name: str = "smart-host"
     pub resolver: dns.ResolverConfig
+    pub transport: server.TransportConfig = server.TransportConfig {}
     /// Deliver to this machine too when MX records say so. For tests.
     pub allow_local: bool
     pub keys: Vec<ossl.NamedKey>
@@ -432,7 +433,7 @@ pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings 
 
 priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, validate_shaping: bool) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
-    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "outbound_tls", "max_message", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "dkim_files", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "shaping_files"])?
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "dkim", "dkim_files", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "http_delivery", "shaping_files", "cluster"])?
     let hostname = text(doc, "hostname", "")?
     if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
     let listen = texts(doc, "listen")?
@@ -473,6 +474,37 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
         "required" => .Required
         "verified" => .Verified
         _ => fail bad("`outbound_tls` must be \"opportunistic\", \"required\", \"verified\" or \"off\"")
+    }
+    let transport = server.TransportConfig { dir: spool_dir.clone() }
+    if doc.get("transport_security") is .Some(t) {
+        only(t, "transport_security.", ["mta_sts", "dane", "tls_rpt", "loopback_https_port"])?
+        transport.sts = opt_bool(t, "mta_sts", false)?
+        transport.rpt = opt_bool(t, "tls_rpt", false)?
+        transport.test_port = number(t, "loopback_https_port", 0, 0, 65535)?.to_u16()
+        resolver.dane = match text(t, "dane", "off")? {
+            "off" => .Off
+            "validating" => .Validating
+            "strict" => .Strict
+            _ => fail bad("transport_security.dane must be off, validating or strict")
+        }
+        if transport.sts || transport.rpt || resolver.dane != .Off {
+            if smart_host.is_some() || outbound_tls == .Off { fail bad("transport_security requires direct MX and outbound TLS") }
+        }
+        if transport.test_port != 0 && (!transport.sts || !allow_local) {
+            fail bad("loopback_https_port requires mta_sts and dns.allow_local_delivery")
+        }
+        if resolver.dane != .Off {
+            let .Some(d) = doc.get("dns") else { fail bad("DANE requires explicit local validating dns.servers") }
+            if texts(d, "servers")?.is_empty() { fail bad("DANE requires explicit local validating dns.servers") }
+            for entry in resolver.servers {
+                let .Some(addr) = dns_server(entry) else { fail bad("invalid dns.servers") }
+                let local = match addr {
+                    .V4 { ip, .. } => ip.addr >> 24 == 127
+                    .V6 { ip, .. } => ip.hi == 0 && ip.lo == 1
+                }
+                if !local { fail bad("DANE requires loopback validating dns.servers") }
+            }
+        }
     }
     let smart_host_name = relay_identity(doc, smart_host.is_some(), outbound_tls)?
     let identity: Option<ossl.Identity> = .None
@@ -524,7 +556,9 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
     let (sources, pools) = parse_sources(doc, hostname)?
     let auth = parse_logins(doc, identity is .Some(_))?
     let api = parse_api(doc, auth)?
+    let http_delivery = parse_http_delivery(doc, get_env)?
     let (webhooks, webhook_sources) = parse_webhooks(doc, get_env)?
+    let cluster_cfg = parse_cluster(doc, identity is .Some(_), auth, api, addresses, get_env)?
     if api is .Some(a) {
         for address in addresses {
             if address is .V4 { ip, port } && port == a.port && (ip.addr == 0 || ip.addr == 0x7F00_0001) {
@@ -544,6 +578,7 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
         }
     }
     let signing_policy = ""
+    let deferred_signing_policy = ""
     if api is .Some(a) && a.sign_on_delivery {
         if keys.is_empty() || !auth.is_empty() || !relay_from.is_empty() {
             fail bad("api.sign_on_delivery requires DKIM keys, relay_from = [] and no SMTP logins")
@@ -555,6 +590,10 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
         }
         let track_tag = if tracking is .Some(tcfg) && tcfg.dkim_sign { dns.to_lower(tcfg.header_name) } else { "" }
         signing_policy = delivery_policy(signing, hashes, track_tag)?
+        deferred_signing_policy = signing_policy.clone()
+    } else if !signing.is_empty() {
+        let track_tag = if tracking is .Some(tcfg) && tcfg.dkim_sign { dns.to_lower(tcfg.header_name) } else { "" }
+        deferred_signing_policy = delivery_policy(signing, hashes, track_tag)?
     }
     let shaping_files = texts(doc, "shaping_files")?
     if validate_shaping && !shaping_files.is_empty() {
@@ -564,7 +603,10 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
     }
     let (inbound_auth, psl, psl_path, psl_icann_only, psl_digest) = parse_inbound_auth(doc, listen, hostname)?
     let workers = number(doc, "workers", 1, 1, 8)?
-    let max_message = number(doc, "max_message", 52_428_800, 1024, server.MAX_MESSAGE)?
+    let max_message = if doc.get("max_message_size") is .Some(_) {
+        if doc.get("max_message") is .Some(_) { fail bad("choose max_message or max_message_size") }
+        number(doc, "max_message_size", 52_428_800, 1024, server.MAX_MESSAGE)?
+    } else { number(doc, "max_message", 52_428_800, 1024, server.MAX_MESSAGE)? }
     let max_inbound = number(doc, "max_inbound", 2000, 1, 1_000_000)?
     let max_inbound_bytes = number(doc, "max_inbound_bytes", server.DEFAULT_INBOUND_BYTES, 1024, std.i64.MAX.to_u64())?
     let max_outbound = number(doc, "max_outbound", 0, 1, 1_000_000)?
@@ -579,7 +621,9 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
         if api is .Some(_) { fail bad("multiple workers do not support HTTP") }
         if inbound_auth.any({ a => a.mode != .Off }) { fail bad("multiple workers do not support inbound_auth") }
         if !report_receivers.is_empty() { fail bad("multiple workers do not support report_receiver") }
+        if !http_delivery.is_empty() { fail bad("http_delivery requires a single worker") }
         if !webhooks.is_empty() { fail bad("multiple workers do not support webhooks") }
+        if cluster_cfg is .Some(_) { fail bad("multiple workers do not support [cluster]") }
         if max_inbound < workers || limits.max_connections.to_u64() < workers || max_inbound_bytes / workers < 1024 {
             fail bad("each worker needs at least one inbound and outbound connection and 1024 bytes of input capacity")
         }
@@ -592,12 +636,14 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
         tls_cert_digest, tls_key_digest,
         max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
         !shaping_files.is_empty(), inbound_auth.any({ a => a.mode != .Off }), psl_path, psl_icann_only, psl_digest,
-        !report_receivers.is_empty(), webhooks, webhook_sources, api,
+        !report_receivers.is_empty(), webhooks, webhook_sources,
+        transport, resolver.dane, http_delivery, cluster_cfg, api,
     )
     Settings {
         workers,
         server: server.Config {
-            sources, webhooks,
+            sources, webhooks, http_delivery,
+            cluster: move cluster_cfg,
             smart_host_name: if smart_host is .Some(_) { smart_host_name.clone() } else { "" },
             smart_host_addr,
             api, auth, smtp_suppressed_recipients: parse_suppressions(doc, "smtp_suppressed_recipients", "")?,
@@ -608,11 +654,11 @@ priv fn parse_config_env_opts(source: str, get_env: |str| -> Option<str>, valida
             report_receivers,
             listen, relay_from, hostname: hostname.clone(),
             max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
-            outbound_tls, signing, signing_policy,
+            outbound_tls, signing, signing_policy, deferred_signing_policy,
             remote_port,
         },
         engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools, classifier, verp, tracking },
-        spool: spool_dir, smart_host, smart_host_name, resolver, allow_local, keys, identity, shaping_files, dkim_files, psl, baseline,
+        spool: spool_dir, smart_host, smart_host_name, resolver, transport, allow_local, keys, identity, shaping_files, dkim_files, psl, baseline,
     }
 }
 
