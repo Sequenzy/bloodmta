@@ -51,6 +51,7 @@ pub linear struct CoordinatorApi {
     priv proxy_rejected_untrusted: u64 = 0
     priv proxy_rejected_invalid: u64 = 0
     priv proxy_rejected_timeout: u64 = 0
+    priv inbound_bytes: u64 = 0
 }
 
 pub fn CoordinatorApi.new(
@@ -139,12 +140,12 @@ pub fn CoordinatorApi.serve(mut c: CoordinatorApi, listener: std.os.Fd, stop: st
         for i in 0..clients.len() {
             if clients[i].link.live && now >= clients[i].link.deadline_ms {
                 if clients[i].awaiting_proxy { c.proxy_rejected_timeout += 1 }
-                coord_close_client(mut poller, mut clients[i])
+                coord_close_client(mut c, mut poller, mut clients[i])
             }
         }
     }
     for i in 0..clients.len() {
-        if clients[i].link.live { coord_close_client(mut poller, mut clients[i]) }
+        if clients[i].link.live { coord_close_client(mut c, mut poller, mut clients[i]) }
     }
 }
 
@@ -152,8 +153,16 @@ priv fn coord_token(idx: u64, serial: u32) -> std.sys.Token {
     std.sys.Token { raw: (1u64 << 56) | (idx << 32) | serial.to_u64() }
 }
 
-priv fn coord_close_client(mut poller: std.sys.Poller, mut cl: ApiClient) needs { std.sys.Net, std.sys.Poll } {
+priv fn coord_release_upload(mut c: CoordinatorApi, mut cl: ApiClient) {
+    if cl.reserved > 0 {
+        c.inbound_bytes = c.inbound_bytes.saturating_sub(cl.reserved)
+        cl.reserved = 0
+    }
+}
+
+priv fn coord_close_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut cl: ApiClient) needs { std.sys.Net, std.sys.Poll } {
     if !cl.link.live { return }
+    coord_release_upload(mut c, mut cl)
     let _ = try std.sys.Poll.deregister(mut poller, cl.link.fd)
     std.sys.Net.close_quiet(std.os.from_raw(cl.link.fd))
     cl.link.fd = -1
@@ -164,20 +173,25 @@ priv fn coord_close_client(mut poller: std.sys.Poller, mut cl: ApiClient) needs 
     cl.sending = false
     cl.reuse = false
     cl.awaiting_proxy = false
+    cl.client_ip = ""
+    cl.client_port = 0
+    cl.proxy_ip = ""
 }
 
-priv fn coord_flush_client(mut poller: std.sys.Poller, mut cl: ApiClient, idx: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+priv fn coord_flush_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut cl: ApiClient, idx: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
     let healthy = send_some(cl.link.fd, mut cl.link.out, mut cl.link.sent)
-    if !healthy { coord_close_client(mut poller, mut cl); return }
+    if !healthy { coord_close_client(mut c, mut poller, mut cl); return }
     if !cl.link.out.is_empty() {
-        let interest = std.sys.Interest.of(.Readable).with(.Writable)
+        // Only poll for Writable while draining a response (error/hangup still fire);
+        // keeping Readable armed causes a 100% CPU busy-spin if the client pipelines bytes.
+        let interest = std.sys.Interest.of(.Writable)
         if (try std.sys.Poll.modify(mut poller, cl.link.fd, coord_token(idx, cl.link.serial), interest)) is .Err(_) {
-            coord_close_client(mut poller, mut cl)
+            coord_close_client(mut c, mut poller, mut cl)
         }
         return
     }
     if !cl.reuse || stop.load(.Acquire) {
-        coord_close_client(mut poller, mut cl)
+        coord_close_client(mut c, mut poller, mut cl)
         return
     }
     cl.sending = false
@@ -187,7 +201,8 @@ priv fn coord_flush_client(mut poller: std.sys.Poller, mut cl: ApiClient, idx: u
     if cl.input.cap() < READ_SIZE { cl.input = std.bytes.Bytes.with_capacity(READ_SIZE) }
 }
 
-priv fn coord_reply_client(mut poller: std.sys.Poller, mut cl: ApiClient, idx: u64, answer: Answer, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+priv fn coord_reply_client(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut cl: ApiClient, idx: u64, answer: Answer, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+    coord_release_upload(mut c, mut cl)
     let phrase = match answer.status {
         200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized",
         403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
@@ -211,7 +226,7 @@ priv fn coord_reply_client(mut poller: std.sys.Poller, mut cl: ApiClient, idx: u
     cl.link.out.push_str(answer.body)
     cl.sending = true
     cl.link.closing = !cl.reuse || stop.load(.Acquire)
-    coord_flush_client(mut poller, mut cl, idx, stop)
+    coord_flush_client(mut c, mut poller, mut cl, idx, stop)
 }
 
 priv fn coord_accept(mut c: CoordinatorApi, listener: std.os.Fd, mut poller: std.sys.Poller, mut clients: Vec<ApiClient>, mut serial: u32, now: u64) needs { std.sys.Net, std.sys.Poll, peer.Peers } {
@@ -247,7 +262,7 @@ priv fn coord_accept(mut c: CoordinatorApi, listener: std.os.Fd, mut poller: std
         }
         if i == clients.len() { clients.push(cl) } else { clients[i] = cl }
         if (try std.sys.Poll.register(mut poller, raw, coord_token(i, serial), std.sys.Interest.of(.Readable))) is .Err(_) {
-            coord_close_client(mut poller, mut clients[i])
+            coord_close_client(mut c, mut poller, mut clients[i])
         }
     }
 }
@@ -258,13 +273,16 @@ priv fn receive_coord(mut cl: ApiClient, limit: u64) -> Got needs { std.sys.Net 
 
 priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mut clients: Vec<ApiClient>, i: u64, ev: std.sys.PollEvent, now: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } {
     if clients[i].sending || clients[i].link.closing {
-        if ev.error || ev.hangup { coord_close_client(mut poller, mut clients[i]) }
-        else if ev.writable { coord_flush_client(mut poller, mut clients[i], i, stop) }
+        if ev.error || ev.hangup { coord_close_client(mut c, mut poller, mut clients[i]) }
+        else if ev.writable { coord_flush_client(mut c, mut poller, mut clients[i], i, stop) }
+        else if ev.readable {
+            let _ = try std.sys.Poll.modify(mut poller, clients[i].link.fd, coord_token(i, clients[i].link.serial), std.sys.Interest.of(.Writable))
+        }
         return
     }
     if (ev.error || ev.hangup) && !ev.readable {
         if clients[i].awaiting_proxy { c.proxy_rejected_invalid += 1 }
-        coord_close_client(mut poller, mut clients[i])
+        coord_close_client(mut c, mut poller, mut clients[i])
         return
     }
     if !ev.readable { return }
@@ -277,7 +295,7 @@ priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
             .Nothing => return
             _ => {
                 if clients[i].awaiting_proxy { c.proxy_rejected_invalid += 1 }
-                coord_close_client(mut poller, mut clients[i])
+                coord_close_client(mut c, mut poller, mut clients[i])
                 return
             }
         }
@@ -286,13 +304,13 @@ priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
                 .NeedMore => {
                     if clients[i].input.len() > MAX_PROXY_HEADER_BYTES {
                         c.proxy_rejected_invalid += 1
-                        coord_close_client(mut poller, mut clients[i])
+                        coord_close_client(mut c, mut poller, mut clients[i])
                     }
                     return
                 }
                 .Invalid { .. } => {
                     c.proxy_rejected_invalid += 1
-                    coord_close_client(mut poller, mut clients[i])
+                    coord_close_client(mut c, mut poller, mut clients[i])
                     return
                 }
                 .Complete { info, consumed } => {
@@ -321,18 +339,28 @@ priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
         let parsed = parse_api_input(mut clients[i], .Some(api_cfg.clone()), c.config.cluster, c.config.max_message) catch {
             error => {
                 clear_input(mut clients[i])
-                coord_reply_client(mut poller, mut clients[i], i, problem(error.status, error.code, "request", false), stop)
+                coord_reply_client(mut c, mut poller, mut clients[i], i, problem(error.status, error.code, "request", false), stop)
                 return
             }
         }
         let length = clients[i].parser.length
-        if length > HTTP_BODY_LIMIT && clients[i].input.cap() < clients[i].parser.start + length {
-            let total = clients[i].parser.start + length
-            let buffer = std.bytes.Bytes.with_capacity(total)
-            buffer.push_bytes(clients[i].input.view_of())
-            let old_raw = clients[i].input.slice_mut(0, clients[i].input.len())
-            std.mem.volatile_zero(mut old_raw)
-            clients[i].input = move buffer
+        if length > 0 && clients[i].reserved == 0 {
+            let cost = length.saturating_mul(6)
+            if cost > c.config.max_inbound_bytes.saturating_sub(c.inbound_bytes) {
+                clear_input(mut clients[i])
+                coord_reply_client(mut c, mut poller, mut clients[i], i, problem(503, "inbound_busy", "request", true), stop)
+                return
+            }
+            c.inbound_bytes = c.inbound_bytes.saturating_add(cost)
+            clients[i].reserved = cost
+            if length > HTTP_BODY_LIMIT && clients[i].input.cap() < clients[i].parser.start + length {
+                let total = clients[i].parser.start + length
+                let buffer = std.bytes.Bytes.with_capacity(total)
+                buffer.push_bytes(clients[i].input.view_of())
+                let old_raw = clients[i].input.slice_mut(0, clients[i].input.len())
+                std.mem.volatile_zero(mut old_raw)
+                clients[i].input = move buffer
+            }
         }
         if parsed is .Some(_) { break move parsed }
         if !again || clients[i].parser.start == 0 { return }
@@ -348,7 +376,7 @@ priv fn coord_client_event(mut c: CoordinatorApi, mut poller: std.sys.Poller, mu
     clients[i].link.deadline_ms = now + API_TIMEOUT_MS
     clear_input(mut clients[i])
     let ans = coord_route(mut c, api_cfg, move req, now)
-    coord_reply_client(mut poller, mut clients[i], i, ans, stop)
+    coord_reply_client(mut c, mut poller, mut clients[i], i, ans, stop)
 }
 
 // ---------------------------------------------------------------------------
