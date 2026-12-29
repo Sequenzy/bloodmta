@@ -1,0 +1,328 @@
+/// Per-tenant queue/byte intake budgets and usage tracking in `pkg/mta`.
+///
+/// Zero overhead when `TenantBudgets.enabled` is false: all tables remain empty
+/// and intake/retirement hooks exit on a single boolean check.
+namespace mta
+
+/// Per-tenant limits covering spool queue depth, spool bytes, scheduler budgets,
+/// and intake submission rate. Zero values mean unlimited.
+@derive(Copy, Eq, Show)
+pub struct TenantLimits {
+    /// Maximum live + staged queued messages for this tenant in the spool (0 = unlimited).
+    pub max_queued: u64 = 0
+    /// Maximum live + staged queued bytes (envelope + body) for this tenant (0 = unlimited).
+    pub max_queued_bytes: u64 = 0
+    /// Scheduler-level budgets (`max_ready`, `max_connections`, `message_rate`, `weight`).
+    pub scheduler: queue.TenantBudget = queue.TenantBudget {}
+    /// Optional intake submission rate limit enforced at SMTP/HTTP admission.
+    pub intake_rate: queue.Rate = queue.Rate {}
+}
+
+/// Named per-tenant budget override (`[[tenant]]`).
+pub struct NamedTenant {
+    pub name: str
+    pub limits: TenantLimits
+}
+
+/// Complete tenant budget configuration attached to [[Settings]].
+pub struct TenantBudgets {
+    pub enabled: bool = false
+    pub defaults: TenantLimits = TenantLimits {}
+    pub tenants: Vec<NamedTenant> = []
+}
+
+/// Point-in-time usage snapshot for Prometheus metrics and diagnostics.
+pub struct TenantSnapshot {
+    pub name: str
+    pub queued_messages: u64 = 0
+    pub queued_bytes: u64 = 0
+    pub ready_messages: u64 = 0
+    pub active_connections: u64 = 0
+    pub max_queued: u64 = 0
+    pub max_queued_bytes: u64 = 0
+    pub max_ready: u64 = 0
+    pub max_connections: u64 = 0
+    pub rejected_queue: u64 = 0
+    pub rejected_bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct SlotCharge {
+    priv active: bool = false
+    priv tenant: u32 = 0
+    priv bytes: u64 = 0
+}
+
+priv struct TenantUsage {
+    priv name: str
+    priv limits: TenantLimits
+    priv live_msgs: u64 = 0
+    priv live_bytes: u64 = 0
+    priv staged_msgs: u64 = 0
+    priv staged_bytes: u64 = 0
+    priv rejected_queue: u64 = 0
+    priv rejected_bytes: u64 = 0
+}
+
+priv struct TenantTracker {
+    priv enabled: bool = false
+    priv defaults: TenantLimits = TenantLimits {}
+    priv named: Map<str, TenantLimits> = Map.new<str, TenantLimits>()
+    priv ids: Map<str, u32> = Map.new<str, u32>()
+    priv usage: Vec<TenantUsage> = []
+    priv slots: Vec<SlotCharge> = []
+}
+
+priv fn init_tenant_tracker(mut e: Engine) {
+    if !e.settings.tenants.enabled { return }
+    let cfg = e.settings.tenants
+    let sched_named = Vec.with_capacity<(str, queue.TenantBudget)>(cfg.tenants.len())
+    let named = Map.new<str, TenantLimits>()
+    for nt in cfg.tenants {
+        named.insert(nt.name.clone(), nt.limits)
+        sched_named.push((nt.name.clone(), nt.limits.scheduler))
+    }
+    e.scheduler.configure_tenants(cfg.defaults.scheduler, sched_named)
+    let usage = Vec.new<TenantUsage>()
+    usage.push(TenantUsage { name: "", limits: cfg.defaults })
+    let ids = Map.new<str, u32>()
+    for nt in cfg.tenants {
+        let id = usage.len().to_u32()
+        usage.push(TenantUsage { name: nt.name.clone(), limits: nt.limits })
+        ids.insert(nt.name.clone(), id)
+    }
+    e.tenant_tracker = TenantTracker {
+        enabled: true,
+        defaults: cfg.defaults,
+        named,
+        ids,
+        usage,
+        slots: [],
+    }
+}
+
+priv const MAX_TRACKED_TENANTS: u64 = 4096
+
+/// Attempts to resolve or allocate a tracking slot for `visible` without exceeding
+/// `MAX_TRACKED_TENANTS` for dynamic (non-named) tenants or recycling any slot in
+/// `claimed` (already reserved by an earlier distinct tenant in the same batch).
+priv fn tracker_try_alloc_excluding(mut t: TenantTracker, visible: str, claimed: [u32]) -> Option<u32> {
+    if visible.is_empty() { return .Some(0) }
+    if t.ids.lookup(visible) is .Some(id) { return .Some(id) }
+    let limits = t.named.lookup(visible) ?? t.defaults
+    let is_named = t.named.lookup(visible) is .Some(_)
+    if t.usage.len() >= MAX_TRACKED_TENANTS && !is_named {
+        // Recycle an idle dynamic slot not already claimed by this batch.
+        for i in 1..t.usage.len() {
+            let tid = i.to_u32()
+            let skip = false
+            for c in claimed { if c == tid { skip = true; break } }
+            if skip { continue }
+            let u = t.usage[i]
+            if u.live_msgs == 0 && u.staged_msgs == 0 && t.named.lookup(u.name) is .None {
+                let _ = t.ids.remove(u.name)
+                t.usage[i] = TenantUsage { name: visible.clone(), limits }
+                t.ids.insert(visible.clone(), tid)
+                return .Some(tid)
+            }
+        }
+        return .None
+    }
+    let id = t.usage.len().to_u32()
+    t.usage.push(TenantUsage { name: visible.clone(), limits })
+    t.ids.insert(visible.clone(), id)
+    .Some(id)
+}
+
+priv fn tracker_tenant_id(mut t: TenantTracker, visible: str) -> u32 {
+    tracker_try_alloc_excluding(mut t, visible, []) ?? 0
+}
+
+/// Checks whether admitting `(msgs, bytes)` for `visible` fits within its
+/// configured `max_queued` and `max_queued_bytes`. Does not mutate staged totals
+/// or allocate a dynamic tracking slot if an unseen tenant is immediately rejected.
+/// Fails closed with `.TenantQueueFull` if all dynamic tracking slots are active.
+priv fn tenant_check_intake(mut e: Engine, visible: str, msgs: u64, bytes: u64) -> u32 fails { Rejection } {
+    tenant_check_intake_excluding(mut e, visible, msgs, bytes, [])?
+}
+
+priv fn tenant_check_intake_excluding(mut e: Engine, visible: str, msgs: u64, bytes: u64, claimed: [u32]) -> u32 fails { Rejection } {
+    if !e.tenant_tracker.enabled { return 0 }
+    let existing: Option<u32> = if visible.is_empty() { .Some(0u32) } else { e.tenant_tracker.ids.lookup(visible) }
+    match existing {
+        .Some(tid) => {
+            let u = e.tenant_tracker.usage[tid.to_u64()]
+            if u.limits.max_queued > 0 && u.live_msgs.saturating_add(u.staged_msgs).saturating_add(msgs) > u.limits.max_queued {
+                e.tenant_tracker.usage[tid.to_u64()].rejected_queue = u.rejected_queue.saturating_add(1)
+                fail .TenantQueueFull
+            }
+            if u.limits.max_queued_bytes > 0 && u.live_bytes.saturating_add(u.staged_bytes).saturating_add(bytes) > u.limits.max_queued_bytes {
+                e.tenant_tracker.usage[tid.to_u64()].rejected_bytes = u.rejected_bytes.saturating_add(1)
+                fail .TenantBytesFull
+            }
+            tid
+        }
+        .None => {
+            let limits = e.tenant_tracker.named.lookup(visible) ?? e.tenant_tracker.defaults
+            if limits.max_queued > 0 && msgs > limits.max_queued {
+                e.tenant_tracker.usage[0].rejected_queue = e.tenant_tracker.usage[0].rejected_queue.saturating_add(1)
+                fail .TenantQueueFull
+            }
+            if limits.max_queued_bytes > 0 && bytes > limits.max_queued_bytes {
+                e.tenant_tracker.usage[0].rejected_bytes = e.tenant_tracker.usage[0].rejected_bytes.saturating_add(1)
+                fail .TenantBytesFull
+            }
+            let .Some(tid) = tracker_try_alloc_excluding(mut e.tenant_tracker, visible, claimed) else {
+                e.tenant_tracker.usage[0].rejected_queue = e.tenant_tracker.usage[0].rejected_queue.saturating_add(1)
+                fail .TenantQueueFull
+            }
+            tid
+        }
+    }
+}
+
+priv fn tenant_stage_charge(mut e: Engine, tid: u32, msgs: u64, bytes: u64) {
+    if !e.tenant_tracker.enabled { return }
+    let idx = tid.to_u64()
+    if idx >= e.tenant_tracker.usage.len() { return }
+    e.tenant_tracker.usage[idx].staged_msgs = e.tenant_tracker.usage[idx].staged_msgs.saturating_add(msgs)
+    e.tenant_tracker.usage[idx].staged_bytes = e.tenant_tracker.usage[idx].staged_bytes.saturating_add(bytes)
+}
+
+priv fn tenant_commit_slot(mut e: Engine, token: u32, tid: u32, bytes: u64, from_staged: bool) {
+    if !e.tenant_tracker.enabled { return }
+    let idx = tid.to_u64()
+    if idx >= e.tenant_tracker.usage.len() { return }
+    if from_staged {
+        e.tenant_tracker.usage[idx].staged_msgs = e.tenant_tracker.usage[idx].staged_msgs.saturating_sub(1)
+        e.tenant_tracker.usage[idx].staged_bytes = e.tenant_tracker.usage[idx].staged_bytes.saturating_sub(bytes)
+    }
+    let slot = token.to_u64()
+    while e.tenant_tracker.slots.len() <= slot { e.tenant_tracker.slots.push(SlotCharge {}) }
+    if e.tenant_tracker.slots[slot].active {
+        tenant_release_slot(mut e, token)
+    }
+    e.tenant_tracker.slots[slot] = SlotCharge { active: true, tenant: tid, bytes }
+    e.tenant_tracker.usage[idx].live_msgs = e.tenant_tracker.usage[idx].live_msgs.saturating_add(1)
+    e.tenant_tracker.usage[idx].live_bytes = e.tenant_tracker.usage[idx].live_bytes.saturating_add(bytes)
+}
+
+priv fn tenant_abort_staged(mut e: Engine, tid: u32, bytes: u64) {
+    if !e.tenant_tracker.enabled { return }
+    let idx = tid.to_u64()
+    if idx >= e.tenant_tracker.usage.len() { return }
+    e.tenant_tracker.usage[idx].staged_msgs = e.tenant_tracker.usage[idx].staged_msgs.saturating_sub(1)
+    e.tenant_tracker.usage[idx].staged_bytes = e.tenant_tracker.usage[idx].staged_bytes.saturating_sub(bytes)
+}
+
+priv fn tenant_release_slot(mut e: Engine, token: u32) {
+    if !e.tenant_tracker.enabled { return }
+    let slot = token.to_u64()
+    if slot >= e.tenant_tracker.slots.len() || !e.tenant_tracker.slots[slot].active { return }
+    let charge = e.tenant_tracker.slots[slot]
+    e.tenant_tracker.slots[slot].active = false
+    let idx = charge.tenant.to_u64()
+    if idx < e.tenant_tracker.usage.len() {
+        e.tenant_tracker.usage[idx].live_msgs = e.tenant_tracker.usage[idx].live_msgs.saturating_sub(1)
+        e.tenant_tracker.usage[idx].live_bytes = e.tenant_tracker.usage[idx].live_bytes.saturating_sub(charge.bytes)
+    }
+}
+
+priv fn tenant_move_slot(mut e: Engine, token: u32, new_visible: str) {
+    if !e.tenant_tracker.enabled { return }
+    let slot = token.to_u64()
+    if slot >= e.tenant_tracker.slots.len() || !e.tenant_tracker.slots[slot].active { return }
+    let charge = e.tenant_tracker.slots[slot]
+    let new_tid = tracker_tenant_id(mut e.tenant_tracker, new_visible)
+    if new_tid == charge.tenant { return }
+    let old_idx = charge.tenant.to_u64()
+    if old_idx < e.tenant_tracker.usage.len() {
+        e.tenant_tracker.usage[old_idx].live_msgs = e.tenant_tracker.usage[old_idx].live_msgs.saturating_sub(1)
+        e.tenant_tracker.usage[old_idx].live_bytes = e.tenant_tracker.usage[old_idx].live_bytes.saturating_sub(charge.bytes)
+    }
+    e.tenant_tracker.slots[slot].tenant = new_tid
+    let new_idx = new_tid.to_u64()
+    e.tenant_tracker.usage[new_idx].live_msgs = e.tenant_tracker.usage[new_idx].live_msgs.saturating_add(1)
+    e.tenant_tracker.usage[new_idx].live_bytes = e.tenant_tracker.usage[new_idx].live_bytes.saturating_add(charge.bytes)
+}
+
+/// Visits per-tenant usage and budget snapshots for Prometheus metrics and admin stats.
+pub fn Engine.visit_tenant_usage(e: Engine, visit: |TenantSnapshot| -> bool) {
+    if !e.tenant_tracker.enabled { return }
+    for u in e.tenant_tracker.usage {
+        let ready = e.scheduler.tenant_ready(u.name).to_u64()
+        let active = e.scheduler.tenant_in_flight(u.name).to_u64()
+        if u.name.is_empty() && u.live_msgs == 0 && u.staged_msgs == 0 && ready == 0 && active == 0 && u.rejected_queue == 0 && u.rejected_bytes == 0 {
+            continue
+        }
+        let snap = TenantSnapshot {
+            name: u.name.clone(),
+            queued_messages: u.live_msgs,
+            queued_bytes: u.live_bytes,
+            ready_messages: ready,
+            active_connections: active,
+            max_queued: u.limits.max_queued,
+            max_queued_bytes: u.limits.max_queued_bytes,
+            max_ready: u.limits.scheduler.max_ready.to_u64(),
+            max_connections: u.limits.scheduler.max_connections.to_u64(),
+            rejected_queue: u.rejected_queue,
+            rejected_bytes: u.rejected_bytes,
+        }
+        if !visit(snap) { break }
+    }
+}
+
+/// Whether per-tenant queue/byte/rate/connection budgets are enabled.
+pub fn Engine.tenants_enabled(e: Engine) -> bool { e.tenant_tracker.enabled }
+
+/// Whether `visible` is an explicitly configured `[[tenant]]` entry.
+pub fn Engine.is_named_tenant(e: Engine, visible: str) -> bool {
+    e.tenant_tracker.enabled && e.tenant_tracker.named.lookup(visible) is .Some(_)
+}
+
+/// Looks up the effective configured [[TenantLimits]] for a visible tenant name.
+pub fn Engine.tenant_limits_for(e: Engine, visible: str) -> Option<TenantLimits> {
+    if !e.tenant_tracker.enabled { return .None }
+    .Some(e.tenant_tracker.named.lookup(visible) ?? e.tenant_tracker.defaults)
+}
+
+/// Engine-owned memory accounting snapshot (index + recent body cache).
+@derive(Copy, Eq, Show)
+pub struct EngineMemory {
+    pub queue_index_bytes: u64 = 0
+    pub recent_cache_bytes: u64 = 0
+}
+
+/// Current tracked in-memory footprint of the spool index, scheduler, admin tables,
+/// and first-delivery body cache.
+pub fn Engine.memory_stats(e: Engine) -> EngineMemory {
+    let index = e.store.len() * 32 +
+        e.scheduler.memory_estimate_bytes() +
+        e.packing.cap() +
+        e.lanes.cap() * 128 +
+        e.admin.labels.len() * 128 +
+        e.tenant_tracker.slots.cap() * 24
+    EngineMemory {
+        queue_index_bytes: index,
+        recent_cache_bytes: e.recent_bytes,
+    }
+}
+
+/// Soft memory-pressure action: evicts all in-memory cached message bodies (keeping
+/// every message durable on disk), drops reusable packing scratch, pauses new body
+/// caching, and caps per-queue active ready lists to `shed_ready_cap`.
+pub fn Engine.evict_memory_caches(mut e: Engine, shed_ready_cap: u32) -> u64 {
+    let freed = e.recent_bytes + e.packing.cap()
+    for i in 0..e.recent.len() { e.recent[i] = .None }
+    e.recent_bytes = 0
+    e.recent_paused = true
+    e.packing = std.bytes.Bytes.new()
+    e.scheduler.set_shed_ready_cap(shed_ready_cap)
+    freed
+}
+
+/// Restores normal body caching and ready-queue promotion after memory pressure clears.
+pub fn Engine.resume_memory_caches(mut e: Engine) {
+    e.recent_paused = false
+    e.scheduler.set_shed_ready_cap(0)
+}

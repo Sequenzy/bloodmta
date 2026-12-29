@@ -8,6 +8,8 @@ pub struct Selection {
     pub tenant: str = ""
     pub domain: str = ""
     @std.Json(omit_empty) pub routing_domain: str = ""
+    @std.Json(omit_empty) pub recipient: str = ""
+    @std.Json(omit_empty) pub recipients: Vec<str> = []
     pub queue_names: Vec<str> = []
     pub name: str = ""
 }
@@ -46,6 +48,7 @@ priv struct Admin {
     priv labels: Map<u64, Labels> = Map.new<u64, Labels>()
     priv next_ms: u64 = std.u64.MAX
     priv sweep: u64 = std.u64.MAX
+    priv has_rcpt_bounce: bool = false
 }
 
 priv struct QueueName {
@@ -104,12 +107,123 @@ priv fn ready_label(way: Way) -> str {
 }
 
 priv fn specific(sel: Selection) -> bool {
-    let labels = !sel.tenant.is_empty() || !sel.campaign.is_empty() || !sel.domain.is_empty() || !sel.routing_domain.is_empty()
+    let labels = !sel.tenant.is_empty() || !sel.campaign.is_empty() || !sel.domain.is_empty() ||
+        !sel.routing_domain.is_empty() || !sel.recipient.is_empty() || !sel.recipients.is_empty()
     sel.name.is_empty() && (labels != !sel.queue_names.is_empty())
+}
+
+/// Normalizes a mailbox address for recipient-targeted cancellation matching
+/// (ASCII case-folding and local-part unquoting, matching static suppression rules).
+pub fn normalize_recipient(email: str) -> str {
+    if email.is_empty() { return "" }
+    if email.byte(0) != '"' { return dns.to_lower(email) }
+    let domain = smtp.domain_of(email)
+    if domain.is_empty() || email.len() <= domain.len() + 2 { return dns.to_lower(email) }
+    let end = email.len() - domain.len() - 2
+    if end == 0 || email.byte(end) != '"' { return dns.to_lower(email) }
+    let out = std.bytes.Bytes.with_capacity(email.len())
+    let i = 1u64
+    while i < end {
+        if email.byte(i) == '\\' && i + 1 < end { i += 1 }
+        out.push_byte(email.byte(i))
+        i += 1
+    }
+    out.push_str(email[end + 1..email.len()])
+    dns.to_lower(out.into_str() ?? "")
+}
+
+/// Validates a recipient address accepted by admin bounce/cancel selectors.
+/// Supports RFC 5321 quoted local parts (including spaces) and RFC 6531 SMTPUTF8
+/// non-ASCII UTF-8 local parts, rejecting control bytes, unquoted spaces, and multiple `@`.
+pub fn valid_recipient_selector(email: str) -> bool {
+    if email.is_empty() || email.len() > 320 { return false }
+    let domain = smtp.domain_of(email)
+    if domain.is_empty() || !dns.is_host_name(domain) { return false }
+    if email.len() <= domain.len() + 1 || email.byte(email.len() - domain.len() - 1) != '@' { return false }
+    let local_len = email.len() - domain.len() - 1
+    if local_len == 0 || local_len > 64 { return false }
+    if email.byte(0) == '"' {
+        if local_len < 2 || email.byte(local_len - 1) != '"' { return false }
+        let i = 1u64
+        while i < local_len - 1 {
+            let c = email.byte(i)
+            if c == '\\' {
+                if i + 1 >= local_len - 1 { return false }
+                let next = email.byte(i + 1)
+                if next < 32 || next == 127 { return false }
+                i += 2
+                continue
+            }
+            if c == '"' || c < 32 || c == 127 { return false }
+            i += 1
+        }
+        return true
+    }
+    for i in 0..local_len {
+        let c = email.byte(i)
+        if c <= 32 || c == 127 || c == '@' || c == '"' || c == '\\' { return false }
+    }
+    true
+}
+
+priv fn valid_cancel_selection(sel: Selection) -> bool {
+    if !specific(sel) { return false }
+    if !sel.recipient.is_empty() && !sel.recipients.is_empty() { return false }
+    if sel.recipients.len() > 64 || sel.queue_names.len() > 64 { return false }
+    if !sel.tenant.is_empty() && !valid_label(sel.tenant) { return false }
+    if !sel.campaign.is_empty() && !valid_label(sel.campaign) { return false }
+    if !sel.domain.is_empty() && (!dns.is_host_name(sel.domain) || dns.to_lower(sel.domain) != sel.domain) { return false }
+    if !sel.routing_domain.is_empty() && (!dns.is_host_name(sel.routing_domain) || dns.to_lower(sel.routing_domain) != sel.routing_domain) { return false }
+    let seen_q = Vec.with_capacity<str>(sel.queue_names.len())
+    for qn in sel.queue_names {
+        if !valid_scheduled_name(qn) || seen_q.contains(qn) { return false }
+        seen_q.push(qn.clone())
+    }
+    if !sel.recipient.is_empty() && !valid_recipient_selector(sel.recipient) { return false }
+    let seen = Vec.with_capacity<str>(sel.recipients.len())
+    for r in sel.recipients {
+        if !valid_recipient_selector(r) { return false }
+        let norm = normalize_recipient(r)
+        if seen.contains(norm) { return false }
+        seen.push(norm)
+    }
+    true
+}
+
+priv fn has_recipient_filter(sel: Selection) -> bool {
+    !sel.recipient.is_empty() || !sel.recipients.is_empty()
+}
+
+priv fn matches_recipient(sel: Selection, recipient: str) -> bool {
+    let norm = normalize_recipient(recipient)
+    if norm.is_empty() { return false }
+    if !sel.recipient.is_empty() { return normalize_recipient(sel.recipient) == norm }
+    for r in sel.recipients {
+        if normalize_recipient(r) == norm { return true }
+    }
+    false
+}
+
+priv fn recipient_domains(sel: Selection) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !sel.recipient.is_empty() {
+        let d = dns.to_lower(smtp.domain_of(sel.recipient))
+        if !d.is_empty() { out.push(d) }
+        return out
+    }
+    for r in sel.recipients {
+        let d = dns.to_lower(smtp.domain_of(r))
+        if !d.is_empty() && !out.contains(d) { out.push(d) }
+    }
+    out
 }
 
 priv fn matches(q: QueueName, sel: Selection) -> bool {
     if !sel.queue_names.is_empty() { return sel.queue_names.contains(q.name) }
+    if has_recipient_filter(sel) {
+        let doms = recipient_domains(sel)
+        if !doms.contains(q.domain) { return false }
+    }
     (sel.tenant.is_empty() || q.tenant == sel.tenant) &&
         (sel.campaign.is_empty() || q.campaign == sel.campaign) &&
         (sel.domain.is_empty() || q.domain == sel.domain) &&
@@ -129,7 +243,7 @@ priv fn refresh_hold(mut e: Engine, id: u32) {
         held = for rule in e.admin.rules {
             if rule.action == .Ready {
                 if ready_name(e, id) == rule.selector.name { break true }
-            } else if matches(e.admin.names[idx], rule.selector) { break true }
+            } else if !has_recipient_filter(rule.selector) && matches(e.admin.names[idx], rule.selector) { break true }
         } else { false }
     }
     e.scheduler.hold(id, held)
@@ -138,12 +252,17 @@ priv fn refresh_hold(mut e: Engine, id: u32) {
 priv fn refresh_all(mut e: Engine) {
     let next = std.u64.MAX
     let sweep = std.u64.MAX
+    let has_rcpt = false
     for rule in e.admin.rules {
         next = std.num.min(next, rule.expires_ms)
-        if rule.action == .Bounce { sweep = 0 }
+        if rule.action == .Bounce {
+            sweep = 0
+            if has_recipient_filter(rule.selector) { has_rcpt = true }
+        }
     }
     e.admin.next_ms = next
     e.admin.sweep = sweep
+    e.admin.has_rcpt_bounce = has_rcpt
     for i in 0..e.admin.names.len() { refresh_hold(mut e, i.to_u32()) }
 }
 
@@ -390,8 +509,30 @@ priv fn selection(e: Engine, sel: Selection) -> Vec<bool> {
 
 priv fn restore(mut e: Engine, items: Vec<queue.Scheduled>) {
     for item in items {
-        if e.store.by_token(item.token) is .Some(_) { e.scheduler.add(item.queue, item.token, item.due) }
+        if e.store.by_token(item.token) is .Some(_) {
+            if e.tenant_tracker.enabled && item.queue.to_u64() < e.lanes.len() {
+                e.scheduler.ensure_queue_tenant(item.queue, e.lanes[item.queue.to_u64()].tenant)
+            }
+            e.scheduler.add(item.queue, item.token, item.due)
+        }
     }
+}
+
+/// Returns true when `recipient` on `queue` matches an active recipient-scoped
+/// admin bounce rule. Callers defer the message to a future wheel slot and arm
+/// an immediate `admin_tick` sweep so termination always runs through the durable
+/// `BounceIntent` + `commit()` + post-commit event path (never spinning or
+/// mutating rule counters in memory without persistence).
+priv fn matches_active_rcpt_bounce(e: Engine, queue: u32, recipient: str, now_ms: u64) -> bool {
+    if !e.admin.has_rcpt_bounce || queue.to_u64() >= e.admin.names.len() { return false }
+    let qinfo = e.admin.names[queue.to_u64()]
+    for rule in e.admin.rules {
+        if rule.action != .Bounce || now_ms >= rule.expires_ms { continue }
+        if has_recipient_filter(rule.selector) && matches(qinfo, rule.selector) && matches_recipient(rule.selector, recipient) {
+            return true
+        }
+    }
+    false
 }
 
 /// Keep each sweep bounded. On a stage failure only return still-live
@@ -401,7 +542,18 @@ priv fn terminate(mut e: Engine, sel: Selection, reason: str, sweeping: str, sup
     if e.admin.rule_fault || e.settings.event_journal_bytes != 0 && e.pipeline_failed() { fail .Corrupt }
     if e.has_pending() { fail .BatchFull }
     let mask = selection(e, sel)
-    let items = e.scheduler.withdraw(mask, 1025)
+    let items = if has_recipient_filter(sel) {
+        let store = e.store
+        e.scheduler.withdraw_matching(mask, 1025) { tok =>
+            let .Some(r) = store.by_token(tok) else { return false }
+            let bytes = std.bytes.Bytes.new()
+            if (try store.load_envelope(r, mut bytes)) is .Err(_) { return false }
+            let .Ok(m) = try mail.Envelope.decode(bytes.view_of()) else { return false }
+            matches_recipient(sel, m.recipient)
+        }
+    } else {
+        e.scheduler.withdraw(mask, 1025)
+    }
     let expired = sweeping.is_empty()
     let pending = Vec.new<BounceIntent>()
     let events = Vec.new<Event>()
@@ -454,6 +606,7 @@ priv fn terminate(mut e: Engine, sel: Selection, reason: str, sweeping: str, sup
             restore(mut e, items)
             fail why
         } }
+        if e.tenant_tracker.enabled { tenant_release_slot(mut e, r.token()) }
         if !suppress_logging || expired {
             e.admin.ending.push(events[i].clone())
             if e.settings.record_details && i < details.len() { e.admin.ending_detailed.push(details[i].clone()) }
@@ -466,6 +619,129 @@ priv fn terminate(mut e: Engine, sel: Selection, reason: str, sweeping: str, sup
     }
     e.admin.rule_fault = false
     names
+}
+
+/// Result of an immediate targeted cancellation (`POST /api/admin/cancel/v1`).
+pub struct CancelResult {
+    pub ids: Vec<u64> = []
+    pub by_queue: Map<str, u64> = Map.new<str, u64>()
+    pub truncated: bool = false
+}
+
+/// Immediately and durably cancels up to 1,024 already-queued messages matching `sel`
+/// (recipient/recipients and/or tenant/campaign/domain/routing_domain/queue_names),
+/// syncing finish records to disk before returning.
+pub fn Engine.admin_cancel(mut e: Engine, sel: Selection, reason: str, suppress_logging: bool, now: u32) -> CancelResult needs { std.sys.Fs, spool.Hardware, policy.Policy } fails { spool.Error } {
+    if !e.settings.queue_admin || !valid_cancel_selection(sel) || !rule_text(reason, 512) { fail .BadOption }
+    if e.admin.rule_fault || (e.settings.event_journal_bytes != 0 && e.pipeline_failed()) { fail .Corrupt }
+    if e.has_pending() { fail .BatchFull }
+    let mask = selection(e, sel)
+    let items = if has_recipient_filter(sel) {
+        let store = e.store
+        e.scheduler.withdraw_matching(mask, 1025) { tok =>
+            let .Some(r) = store.by_token(tok) else { return false }
+            let bytes = std.bytes.Bytes.new()
+            if (try store.load_envelope(r, mut bytes)) is .Err(_) { return false }
+            let .Ok(m) = try mail.Envelope.decode(bytes.view_of()) else { return false }
+            matches_recipient(sel, m.recipient)
+        }
+    } else {
+        e.scheduler.withdraw(mask, 1025)
+    }
+    let truncated = false
+    if items.len() > 1024 {
+        truncated = true
+        if (try items.pop()) is .Ok(extra) {
+            restore(mut e, [extra])
+        }
+    }
+    let res = CancelResult { truncated }
+    if items.is_empty() { return move res }
+    let events = Vec.with_capacity<Event>(items.len())
+    let details = Vec.new<DetailedEvent>()
+    let names = Vec.with_capacity<str>(items.len())
+    for item in items {
+        let .Some(r) = e.store.by_token(item.token) else { restore(mut e, items); fail .BadRef }
+        let m = inspect_envelope(e, r) catch { why => { restore(mut e, items); fail why } }
+        let name = e.admin.names[item.queue.to_u64()].name.clone()
+        let event = Event.AdminBounce { id: r.id, recipient: m.recipient.clone(), why: reason.clone(), meta: m.meta.clone() }
+        if e.settings.event_journal_bytes != 0 {
+            let line = std.bytes.Bytes.with_capacity(256)
+            append_event(mut line, event, now.to_u64() * 1000)
+            if line.len() > spool.MAX_EVENT_BYTES { restore(mut e, items); fail .TooLarge }
+        }
+        if e.settings.record_details {
+            let domain = dns.to_lower(smtp.domain_of(m.recipient))
+            details.push(DetailedEvent {
+                kind: "admin_bounce",
+                id: r.id, timestamp_ms: now.to_u64() * 1000, created_ms: m.received.to_u64() * 1000,
+                sender: m.sender, recipient: m.recipient, tenant: m.tenant, campaign: m.campaign,
+                domain, queue: name.clone(), reason: reason.clone(), attempt: m.attempts,
+                meta: detailed_meta(m.meta.view_of()),
+            })
+        }
+        res.ids.push(r.id)
+        events.push(move event)
+        names.push(move name)
+    }
+    let max_batch_bytes = if e.settings.event_journal_bytes != 0 {
+        std.num.min(32 * 1024 * 1024, std.num.max(262_144, e.settings.event_journal_bytes / 4))
+    } else { 32 * 1024 * 1024 }
+    let staged = 0u64
+    for i in 0..items.len() {
+        if staged > 0 && e.store.staged_bytes() >= max_batch_bytes {
+            let rest = Vec.with_capacity<queue.Scheduled>(items.len() - i)
+            for j in i..items.len() { rest.push(items[j]) }
+            restore(mut e, rest)
+            res.truncated = true
+            break
+        }
+        let .Some(r) = e.store.by_token(items[i].token) else {
+            let rest = Vec.with_capacity<queue.Scheduled>(items.len() - i)
+            for j in i..items.len() { rest.push(items[j]) }
+            restore(mut e, rest)
+            fail .BadRef
+        }
+        let stage_res: Result<(), spool.Error> = try {
+            if e.settings.event_journal_bytes != 0 { stage_verdict(mut e, r, events[i], now)? }
+            else { e.store.finish(r)? }
+        }
+        match stage_res {
+            .Ok(_) => {
+                if e.tenant_tracker.enabled { tenant_release_slot(mut e, r.token()) }
+                if !suppress_logging {
+                    e.admin.ending.push(events[i].clone())
+                    if e.settings.record_details && i < details.len() { e.admin.ending_detailed.push(details[i].clone()) }
+                }
+                if !e.recent.is_empty() { let _ = forget(mut e, r) }
+                staged = i + 1
+            }
+            .Err(spool.Error.BatchFull) => {
+                // Bounded batch/segment space reached: restore unstaged items and commit the staged prefix cleanly.
+                let rest = Vec.with_capacity<queue.Scheduled>(items.len() - i)
+                for j in i..items.len() { rest.push(items[j]) }
+                restore(mut e, rest)
+                if staged == 0 { fail .BatchFull }
+                res.truncated = true
+                break
+            }
+            .Err(why) => {
+                if e.settings.event_journal_bytes != 0 { e.event_fault = true }
+                let rest = Vec.with_capacity<queue.Scheduled>(items.len() - i)
+                for j in i..items.len() { rest.push(items[j]) }
+                restore(mut e, rest)
+                fail why
+            }
+        }
+    }
+    res.ids.truncate(staged)
+    e.commit(now)?
+    for i in 0..staged {
+        touch_queue(mut e, items[i].queue, now.to_u64() * 1000)
+        let qn = names[i]
+        res.by_queue.insert(qn.clone(), (res.by_queue.get(qn) ?? 0) + 1)
+    }
+    move res
 }
 
 pub fn Engine.admin_finish(mut e: Engine, sel: Selection, reason: str, now: u32) -> u64 needs { std.sys.Fs, spool.Hardware, policy.Policy } fails { spool.Error } {

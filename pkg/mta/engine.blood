@@ -64,6 +64,10 @@ pub struct Settings {
     pub tracking: Option<reports.TrackingConfig> = .None
     /// Capture rich per-event metadata for webhook delivery (no cost when false).
     pub record_details: bool = false
+    /// Optional per-tenant queue, byte, rate, and connection budgets.
+    pub tenants: TenantBudgets = TenantBudgets {}
+    /// Optional header names (lowercase) to strip before signing on deferred template materialization.
+    pub strip_headers: Vec<str> = []
 }
 
 /// Hot-reloadable subset of [[Settings]] applied atomically by [[Engine.apply_reload]].
@@ -210,9 +214,12 @@ pub linear struct Engine {
     /// Independent of the spool salt. Identical messages can arrive in the same second.
     priv trace: u64
     priv recent: Vec<Option<Recent>> = []
+    priv recent_bytes: u64 = 0
+    priv recent_paused: bool = false
     priv packing: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Optional shared Redis throttle handle; `.None` keeps the zero-overhead local fast path.
     priv throttle: Option<cluster.ThrottleHandle> = .None
+    priv tenant_tracker: TenantTracker = TenantTracker {}
 }
 
 priv struct Closing {
@@ -246,6 +253,8 @@ priv struct Arrival {
     priv meta: Vec<mail.Meta> = []
     priv event: Event
     priv detail: Option<DetailedEvent> = .None
+    priv charge_tenant: u32 = 0
+    priv charge_bytes: u64 = 0
 }
 
 /// From where to where.
@@ -326,6 +335,7 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
         recent, now, observe_log: policy.Policy.active().log, store: move store, scheduler: move scheduler, settings: move settings, spool_dir: dir.clone(), lanes: [], routes: Map.new(),
         arriving: [], closing: [], unread: [], events: [], trace: std.bytes.load_u64_le(seed, 0),
     }
+    init_tenant_tracker(mut e)
     load_signing_policies(mut e, dir) catch { why => { e.abandon(); fail why } }
     load_labels(mut e, dir) catch { why => { e.abandon(); fail why } }
     load_controls(mut e, dir, now, report) catch { why => { e.abandon(); fail why } }
@@ -480,6 +490,14 @@ priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sy
         return false
     }
     let id = queue_for(mut e, envelope, ref.id)
+    if e.tenant_tracker.enabled {
+        let eff_tenant = if e.admin.labels.len() > 0 && e.admin.labels.get_view(ref.id) is .Some(ov) {
+            visible_tenant(ov.tenant)
+        } else { visible_tenant(envelope.tenant) }
+        let msg_bytes = if (try e.store.info(ref)) is .Ok(info) { info.env_len.to_u64() + info.body_len.to_u64() } else { 0u64 }
+        let tid = tracker_tenant_id(mut e.tenant_tracker, eff_tenant)
+        tenant_commit_slot(mut e, ref.token(), tid, msg_bytes, false)
+    }
     e.scheduler.add(id, ref.token(), due)
     true
 }
@@ -860,7 +878,7 @@ pub fn Engine.outbound_trace_meta(e: Engine, m: Outbound) -> TraceMeta {
 }
 
 priv fn lane_queue(mut e: Engine, name: str, lane: Lane) -> u32 {
-    let id = e.scheduler.queue(name)
+    let id = if e.tenant_tracker.enabled { e.scheduler.queue_for_tenant(name, lane.tenant) } else { e.scheduler.queue(name) }
     if id.to_u64() == e.lanes.len() {
         let held = lane.policy_held
         let fresh = Lane { pool_gen: e.pool_generation, ..lane.clone() }
@@ -890,6 +908,10 @@ pub enum Rejection {
     BadEnvelope,
     /// The spool or the signing key is in trouble. Try later.
     Busy,
+    /// The tenant's queued message limit (`max_queued`) is reached.
+    TenantQueueFull,
+    /// The tenant's queued byte budget (`max_queued_bytes`) is reached.
+    TenantBytesFull,
 }
 
 /// Stages a message, once for each recipient. It is NOT safe until [[Engine.commit]] returns:
@@ -958,13 +980,13 @@ pub fn Engine.accept(mut e: Engine, m: Incoming, top: [u8], body: [u8], now: u32
                 prefix: received.len().to_u32(), original: (body.len - cut).to_u32(), crc, parts,
             }
             for envelope in mut envelopes { envelope.packed = .Some(info) }
-            stage(mut e, envelopes, received.view_of(), packed.view_range(0, size), 0, scope_name, now, m.binding, m.tracking_id, m.client_ip, m.proxy_ip)?
+            stage(mut e, envelopes, received.view_of(), packed.view_range(0, size), 0, scope_name, now, m.binding, m.tracking_id, m.client_ip, m.proxy_ip, true)?
             count_staged(mut e, m)
             remember(mut e, move envelopes, received.view_of(), body[cut..body.len])
             return
         }
     }
-    stage(mut e, envelopes, received.view_of(), body, head, scope_name, now, m.binding, m.tracking_id, m.client_ip, m.proxy_ip)?
+    stage(mut e, envelopes, received.view_of(), body, head, scope_name, now, m.binding, m.tracking_id, m.client_ip, m.proxy_ip, true)?
     count_staged(mut e, m)
     remember(mut e, move envelopes, received.view_of(), body)
 }
@@ -1017,6 +1039,10 @@ pub fn Engine.accept_many_with_ids(
     let envelopes = Vec.with_capacity<mail.Envelope>(items.len())
     let parts = Vec.with_capacity<spool.MessagePart>(items.len())
     let tracking_ids = Vec.with_capacity<str>(items.len())
+    let item_charges = Vec.with_capacity<(u32, u64)>(if e.tenant_tracker.enabled { items.len() } else { 0 })
+    let batch_msgs = Map.new<str, u64>()
+    let batch_bytes = Map.new<str, u64>()
+    let item_bytes = Vec.with_capacity<u64>(if e.tenant_tracker.enabled { items.len() } else { 0 })
     for item in move items {
         let meta = if item.meta.is_empty() { Vec.new<mail.Meta>() } else {
             mail.normalize_meta(item.meta.view_of()) catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
@@ -1045,9 +1071,29 @@ pub fn Engine.accept_many_with_ids(
             client_ip: env_client_ip, proxy_ip: proxy_ip.clone(),
         }
         let encoded = env.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
+        if e.tenant_tracker.enabled {
+            let vis = visible_tenant(env.tenant)
+            let b = encoded.len().saturating_add(received.len()).saturating_add(item.body.len())
+            batch_msgs.insert(vis.clone(), (batch_msgs.get(vis) ?? 0).saturating_add(1))
+            batch_bytes.insert(vis.clone(), (batch_bytes.get(vis) ?? 0).saturating_add(b))
+            item_bytes.push(b)
+        }
         envelopes.push(move env)
         tracking_ids.push(item.tracking_id)
         parts.push(spool.MessagePart { envelope: move encoded, prefix: move received, body: move item.body })
+    }
+    if e.tenant_tracker.enabled {
+        let batch_tids = Map.new<str, u32>()
+        let claimed = Vec.new<u32>()
+        for vis in batch_msgs.keys_view() {
+            let tid = tenant_check_intake_excluding(mut e, vis, batch_msgs.get(vis) ?? 0, batch_bytes.get(vis) ?? 0, claimed.view_of())?
+            batch_tids.insert(vis.clone(), tid)
+            if tid != 0 && !claimed.contains(tid) { claimed.push(tid) }
+        }
+        for i in 0..envelopes.len() {
+            let tid = batch_tids.lookup(visible_tenant(envelopes[i].tenant)) ?? 0
+            item_charges.push((tid, item_bytes[i]))
+        }
     }
     let refs = try {
         if binding is .Some(key) {
@@ -1076,6 +1122,11 @@ pub fn Engine.accept_many_with_ids(
             if !tid.is_empty() && !d.meta.any({ f => f.key == "tracking_id" }) { d.meta.push(MetaField { key: "tracking_id", value: tid.clone() }) }
             .Some(move d)
         } else { .None }
+        let (ctid, cbytes) = if e.tenant_tracker.enabled && i < item_charges.len() {
+            let pair = item_charges[i]
+            tenant_stage_charge(mut e, pair.0, 1, pair.1)
+            pair
+        } else { (0u32, 0u64) }
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
             sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
@@ -1088,6 +1139,8 @@ pub fn Engine.accept_many_with_ids(
                 client_ip: ev_client_ip.clone(), proxy_ip: ev_proxy_ip.clone(),
             },
             detail: move detail,
+            charge_tenant: ctid,
+            charge_bytes: cbytes,
         })
         ids.push(refs[i].id)
     }
@@ -1128,6 +1181,10 @@ pub fn Engine.accept_deferred_with_ids(
     let envelopes = Vec.with_capacity<mail.Envelope>(recipients.len())
     let encoded_envs = Vec.with_capacity<std.bytes.Bytes>(recipients.len())
     let prefixes = Vec.with_capacity<std.bytes.Bytes>(recipients.len())
+    let item_charges = Vec.with_capacity<(u32, u64)>(if e.tenant_tracker.enabled { recipients.len() } else { 0 })
+    let batch_msgs = Map.new<str, u64>()
+    let batch_bytes = Map.new<str, u64>()
+    let item_bytes = Vec.with_capacity<u64>(if e.tenant_tracker.enabled { recipients.len() } else { 0 })
     let scope_tenant = ""
     let eff_policy = if !e.settings.deferred_signing_policy.is_empty() {
         e.settings.deferred_signing_policy.clone()
@@ -1168,9 +1225,29 @@ pub fn Engine.accept_deferred_with_ids(
             deferred_max_message: deferred_max,
         }
         let encoded = env.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
+        if e.tenant_tracker.enabled {
+            let vis = visible_tenant(env.tenant)
+            let b = encoded.len().saturating_add(pref.len()).saturating_add(shared_blob.len)
+            batch_msgs.insert(vis.clone(), (batch_msgs.get(vis) ?? 0).saturating_add(1))
+            batch_bytes.insert(vis.clone(), (batch_bytes.get(vis) ?? 0).saturating_add(b))
+            item_bytes.push(b)
+        }
         envelopes.push(move env)
         encoded_envs.push(move encoded)
         prefixes.push(move pref)
+    }
+    if e.tenant_tracker.enabled {
+        let batch_tids = Map.new<str, u32>()
+        let claimed = Vec.new<u32>()
+        for vis in batch_msgs.keys_view() {
+            let tid = tenant_check_intake_excluding(mut e, vis, batch_msgs.get(vis) ?? 0, batch_bytes.get(vis) ?? 0, claimed.view_of())?
+            batch_tids.insert(vis.clone(), tid)
+            if tid != 0 && !claimed.contains(tid) { claimed.push(tid) }
+        }
+        for i in 0..envelopes.len() {
+            let tid = batch_tids.lookup(visible_tenant(envelopes[i].tenant)) ?? 0
+            item_charges.push((tid, item_bytes[i]))
+        }
     }
     let refs = try {
         if binding is .Some(key) {
@@ -1197,6 +1274,11 @@ pub fn Engine.accept_deferred_with_ids(
             }
             .Some(move d)
         } else { .None }
+        let (ctid, cbytes) = if e.tenant_tracker.enabled && i < item_charges.len() {
+            let pair = item_charges[i]
+            tenant_stage_charge(mut e, pair.0, 1, pair.1)
+            pair
+        } else { (0u32, 0u64) }
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
             sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
@@ -1209,6 +1291,8 @@ pub fn Engine.accept_deferred_with_ids(
                 client_ip: ev_client_ip.clone(), proxy_ip: ev_proxy_ip.clone(),
             },
             detail: move detail,
+            charge_tenant: ctid,
+            charge_bytes: cbytes,
         })
         ids.push(refs[i].id)
     }
@@ -1367,8 +1451,9 @@ priv fn sign_selected_setups(chosen: Vec<dkim.Setup>, headers: [u8], hash: [u8; 
 }
 
 /// Stages one content for all envelopes, or for none.
-priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>, tracking_id: str, client_ip: str, proxy_ip: str) needs { policy.Policy } fails { Rejection } {
+priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], content: [u8], split: u64, scope_name: str, now: u32, binding: Option<spool.Binding>, tracking_id: str, client_ip: str, proxy_ip: str, check_budget: bool) needs { policy.Policy } fails { Rejection } {
     let heads = Vec.with_capacity<std.bytes.Bytes>(envelopes.len())
+    let exact_bytes = 0u64
     for envelope in envelopes {
         let head = envelope.encode() catch { mail.BadEnvelope {} => fail .BadEnvelope }
         // Keep the original admission limit for every recipient. append_bulk
@@ -1376,9 +1461,15 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
         if envelope.packed is .Some(p) && head.len() - mail.PACKING_BYTES + prefix.len + p.original.to_u64() > e.settings.max_stored {
             fail .TooLarge
         }
+        exact_bytes = exact_bytes.saturating_add(head.len().saturating_add(prefix.len).saturating_add(content.len))
         heads.push(move head)
     }
     if envelopes.is_empty() { return }
+    let checked_tid = if e.tenant_tracker.enabled && check_budget {
+        tenant_check_intake(mut e, visible_tenant(envelopes[0].tenant), envelopes.len(), exact_bytes)?
+    } else if e.tenant_tracker.enabled {
+        tracker_tenant_id(mut e.tenant_tracker, visible_tenant(envelopes[0].tenant))
+    } else { 0u32 }
     let refs = try {
         if binding is .Some(key) {
             e.store.append_submission(key, heads.view_of(), prefix, content, split, scope_name, now)?
@@ -1404,6 +1495,11 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
             }
             .Some(move d)
         } else { .None }
+        let (ctid, cbytes) = if e.tenant_tracker.enabled {
+            let b = heads[i].len().saturating_add(prefix.len).saturating_add(content.len)
+            tenant_stage_charge(mut e, checked_tid, 1, b)
+            (checked_tid, b)
+        } else { (0u32, 0u64) }
         e.arriving.push(Arrival {
             ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
             sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
@@ -1416,6 +1512,8 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
                 client_ip: ev_client_ip.clone(), proxy_ip: ev_proxy_ip.clone(),
             },
             detail: move detail,
+            charge_tenant: ctid,
+            charge_bytes: cbytes,
         })
     }
 }
@@ -1524,11 +1622,17 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
     e.now = now
     if result is .Err(why) {
         e.events.push(.DiskTrouble { why: "$why" })
+        if e.tenant_tracker.enabled {
+            for a in arriving { tenant_abort_staged(mut e, a.charge_tenant, a.charge_bytes) }
+        }
         if !e.recent.is_empty() { for a in arriving { let _ = forget(mut e, a.ref) } }
         for c in move closing {
             // Only a legacy bounce may be retried after a failed commit.
             // A retained outcome may already have reached disk and needs replay.
             if e.settings.event_journal_bytes == 0 && c.event is .Some(_) {
+                if e.tenant_tracker.enabled && c.queue.to_u64() < e.lanes.len() {
+                    e.scheduler.ensure_queue_tenant(c.queue, e.lanes[c.queue.to_u64()].tenant)
+                }
                 e.scheduler.add(c.queue, c.ref.token(), now.saturating_add(60))
             } else { e.closing.push(move c) }
         }
@@ -1550,6 +1654,9 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
     let admin_on = e.settings.queue_admin
     let now_ms = if admin_on { now.to_u64() * 1000 } else { 0 }
     for a in move arriving {
+        if e.tenant_tracker.enabled {
+            tenant_commit_slot(mut e, a.ref.token(), a.charge_tenant, a.charge_bytes, true)
+        }
         let id = if a.pool_gen == e.pool_generation {
             lane_queue(mut e, a.queue, a.lane)
         } else {
@@ -1588,9 +1695,10 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
 /// commit: forgetting it would send the message again after a restart.
 priv fn finish(mut e: Engine, ref: spool.Ref) {
     e.store.finish(ref) catch {
-        spool.Error.BatchFull => e.closing.push(Closing { ref, queue: 0, event: .None })
-        why => e.events.push(.DiskTrouble { why: "finishing message ${ref.id}: $why" })
+        spool.Error.BatchFull => { e.closing.push(Closing { ref, queue: 0, event: .None }); return }
+        why => { e.events.push(.DiskTrouble { why: "finishing message ${ref.id}: $why" }); return }
     }
+    if e.tenant_tracker.enabled { tenant_release_slot(mut e, ref.token()) }
 }
 
 /// Release one empty sealed segment and expire at most one oldest eligible

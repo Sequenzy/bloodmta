@@ -1,0 +1,514 @@
+/// Per-tenant scheduling budgets (`max_ready`, `max_connections`, `message_rate`,
+/// weighted fair scheduling) and soft memory-pressure ready-queue shedding.
+///
+/// Zero overhead when unconfigured: `Scheduler.tenants_enabled` and `shed_ready_cap`
+/// stay false/0 so the default path executes no tenant lookups or scans.
+namespace queue
+
+/// Per-tenant scheduler budget. Zero values mean unlimited; `weight` defaults to 1.
+@derive(Copy, Eq, Show)
+pub struct TenantBudget {
+    /// Maximum ready messages held in active ready lists across this tenant's queues.
+    pub max_ready: u32 = 0
+    /// Maximum concurrent in-flight outbound deliveries for this tenant across all sites.
+    pub max_connections: u32 = 0
+    /// Outbound delivery message rate for this tenant.
+    pub message_rate: Rate = Rate {}
+    /// Relative fair scheduling weight when multiple tenants share a ready queue (1..100).
+    pub weight: u32 = 1
+}
+
+/// Runtime scheduler state for one tenant.
+priv struct TenantState {
+    priv name: str = ""
+    priv is_named: bool = false
+    priv gen: u64 = 0
+    priv budget: TenantBudget = TenantBudget {}
+    /// Total messages currently scheduled (ready + overflow + delayed) across queues of this tenant.
+    priv queued: u32 = 0
+    /// Total messages currently in ready lists across active (unpaused) queues of this tenant.
+    priv ready: u32 = 0
+    /// Messages currently taken for delivery and not yet completed/returned.
+    priv in_flight: u32 = 0
+    /// Weighted turns consumed in the current round on shared sites.
+    priv turn_used: u32 = 0
+    /// Outbound message-rate token bucket.
+    priv messages: Bucket = Bucket { full_at: 0 }
+    /// Queues of this tenant that currently have messages waiting in `overflow`.
+    priv over_queues: std.VecDeque<u32> = std.VecDeque.new()
+    /// Sites whose dial was deferred because this tenant was at `max_connections`.
+    priv blocked_sites: Vec<u32> = []
+}
+
+/// Configures per-tenant default and named budgets on the scheduler.
+/// Call once at startup before scheduling messages.
+pub fn Scheduler.configure_tenants(mut s: Scheduler, default_budget: TenantBudget, named: Vec<(str, TenantBudget)>) {
+    s.tenants_enabled = true
+    s.default_tenant = sanitize_tenant_budget(default_budget)
+    s.tenant_budgets.clear()
+    for (name, budget) in named {
+        s.tenant_budgets.insert(name.clone(), sanitize_tenant_budget(budget))
+    }
+    if s.tenants.is_empty() {
+        s.tenants.push(TenantState { budget: s.default_tenant })
+    } else {
+        s.tenants[0].budget = s.default_tenant
+    }
+}
+
+priv const MAX_SCHED_TENANTS: u64 = 4096
+
+priv fn sanitize_tenant_budget(b: TenantBudget) -> TenantBudget {
+    TenantBudget { weight: std.num.clamp(b.weight, 1, 100), ..b }
+}
+
+/// Removes `queue` from `tid`'s `over_queues` deque and clears `over_listed`.
+priv fn unlink_over_queue(mut s: Scheduler, tid: u32, queue: u32) {
+    if queue.to_u64() < s.queues.len() { s.queues[queue.to_u64()].over_listed = false }
+    if !s.tenants_enabled || tid.to_u64() >= s.tenants.len() { return }
+    let t = tid.to_u64()
+    let n = s.tenants[t].over_queues.len()
+    for _ in 0..n {
+        if s.tenants[t].over_queues.pop_front() is .Some(qi) && qi != queue {
+            s.tenants[t].over_queues.push_back(qi)
+        }
+    }
+}
+
+/// Strictly O(1) check whether dynamic tenant slot `tid` is completely idle and recyclable.
+priv fn tenant_slot_idle(s: Scheduler, tid: u32) -> bool {
+    let ts = s.tenants[tid.to_u64()]
+    !ts.name.is_empty() && !ts.is_named && ts.queued == 0 && ts.in_flight == 0 && ts.over_queues.is_empty()
+}
+
+priv fn tenant_id_for(mut s: Scheduler, tenant: str) -> u32 {
+    if tenant.is_empty() { return 0 }
+    if s.tenant_ids.get_cloned(tenant) is .Some(id) { return id }
+    let named_budget = s.tenant_budgets.get_cloned(tenant)
+    let is_named = named_budget is .Some(_)
+    let budget = named_budget ?? s.default_tenant
+    if s.tenants.len() >= MAX_SCHED_TENANTS && !is_named {
+        for i in 1..s.tenants.len() {
+            let tid = i.to_u32()
+            if tenant_slot_idle(s, tid) {
+                let old_name = s.tenants[i].name.clone()
+                let next_gen = s.tenants[i].gen + 1
+                let _ = s.tenant_ids.remove(old_name)
+                // Bumping `gen` invalidates any drained queues that previously referenced `tid` in O(1).
+                s.tenants[i] = TenantState { name: tenant.clone(), is_named: false, gen: next_gen, budget }
+                s.tenant_ids.insert(tenant.clone(), tid)
+                return tid
+            }
+        }
+        return 0
+    }
+    let id = s.tenants.len().to_u32()
+    s.tenants.push(TenantState { name: tenant.clone(), is_named, gen: 1, budget })
+    s.tenant_ids.insert(tenant.clone(), id)
+    id
+}
+
+/// Rebinds a drained queue to `tenant`'s current active slot whenever its
+/// previous dynamic tenant slot was recycled (stale `tenant_gen`) or fell back to `0`.
+pub fn Scheduler.ensure_queue_tenant(mut s: Scheduler, queue: u32, tenant: str) {
+    if !s.tenants_enabled || queue.to_u64() >= s.queues.len() { return }
+    let q = s.queues[queue.to_u64()]
+    // Never rebind a queue while messages popped from it are still in-flight (so release_tenant
+    // always decrements the exact tenant slot that take_queue incremented).
+    if !tenant.is_empty() && q.ready == 0 && q.overflow == 0 && q.delayed == 0 && q.in_flight == 0 {
+        let cur = q.tenant.to_u64()
+        let stale = cur == 0 || cur >= s.tenants.len() ||
+            s.tenants[cur].gen != q.tenant_gen || s.tenants[cur].name != tenant
+        if stale {
+            if q.over_listed { unlink_over_queue(mut s, q.tenant, queue) }
+            let new_tid = tenant_id_for(mut s, tenant)
+            s.queues[queue.to_u64()].tenant = new_tid
+            s.queues[queue.to_u64()].tenant_gen = s.tenants[new_tid.to_u64()].gen
+        }
+    }
+}
+
+/// Like [[Scheduler.queue]], binding a newly created queue to `tenant` when
+/// per-tenant budgets are enabled (and rebinding drained queues whose dynamic
+/// tenant slot was previously recycled or fell back to `0`).
+pub fn Scheduler.queue_for_tenant(mut s: Scheduler, name: str, tenant: str) -> u32 {
+    if !s.tenants_enabled { return s.queue(name) }
+    if s.names.get_cloned(name) is .Some(id) {
+        s.ensure_queue_tenant(id, tenant)
+        return id
+    }
+    let tid = tenant_id_for(mut s, tenant)
+    let tgen = s.tenants[tid.to_u64()].gen
+    let id = s.queues.len().to_u32()
+    s.queues.push(Queue {
+        site: 0, bound_until: 0, head: NIL, tail: NIL,
+        over_head: NIL, over_tail: NIL, overflow: 0, over_listed: false,
+        next: NIL, prev: NIL, ready: 0, place: .Idle, tenant: tid, tenant_gen: tgen,
+    })
+    s.names.insert(name.clone(), id)
+    id
+}
+
+/// Releases one in-flight outbound slot for `queue`'s tenant and wakes any sites
+/// that were waiting for this tenant's connection budget.
+pub fn Scheduler.release_tenant(mut s: Scheduler, queue: u32) {
+    if !s.tenants_enabled || queue.to_u64() >= s.queues.len() { return }
+    if s.queues[queue.to_u64()].in_flight > 0 { s.queues[queue.to_u64()].in_flight -= 1 }
+    let tid = s.queues[queue.to_u64()].tenant.to_u64()
+    if tid >= s.tenants.len() { return }
+    if s.tenants[tid].in_flight > 0 { s.tenants[tid].in_flight -= 1 }
+    if !s.tenants[tid].blocked_sites.is_empty() {
+        let sites = std.mem.replace(mut s.tenants[tid].blocked_sites, Vec.new<u32>())
+        for site in sites {
+            unpark(mut s, site)
+            seek(mut s, site)
+        }
+    }
+}
+
+/// Current in-flight outbound delivery count for `tenant`.
+pub fn Scheduler.tenant_in_flight(s: Scheduler, tenant: str) -> u32 {
+    if !s.tenants_enabled { return 0 }
+    if tenant.is_empty() { return if s.tenants.is_empty() { 0 } else { s.tenants[0].in_flight } }
+    let .Some(id) = s.tenant_ids.get_cloned(tenant) else { return 0 }
+    s.tenants[id.to_u64()].in_flight
+}
+
+/// Current ready message count for `tenant`.
+pub fn Scheduler.tenant_ready(s: Scheduler, tenant: str) -> u32 {
+    if !s.tenants_enabled { return 0 }
+    if tenant.is_empty() { return if s.tenants.is_empty() { 0 } else { s.tenants[0].ready } }
+    let .Some(id) = s.tenant_ids.get_cloned(tenant) else { return 0 }
+    s.tenants[id.to_u64()].ready
+}
+
+/// Sets or clears a soft memory-pressure cap on ready items per queue (`0` disables).
+/// Excess ready messages are demoted to the in-memory overflow list (messages remain
+/// durable on disk in the spool) and promoted back when the cap is lifted.
+pub fn Scheduler.set_shed_ready_cap(mut s: Scheduler, cap: u32) {
+    if s.shed_ready_cap == cap { return }
+    let prev = s.shed_ready_cap
+    s.shed_ready_cap = cap
+    if cap > 0 && (prev == 0 || cap < prev) {
+        // Demote excess tail-end ready items to overflow while preserving FIFO order.
+        for qi in 0..s.queues.len() {
+            if s.queues[qi].ready > cap {
+                demote_ready_tail(mut s, qi.to_u32(), cap)
+            }
+            if s.queues[qi].ready == 0 && s.queues[qi].place == .Listed {
+                unlist(mut s, qi.to_u32())
+            }
+        }
+    } else if cap == 0 || cap > prev {
+        // Promote overflow items back to ready where budgets allow.
+        if s.tenants_enabled {
+            for tid in 0..s.tenants.len() {
+                promote_tenant_overflow(mut s, tid.to_u32())
+            }
+        } else {
+            for qi in 0..s.queues.len() {
+                promote_queue_overflow(mut s, qi.to_u32())
+            }
+        }
+    }
+}
+
+/// Approximate heap bytes occupied by scheduler arrays (items, queues, sites, tenants).
+pub fn Scheduler.memory_estimate_bytes(s: Scheduler) -> u64 {
+    s.wheel.items.cap() * 16 +
+        s.queues.cap() * 64 +
+        s.sites.cap() * 96 +
+        s.tenants.cap() * 80 +
+        s.parked.cap() * 24 +
+        s.wheel.heads.cap() * 4
+}
+
+/// Whether `queue` is currently capped from adding another ready item.
+/// Paused queues are excluded from active `tenants[tid].ready` so suspending one
+/// campaign/queue never deadlocks unsuspended queues belonging to the same tenant.
+priv fn ready_capped(s: Scheduler, queue: u32) -> bool {
+    let q = s.queues[queue.to_u64()]
+    if s.shed_ready_cap > 0 && q.ready >= s.shed_ready_cap { return true }
+    if q.paused { return false }
+    if s.tenants_enabled {
+        let tid = q.tenant.to_u64()
+        let lim = s.tenants[tid].budget.max_ready
+        if lim > 0 && s.tenants[tid].ready >= lim { return true }
+    }
+    false
+}
+
+/// Appends wheel item `at` to `queue`'s overflow FIFO.
+priv fn push_overflow(mut s: Scheduler, queue: u32, at: u32) {
+    s.wheel.items[at.to_u64()].next = NIL
+    let q = s.queues[queue.to_u64()]
+    if q.over_head == NIL { q.over_head = at } else { s.wheel.items[q.over_tail.to_u64()].next = at }
+    q.over_tail = at
+    q.overflow += 1
+    let need_list = !q.over_listed
+    if need_list { q.over_listed = true }
+    s.queues[queue.to_u64()] = q
+    s.overflow_total += 1
+    if need_list && s.tenants_enabled {
+        s.tenants[q.tenant.to_u64()].over_queues.push_back(queue)
+    }
+}
+
+/// Detaches the tail of `queue`'s ready list beyond `cap` items and prepends that
+/// chain to `queue`'s overflow FIFO in its original FIFO order.
+priv fn demote_ready_tail(mut s: Scheduler, queue: u32, cap: u32) {
+    let qi = queue.to_u64()
+    if s.queues[qi].ready <= cap { return }
+    let old_tail = s.queues[qi].tail
+    let demoted = s.queues[qi].ready - cap
+    let cut = s.queues[qi].head
+    if cap == 0 {
+        s.queues[qi].head = NIL
+        s.queues[qi].tail = NIL
+    } else {
+        let prev = s.queues[qi].head
+        let kept = 1u32
+        while kept < cap && prev != NIL {
+            prev = s.wheel.items[prev.to_u64()].next
+            kept += 1
+        }
+        if prev == NIL { return }
+        cut = s.wheel.items[prev.to_u64()].next
+        if cut == NIL { return }
+        s.wheel.items[prev.to_u64()].next = NIL
+        s.queues[qi].tail = prev
+    }
+    s.queues[qi].ready = cap
+    s.ready -= demoted.to_u64()
+    if !s.queues[qi].paused {
+        s.sites[s.queues[qi].site.to_u64()].ready -= demoted
+        if s.tenants_enabled {
+            let tid = s.queues[qi].tenant.to_u64()
+            s.tenants[tid].ready = s.tenants[tid].ready.saturating_sub(demoted)
+        }
+    }
+    // Splice `cut..old_tail` in front of existing overflow while preserving FIFO order.
+    let old_over_head = s.queues[qi].over_head
+    s.wheel.items[old_tail.to_u64()].next = old_over_head
+    s.queues[qi].over_head = cut
+    if old_over_head == NIL { s.queues[qi].over_tail = old_tail }
+    s.queues[qi].overflow += demoted
+    s.overflow_total += demoted.to_u64()
+    let need_list = !s.queues[qi].over_listed
+    if need_list {
+        s.queues[qi].over_listed = true
+        if s.tenants_enabled {
+            s.tenants[s.queues[qi].tenant.to_u64()].over_queues.push_back(queue)
+        }
+    }
+}
+
+/// Promotes overflow items for one queue while not capped (used when `tenants_enabled == false`).
+priv fn promote_queue_overflow(mut s: Scheduler, queue: u32) {
+    if s.queues[queue.to_u64()].paused { return }
+    while s.queues[queue.to_u64()].over_head != NIL && !ready_capped(s, queue) {
+        let at = s.queues[queue.to_u64()].over_head
+        let next = s.wheel.items[at.to_u64()].next
+        s.queues[queue.to_u64()].over_head = next
+        if next == NIL {
+            s.queues[queue.to_u64()].over_tail = NIL
+            s.queues[queue.to_u64()].over_listed = false
+        }
+        s.queues[queue.to_u64()].overflow -= 1
+        s.overflow_total -= 1
+        make_ready_direct(mut s, at)
+    }
+}
+
+/// Promotes overflow items across a tenant's unpaused overflowed queues in round-robin order
+/// until the tenant hits `max_ready` or no eligible overflow remains.
+priv fn promote_tenant_overflow(mut s: Scheduler, tid: u32) {
+    if !s.tenants_enabled || tid.to_u64() >= s.tenants.len() { return }
+    let t = tid.to_u64()
+    let lim = s.tenants[t].budget.max_ready
+    let scanned = 0u64
+    let max_scan = s.tenants[t].over_queues.len()
+    while scanned < max_scan && (lim == 0 || s.tenants[t].ready < lim) {
+        let .Some(qi) = s.tenants[t].over_queues.pop_front() else { break }
+        if s.queues[qi.to_u64()].tenant != tid || s.queues[qi.to_u64()].tenant_gen != s.tenants[t].gen {
+            scanned += 1
+            continue
+        }
+        if s.queues[qi.to_u64()].over_head == NIL {
+            s.queues[qi.to_u64()].over_listed = false
+            scanned += 1
+            continue
+        }
+        if s.queues[qi.to_u64()].paused || (s.shed_ready_cap > 0 && s.queues[qi.to_u64()].ready >= s.shed_ready_cap) {
+            s.tenants[t].over_queues.push_back(qi)
+            scanned += 1
+            continue
+        }
+        let at = s.queues[qi.to_u64()].over_head
+        let next = s.wheel.items[at.to_u64()].next
+        s.queues[qi.to_u64()].over_head = next
+        if next == NIL {
+            s.queues[qi.to_u64()].over_tail = NIL
+            s.queues[qi.to_u64()].over_listed = false
+        } else {
+            s.tenants[t].over_queues.push_back(qi)
+        }
+        s.queues[qi.to_u64()].overflow -= 1
+        s.overflow_total -= 1
+        make_ready_direct(mut s, at)
+        // Reset scan budget after making progress so all available ready slots fill up.
+        scanned = 0
+        max_scan = s.tenants[t].over_queues.len()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TenantDial {
+    Allow,
+    Wait { until_ms: u64 },
+    Blocked,
+}
+
+@derive(Copy)
+priv struct SeenTenant {
+    priv id: u32
+    priv left: u64
+}
+
+/// Evaluates whether `site` has at least one ready tenant with remaining connection
+/// headroom and message-rate availability beyond `site.starting`.
+priv fn tenant_dial_check(mut s: Scheduler, site: u32, now_ms: u64) -> TenantDial {
+    let seen = Vec.new<SeenTenant>()
+    let headroom = 0u64
+    let starting = s.sites[site.to_u64()].starting.to_u64()
+    let earliest_wait = 0u64
+    let blocked = Vec.new<u32>()
+    let q = s.sites[site.to_u64()].first
+    while q != NIL {
+        let qq = s.queues[q.to_u64()]
+        let tid = qq.tenant
+        let found: Option<u64> = .None
+        for idx in 0..seen.len() {
+            if seen[idx].id == tid { found = .Some(idx); break }
+        }
+        if found is .Some(idx) {
+            if seen[idx].left > 0 {
+                let take = std.num.min(seen[idx].left, qq.ready.to_u64())
+                headroom = headroom.saturating_add(take)
+                seen[idx].left = seen[idx].left.saturating_sub(take)
+            }
+        } else {
+            let ts = s.tenants[tid.to_u64()]
+            let cap = ts.budget.max_connections
+            // Any tenant with active in-flight deliveries against a finite max_connections cap
+            // reduces headroom; if this site cannot dial, freeing a slot on any site must wake it.
+            if cap > 0 && ts.in_flight > 0 { blocked.push(tid) }
+            if cap > 0 && ts.in_flight >= cap {
+                seen.push(SeenTenant { id: tid, left: 0 })
+            } else if bucket_wait(ts.messages, ts.budget.message_rate, now_ms) is .Some(until_ms) {
+                earliest_wait = if earliest_wait == 0 { until_ms } else { std.num.min(earliest_wait, until_ms) }
+                seen.push(SeenTenant { id: tid, left: 0 })
+            } else {
+                let avail = if cap > 0 { (cap - ts.in_flight).to_u64() } else { std.u64.MAX }
+                let take = std.num.min(avail, qq.ready.to_u64())
+                headroom = headroom.saturating_add(take)
+                seen.push(SeenTenant { id: tid, left: avail.saturating_sub(take) })
+            }
+        }
+        if headroom > starting { return .Allow }
+        q = qq.next
+    }
+    // Always register connection-blocked tenants on this site (even when another tenant
+    // is rate-limited) so release_tenant unparks and wakes the site as soon as a slot frees.
+    for tid in blocked {
+        if !s.tenants[tid.to_u64()].blocked_sites.contains(site) {
+            s.tenants[tid.to_u64()].blocked_sites.push(site)
+        }
+    }
+    if earliest_wait > now_ms { return .Wait { until_ms: earliest_wait } }
+    .Blocked
+}
+
+/// Read-only mirror of [[pick_tenant_queue]] used by [[Scheduler.check_take_skipping]] so
+/// cluster Redis throttles inspect the exact same tenant queue that [[Scheduler.take_queue]] will pop,
+/// while skipping queues already throttled by Redis during this turn.
+priv fn peek_tenant_queue_skipping(s: Scheduler, site: u32, now_ms: u64, skip: [u32]) -> TenantPick {
+    let first_eligible: Option<u32> = .None
+    let earliest_wait = 0u64
+    let q = s.sites[site.to_u64()].first
+    while q != NIL {
+        let qq = s.queues[q.to_u64()]
+        let skipped = false
+        for sq in skip { if sq == q { skipped = true; break } }
+        if !skipped {
+            let ts = s.tenants[qq.tenant.to_u64()]
+            let conn_ok = ts.budget.max_connections == 0 || ts.in_flight < ts.budget.max_connections
+            if conn_ok {
+                if bucket_wait(ts.messages, ts.budget.message_rate, now_ms) is .Some(until_ms) {
+                    earliest_wait = if earliest_wait == 0 { until_ms } else { std.num.min(earliest_wait, until_ms) }
+                } else {
+                    if ts.turn_used < std.num.max(ts.budget.weight, 1) {
+                        return .Queue { id: q }
+                    }
+                    if first_eligible is .None { first_eligible = .Some(q) }
+                }
+            }
+        }
+        q = qq.next
+    }
+    if first_eligible is .Some(chosen) { return .Queue { id: chosen } }
+    if earliest_wait > now_ms { return .Wait { until_ms: earliest_wait } }
+    .Empty
+}
+
+priv fn reset_site_tenant_turns(mut s: Scheduler, site: u32) {
+    let r = s.sites[site.to_u64()].first
+    while r != NIL {
+        let tid = s.queues[r.to_u64()].tenant.to_u64()
+        s.tenants[tid].turn_used = 0
+        r = s.queues[r.to_u64()].next
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TenantPick {
+    Queue { id: u32 },
+    Wait { until_ms: u64 },
+    Empty,
+}
+
+/// Picks the next eligible queue on `site` honoring per-tenant `max_connections`,
+/// `message_rate`, and weighted fair scheduling (`weight`).
+priv fn pick_tenant_queue(mut s: Scheduler, site: u32, now_ms: u64) -> TenantPick {
+    let first_eligible: Option<u32> = .None
+    let earliest_wait = 0u64
+    let q = s.sites[site.to_u64()].first
+    while q != NIL {
+        let qq = s.queues[q.to_u64()]
+        let ts = s.tenants[qq.tenant.to_u64()]
+        let conn_ok = ts.budget.max_connections == 0 || ts.in_flight < ts.budget.max_connections
+        if conn_ok {
+            if bucket_wait(ts.messages, ts.budget.message_rate, now_ms) is .Some(until_ms) {
+                earliest_wait = if earliest_wait == 0 { until_ms } else { std.num.min(earliest_wait, until_ms) }
+            } else {
+                if ts.turn_used < std.num.max(ts.budget.weight, 1) {
+                    return .Queue { id: q }
+                }
+                if first_eligible is .None { first_eligible = .Some(q) }
+            }
+        }
+        q = qq.next
+    }
+    if first_eligible is .Some(chosen) {
+        // Every eligible ready tenant on this site completed its weighted round; reset turns.
+        let r = s.sites[site.to_u64()].first
+        while r != NIL {
+            let tid = s.queues[r.to_u64()].tenant.to_u64()
+            s.tenants[tid].turn_used = 0
+            r = s.queues[r.to_u64()].next
+        }
+        return .Queue { id: chosen }
+    }
+    if earliest_wait > now_ms { return .Wait { until_ms: earliest_wait } }
+    .Empty
+}

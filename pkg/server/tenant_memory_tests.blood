@@ -1,0 +1,279 @@
+/// Unit tests for header-selected tenants, global memory accounting, and cancel-by-recipient APIs.
+namespace server
+
+test "extract_tenant_headers handles allowlist, strict mode, strip_headers, and expire_campaign" {
+    let cfg = TenantHeaderConfig {
+        enabled: true,
+        tenant_header: "x-tenant",
+        campaign_header: "x-campaign",
+        strip_headers: true,
+        allowlist: ["acme", "beta"],
+        default_tenant: "acme",
+        strict: true,
+    }
+    let body = b"From: s@example.org\r\nX-Tenant: beta\r\nX-Campaign: launch\r\nSubject: Hi\r\n\r\nHello\r\n"
+    let got = extract_tenant_headers(cfg, body, "", "", "expire-fast")?
+    assert got.tenant == "beta" && got.campaign == "launch"
+    let .Some(cleaned) = got.stripped else { assert false; return }
+    assert cleaned.view_of() == b"From: s@example.org\r\nSubject: Hi\r\n\r\nHello\r\n"
+
+    // Explicit existing tenant wins over header; default_tenant applies when header absent.
+    let no_hdr = b"From: s@example.org\r\nSubject: Hi\r\n\r\nHello\r\n"
+    let def = extract_tenant_headers(cfg, no_hdr, "", "", "expire-fast")?
+    assert def.tenant == "acme" && def.campaign == "" && def.stripped is .None
+
+    // Strict mode rejects unlisted tenant, invalid characters, and reserved expire_campaign.
+    let unlisted = b"From: s@example.org\r\nX-Tenant: rogue\r\n\r\nHi\r\n"
+    assert (try extract_tenant_headers(cfg, unlisted, "", "", "expire-fast")) is .Err(.TenantNotAllowed)
+    let bad_chars = b"From: s@example.org\r\nX-Tenant: bad/slash\r\n\r\nHi\r\n"
+    assert (try extract_tenant_headers(cfg, bad_chars, "", "", "expire-fast")) is .Err(.InvalidTenant)
+    let reserved = b"From: s@example.org\r\nX-Tenant: acme\r\nX-Campaign: expire-fast\r\n\r\nHi\r\n"
+    assert (try extract_tenant_headers(cfg, reserved, "", "", "expire-fast")) is .Err(.ReservedCampaign)
+
+    // Non-strict mode ignores unlisted tenant and falls back to default_tenant.
+    let lenient = TenantHeaderConfig { strict: false, ..cfg }
+    let fallback = extract_tenant_headers(lenient, unlisted, "", "", "expire-fast")?
+    assert fallback.tenant == "acme"
+}
+
+test "parse_proc_kib parses Linux /proc/self/status VmRSS and VmData lines" {
+    let sample = "Name:\tbloodmta\nVmSize:\t  65536 kB\nVmRSS:\t  12345 kB\nVmData:\t   4096 kB\n"
+    assert parse_proc_kib(sample, "VmRSS:") == 12345 * 1024
+    assert parse_proc_kib(sample, "VmData:") == 4096 * 1024
+    assert parse_proc_kib(sample, "Missing:") == 0
+}
+
+test "cancel_input and bounce recipient parser validate selectors and reject invalid fields" {
+    let ok1 = cancel_input(r#"{"recipient":"Alice@Example.Org","tenant":"acme","reason":"opt-out","suppress_logging":true}"#)?
+    assert ok1.selector.recipient == "Alice@example.org" && ok1.selector.tenant == "acme" && ok1.suppress_logging
+    let ok2 = cancel_input(r#"{"recipients":["a@example.org","b@example.org"],"reason":"bulk cancel"}"#)?
+    assert ok2.selector.recipients.len() == 2
+
+    // Bounce rule supports recipient / recipients; suspend rejects them.
+    let b1 = admin_input(r#"{"recipient":"a@example.org","reason":"stop","duration":"60s"}"#, .Some(.Bounce), false, 1000)?
+    assert b1.selector.recipient == "a@example.org"
+    let bad_suspend: Option<AdminRequest> = try admin_input(r#"{"recipient":"a@example.org","reason":"stop"}"#, .Some(.Suspend), false, 1000)
+    assert bad_suspend is .None
+
+    // Reject empty selector, mixed recipient+recipients, duplicate recipients, unknown fields.
+    for bad in [
+        r#"{"reason":"missing selector"}"#,
+        r#"{"recipient":"a@example.org","recipients":["b@example.org"],"reason":"mixed"}"#,
+        r#"{"recipients":["a@example.org","A@EXAMPLE.ORG"],"reason":"dup"}"#,
+        r#"{"recipient":"not-an-email","reason":"bad"}"#,
+        r#"{"recipient":"a@example.org","reason":"ok","bogus":true}"#,
+    ] {
+        let parsed: Option<AdminRequest> = try cancel_input(bad)
+        assert parsed is .None
+    }
+}
+
+test "HTTP cancel-by-recipient and memory stats endpoints work end-to-end" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        cfg.tenant_headers = TenantHeaderConfig {
+            enabled: true,
+            tenant_header: "x-tenant",
+            campaign_header: "x-campaign",
+            strip_headers: true,
+        }
+        cfg.memory = MemoryConfig { soft_limit: 50_000_000, hard_limit: 100_000_000, use_rss: false }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        // Submit two raw messages with X-Tenant headers to different recipients.
+        let body1 = "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"alice@target.test\"},{\"email\":\"bob@target.test\"}],\"content\":\"From: s@example.org\\r\\nX-Tenant: acme\\r\\nX-Campaign: c1\\r\\nSubject: Hi\\r\\n\\r\\nhello\\r\\n\"}"
+        let req1 = HttpRequest { method: "POST", path: "/v1/submissions", key: "k1", authorized: true, body: body1 }
+        assert route_api(mut s, req1, now).status == 201
+        assert s.held() == 2
+
+        // Inspect scheduled queue confirms header-selected tenant and campaign!
+        let insp = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/inspect-sched-q/v1?queue_name=c1%3Aacme%40target.test&limit=10", authorized: true }, now)
+        assert insp.status == 200 && insp.body.contains("\"num_scheduled\":2")
+
+        // Cancel only alice@target.test via POST /api/admin/cancel/v1.
+        let cancel_req = HttpRequest {
+            method: "POST", path: "/api/admin/cancel/v1", authorized: true,
+            body: r#"{"recipient":"ALICE@target.test","tenant":"acme","reason":"unsubscribed"}"#,
+        }
+        let cancel_ans = route_api(mut s, cancel_req, now)
+        assert cancel_ans.status == 200 && cancel_ans.body.contains("\"cancelled\":1") && cancel_ans.body.contains("\"truncated\":false")
+        assert s.held() == 1
+
+        // Memory stats endpoint and /v1/health include memory accounting.
+        let mem = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/memory/stats", authorized: true }, now)
+        assert mem.status == 200 && mem.body.contains("\"state\":\"normal\"") && mem.body.contains("\"soft_limit_bytes\":50000000")
+        let hlth = route_api(mut s, HttpRequest { method: "GET", path: "/v1/health", authorized: true }, now)
+        assert hlth.status == 200 && hlth.body.contains("\"memory\":{\"state\":\"normal\"")
+    }
+}
+
+test "memory hard_limit rejects new HTTP submissions with 503 and recovers below low_thresh" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        // Tiny tracked-only limits: baseline tracked memory crosses hard_limit immediately.
+        cfg.memory = MemoryConfig { soft_limit: 16, hard_limit: 32, low_thresh: 8, use_rss: false, check_interval_ms: 10 }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        let now = now_ms()
+        evaluate_memory_pressure(mut s, now, true)
+        assert s.memory.pressure == .Hard
+        let hlth = route_api(mut s, HttpRequest { method: "GET", path: "/v1/health", authorized: true }, now)
+        assert hlth.status == 503 && hlth.body.contains("\"ready\":false")
+        let live = route_api(mut s, HttpRequest { method: "GET", path: "/api/check-liveness/v1", authorized: true }, now)
+        assert live.status == 503
+        let sub = route_api(mut s, submit_request("blocked"), now)
+        assert sub.status == 503 && sub.body.contains("memory_limit_exceeded") && sub.retry_after == 5
+        assert s.memory.hard_rejections >= 1
+    }
+}
+
+test "memory shedding latch resumes caching when eviction drops below low_thresh and evicts after fast Hard trip" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        cfg.memory = MemoryConfig { soft_limit: 50_000_000, hard_limit: 100_000_000, low_thresh: 40_000_000, use_rss: false, check_interval_ms: 10 }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test", recent_slots: 16 })?
+        defer s.stop_now()
+        let now = now_ms()
+        // Submit a message so recent cache holds bytes, then simulate fast Hard trip and verify eviction + recovery.
+        assert route_api(mut s, submit_request("m1"), now).status == 201
+        assert s.engine.memory_stats().recent_cache_bytes > 0
+        s.memory.pressure = .Hard
+        assert !s.memory.shedding
+        // Lower limits temporarily below current tracked bytes so evaluate_memory_pressure enters Soft/Hard,
+        // then confirm eviction runs even though prev was already .Hard!
+        let cur = s.engine.memory_stats().queue_index_bytes + s.engine.memory_stats().recent_cache_bytes
+        s.config.memory = MemoryConfig {
+            soft_limit: cur.saturating_sub(1),
+            hard_limit: cur.saturating_add(1_000_000),
+            low_thresh: cur.saturating_sub(1),
+            use_rss: false,
+            check_interval_ms: 10,
+        }
+        evaluate_memory_pressure(mut s, now + 50, true)
+        assert s.memory.soft_evictions >= 1
+        assert s.engine.memory_stats().recent_cache_bytes == 0
+        // Because eviction lowered tracked bytes <= low_thresh, pressure returned to Normal AND shedding cleared!
+        assert s.memory.pressure == .Normal
+        assert !s.memory.shedding
+        // New message repopulates recent cache (not permanently latched paused!).
+        assert route_api(mut s, submit_request("m2"), now + 100).status == 201
+        assert s.engine.memory_stats().recent_cache_bytes > 0
+    }
+}
+
+test "tenant_quotas keeps unlabelled empty tenant distinct from literal __default__ and uses O(1) index" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        let budgets = mta.TenantBudgets {
+            enabled: true,
+            defaults: mta.TenantLimits { intake_rate: queue.Rate { count: 1, per_ms: 60_000 } },
+            tenants: [],
+        }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test", tenants: budgets })?
+        defer s.stop_now()
+        let d_empty = check_tenant_intake_quota(mut s, "", 1, 1000)?
+        charge_quota(mut s.tenant_quotas, d_empty)
+        // Unlabelled "" is now rate-limited, while literal "__default__" has its own independent bucket!
+        assert (try check_tenant_intake_quota(mut s, "", 1, 1000)) is .Err(.Wait { .. })
+        let d_lit = check_tenant_intake_quota(mut s, "__default__", 1, 1000)?
+        charge_quota(mut s.tenant_quotas, d_lit)
+        assert s.tenant_quota_ids.len() == 2
+    }
+}
+
+test "HTTP eager and deferred templates enforce tenant_headers, strip_headers, and per-recipient intake_rate" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        if std.mem.replace(mut cfg.api, .None) is .Some(a) {
+            cfg.api = .Some(ApiConfig { templates: true, queue_labels: true, ..a })
+        }
+        cfg.tenant_headers = TenantHeaderConfig {
+            enabled: true,
+            tenant_header: "x-tenant",
+            campaign_header: "x-campaign",
+            strip_headers: true,
+            allowlist: ["alpha", "beta"],
+            strict: true,
+        }
+        let budgets = mta.TenantBudgets {
+            enabled: true,
+            defaults: mta.TenantLimits {},
+            tenants: [
+                mta.NamedTenant { name: "alpha", limits: mta.TenantLimits { intake_rate: queue.Rate { count: 1, per_ms: 60_000 } } },
+                mta.NamedTenant { name: "beta", limits: mta.TenantLimits { intake_rate: queue.Rate { count: 2, per_ms: 60_000 } } },
+            ],
+        }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings {
+            hostname: "mx.test",
+            tenants: budgets,
+            strip_headers: ["x-tenant", "x-campaign"],
+        })?
+        defer s.stop_now()
+        let now = now_ms()
+        // Eager template with per-recipient X-Tenant header: alpha gets 1 rcpt, beta gets 1 rcpt -> both accepted.
+        let eager_body = "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u1@target.test\",\"substitutions\":{\"t\":\"alpha\"}},{\"email\":\"u2@target.test\",\"substitutions\":{\"t\":\"beta\"}}],\"content\":{\"from\":{\"email\":\"s@example.org\"},\"subject\":\"Hi\",\"headers\":{\"X-Tenant\":\"{{ t }}\"},\"text_body\":\"Hello {{ t }}\"}}"
+        let r1 = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", key: "tpl1", authorized: true, body: eager_body }, now)
+        assert r1.status == 201
+        // Second eager template for alpha hits alpha's per-tenant intake_rate (429), proving per-recipient quota accounting!
+        let eager_alpha2 = "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u3@target.test\",\"substitutions\":{\"t\":\"alpha\"}}],\"content\":{\"from\":{\"email\":\"s@example.org\"},\"subject\":\"Hi2\",\"headers\":{\"X-Tenant\":\"{{ t }}\"},\"text_body\":\"Hello\"}}"
+        let r2 = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", key: "tpl2", authorized: true, body: eager_alpha2 }, now)
+        assert r2.status == 429 && r2.body.contains("tenant_rate_limited")
+        // Strict mode rejects disallowed tenant in template header!
+        let eager_rogue = "{\"envelope_sender\":\"s@example.org\",\"recipients\":[{\"email\":\"u4@target.test\",\"substitutions\":{\"t\":\"rogue\"}}],\"content\":{\"from\":{\"email\":\"s@example.org\"},\"subject\":\"Hi3\",\"headers\":{\"X-Tenant\":\"{{ t }}\"},\"text_body\":\"Hello\"}}"
+        let r3 = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", key: "tpl3", authorized: true, body: eager_rogue }, now)
+        assert r3.status == 422 && r3.body.contains("tenant_not_allowed")
+        // Deferred template also extracts per-recipient X-Tenant and routes to beta's queue!
+        let def_body = "{\"envelope_sender\":\"s@example.org\",\"deferred_generation\":true,\"recipients\":[{\"email\":\"u5@target.test\",\"substitutions\":{\"t\":\"beta\"}}],\"content\":{\"from\":{\"email\":\"s@example.org\"},\"subject\":\"Def\",\"headers\":{\"X-Tenant\":\"{{ t }}\"},\"text_body\":\"Hello {{ t }}\"}}"
+        let r4 = route_api(mut s, HttpRequest { method: "POST", path: "/v1/submissions", key: "tpl4", authorized: true, body: def_body }, now)
+        assert r4.status == 201
+        let insp = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/inspect-sched-q/v1?queue_name=beta%40target.test&limit=10", authorized: true }, now)
+        assert insp.status == 200 && insp.body.contains("\"num_scheduled\":2")
+    }
+}
+
+test "read-only memory stats and metrics scrapes do not advance last_eval_ms or starve evaluate_memory_pressure" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        cfg.memory = MemoryConfig { soft_limit: 50_000_000, hard_limit: 100_000_000, use_rss: false, check_interval_ms: 100 }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test" })?
+        defer s.stop_now()
+        evaluate_memory_pressure(mut s, 1000, true)
+        assert s.memory.last_eval_ms == 1000
+        // Scraping /api/admin/memory/stats and /metrics updates last_sample_ms but MUST NOT advance last_eval_ms!
+        let _ = route_api(mut s, HttpRequest { method: "GET", path: "/api/admin/memory/stats", authorized: true }, 1050)
+        let _ = route_api(mut s, HttpRequest { method: "GET", path: "/metrics", authorized: true }, 1090)
+        assert s.memory.last_sample_ms == 1090
+        assert s.memory.last_eval_ms == 1000
+        // At t=1100 (100ms after last_eval_ms), evaluate_memory_pressure still runs despite the 1090ms scrape!
+        s.config.memory = MemoryConfig { soft_limit: 16, hard_limit: 32, low_thresh: 8, use_rss: false, check_interval_ms: 100 }
+        evaluate_memory_pressure(mut s, 1100, false)
+        assert s.memory.last_eval_ms == 1100 && s.memory.pressure == .Hard
+    }
+}
+
+test "multi-tenant intake quota fails closed when MAX_TENANT_QUOTAS dynamic buckets are full" {
+    provide { SigningEnv, dkim.Ed25519Signer([7u8; 32]) } {
+        let cfg = admin_test_config()
+        let budgets = mta.TenantBudgets {
+            enabled: true,
+            defaults: mta.TenantLimits { intake_rate: queue.Rate { count: 1, per_ms: 60_000 } },
+            tenants: [],
+        }
+        let (s, _) = Server.start(move cfg, "/q", mta.Settings { hostname: "mx.test", tenants: budgets })?
+        defer s.stop_now()
+        // Fill MAX_TENANT_QUOTAS dynamic buckets actively throttling at credit=0 (1 left idle at full credit).
+        let rate = queue.Rate { count: 1, per_ms: 60_000 }
+        for idx in 0..MAX_TENANT_QUOTAS {
+            let name = "qdyn-$idx"
+            let cred = if idx + 1 == MAX_TENANT_QUOTAS { 60_000u64 } else { 0u64 }
+            s.tenant_quotas.push(Quota { username: name.clone(), rate, credit: cred, at_ms: 1000 })
+            s.tenant_quota_ids.insert(name, idx)
+        }
+        // First unseen dynamic tenant claims the 1 idle slot; second unseen dynamic tenant in the same batch MUST fail closed!
+        let claimed = Vec.new<u64>()
+        let d1 = check_tenant_intake_quota_excluding(mut s, "batch-a", 1, 1000, claimed.view_of())?
+        if d1 is .Some(d) { claimed.push(d.index) } else { assert false }
+        assert (try check_tenant_intake_quota_excluding(mut s, "batch-b", 1, 1000, claimed.view_of())) is .Err(.Wait { .. })
+    }
+}
