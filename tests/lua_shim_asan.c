@@ -469,6 +469,123 @@ static void test_security_regressions(void) {
     obuf[got] = '\0';
     assert(strstr((const char *)obuf, "550") != NULL && strstr((const char *)obuf, "Opaque") != NULL);
     blodmta_lua_free(vm);
+
+    /* 12. luaD_reallocstack OOM (gcstopem == 1) inside pcall+<close> and coroutine.close+<close> MUST NOT be swallowed */
+    static const char s_stack_oom_pcall[] =
+        "local function grow(n, hold)\n"
+        "  local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8\n"
+        "  if n > 0 then return a + grow(n - 1, hold) end\n"
+        "  return #hold + b + c + d + e + f + g + h\n"
+        "end\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local hold = {}\n"
+        "  for i = 1, 380 do hold[i] = string.rep(tostring(i % 10), 1024) end\n"
+        "  local ok, e = pcall(function()\n"
+        "    local g <close> = setmetatable({}, { __close = function(_, err)\n"
+        "      hold = nil\n"
+        "      error('swallowed:' .. tostring(err))\n"
+        "    end })\n"
+        "    return grow(5000, hold), g\n"
+        "  end)\n"
+        "  return { accept = true, meta = { ok = tostring(ok), err = tostring(e) } }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_stack_oom_pcall, sizeof(s_stack_oom_pcall) - 1,
+                           (const uint8_t *)"so1.lua", 7, 2000000, 512 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -5 && blodmta_lua_is_poisoned(vm) == 1);
+    blodmta_lua_free(vm);
+
+    static const char s_stack_oom_coclose[] =
+        "local function grow(n, hold)\n"
+        "  local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8\n"
+        "  if n > 0 then return a + grow(n - 1, hold) end\n"
+        "  return #hold + b + c + d + e + f + g + h\n"
+        "end\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local hold = {}\n"
+        "  for i = 1, 380 do hold[i] = string.rep(tostring(i % 10), 1024) end\n"
+        "  local co = coroutine.create(function()\n"
+        "    local outer <close> = setmetatable({}, { __close = function(_, err)\n"
+        "      hold = nil\n"
+        "      error('coclose_swallowed:' .. tostring(err))\n"
+        "    end })\n"
+        "    local inner <close> = setmetatable({}, { __close = function()\n"
+        "      return grow(5000, hold)\n"
+        "    end })\n"
+        "    coroutine.yield(outer, inner)\n"
+        "  end)\n"
+        "  coroutine.resume(co)\n"
+        "  local ok, e = coroutine.close(co)\n"
+        "  return { accept = true, meta = { ok = tostring(ok), err = tostring(e) } }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_stack_oom_coclose, sizeof(s_stack_oom_coclose) - 1,
+                           (const uint8_t *)"so2.lua", 7, 2000000, 512 * 1024, 500, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -5 && blodmta_lua_is_poisoned(vm) == 1);
+    blodmta_lua_free(vm);
+
+    /* 13. kumo.json_decode MUST obey instruction limits and wall-clock deadlines */
+    static const char s_jdec_dos[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local s = '{' .. string.rep('\"a\":1,', 50000) .. '\"b\":1}'\n"
+        "  for i = 1, 50 do\n"
+        "    kumo.json_decode(s)\n"
+        "  end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_jdec_dos, sizeof(s_jdec_dos) - 1,
+                           (const uint8_t *)"jdec.lua", 8, 100000, 16 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    /* 14. kumo.json_encode large string loop MUST obey instruction limits and wall-clock deadlines */
+    static const char s_jenc_str[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local big = string.rep('\\0', 200000)\n"
+        "  for i = 1, 200 do\n"
+        "    kumo.json_encode(big)\n"
+        "  end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_jenc_str, sizeof(s_jenc_str) - 1,
+                           (const uint8_t *)"jstr.lua", 8, 100000, 16 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    /* 15. collectgarbage('stop') is rejected and collectgarbage('collect') spam is bounded */
+    static const char s_gc_stop[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  collectgarbage('stop')\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_gc_stop, sizeof(s_gc_stop) - 1,
+                           (const uint8_t *)"gcs.lua", 7, 50000, 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -2);
+    blodmta_lua_free(vm);
+
+    static const char s_gc_spam[] =
+        "local keep = {}\n"
+        "for i = 1, 20000 do keep[i] = { i } end\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  assert(type(collectgarbage('count')) == 'number')\n"
+        "  assert(collectgarbage('isrunning') == true)\n"
+        "  for i = 1, 500 do collectgarbage('collect') end\n"
+        "  return { accept = true, n = #keep }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_gc_spam, sizeof(s_gc_spam) - 1,
+                           (const uint8_t *)"gcsp.lua", 8, 1000000, 16 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
 }
 
 int main(void) {

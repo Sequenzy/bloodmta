@@ -32,6 +32,9 @@
 #include "lauxlib.h"
 #include "lualib.h"
 
+/* Defined in lua_vendor.c: returns 1 iff Lua's tryagain() will run emergency GC and retry alloc. */
+extern int blodmta_lua_can_retry_gc(lua_State *L);
+
 enum {
     BLUA_OK               =  0,
     BLUA_NO_HANDLER       =  1,
@@ -182,9 +185,10 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     if (ptr == NULL) {
         /* Note: when ptr == NULL, Lua passes object type tag in osize, NOT old size. */
         if (vm->enforcing_mem && (nsize > vm->mem_limit || vm->mem_used > vm->mem_limit - nsize)) {
-            if (vm->oom_pending) {
+            if (vm->oom_pending || !blodmta_lua_can_retry_gc(vm->L)) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
+                vm->oom_pending = 0;
             } else {
                 vm->oom_pending = 1;
             }
@@ -194,6 +198,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
         if (!p) {
             vm->oom_hit = 1;
             vm->poisoned = 1;
+            vm->oom_pending = 0;
             return NULL;
         }
         vm->mem_used += nsize;
@@ -205,9 +210,10 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     if (nsize > osize) {
         size_t delta = nsize - osize;
         if (vm->enforcing_mem && (delta > vm->mem_limit || vm->mem_used > vm->mem_limit - delta)) {
-            if (vm->oom_pending) {
+            if (vm->oom_pending || !blodmta_lua_can_retry_gc(vm->L)) {
                 vm->oom_hit = 1;
                 vm->poisoned = 1;
+                vm->oom_pending = 0;
             } else {
                 vm->oom_pending = 1;
             }
@@ -217,6 +223,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
         if (!p) {
             vm->oom_hit = 1;
             vm->poisoned = 1;
+            vm->oom_pending = 0;
             return NULL;
         }
         vm->mem_used += delta;
@@ -228,6 +235,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     if (!p) {
         vm->oom_hit = 1;
         vm->poisoned = 1;
+        vm->oom_pending = 0;
         return NULL;
     }
     size_t shrink = osize - nsize;
@@ -408,8 +416,12 @@ static int blua_safe_cocreate(lua_State *L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     blua_vm *vm = get_vm(L);
     /* Charge a full hook slice up front so nested coroutine spawning cannot bypass max_instructions. */
-    charge_and_check_budget(L, vm ? vm->hook_step : BLUA_HOOK_SLICE);
+    uint64_t step = vm ? vm->hook_step : BLUA_HOOK_SLICE;
+    charge_and_check_budget(L, step);
     lua_State *NL = lua_newthread(L);
+    if (vm) {
+        lua_sethook(NL, blua_step_hook, LUA_MASKCOUNT, (int)vm->hook_step);
+    }
     lua_pushvalue(L, 1);
     lua_xmove(L, NL, 1);
     return 1;
@@ -534,6 +546,37 @@ static int blua_safe_coclose(lua_State *L) {
     return 2;
 }
 
+/* In sandbox mode, disallow disabling/tuning GC and bound full collectgarbage('collect') calls. */
+static int blua_safe_collectgarbage(lua_State *L) {
+    const char *opt = luaL_optstring(L, 1, "collect");
+    blua_vm *vm = get_vm(L);
+    if (strcmp(opt, "count") == 0) {
+        charge_and_check_budget(L, 16);
+        int k = lua_gc(L, LUA_GCCOUNT, 0);
+        int b = lua_gc(L, LUA_GCCOUNTB, 0);
+        lua_pushnumber(L, (lua_Number)k + ((lua_Number)b / 1024.0));
+        return 1;
+    }
+    if (strcmp(opt, "isrunning") == 0) {
+        charge_and_check_budget(L, 16);
+        lua_pushboolean(L, lua_gc(L, LUA_GCISRUNNING, 0));
+        return 1;
+    }
+    if (strcmp(opt, "collect") == 0) {
+        uint64_t cost = 4096;
+        if (vm) {
+            if (vm->hook_step > cost) cost = vm->hook_step;
+            cost += (uint64_t)(vm->mem_used / 64);
+        }
+        charge_and_check_budget(L, cost);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        charge_and_check_budget(L, 0);
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    return luaL_error(L, "collectgarbage('%s') is disabled in sandboxed Lua policy mode", opt);
+}
+
 /* In sandbox mode, forbid registering __gc finalizers on tables so scripts cannot run code during GC/close. */
 static int blua_safe_setmetatable(lua_State *L) {
     if (lua_istable(L, 2)) {
@@ -554,12 +597,56 @@ static int blua_safe_setmetatable(lua_State *L) {
 
 /* ---------------- Strict JSON encoder & decoder ---------------- */
 
-/* Validates UTF-8 sequences and replaces invalid bytes with \uFFFD so emitted JSON is always valid UTF-8. */
-static int json_push_escaped(blua_buf *b, const char *s, size_t n) {
+typedef struct {
+    blua_vm *vm;
+    lua_State *L;
+    blua_buf *buf;
+    const char *err;
+    uint64_t ops;
+    uint64_t table_visits;
+} json_enc_ctx;
+
+static int json_enc_check_budget(json_enc_ctx *ctx, uint64_t cost, int force_clock) {
+    if (!ctx || !ctx->vm) return 1;
+    blua_vm *vm = ctx->vm;
+    vm->instructions_used += cost;
+    if (vm->max_instructions > 0 && vm->instructions_used >= vm->max_instructions) {
+        vm->limit_hit = 1;
+        if (ctx->L) lua_sethook(ctx->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != ctx->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        ctx->err = "lua instruction limit exceeded";
+        return 0;
+    }
+    if (force_clock && vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
+        vm->timeout_hit = 1;
+        if (ctx->L) lua_sethook(ctx->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != ctx->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        ctx->err = "lua execution timeout exceeded";
+        return 0;
+    }
+    return 1;
+}
+
+static int json_enc_tick(json_enc_ctx *ctx) {
+    if (!ctx) return 1;
+    ctx->ops++;
+    if ((ctx->ops & 63ULL) != 0) return 1;
+    return json_enc_check_budget(ctx, 64, 1);
+}
+
+/* Validates UTF-8 sequences and replaces invalid bytes with \uFFFD so emitted JSON is always valid UTF-8.
+ * When ctx is non-NULL, charges budget and checks wall-clock deadline every 256 bytes scanned. */
+static int json_push_escaped(blua_buf *b, const char *s, size_t n, json_enc_ctx *ctx) {
     static const char hex[] = "0123456789abcdef";
     if (!buf_push_char(b, '"')) return 0;
     size_t i = 0;
+    size_t next_check = 256;
     while (i < n) {
+        if (ctx && i >= next_check) {
+            size_t delta = i - (next_check - 256);
+            if (!json_enc_check_budget(ctx, (uint64_t)delta, 1)) return 0;
+            next_check = i + 256;
+        }
         unsigned char c = (unsigned char)s[i];
         switch (c) {
             case '"':  if (!buf_push_bytes(b, "\\\"", 2)) return 0; i++; break;
@@ -621,37 +708,6 @@ static int json_push_escaped(blua_buf *b, const char *s, size_t n) {
         }
     }
     return buf_push_char(b, '"');
-}
-
-typedef struct {
-    blua_vm *vm;
-    blua_buf *buf;
-    const char *err;
-    uint64_t ops;
-    uint64_t table_visits;
-} json_enc_ctx;
-
-static int json_enc_check_budget(json_enc_ctx *ctx, uint64_t cost, int force_clock) {
-    blua_vm *vm = ctx->vm;
-    if (!vm) return 1;
-    vm->instructions_used += cost;
-    if (vm->max_instructions > 0 && vm->instructions_used >= vm->max_instructions) {
-        vm->limit_hit = 1;
-        ctx->err = "lua instruction limit exceeded";
-        return 0;
-    }
-    if (force_clock && vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
-        vm->timeout_hit = 1;
-        ctx->err = "lua execution timeout exceeded";
-        return 0;
-    }
-    return 1;
-}
-
-static int json_enc_tick(json_enc_ctx *ctx) {
-    ctx->ops++;
-    if ((ctx->ops & 63ULL) != 0) return 1;
-    return json_enc_check_budget(ctx, 64, 1);
 }
 
 /* Inspects table at stack index `idx`: returns 1 if dense 1..N array (with count in *out_len),
@@ -717,7 +773,7 @@ static int json_encode_value(lua_State *L, int idx, json_enc_ctx *ctx, int depth
         case LUA_TSTRING: {
             size_t len = 0;
             const char *s = lua_tolstring(L, abs_idx, &len);
-            return json_push_escaped(b, s, len);
+            return json_push_escaped(b, s, len, ctx);
         }
         case LUA_TTABLE: {
             ctx->table_visits++;
@@ -757,13 +813,13 @@ static int json_encode_value(lua_State *L, int idx, json_enc_ctx *ctx, int depth
                     if (kt == LUA_TSTRING) {
                         size_t klen = 0;
                         const char *ks = lua_tolstring(L, -2, &klen);
-                        if (!json_push_escaped(b, ks, klen)) { lua_pop(L, 2); return 0; }
+                        if (!json_push_escaped(b, ks, klen, ctx)) { lua_pop(L, 2); return 0; }
                     } else {
                         char kbuf[64];
                         int kn = lua_isinteger(L, -2)
                             ? snprintf(kbuf, sizeof(kbuf), "%lld", (long long)lua_tointeger(L, -2))
                             : snprintf(kbuf, sizeof(kbuf), "%.17g", (double)lua_tonumber(L, -2));
-                        if (kn <= 0 || (size_t)kn >= sizeof(kbuf) || !json_push_escaped(b, kbuf, (size_t)kn)) {
+                        if (kn <= 0 || (size_t)kn >= sizeof(kbuf) || !json_push_escaped(b, kbuf, (size_t)kn, ctx)) {
                             lua_pop(L, 2);
                             return 0;
                         }
@@ -789,14 +845,62 @@ typedef struct {
     size_t len;
     size_t pos;
     const char *err;
+    blua_vm *vm;
+    lua_State *L;
+    uint64_t ops;
+    size_t last_charged_pos;
 } json_parser;
 
-static void jp_skip_ws(json_parser *p) {
+static int jp_check_budget(json_parser *p, uint64_t cost, int force_clock) {
+    if (!p->vm) return 1;
+    blua_vm *vm = p->vm;
+    vm->instructions_used += cost;
+    if (vm->max_instructions > 0 && vm->instructions_used >= vm->max_instructions) {
+        vm->limit_hit = 1;
+        if (p->L) lua_sethook(p->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != p->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        p->err = "lua instruction limit exceeded";
+        return 0;
+    }
+    if (force_clock && vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
+        vm->timeout_hit = 1;
+        if (p->L) lua_sethook(p->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != p->L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        p->err = "lua execution timeout exceeded";
+        return 0;
+    }
+    return 1;
+}
+
+static int jp_tick(json_parser *p) {
+    if (!p->vm) return 1;
+    p->ops++;
+    size_t byte_delta = p->pos - p->last_charged_pos;
+    if (byte_delta >= 256) {
+        p->last_charged_pos = p->pos;
+        return jp_check_budget(p, (uint64_t)byte_delta, 1);
+    }
+    if ((p->ops & 63ULL) == 0) {
+        return jp_check_budget(p, 64, 1);
+    }
+    return 1;
+}
+
+static int jp_skip_ws(json_parser *p) {
     while (p->pos < p->len) {
         char c = p->s[p->pos];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') p->pos++;
-        else break;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            p->pos++;
+            if (p->vm && (p->pos - p->last_charged_pos) >= 256) {
+                size_t delta = p->pos - p->last_charged_pos;
+                p->last_charged_pos = p->pos;
+                if (!jp_check_budget(p, (uint64_t)delta, 1)) return 0;
+            }
+        } else {
+            break;
+        }
     }
+    return 1;
 }
 
 static int hex_val(char c) {
@@ -844,6 +948,14 @@ static int jp_parse_string(lua_State *L, json_parser *p) {
     luaL_Buffer lb;
     luaL_buffinit(L, &lb);
     while (p->pos < p->len) {
+        if (p->vm && (p->pos - p->last_charged_pos) >= 256) {
+            size_t delta = p->pos - p->last_charged_pos;
+            p->last_charged_pos = p->pos;
+            if (!jp_check_budget(p, (uint64_t)delta, 1)) {
+                lua_settop(L, saved_top);
+                return 0;
+            }
+        }
         unsigned char c = (unsigned char)p->s[p->pos++];
         if (c == '"') {
             luaL_pushresult(&lb);
@@ -915,7 +1027,7 @@ static int jp_parse_value(lua_State *L, json_parser *p, int depth);
 static int jp_parse_array(lua_State *L, json_parser *p, int depth) {
     p->pos++; /* '[' */
     lua_newtable(L);
-    jp_skip_ws(p);
+    if (!jp_skip_ws(p)) { lua_pop(L, 1); return 0; }
     if (p->pos < p->len && p->s[p->pos] == ']') {
         p->pos++;
         return 1;
@@ -924,7 +1036,7 @@ static int jp_parse_array(lua_State *L, json_parser *p, int depth) {
     for (;;) {
         if (!jp_parse_value(L, p, depth + 1)) { lua_pop(L, 1); return 0; }
         lua_rawseti(L, -2, idx++);
-        jp_skip_ws(p);
+        if (!jp_skip_ws(p)) { lua_pop(L, 1); return 0; }
         if (p->pos >= p->len) { lua_pop(L, 1); p->err = "unterminated array"; return 0; }
         if (p->s[p->pos] == ']') { p->pos++; return 1; }
         if (p->s[p->pos] != ',') { lua_pop(L, 1); p->err = "expected ',' or ']'"; return 0; }
@@ -935,15 +1047,15 @@ static int jp_parse_array(lua_State *L, json_parser *p, int depth) {
 static int jp_parse_object(lua_State *L, json_parser *p, int depth) {
     p->pos++; /* '{' */
     lua_newtable(L);
-    jp_skip_ws(p);
+    if (!jp_skip_ws(p)) { lua_pop(L, 1); return 0; }
     if (p->pos < p->len && p->s[p->pos] == '}') {
         p->pos++;
         return 1;
     }
     for (;;) {
-        jp_skip_ws(p);
+        if (!jp_skip_ws(p)) { lua_pop(L, 1); return 0; }
         if (!jp_parse_string(L, p)) { lua_pop(L, 1); return 0; }
-        jp_skip_ws(p);
+        if (!jp_skip_ws(p)) { lua_pop(L, 2); return 0; }
         if (p->pos >= p->len || p->s[p->pos] != ':') {
             lua_pop(L, 2);
             p->err = "expected ':'";
@@ -952,7 +1064,7 @@ static int jp_parse_object(lua_State *L, json_parser *p, int depth) {
         p->pos++;
         if (!jp_parse_value(L, p, depth + 1)) { lua_pop(L, 2); return 0; }
         lua_rawset(L, -3);
-        jp_skip_ws(p);
+        if (!jp_skip_ws(p)) { lua_pop(L, 1); return 0; }
         if (p->pos >= p->len) { lua_pop(L, 1); p->err = "unterminated object"; return 0; }
         if (p->s[p->pos] == '}') { p->pos++; return 1; }
         if (p->s[p->pos] != ',') { lua_pop(L, 1); p->err = "expected ',' or '}'"; return 0; }
@@ -1018,9 +1130,10 @@ static int jp_parse_number(lua_State *L, json_parser *p) {
 }
 
 static int jp_parse_value(lua_State *L, json_parser *p, int depth) {
+    if (!jp_tick(p)) return 0;
     if (depth > BLUA_JSON_MAX_DEPTH) { p->err = "json nesting depth exceeded"; return 0; }
     if (!lua_checkstack(L, 6)) { p->err = "lua stack overflow"; return 0; }
-    jp_skip_ws(p);
+    if (!jp_skip_ws(p)) return 0;
     if (p->pos >= p->len) { p->err = "unexpected end of json"; return 0; }
     char c = p->s[p->pos];
     if (c == '"') return jp_parse_string(L, p);
@@ -1046,13 +1159,17 @@ static int jp_parse_value(lua_State *L, json_parser *p, int depth) {
     return 0;
 }
 
-static int json_decode_into_lua(lua_State *L, const char *s, size_t len, const char **err) {
-    json_parser p = { s, len, 0, NULL };
+static int json_decode_into_lua(lua_State *L, const char *s, size_t len, blua_vm *vm, const char **err) {
+    json_parser p = { s, len, 0, NULL, vm, L, 0, 0 };
     if (!jp_parse_value(L, &p, 0)) {
         *err = p.err ? p.err : "invalid json";
         return 0;
     }
-    jp_skip_ws(&p);
+    if (!jp_skip_ws(&p)) {
+        lua_pop(L, 1);
+        *err = p.err ? p.err : "lua execution timeout exceeded";
+        return 0;
+    }
     if (p.pos != p.len) {
         lua_pop(L, 1);
         *err = "trailing characters after json value";
@@ -1139,6 +1256,7 @@ static void append_lua_log(lua_State *L, const char *level, int first_arg) {
     buf_push_cstr(&vm->log_buf, level);
     buf_push_bytes(&vm->log_buf, "] ", 2);
     for (int i = first_arg; i <= top; ++i) {
+        if (vm->log_buf.overflow) break;
         if (i > first_arg) buf_push_char(&vm->log_buf, ' ');
         size_t slen = 0;
         const char *s = luaL_tolstring(L, i, &slen);
@@ -1159,9 +1277,10 @@ static int kumo_json_encode(lua_State *L) {
     luaL_checkany(L, 1);
     blua_vm *vm = get_vm(L);
     if (!vm) return luaL_error(L, "internal vm error");
+    charge_and_check_budget(L, 64);
     /* Use VM-owned json_buf so a Lua OOM longjmp inside lua_pushlstring never leaks host heap. */
     buf_reset(&vm->json_buf);
-    json_enc_ctx jctx = { vm, &vm->json_buf, NULL, 0, 0 };
+    json_enc_ctx jctx = { vm, L, &vm->json_buf, NULL, 0, 0 };
     int ok = json_encode_value(L, 1, &jctx, 0);
     if (!ok) {
         int ovf = vm->json_buf.overflow;
@@ -1176,8 +1295,10 @@ static int kumo_json_encode(lua_State *L) {
 static int kumo_json_decode(lua_State *L) {
     size_t len = 0;
     const char *s = luaL_checklstring(L, 1, &len);
+    blua_vm *vm = get_vm(L);
+    charge_and_check_budget(L, 64);
     const char *err = NULL;
-    if (!json_decode_into_lua(L, s, len, &err)) {
+    if (!json_decode_into_lua(L, s, len, vm, &err)) {
         return luaL_error(L, "json_decode: %s", err ? err : "invalid json");
     }
     return 1;
@@ -1665,6 +1786,8 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
         lua_pushnil(L); lua_setglobal(L, "dofile");
         lua_pushnil(L); lua_setglobal(L, "loadfile");
         lua_pushnil(L); lua_setglobal(L, "load");
+        lua_pushcfunction(L, blua_safe_collectgarbage);
+        lua_setglobal(L, "collectgarbage");
     }
 
     /* Always-safe libraries */
@@ -1976,7 +2099,7 @@ uint64_t blodmta_lua_mem_used(uint64_t vm_handle) {
 static void write_error_json(blua_vm *vm, const char *err_msg) {
     buf_reset(&vm->out_buf);
     buf_push_cstr(&vm->out_buf, "{\"error\":");
-    json_push_escaped(&vm->out_buf, err_msg ? err_msg : "lua error", err_msg ? strlen(err_msg) : 9);
+    json_push_escaped(&vm->out_buf, err_msg ? err_msg : "lua error", err_msg ? strlen(err_msg) : 9, NULL);
     buf_push_char(&vm->out_buf, '}');
 }
 
@@ -1985,7 +2108,7 @@ static void write_reject_json(blua_vm *vm, lua_Integer code, const char *msg, si
     char hdr[64];
     int n = snprintf(hdr, sizeof(hdr), "{\"code\":%lld,\"message\":", (long long)code);
     if (n > 0 && (size_t)n < sizeof(hdr)) buf_push_bytes(&vm->out_buf, hdr, (size_t)n);
-    json_push_escaped(&vm->out_buf, msg ? msg : "Rejected by policy", msg ? msg_len : 18);
+    json_push_escaped(&vm->out_buf, msg ? msg : "Rejected by policy", msg ? msg_len : 18, NULL);
     buf_push_char(&vm->out_buf, '}');
 }
 
@@ -2009,7 +2132,7 @@ static int protected_dispatch(lua_State *L) {
 
     const char *jerr = NULL;
     if (cc->payload && cc->payload_len > 0) {
-        if (!json_decode_into_lua(L, (const char *)cc->payload, cc->payload_len, &jerr)) {
+        if (!json_decode_into_lua(L, (const char *)cc->payload, cc->payload_len, NULL, &jerr)) {
             cc->decode_err = jerr ? jerr : "payload json decode failed";
             return luaL_error(L, "%s", cc->decode_err);
         }
@@ -2029,7 +2152,7 @@ static int protected_dispatch(lua_State *L) {
     cc->handled = lua_toboolean(L, -2);
     if (cc->handled) {
         buf_reset(&cc->vm->out_buf);
-        json_enc_ctx jctx = { cc->vm, &cc->vm->out_buf, NULL, 0, 0 };
+        json_enc_ctx jctx = { cc->vm, L, &cc->vm->out_buf, NULL, 0, 0 };
         if (!json_encode_value(L, -1, &jctx, 0)) {
             return luaL_error(L, "result json_encode: %s", jctx.err ? jctx.err : "buffer limit exceeded");
         }
