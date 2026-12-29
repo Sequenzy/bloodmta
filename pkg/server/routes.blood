@@ -34,8 +34,14 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             let tpls = if api.templates { ",\"templates\":true" } else { "" }
             return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":${api.max_request_bytes},\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo$tpls}" }
         }
-        if request.path == "/v1/health" { return health(s, api.max_receipts) }
-        if request.path == "/v1/metrics" { return metrics_at(s, at_ms) }
+        if request.path == "/v1/health" {
+            if s.config.memory.enabled() { evaluate_memory_pressure(mut s, at_ms, true) }
+            return health(s, api.max_receipts)
+        }
+        if request.path == "/v1/metrics" {
+            if s.config.memory.enabled() { sample_memory(mut s, at_ms, s.config.memory.use_rss) }
+            return metrics_at(s, at_ms)
+        }
         if (try request.path.strip_prefix("/v1/submissions/")) is .Ok(rest) {
             let key = rest.strip_suffix("/queue") ?? rest
             if !valid_key(key) { return problem(400, "invalid_key", "idempotency_key", false) }
@@ -57,6 +63,9 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
     }
     if s.xfer_draining && request.path != "/v1/validate" {
         return problem(503, "node_draining", "request", true)
+    }
+    if s.config.memory.hard_limit > 0 && request.path != "/v1/validate" && memory_intake_blocked(mut s, at_ms) {
+        return Answer { retry_after: 5, ..problem(503, "memory_limit_exceeded", "memory", true) }
     }
     let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
     let is_submit = (request.path == "/v1/submissions" && request.method == "POST") || kumo
@@ -355,6 +364,17 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
     if !api.expire_campaign.is_empty() && msg.campaign == api.expire_campaign {
         fail problem(422, "reserved_campaign", "queue_campaign", false)
     }
+    if s.config.tenant_headers.enabled {
+        let extracted = extract_tenant_headers(
+            s.config.tenant_headers, msg.body.view_of(), msg.tenant, msg.campaign, api.expire_campaign,
+        ) catch { err => fail tenant_header_http_answer(err) }
+        msg.tenant = extracted.tenant
+        msg.campaign = extracted.campaign
+        if move extracted.stripped is .Some(cleaned) {
+            msg.body = move cleaned
+            msg.headers = summarize_headers(msg.body.view_of())
+        }
+    }
     .Single { message: move msg, kumo_success }
 }
 
@@ -363,6 +383,9 @@ priv fn finish_template_after_policy(mut s: Server, request: HttpRequest, move b
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
     if s.xfer_draining && request.path != "/v1/validate" {
         return problem(503, "node_draining", "request", true)
+    }
+    if s.config.memory.hard_limit > 0 && request.path != "/v1/validate" && memory_intake_blocked(mut s, at_ms) {
+        return Answer { retry_after: 5, ..problem(503, "memory_limit_exceeded", "memory", true) }
     }
     if !s.pending_api.is_empty() { let _ = commit_journal(mut s, at_ms) }
     s.rounds = s.rounds.wrapping_add(1)
@@ -408,6 +431,9 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
     if s.xfer_draining && request.path != "/v1/validate" {
         return problem(503, "node_draining", "request", true)
+    }
+    if s.config.memory.hard_limit > 0 && request.path != "/v1/validate" && memory_intake_blocked(mut s, at_ms) {
+        return Answer { retry_after: 5, ..problem(503, "memory_limit_exceeded", "memory", true) }
     }
     let asynchronous = api.async_submissions && request.prefer_async &&
         request.method == "POST" && request.path == "/v1/submissions"
@@ -674,6 +700,17 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
         fail problem(422, "reserved_campaign", "queue_campaign", false)
     }
+    if config.tenant_headers.enabled {
+        let extracted = extract_tenant_headers(
+            config.tenant_headers, message.body.view_of(), message.tenant, message.campaign, api.expire_campaign,
+        ) catch { err => fail tenant_header_http_answer(err) }
+        message.tenant = extracted.tenant
+        message.campaign = extracted.campaign
+        if move extracted.stripped is .Some(cleaned) {
+            message.body = move cleaned
+            message.headers = summarize_headers(message.body.view_of())
+        }
+    }
     let meta = Vec.new<mail.Meta>()
     let pool = ""
     let tenant_override: Option<str> = .None
@@ -817,7 +854,7 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
     Intent { path, name, hash, incoming, top, body: move message.body, debit, kumo_success }
 }
 
-priv fn stage_submit(mut s: Server, move intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {
+priv fn stage_submit(mut s: Server, move intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, std.sys.Clock, policy.Policy } fails { Answer } {
     let path = intent.path.clone()
     let name = intent.name.clone()
     let hash = intent.hash.clone()
@@ -828,6 +865,12 @@ priv fn stage_submit(mut s: Server, move intent: Intent, saved: SavedReceipt, no
     if saved == .Unsynced {
         if !undo_intent(mut s, path) { fail unknown() }
         fail problem(503, "receipt_unavailable", "idempotency_key", true)
+    }
+    let tenant_debits = check_intent_tenant_intake_quotas(mut s, intent) catch {
+        over => {
+            if !undo_intent(mut s, path) { fail unknown() }
+            fail tenant_quota_http_answer(over)
+        }
     }
     let ids = try {
         if !intent.many.is_empty() {
@@ -843,11 +886,13 @@ priv fn stage_submit(mut s: Server, move intent: Intent, saved: SavedReceipt, no
             // Rejection staged nothing. Never undo after an ambiguous commit.
             if !undo_intent(mut s, path) { fail unknown() }
             if s.receipt_error { fail problem(503, "receipt_unavailable", "idempotency_key", true) }
+            if tenant_rejection_http_answer(why) is .Some(ans) { fail ans }
             if why == .Busy { fail problem(503, "queue_busy", "request", true) }
             fail problem(422, "cannot_store_message", "content", false)
         }
     }
     charge_quota(mut s.quotas, intent.debit)
+    charge_tenant_debits(mut s, tenant_debits)
     let slots = s.engine.arrival_slots(ids)
     let file = ReceiptWrite { name: name.clone(), path: path.clone(), data: encode_positions(name, hash, ids, slots) }
     PendingReceipt { file, answer: queued(201, ids, hash), dropped }
@@ -866,17 +911,30 @@ priv fn complete_receipt(staged: PendingReceipt) -> (Answer, bool) needs { std.s
 
 priv fn health(s: Server, limit: u64) -> Answer {
     let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && event_status(s) == .Ready &&
-        s.receipt_count < limit && !s.xfer_draining && !redis_strict_holding(s)
-    if s.config.cluster is .None {
+        s.receipt_count < limit && !s.xfer_draining && !redis_strict_holding(s) && s.memory.pressure != .Hard
+    if s.config.cluster is .None && s.log_sinks is .None && !s.config.memory.enabled() {
         return Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
     }
-    let out = std.bytes.Bytes.with_capacity(160)
-    out.push_str("{\"live\":true,\"ready\":$ready,\"draining\":${s.xfer_draining}")
-    if s.throttle is .Some(th) {
-        let conn = th.is_connected()
-        let deg = th.is_degraded()
-        let mode = th.degraded_mode().as_str()
-        out.push_str(",\"redis\":{\"connected\":$conn,\"degraded\":$deg,\"mode\":\"$mode\"}")
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"live\":true,\"ready\":$ready")
+    if s.config.cluster is .Some(_) {
+        out.push_str(",\"draining\":${s.xfer_draining}")
+        if s.throttle is .Some(th) {
+            let conn = th.is_connected()
+            let deg = th.is_degraded()
+            let mode = th.degraded_mode().as_str()
+            out.push_str(",\"redis\":{\"connected\":$conn,\"degraded\":$deg,\"mode\":\"$mode\"}")
+        }
+    }
+    if s.log_sinks is .Some(_) {
+        append_log_sink_health_json(mut out, s)
+    }
+    if s.config.memory.enabled() {
+        let cfg = s.config.memory
+        let st = s.memory
+        out.push_str(",\"memory\":{\"state\":")
+        std.json.push_str(mut out, st.pressure.as_str())
+        out.push_str(",\"tracked_bytes\":${st.tracked_bytes},\"rss_bytes\":${st.rss_bytes},\"soft_limit_bytes\":${cfg.soft_limit},\"hard_limit_bytes\":${cfg.hard_limit}}")
     }
     out.push_byte('}')
     Answer { status: if ready { 200 } else { 503 }, body: out.to_str() ?? "{\"live\":true,\"ready\":false}" }
@@ -936,10 +994,12 @@ priv fn metrics_at(s: Server, now: u64) -> Answer {
         }
     }
     append_webhook_metrics(mut out, s, now)
+    append_log_sink_metrics(mut out, s)
     append_shaping_metrics(mut out, s, now)
     append_cluster_metrics(mut out, s)
     append_proxy_metrics(mut out, s)
     append_socks5_metrics(mut out, s)
+    append_memory_and_tenant_metrics(mut out, s)
     append_auth_suppression_metrics(mut out, s, now)
     append_reload_metrics(mut out, s)
     Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }

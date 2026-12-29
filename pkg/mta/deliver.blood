@@ -61,6 +61,7 @@ priv fn set_aside(mut e: Engine, ref: spool.Ref) {
         // It stays held, so the caller schedules it again.
         why => { e.events.push(.DiskTrouble { why: "setting message ${ref.id} aside: $why" }); return }
     }
+    if e.tenant_tracker.enabled { tenant_release_slot(mut e, ref.token()) }
     e.events.push(.Damaged { id: ref.id })
 }
 
@@ -428,6 +429,7 @@ pub struct Unsigned {
     priv deferred_signing_policy: str = ""
     priv tracking: Option<reports.TrackingConfig> = .None
     priv worker_id: u64 = 0
+    priv strip_headers: Vec<str> = []
     /// Non-empty when a deferred template hit a rendering/policy error.
     /// When `deferred_code` is 4xx, `sign_failed` defers with the sanitized policy reply;
     /// otherwise it permanently closes the recipient.
@@ -435,6 +437,9 @@ pub struct Unsigned {
     priv deferred_code: u16 = 0
     priv deferred_enhanced: str = ""
 }
+
+/// Releases the underlying [[Outbound]] so a caller can return an unused [[Unsigned]] via [[Engine.put_back]].
+pub fn Unsigned.into_outbound(move job: Unsigned) -> Outbound { job.message }
 
 /// Returns the sanitized deferred materialization or policy failure reason, if any.
 pub fn Unsigned.error_reason(job: Unsigned) -> str {
@@ -519,6 +524,11 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
         return .Err(move job)
     }
     let body = move rendered.bytes
+    if !job.strip_headers.is_empty() {
+        if mail.strip_headers_ci(body.view_of(), job.strip_headers.view_of()) is .Some(cleaned) {
+            body = move cleaned
+        }
+    }
     let eff_meta = job.message.envelope.meta.clone()
     if policy.Policy.active().message {
         let parsed = mail.parse_headers(body.view_of())
@@ -867,6 +877,7 @@ priv fn Unsigned.install_signatures(move job: Unsigned, start: u64, top: std.byt
 
 pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) needs { policy.Policy } {
     let m = job.message
+    e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     if !job.deferred_error.is_empty() {
         let code = if job.deferred_code != 0 { job.deferred_code } else { 550u16 }
@@ -906,19 +917,21 @@ pub fn Engine.take(mut e: Engine, site: u32, now_ms: u64) -> Next needs { spool.
 pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: std.bytes.Bytes) -> Next needs { spool.Hardware, std.sys.Fs } {
     if e.settings.event_journal_bytes != 0 && e.pipeline_failed() { return .Empty }
     loop {
+        let chosen_queue: Option<u32> = .None
         if e.throttle is .Some(th) {
-            let start_queue: Option<u32> = .None
+            let skipped = Vec.new<u32>()
             let min_wait = 0u64
-            let checked = 0u64
             loop {
-                match e.scheduler.check_take(site, now_ms) {
-                    .Empty => return .Empty
-                    .Wait { until_ms } => return .Wait { until_ms }
+                match e.scheduler.check_take_skipping(site, now_ms, skipped.view_of()) {
+                    .Empty => {
+                        if min_wait > 0 { return .Wait { until_ms: min_wait } }
+                        return .Empty
+                    }
+                    .Wait { until_ms } => {
+                        let wait = if min_wait > 0 { std.num.min(min_wait, until_ms) } else { until_ms }
+                        return .Wait { until_ms: wait }
+                    }
                     .Ready { queue } => {
-                        if start_queue is .Some(first) && queue == first {
-                            return .Wait { until_ms: if min_wait > 0 { min_wait } else { now_ms.saturating_add(25) } }
-                        }
-                        if start_queue is .None { start_queue = .Some(queue) }
                         if e.routes.get_view(site) is .Some(way) {
                             let pname = way.provider_name.clone()
                             let lane = if queue.to_u64() < e.lanes.len() { e.lanes[queue.to_u64()].clone() }
@@ -937,31 +950,40 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                             }
                             if th.acquire(.Message, ctx, now_ms) is .Wait { until_ms } {
                                 min_wait = if min_wait == 0 { until_ms } else { std.num.min(min_wait, until_ms) }
-                                checked += 1
-                                if checked < 64 && e.scheduler.rotate_site_queue(site) {
-                                    continue
-                                }
+                                skipped.push(queue)
+                                if skipped.len() < 64 { continue }
                                 return .Wait { until_ms: min_wait }
                             }
                         }
+                        chosen_queue = .Some(queue)
                         break
                     }
                 }
             }
         }
-        match e.scheduler.take(site, now_ms) {
+        match e.scheduler.take_queue(site, chosen_queue, now_ms) {
             .Empty => return .Empty
             .Wait { until_ms } => return .Wait { until_ms }
             .Message { token, queue } => {
-                let .Some(ref) = e.store.by_token(token) else { continue }
+                let .Some(ref) = e.store.by_token(token) else { e.scheduler.release_tenant(queue); continue }
                 let got = load(mut e, ref, std.mem.replace(mut spare, std.bytes.Bytes.new())) catch {
                     Unreadable {} => {
+                        e.scheduler.release_tenant(queue)
                         // Still held if the disk only had a bad moment.
                         if (try e.store.info(ref)) is .Ok(_) { e.scheduler.add(queue, token, (now_ms / 1000).to_u32().saturating_add(60)) }
                         continue
                     }
                 }
                 let Loaded { envelope, bytes, body_from } = move got
+                if e.admin.has_rcpt_bounce && matches_active_rcpt_bounce(e, queue, envelope.recipient, now_ms) {
+                    e.scheduler.release_tenant(queue)
+                    // Defer into a strictly future timer-wheel second (safe even if wall clock steps backward)
+                    // and arm an immediate `admin_tick` sweep for crash-safe durable termination.
+                    let future_sec = std.num.max(e.now, (now_ms / 1000).to_u32()).saturating_add(1)
+                    e.scheduler.add(queue, token, future_sec)
+                    e.admin.sweep = 0
+                    continue
+                }
                 if envelope.deferred_trace_bytes > 0 && e.admin.labels.len() > 0 && e.admin.labels.get_view(ref.id) is .Some(ov) {
                     if !ov.routing_domain.is_empty() { envelope.routing_domain = ov.routing_domain.clone() }
                 }
@@ -977,6 +999,7 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                         hostname: e.settings.hostname.clone(),
                         deferred_signing_policy: e.settings.deferred_signing_policy.clone(),
                         tracking: e.settings.tracking.clone(), worker_id: e.settings.worker_id,
+                        strip_headers: e.settings.strip_headers.clone(),
                     } }
                 }
                 return .Send { message: move item }
@@ -1032,6 +1055,7 @@ pub fn Engine.delivered_buffer(mut e: Engine, move m: Outbound, reply: smtp.Repl
 
 /// Like [[Engine.delivered_buffer]], also recording remote server host and address when detailed events are active.
 pub fn Engine.delivered_buffer_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, reply: smtp.Reply) -> std.bytes.Bytes {
+    e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return std.bytes.Bytes.new() }
     if e.settings.queue_admin {
         e.admin.traffic.delivered = e.admin.traffic.delivered.saturating_add(1)
@@ -1063,6 +1087,7 @@ pub fn Engine.delivered_buffer_from(mut e: Engine, move m: Outbound, server: str
 /// dynamic suppression list. Emits an explicit `Suppressed` event (and webhook detail)
 /// and never generates a bounce DSN or silently drops the message.
 pub fn Engine.suppress(mut e: Engine, move m: Outbound, reason: str, source: str, now: u32) {
+    e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     if e.settings.queue_admin { touch_queue(mut e, m.queue, now.to_u64() * 1000) }
     let detail: Option<DetailedEvent> = if e.settings.record_details {
@@ -1091,6 +1116,7 @@ pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.
 }
 
 pub fn Engine.refused_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, reply: smtp.Reply, now: u32) needs { policy.Policy } {
+    e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     let status = if !reply.enhanced.is_empty() { reply.enhanced.clone() } else if reply.is_temporary() { "4.0.0" } else { "5.0.0" }
     let content = m.bytes.view_range(m.body_from, m.bytes.len())
@@ -1111,6 +1137,7 @@ pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str
 }
 
 pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, why: str, now: u32) needs { policy.Policy } {
+    e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
     retry_later(mut e, ref, m.queue, m.pool_gen, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, peer_addr, 0, "4.4.2", why, why, now)
@@ -1283,7 +1310,7 @@ priv fn close_message(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Opti
 /// Keep an unstaged bounce off the delivery scheduler in event journals. When the current
 /// batch fills, retry only this staging step using the original decision.
 priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Event, move detail: Option<DetailedEvent>, move bounce: PendingBounce, decided: u32) needs { policy.Policy } {
-    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None, "", "", "") catch {
+    stage(mut e, bounce.envelopes, b"", bounce.body.view_of(), bounce.body.len(), "", decided, .None, "", "", "", false) catch {
         problem => {
             if e.settings.event_journal_bytes == 0 {
                 e.events.push(.DiskTrouble { why: "no room for the bounce of message ${ref.id}: $problem" })
@@ -1306,6 +1333,7 @@ priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Even
 /// A connection closed before the preceding DATA had its verdict. The
 /// next envelope never sent any content and gets a fresh connection.
 pub fn Engine.put_back(mut e: Engine, move m: Outbound, now: u32) needs { policy.Policy } {
+    e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     let target_queue = current_queue_for_gen(mut e, m.queue, m.pool_gen, m.envelope, ref.id)
     e.scheduler.add(target_queue, ref.token(), now)

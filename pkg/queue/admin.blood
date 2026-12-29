@@ -11,15 +11,47 @@ pub fn Scheduler.hold(mut s: Scheduler, id: u32, paused: bool) {
     if id.to_u64() >= s.queues.len() { return }
     let q = s.queues[id.to_u64()]
     if q.paused == paused { return }
-    s.queues[id.to_u64()].paused = paused
     if paused {
+        s.queues[id.to_u64()].paused = true
         if q.place == .Listed { unlist(mut s, id) }
         s.sites[q.site.to_u64()].ready -= q.ready
+        if s.tenants_enabled {
+            let tid = q.tenant
+            s.tenants[tid.to_u64()].ready = s.tenants[tid.to_u64()].ready.saturating_sub(q.ready)
+            if !s.tenants[tid.to_u64()].over_queues.is_empty() {
+                promote_tenant_overflow(mut s, tid)
+            }
+        }
     } else {
-        if q.place == .Idle && s.wheel.now >= q.bound_until { s.queues[id.to_u64()].site = 0 }
+        // Keep paused items from exceeding active tenant max_ready / shed_ready_cap upon resume.
+        let cap = std.u32.MAX
+        if s.shed_ready_cap > 0 { cap = std.num.min(cap, s.shed_ready_cap) }
+        if s.tenants_enabled {
+            let tid = q.tenant.to_u64()
+            let lim = s.tenants[tid].budget.max_ready
+            if lim > 0 { cap = std.num.min(cap, lim.saturating_sub(s.tenants[tid].ready)) }
+        }
+        if cap != std.u32.MAX && s.queues[id.to_u64()].ready > cap {
+            demote_ready_tail(mut s, id, cap)
+        }
+        s.queues[id.to_u64()].paused = false
+        let now_q = s.queues[id.to_u64()]
+        if now_q.place == .Idle && s.wheel.now >= now_q.bound_until { s.queues[id.to_u64()].site = 0 }
         let site = s.queues[id.to_u64()].site
-        s.sites[site.to_u64()].ready += q.ready
-        if q.ready > 0 && q.place == .Idle { list_queue(mut s, id) }
+        s.sites[site.to_u64()].ready += now_q.ready
+        if s.tenants_enabled {
+            let tid = now_q.tenant
+            s.tenants[tid.to_u64()].ready += now_q.ready
+            if now_q.ready > 0 && now_q.place == .Idle { list_queue(mut s, id) }
+            if !s.tenants[tid.to_u64()].over_queues.is_empty() {
+                promote_tenant_overflow(mut s, tid)
+            }
+        } else {
+            if now_q.ready > 0 && now_q.place == .Idle { list_queue(mut s, id) }
+            if s.queues[id.to_u64()].over_head != NIL {
+                promote_queue_overflow(mut s, id)
+            }
+        }
     }
 }
 
@@ -28,7 +60,7 @@ pub fn Scheduler.bound_site(s: Scheduler, id: u32) -> u32 { s.queues[id.to_u64()
 /// Delayed and ready counts include suspended mail, excluding active deliveries.
 pub fn Scheduler.queue_counts(s: Scheduler, id: u32) -> (u64, u64) {
     let q = s.queues[id.to_u64()]
-    (q.delayed.to_u64(), q.ready.to_u64())
+    (q.delayed.to_u64() + q.overflow.to_u64(), q.ready.to_u64())
 }
 
 /// Includes connections currently being established.
@@ -86,6 +118,15 @@ pub fn Scheduler.sample(s: Scheduler, selected: Vec<bool>, ready_only: bool, lim
             if tokens.len() == limit { return tokens }
             n = item.next
         }
+        if !ready_only {
+            let ov = s.queues[i].over_head
+            while ov != NIL {
+                let item = s.wheel.items[ov.to_u64()]
+                tokens.push(item.token)
+                if tokens.len() == limit { return tokens }
+                ov = item.next
+            }
+        }
     }
     if ready_only || delayed == 0 { return tokens }
     for head in s.wheel.heads {
@@ -112,6 +153,12 @@ pub fn Scheduler.visit(s: Scheduler, visit: |Scheduled, bool| -> ()) {
             visit(Scheduled { queue: item.queue, token: item.token, due: item.due }, true)
             n = item.next
         }
+        let ov = q.over_head
+        while ov != NIL {
+            let item = s.wheel.items[ov.to_u64()]
+            visit(Scheduled { queue: item.queue, token: item.token, due: item.due }, false)
+            ov = item.next
+        }
     }
     for head in s.wheel.heads {
         let n = head
@@ -135,6 +182,23 @@ pub fn Scheduler.withdraw(mut s: Scheduler, selected: Vec<bool>, limit: u64) -> 
             let .Some(token) = pop_message(mut s, i.to_u32()) else { break }
             out.push(Scheduled { queue: i.to_u32(), token, due })
         }
+        while s.queues[i].over_head != NIL && out.len() < limit {
+            let at = s.queues[i].over_head
+            let item = s.wheel.items[at.to_u64()]
+            s.queues[i].over_head = item.next
+            if item.next == NIL {
+                s.queues[i].over_tail = NIL
+                unlink_over_queue(mut s, s.queues[i].tenant, i.to_u32())
+            }
+            s.queues[i].overflow -= 1
+            s.overflow_total -= 1
+            if s.tenants_enabled {
+                let tid = s.queues[i].tenant.to_u64()
+                if s.tenants[tid].queued > 0 { s.tenants[tid].queued -= 1 }
+            }
+            wheel_free(mut s.wheel, at)
+            out.push(Scheduled { queue: i.to_u32(), token: item.token, due: item.due })
+        }
         if s.queues[i].ready == 0 && s.queues[i].place == .Listed { unlist(mut s, i.to_u32()) }
         if out.len() == limit { return out }
     }
@@ -148,12 +212,106 @@ pub fn Scheduler.withdraw(mut s: Scheduler, selected: Vec<bool>, limit: u64) -> 
                 else { s.wheel.items[prev.to_u64()].next = item.next }
                 s.wheel.waiting -= 1
                 s.queues[item.queue.to_u64()].delayed -= 1
+                if s.tenants_enabled {
+                    let tid = s.queues[item.queue.to_u64()].tenant.to_u64()
+                    if s.tenants[tid].queued > 0 { s.tenants[tid].queued -= 1 }
+                }
                 wheel_free(mut s.wheel, n)
                 out.push(Scheduled { queue: item.queue, token: item.token, due: item.due })
                 if out.len() == limit { return out }
             } else { prev = n }
             n = item.next
         }
+    }
+    out
+}
+
+/// Withdraws up to `limit` scheduled messages from selected queues that satisfy `keep(token)`.
+/// Non-matching items stay in their exact ready/overflow/wheel positions without losing due times.
+pub fn Scheduler.withdraw_matching(mut s: Scheduler, selected: Vec<bool>, limit: u64, keep: |u32| -> bool) -> Vec<Scheduled> {
+    let out = Vec.new<Scheduled>()
+    if limit == 0 || selected.len() != s.queues.len() { return out }
+    for i in 0..selected.len() {
+        if !selected[i] { continue }
+        let removed_ready = false
+        let prev = NIL
+        let n = s.queues[i].head
+        while n != NIL && out.len() < limit {
+            let item = s.wheel.items[n.to_u64()]
+            if keep(item.token) {
+                if prev == NIL { s.queues[i].head = item.next }
+                else { s.wheel.items[prev.to_u64()].next = item.next }
+                if item.next == NIL { s.queues[i].tail = prev }
+                s.queues[i].ready -= 1
+                s.ready -= 1
+                if !s.queues[i].paused {
+                    s.sites[s.queues[i].site.to_u64()].ready -= 1
+                    if s.tenants_enabled {
+                        let tid = s.queues[i].tenant.to_u64()
+                        if s.tenants[tid].ready > 0 { s.tenants[tid].ready -= 1 }
+                    }
+                }
+                if s.tenants_enabled {
+                    let tid = s.queues[i].tenant.to_u64()
+                    if s.tenants[tid].queued > 0 { s.tenants[tid].queued -= 1 }
+                }
+                wheel_free(mut s.wheel, n)
+                out.push(Scheduled { queue: i.to_u32(), token: item.token, due: item.due })
+                removed_ready = true
+            } else { prev = n }
+            n = item.next
+        }
+        let oprev = NIL
+        let ov = s.queues[i].over_head
+        while ov != NIL && out.len() < limit {
+            let item = s.wheel.items[ov.to_u64()]
+            if keep(item.token) {
+                if oprev == NIL { s.queues[i].over_head = item.next }
+                else { s.wheel.items[oprev.to_u64()].next = item.next }
+                if item.next == NIL { s.queues[i].over_tail = oprev }
+                s.queues[i].overflow -= 1
+                s.overflow_total -= 1
+                if s.queues[i].over_head == NIL { unlink_over_queue(mut s, s.queues[i].tenant, i.to_u32()) }
+                if s.tenants_enabled {
+                    let tid = s.queues[i].tenant.to_u64()
+                    if s.tenants[tid].queued > 0 { s.tenants[tid].queued -= 1 }
+                }
+                wheel_free(mut s.wheel, ov)
+                out.push(Scheduled { queue: i.to_u32(), token: item.token, due: item.due })
+            } else { oprev = ov }
+            ov = item.next
+        }
+        if removed_ready {
+            if s.tenants_enabled {
+                let tid = s.queues[i].tenant
+                if !s.tenants[tid.to_u64()].over_queues.is_empty() { promote_tenant_overflow(mut s, tid) }
+            } else if s.queues[i].over_head != NIL {
+                promote_queue_overflow(mut s, i.to_u32())
+            }
+        }
+        if s.queues[i].ready == 0 && s.queues[i].place == .Listed { unlist(mut s, i.to_u32()) }
+        if out.len() == limit { return out }
+    }
+    for slot in 0..s.wheel.heads.len() {
+        let prev = NIL
+        let n = s.wheel.heads[slot]
+        while n != NIL && out.len() < limit {
+            let item = s.wheel.items[n.to_u64()]
+            if selected[item.queue.to_u64()] && keep(item.token) {
+                if prev == NIL { s.wheel.heads[slot] = item.next }
+                else { s.wheel.items[prev.to_u64()].next = item.next }
+                s.wheel.waiting -= 1
+                s.queues[item.queue.to_u64()].delayed -= 1
+                if s.tenants_enabled {
+                    let tid = s.queues[item.queue.to_u64()].tenant.to_u64()
+                    if s.tenants[tid].queued > 0 { s.tenants[tid].queued -= 1 }
+                }
+                wheel_free(mut s.wheel, n)
+                out.push(Scheduled { queue: item.queue, token: item.token, due: item.due })
+            } else { prev = n }
+            n = item.next
+        }
+        if out.len() == limit { return out }
     }
     out
 }

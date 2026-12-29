@@ -1,0 +1,314 @@
+/// Parsing and validation for `[[log_sink]]` configuration sections (Kafka, AMQP 0-9-1, NATS).
+namespace bloodmta
+
+priv fn sink_secret_source_label(t: toml.Value, env_k: str, file_k: str, vault_k: str) -> str fails { ConfigError } {
+    if t.get(env_k) is .Some(_) { return "env:${text(t, env_k, "")?}" }
+    if t.get(file_k) is .Some(_) { return "file:${text(t, file_k, "")?}" }
+    if t.get(vault_k) is .Some(_) { return text(t, vault_k, "")? }
+    ""
+}
+
+priv fn validate_sink_cred_bytes(bytes: [u8], what: str, require_utf8: bool) fails { ConfigError } {
+    for b in bytes {
+        if b == 0 || b == '\r' || b == '\n' {
+            fail bad("$what must not contain NUL or line-break bytes")
+        }
+    }
+    if require_utf8 && (try std.text.from_utf8_slice(bytes)) is .Err(_) {
+        fail bad("$what must be valid UTF-8")
+    }
+}
+
+priv fn validate_sink_username(username: str, name: str) fails { ConfigError } {
+    if username.len() > 255 {
+        fail bad("`log_sink.username` for \"$name\" must be at most 255 bytes")
+    }
+    validate_sink_cred_bytes(std.bytes.of_str(username), "`log_sink.username` for \"$name\"", true)?
+}
+
+priv fn parse_log_sinks(
+    doc: toml.Value,
+    get_env: |str| -> Option<str>,
+    vault_cfg: Option<vault.VaultConfig>,
+    fetch_secret: |vault.VaultConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
+) -> (Vec<logsink.SinkConfig>, Vec<(str, str)>) needs { std.sys.Fs } fails { ConfigError } {
+    let out = Vec.new<logsink.SinkConfig>()
+    errdefer wipe_log_sinks_secrets(mut out)
+    let sources = Vec.new<(str, str)>()
+
+    for t in sections(doc, "log_sink")? {
+        if out.len() >= logsink.MAX_SINKS {
+            fail bad("at most ${logsink.MAX_SINKS} [[log_sink]] entries are supported")
+        }
+        let kind_str = text(t, "kind", "")?
+        let kind: logsink.SinkKind = match kind_str {
+            "kafka" => .Kafka
+            "amqp" => .Amqp
+            "nats" => .Nats
+            _ => fail bad("each [[log_sink]] needs `kind` set to \"kafka\", \"amqp\", or \"nats\"")
+        }
+
+        match kind {
+            .Kafka => only(t, "log_sink.", [
+                "name", "kind", "events",
+                "batch_size", "batch_bytes", "flush_ms", "timeout_ms", "retry_first_ms", "retry_max_ms",
+                "tls", "ca_file", "tls_server_name",
+                "brokers", "topic", "acks", "partition_key", "client_id",
+                "sasl_mechanism", "username", "password_env", "password_file", "password_vault",
+            ])?
+            .Amqp => only(t, "log_sink.", [
+                "name", "kind", "events",
+                "batch_size", "batch_bytes", "flush_ms", "timeout_ms", "retry_first_ms", "retry_max_ms",
+                "tls", "ca_file", "tls_server_name",
+                "url", "exchange", "routing_key", "vhost", "heartbeat_seconds", "confirm",
+                "username", "password_env", "password_file", "password_vault",
+            ])?
+            .Nats => only(t, "log_sink.", [
+                "name", "kind", "events",
+                "batch_size", "batch_bytes", "flush_ms", "timeout_ms", "retry_first_ms", "retry_max_ms",
+                "tls", "ca_file", "tls_server_name", "tls_handshake_first",
+                "url", "subject", "jetstream",
+                "username", "password_env", "password_file", "password_vault",
+                "token_env", "token_file", "token_vault",
+            ])?
+        }
+
+        let name = text(t, "name", "")?
+        if !logsink.valid_sink_name(name) {
+            fail bad("each [[log_sink]] needs a `name` of 1 to ${logsink.MAX_SINK_NAME_LEN} ASCII letters, digits, dashes or underscores")
+        }
+        if out.any({ s => s.name == name }) {
+            fail bad("two [[log_sink]] sections are called \"$name\"")
+        }
+
+        let events = Vec.new<str>()
+        for ev in texts(t, "events")? {
+            if !webhook.valid_event_type(ev) {
+                fail bad("`log_sink.events` for \"$name\": unknown event type \"$ev\"")
+            }
+            if events.contains(ev) {
+                fail bad("`log_sink.events` for \"$name\": duplicate event type \"$ev\"")
+            }
+            events.push(ev.clone())
+        }
+
+        let batch_size = number(t, "batch_size", logsink.DEFAULT_BATCH_SIZE, 1, logsink.MAX_BATCH_SIZE)?
+        let batch_bytes = number(t, "batch_bytes", logsink.DEFAULT_BATCH_BYTES, logsink.MIN_BATCH_BYTES, logsink.MAX_BATCH_BYTES)?
+        let flush_ms = number(t, "flush_ms", logsink.DEFAULT_FLUSH_MS, logsink.MIN_FLUSH_MS, logsink.MAX_FLUSH_MS)?
+        let timeout_ms = number(t, "timeout_ms", logsink.DEFAULT_TIMEOUT_MS, logsink.MIN_TIMEOUT_MS, logsink.MAX_TIMEOUT_MS)?
+        let retry_first_ms = number(t, "retry_first_ms", logsink.DEFAULT_RETRY_FIRST_MS, logsink.MIN_RETRY_FIRST_MS, logsink.MAX_RETRY_FIRST_MS)?
+        let retry_max_ms = number(t, "retry_max_ms", logsink.DEFAULT_RETRY_MAX_MS, logsink.MIN_RETRY_MAX_MS, logsink.MAX_RETRY_MAX_MS)?
+        if retry_max_ms < retry_first_ms {
+            fail bad("`log_sink.retry_max_ms` for \"$name\" must be at least `retry_first_ms`")
+        }
+
+        let tls_explicit = t.get("tls") is .Some(_)
+        let tls = opt_bool(t, "tls", false)?
+        let tls_server_name = text(t, "tls_server_name", "")?
+        if !tls_server_name.is_empty() && tls_server_name != "localhost" && !dns.is_host_name(tls_server_name) {
+            fail bad("`log_sink.tls_server_name` for \"$name\" must be a valid DNS host name")
+        }
+        let ca_source = ""
+        let ca_pem: Option<Vec<u8>> = if t.get("ca_file") is .Some(_) {
+            let path = text(t, "ca_file", "")?
+            if path.is_empty() { fail bad("`log_sink.ca_file` for \"$name\" must name a PEM file") }
+            ca_source = path.clone()
+            .Some(read_file(path, "log_sink CA")?)
+        } else { .None }
+
+        let brokers = Vec.new<logsink.BrokerAddr>()
+        let url_raw = ""
+        let topic = ""
+        let acks: logsink.KafkaAcks = .All
+        let partition_key: logsink.PartitionKey = .MessageId
+        let client_id = "bloodmta"
+        let sasl_mechanism: logsink.SaslMechanism = .None
+        let exchange = ""
+        let routing_key = ""
+        let vhost = "/"
+        let heartbeat_s = logsink.DEFAULT_AMQP_HEARTBEAT_S
+        let confirm = true
+        let subject = ""
+        let jetstream = false
+        let tls_handshake_first = false
+        let username = ""
+        let password = Vec.new<u8>()
+        errdefer vault.wipe_vec(mut password)
+        let token = Vec.new<u8>()
+        errdefer vault.wipe_vec(mut token)
+        let secret_source = ""
+
+        match kind {
+            .Kafka => {
+                let raw_brokers = texts(t, "brokers")?
+                if raw_brokers.is_empty() || raw_brokers.len() > logsink.MAX_BROKERS {
+                    fail bad("`log_sink.brokers` for \"$name\" needs 1 to ${logsink.MAX_BROKERS} host:port entries")
+                }
+                for raw_b in raw_brokers {
+                    let parsed = logsink.parse_broker_addr(raw_b, 9092) catch {
+                        logsink.BadConfig { why } => fail bad("`log_sink.brokers` for \"$name\": $why")
+                    }
+                    brokers.push(parsed)
+                }
+                topic = text(t, "topic", "")?
+                if !logsink.valid_kafka_topic(topic) {
+                    fail bad("`log_sink.topic` for \"$name\" must be 1 to 249 Kafka topic characters [A-Za-z0-9._-]")
+                }
+                acks = match text(t, "acks", "all")? {
+                    "all" | "-1" => .All
+                    "1" | "leader" => .Leader
+                    _ => fail bad("`log_sink.acks` for \"$name\" must be \"all\" or \"1\"")
+                }
+                partition_key = match text(t, "partition_key", "message_id")? {
+                    "none" => .None
+                    "message_id" => .MessageId
+                    "recipient" => .Recipient
+                    "domain" => .Domain
+                    "tenant" => .Tenant
+                    "campaign" => .Campaign
+                    "sender" => .Sender
+                    _ => fail bad("`log_sink.partition_key` for \"$name\" must be one of none, message_id, recipient, domain, tenant, campaign, sender")
+                }
+                client_id = text(t, "client_id", "bloodmta")?
+                if !logsink.valid_client_id(client_id) {
+                    fail bad("`log_sink.client_id` for \"$name\" must be 1 to 128 visible ASCII characters")
+                }
+                sasl_mechanism = match text(t, "sasl_mechanism", "none")? {
+                    "none" => .None
+                    "plain" | "PLAIN" => .Plain
+                    "scram-sha-256" | "SCRAM-SHA-256" => .ScramSha256
+                    _ => fail bad("`log_sink.sasl_mechanism` for \"$name\" must be \"none\", \"plain\", or \"scram-sha-256\"")
+                }
+                username = text(t, "username", "")?
+                if !username.is_empty() { validate_sink_username(username, name)? }
+                secret_source = sink_secret_source_label(t, "password_env", "password_file", "password_vault")?
+                password = read_secret_opt_vault(
+                    t, "password_env", "password_file", "password_vault",
+                    "log_sink.", "password", get_env, vault_cfg, fetch_secret,
+                )?
+                if !password.is_empty() {
+                    validate_sink_cred_bytes(password.view_of(), "`log_sink` \"$name\" password", sasl_mechanism == .ScramSha256)?
+                }
+                if sasl_mechanism == .None {
+                    if !username.is_empty() || !password.is_empty() {
+                        fail bad("`log_sink` \"$name\" specifies credentials without `sasl_mechanism` (set \"plain\" or \"scram-sha-256\")")
+                    }
+                } else {
+                    if username.is_empty() || password.is_empty() {
+                        fail bad("`log_sink` \"$name\" with `sasl_mechanism` requires `username` and one of `password_env`, `password_file`, or `password_vault`")
+                    }
+                }
+            }
+            .Amqp => {
+                url_raw = text(t, "url", "")?
+                let parsed = logsink.parse_amqp_url(url_raw) catch {
+                    logsink.BadConfig { why } => fail bad("`log_sink.url` for \"$name\": $why")
+                }
+                if parsed.tls && tls_explicit && !tls {
+                    fail bad("`log_sink.tls = false` for \"$name\" conflicts with `amqps://` scheme")
+                }
+                if parsed.tls { tls = true }
+                brokers.push(logsink.BrokerAddr { host: parsed.host, port: parsed.port, is_ip: parsed.is_ip })
+                vhost = text(t, "vhost", parsed.vhost)?
+                if !logsink.valid_amqp_shortstr(vhost, false) {
+                    fail bad("`log_sink.vhost` for \"$name\" must be 1 to 255 printable characters")
+                }
+                exchange = text(t, "exchange", "")?
+                if !logsink.valid_amqp_shortstr(exchange, true) {
+                    fail bad("`log_sink.exchange` for \"$name\" must be at most 255 printable characters")
+                }
+                routing_key = text(t, "routing_key", "")?
+                if !logsink.valid_amqp_shortstr(routing_key, true) {
+                    fail bad("`log_sink.routing_key` for \"$name\" must be at most 255 printable characters")
+                }
+                if exchange.is_empty() && routing_key.is_empty() {
+                    fail bad("AMQP `log_sink` \"$name\" requires `exchange` or `routing_key`")
+                }
+                heartbeat_s = number(t, "heartbeat_seconds", logsink.DEFAULT_AMQP_HEARTBEAT_S.to_u64(), 0, logsink.MAX_AMQP_HEARTBEAT_S.to_u64())?.to_u16()
+                confirm = opt_bool(t, "confirm", true)?
+                username = text(t, "username", "")?
+                if !username.is_empty() { validate_sink_username(username, name)? }
+                secret_source = sink_secret_source_label(t, "password_env", "password_file", "password_vault")?
+                password = read_secret_opt_vault(
+                    t, "password_env", "password_file", "password_vault",
+                    "log_sink.", "password", get_env, vault_cfg, fetch_secret,
+                )?
+                if !password.is_empty() {
+                    validate_sink_cred_bytes(password.view_of(), "`log_sink` \"$name\" password", false)?
+                }
+                if !username.is_empty() && password.is_empty() {
+                    fail bad("AMQP `log_sink` \"$name\" with `username` requires `password_env`, `password_file`, or `password_vault`")
+                }
+                if username.is_empty() && !password.is_empty() {
+                    fail bad("AMQP `log_sink` \"$name\" with password requires `username`")
+                }
+            }
+            .Nats => {
+                url_raw = text(t, "url", "")?
+                let parsed = logsink.parse_nats_url(url_raw) catch {
+                    logsink.BadConfig { why } => fail bad("`log_sink.url` for \"$name\": $why")
+                }
+                if parsed.tls && tls_explicit && !tls {
+                    fail bad("`log_sink.tls = false` for \"$name\" conflicts with `tls://` scheme")
+                }
+                if parsed.tls { tls = true }
+                brokers.push(logsink.BrokerAddr { host: parsed.host, port: parsed.port, is_ip: parsed.is_ip })
+                subject = text(t, "subject", "")?
+                if !logsink.valid_nats_subject(subject) {
+                    fail bad("`log_sink.subject` for \"$name\" must be a valid NATS subject without spaces or wildcards")
+                }
+                jetstream = opt_bool(t, "jetstream", false)?
+                tls_handshake_first = opt_bool(t, "tls_handshake_first", false)?
+                if tls_handshake_first && !tls {
+                    fail bad("`log_sink.tls_handshake_first` for \"$name\" requires TLS (`tls = true` or `tls://`)")
+                }
+                username = text(t, "username", "")?
+                if !username.is_empty() { validate_sink_username(username, name)? }
+                let pw_src = sink_secret_source_label(t, "password_env", "password_file", "password_vault")?
+                let tok_src = sink_secret_source_label(t, "token_env", "token_file", "token_vault")?
+                password = read_secret_opt_vault(
+                    t, "password_env", "password_file", "password_vault",
+                    "log_sink.", "password", get_env, vault_cfg, fetch_secret,
+                )?
+                token = read_secret_opt_vault(
+                    t, "token_env", "token_file", "token_vault",
+                    "log_sink.", "token", get_env, vault_cfg, fetch_secret,
+                )?
+                if !password.is_empty() {
+                    validate_sink_cred_bytes(password.view_of(), "`log_sink` \"$name\" password", true)?
+                }
+                if !token.is_empty() {
+                    validate_sink_cred_bytes(token.view_of(), "`log_sink` \"$name\" token", true)?
+                }
+                if !token.is_empty() && (!username.is_empty() || !password.is_empty()) {
+                    fail bad("NATS `log_sink` \"$name\" cannot combine token auth with username/password auth")
+                }
+                if !username.is_empty() && password.is_empty() {
+                    fail bad("NATS `log_sink` \"$name\" with `username` requires `password_env`, `password_file`, or `password_vault`")
+                }
+                if username.is_empty() && !password.is_empty() {
+                    fail bad("NATS `log_sink` \"$name\" with password requires `username`")
+                }
+                secret_source = if !tok_src.is_empty() { tok_src } else { pw_src }
+            }
+        }
+
+        if !tls && (ca_pem is .Some(_) || !tls_server_name.is_empty()) {
+            fail bad("`log_sink` \"$name\" sets `ca_file` or `tls_server_name` without TLS enabled")
+        }
+
+        sources.push((secret_source, ca_source))
+        out.push(logsink.SinkConfig {
+            name, kind, events,
+            batch_size, batch_bytes, flush_ms, timeout_ms, retry_first_ms, retry_max_ms,
+            tls, ca_pem, tls_server_name,
+            brokers, url_raw,
+            topic, acks, partition_key, client_id, sasl_mechanism,
+            exchange, routing_key, vhost, heartbeat_s, confirm,
+            subject, jetstream, tls_handshake_first,
+            username, password, token,
+        })
+    }
+
+    (out, sources)
+}

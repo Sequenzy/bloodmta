@@ -1,0 +1,2268 @@
+/// Non-blocking external log sink delivery engine (Kafka, AMQP 0-9-1, NATS/JetStream),
+/// durable retained-journal cursors (`sink.<name>` in `event-ack-v1`), Prometheus metrics,
+/// and `/v1/health` + `/api/admin/log-sinks/v1` status reporting.
+///
+/// The mail hot path never waits on broker sockets. When no `[[log_sink]]` is configured,
+/// `Server.log_sinks` is `.None` and zero background workers or per-event allocations run.
+namespace server
+
+pub struct LogSinkWatermark {
+    pub journal_mode: bool
+    pub stream: str = ""
+    pub total_events: u64 = 0
+    pub total_bytes: u64 = 0
+    pub journal_marks: Vec<spool.SegmentMark> = []
+    pub admin_len: u64 = 0
+    pub wal_segments: Vec<webhook.WalSegMark> = []
+}
+
+pub struct LogSinkMetrics {
+    pub name: str
+    pub kind: logsink.SinkKind
+    pub acked_segment: u64 = 0
+    pub acked_offset: u64 = 0
+    pub acked_cursor: u64 = 0
+    pub acked_source_events: u64 = 0
+    pub events_sent: u64 = 0
+    pub batches_failed: u64 = 0
+    pub retries: u64 = 0
+    pub connected: bool = false
+}
+
+/// Shareable handle handed to one background log sink worker task.
+pub linear struct LogSinkHub {
+    pub spool_dir: str
+    pub journal_mode: bool
+    pub sources: Vec<webhook.SourceAddress>
+    pub smart_host_name: str
+    pub smart_host_addr: str
+    pub watermark: std.sync.Shared<std.sync.Mutex<LogSinkWatermark>>
+    pub metrics: std.sync.Shared<std.sync.Mutex<Vec<LogSinkMetrics>>>
+    pub pending_acks: std.sync.Shared<std.sync.Mutex<Vec<webhook.ConsumerAckEvent>>>
+    pub wake: std.sync.Channel<u8>
+}
+
+pub fn LogSinkHub.release(move hub: LogSinkHub) {
+    let LogSinkHub { watermark, metrics, pending_acks, wake, .. } = move hub
+    std.sync.Shared.release_mutex(move watermark)
+    std.sync.Shared.release_mutex(move metrics)
+    std.sync.Shared.release_mutex(move pending_acks)
+    std.sync.Channel.release(move wake)
+}
+
+/// Shareable monitor allowing `app` to check log sink flush completion after `Server.finish()`.
+pub linear struct LogSinkMonitor {
+    priv spool_dir: str
+    priv sinks: Vec<str>
+    priv watermark: std.sync.Shared<std.sync.Mutex<LogSinkWatermark>>
+    priv metrics: std.sync.Shared<std.sync.Mutex<Vec<LogSinkMetrics>>>
+}
+
+pub fn LogSinkMonitor.caught_up(mon: LogSinkMonitor) -> bool needs { std.sys.Fs } {
+    let (total_events, admin_len, journal_mode) = std.sync.Shared.with_mutex(mon.watermark, { mut wm =>
+        (wm.total_events, wm.admin_len, wm.journal_mode)
+    })
+    let all_done = std.sync.Shared.with_mutex(mon.metrics, { mut list =>
+        let done = true
+        for m in list {
+            if m.acked_source_events < total_events { done = false }
+        }
+        done
+    })
+    if !all_done { return false }
+    if journal_mode && admin_len > 0 {
+        for name in mon.sinks {
+            if (try logsink.load_consumer_position(mon.spool_dir, name)) is .Ok(.Some(p)) {
+                if p.acknowledged_admin_offset < admin_len { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn LogSinkMonitor.release(move mon: LogSinkMonitor) {
+    let LogSinkMonitor { watermark, metrics, .. } = move mon
+    std.sync.Shared.release_mutex(move watermark)
+    std.sync.Shared.release_mutex(move metrics)
+}
+
+priv linear struct LogSinkState {
+    priv spool_dir: str
+    priv journal_mode: bool
+    priv wal: Option<webhook.WalWriter>
+    priv sources: Vec<webhook.SourceAddress>
+    priv smart_host_name: str
+    priv smart_host_addr: str
+    priv watermark: std.sync.Shared<std.sync.Mutex<LogSinkWatermark>>
+    priv metrics: std.sync.Shared<std.sync.Mutex<Vec<LogSinkMetrics>>>
+    priv pending_acks: std.sync.Shared<std.sync.Mutex<Vec<webhook.ConsumerAckEvent>>>
+    priv wakes: Vec<std.sync.Sink<u8>>
+    priv receivers: Vec<std.sync.Channel<u8>>
+    priv sinks: Vec<str>
+    priv initial_acks: Vec<webhook.ConsumerAckEvent> = []
+    priv stream_registered: bool = false
+    priv journal_events: u64 = 0
+    priv journal_bytes: u64 = 0
+    priv admin_len: u64 = 0
+    priv wal_retry: Vec<webhook.Event> = []
+    priv wal_failed: bool = false
+    priv wal_errors: u64 = 0
+}
+
+priv fn release_log_sink_state(move st: LogSinkState) needs { std.sys.Fs } {
+    let LogSinkState { wal, watermark, metrics, pending_acks, wakes, receivers, .. } = move st
+    match move wal {
+        .Some(w) => w.close()
+        .None => {}
+    }
+    std.sync.Shared.release_mutex(move watermark)
+    std.sync.Shared.release_mutex(move metrics)
+    std.sync.Shared.release_mutex(move pending_acks)
+    for s in move wakes { std.sync.Sink.release(move s) }
+    for ch in move receivers {
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+priv fn start_log_sinks(config: Config, dir: str, engine: mta.Engine) -> Option<LogSinkState> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StartError } {
+    if config.log_sinks.is_empty() { return .None }
+    let journal_mode = config.api is .Some(a) && a.event_journal_bytes != 0
+    let sources = source_addresses(config.sources.view_of())
+    let stream = ""
+    let wm = LogSinkWatermark { journal_mode }
+    let journal_events = 0u64
+    let journal_bytes = 0u64
+    let admin_len = 0u64
+
+    let floor = if journal_mode { engine.event_floor() } else { spool.EventFloor {} }
+    let wal: Option<webhook.WalWriter> = if journal_mode {
+        let (s_id, marks) = engine.event_marks()
+        stream = s_id
+        let (cnt, bytes) = count_journal_events(dir, marks.view_of())
+        journal_events = floor.reclaimed_events + cnt
+        journal_bytes = bytes
+        admin_len = webhook.scan_admin_log_valid_end(dir)
+        wm = LogSinkWatermark {
+            journal_mode: true, stream: stream.clone(), total_events: journal_events,
+            total_bytes: bytes, journal_marks: move marks, admin_len,
+        }
+        .None
+    } else {
+        logsink.ensure_sink_dirs(dir) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        let seed_bytes = std.sys.Random.bytes(32) catch { _ => fail .Listen { kind: .Invalid } }
+        let seed = [0u8; 32]
+        for i in 0..32u64 { seed[i] = seed_bytes[i] }
+        let (writer, snap) = webhook.WalWriter.open_in(logsink.wal_dir(dir), seed) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        stream = snap.stream.clone()
+        wm = LogSinkWatermark {
+            journal_mode: false, stream: snap.stream, total_events: snap.total_events,
+            total_bytes: snap.total_bytes, wal_segments: snap.segments,
+        }
+        .Some(move writer)
+    }
+    errdefer { match move wal { .Some(w) => w.close(), .None => {} } }
+
+    let metrics_vec = Vec.with_capacity<LogSinkMetrics>(config.log_sinks.len())
+    let wakes = Vec.new_linear<std.sync.Sink<u8>>()
+    errdefer { for s in move wakes { std.sync.Sink.release(move s) } }
+    let receivers = Vec.new_linear<std.sync.Channel<u8>>()
+    errdefer { for ch in move receivers { std.sync.Channel.release(move ch) } }
+    let sinks = Vec.with_capacity<str>(config.log_sinks.len())
+    let initial_acks = Vec.with_capacity<webhook.ConsumerAckEvent>(config.log_sinks.len())
+    let now = now_ms()
+    let expected_source = if journal_mode { logsink.SOURCE_JOURNAL } else { logsink.SOURCE_WAL }
+    for sc in config.log_sinks {
+        let loaded = logsink.load_consumer_position(dir, sc.name) catch {
+            std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+        }
+        let pos = match loaded {
+            .Some(existing) => {
+                if existing.source != expected_source { fail .Spool { why: .Corrupt } }
+                if !existing.stream.is_empty() && !stream.is_empty() && existing.stream != stream {
+                    fail .Spool { why: .Corrupt }
+                }
+                existing
+            }
+            .None => {
+                let init = logsink.ConsumerPosition {
+                    sink: sc.name.clone(),
+                    consumer: logsink.consumer_name(sc.name),
+                    source: expected_source.clone(),
+                    stream: stream.clone(),
+                    acknowledged_cursor: floor.first_retained_cursor,
+                    acknowledged_event_seq: floor.reclaimed_events,
+                    updated_ms: now,
+                }
+                logsink.save_consumer_position(dir, init) catch {
+                    std.sys.IoError { kind, .. } => fail .Spool { why: .Io { kind } }
+                }
+                init
+            }
+        }
+        let ack_stream = if !pos.stream.is_empty() { pos.stream.clone() } else { stream.clone() }
+        if journal_mode && !ack_stream.is_empty() {
+            initial_acks.push(webhook.ConsumerAckEvent {
+                stream: ack_stream,
+                consumer: logsink.consumer_name(sc.name),
+                cursor: pos.acknowledged_cursor,
+                updated_ms: pos.updated_ms,
+            })
+        }
+        metrics_vec.push(LogSinkMetrics {
+            name: sc.name.clone(),
+            kind: sc.kind,
+            acked_segment: pos.acknowledged_segment,
+            acked_offset: pos.acknowledged_offset,
+            acked_cursor: pos.acknowledged_cursor,
+            acked_source_events: pos.acknowledged_event_seq,
+        })
+        let ch = std.sync.Channel.new<u8>(1)
+        wakes.push_linear(ch.sink())
+        receivers.push_linear(move ch)
+        sinks.push(sc.name.clone())
+    }
+
+    .Some(LogSinkState {
+        spool_dir: dir.clone(),
+        journal_mode,
+        wal: move wal,
+        sources,
+        smart_host_name: config.smart_host_name.clone(),
+        smart_host_addr: config.smart_host_addr.clone(),
+        watermark: std.sync.Shared.new_mutex<LogSinkWatermark>(move wm),
+        metrics: std.sync.Shared.new_mutex<Vec<LogSinkMetrics>>(move metrics_vec),
+        pending_acks: std.sync.Shared.new_mutex<Vec<webhook.ConsumerAckEvent>>([]),
+        wakes: move wakes,
+        receivers: move receivers,
+        sinks,
+        initial_acks,
+        stream_registered: !stream.is_empty(),
+        journal_events,
+        journal_bytes,
+        admin_len,
+    })
+}
+
+pub fn Server.log_sink_consumers(s: Server) -> Vec<webhook.ConsumerAckEvent> {
+    let .Some(ls) = s.log_sinks else { return [] }
+    ls.initial_acks.clone()
+}
+
+pub fn Server.drain_log_sink_acks(s: Server) -> Vec<webhook.ConsumerAckEvent> {
+    let .Some(ls) = s.log_sinks else { return [] }
+    std.sync.Shared.with_mutex(ls.pending_acks, { mut list =>
+        std.mem.replace(mut list, Vec.new<webhook.ConsumerAckEvent>())
+    })
+}
+
+/// Registers every configured log sink's startup cursor (`sink.<name>`) in `event-ack-v1`
+/// on reclaimable retained journals before serving or running cleanup.
+priv fn sync_initial_log_sink_acks(mut s: Server) needs { std.sys.Fs } fails { StartError } {
+    if !s.engine.reclaimable_events() || s.log_sinks is .None { return }
+    for ack in s.log_sink_consumers() {
+        s.engine.record_event_ack(ack.stream, ack.consumer, ack.cursor, ack.updated_ms / 1000) catch {
+            spool.AckError.NotSupported | spool.AckError.Regression => {}
+            spool.AckError.Io { kind } => fail .Spool { why: .Io { kind } }
+            _ => fail .Spool { why: .Corrupt }
+        }
+    }
+}
+
+/// Forwards monotonic log sink acknowledgments (`sink.<name>`) into `event-ack-v1` so
+/// retained-journal cleanup never reclaims events still needed by any configured sink.
+/// Also registers brand-new streams as soon as the first retained segment exists, before
+/// `tidy()` or `trim()` can reclaim any segment.
+priv fn sync_log_sink_acks(mut s: Server) needs { std.sys.Fs } {
+    if !s.engine.reclaimable_events() || s.log_sinks is .None { return }
+    let need_register = if s.log_sinks is .Some(ls) { ls.journal_mode && !ls.stream_registered } else { false }
+    if need_register {
+        let (stream, _) = s.engine.event_marks()
+        if !stream.is_empty() {
+            let initial_cursor = s.engine.event_floor().first_retained_cursor
+            let sink_names = if s.log_sinks is .Some(ls) { ls.sinks.clone() } else { [] }
+            let all_ok = true
+            for name in sink_names {
+                let consumer = logsink.consumer_name(name)
+                let res = try s.engine.record_event_ack(stream.clone(), consumer, initial_cursor, 0)
+                if res is .Err(why) {
+                    match why {
+                        .NotSupported | .Regression => {}
+                        _ => all_ok = false
+                    }
+                }
+            }
+            if all_ok {
+                if std.mem.replace(mut s.log_sinks, .None) is .Some(ls) {
+                    ls.stream_registered = true
+                    let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
+                    match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+                }
+            }
+        }
+    }
+    let drained = s.drain_log_sink_acks()
+    if drained.is_empty() { return }
+    let latest = Vec.new<webhook.ConsumerAckEvent>()
+    for item in move drained {
+        let replaced = false
+        for i in 0..latest.len() {
+            if latest[i].consumer == item.consumer {
+                if item.cursor >= latest[i].cursor { latest[i] = item.clone() }
+                replaced = true
+                break
+            }
+        }
+        if !replaced { latest.push(move item) }
+    }
+    let retry = Vec.new<webhook.ConsumerAckEvent>()
+    for ack in move latest {
+        let res = try s.engine.record_event_ack(ack.stream.clone(), ack.consumer.clone(), ack.cursor, ack.updated_ms / 1000)
+        if res is .Err(why) {
+            match why {
+                .Unavailable | .Io { .. } => retry.push(move ack)
+                _ => {}
+            }
+        }
+    }
+    if !retry.is_empty() {
+        if s.log_sinks is .Some(ls) {
+            std.sync.Shared.with_mutex(ls.pending_acks, { mut list =>
+                for item in move retry { list.push(move item) }
+            })
+        }
+    }
+}
+
+/// Takes per-sink worker hubs and a flush monitor (call once after `Server.start`).
+pub fn Server.take_log_sink_hubs(mut s: Server) -> (Vec<LogSinkHub>, Option<LogSinkMonitor>) needs { std.sys.Fs } {
+    let hubs = Vec.new_linear<LogSinkHub>()
+    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return (move hubs, .None) }
+    let recs = std.mem.replace(mut ls.receivers, Vec.new_linear<std.sync.Channel<u8>>())
+    for ch in move recs {
+        hubs.push_linear(LogSinkHub {
+            spool_dir: ls.spool_dir.clone(),
+            journal_mode: ls.journal_mode,
+            sources: ls.sources.clone(),
+            smart_host_name: ls.smart_host_name.clone(),
+            smart_host_addr: ls.smart_host_addr.clone(),
+            watermark: ls.watermark.share(),
+            metrics: ls.metrics.share(),
+            pending_acks: ls.pending_acks.share(),
+            wake: move ch,
+        })
+    }
+    let mon = LogSinkMonitor {
+        spool_dir: ls.spool_dir.clone(),
+        sinks: ls.sinks.clone(),
+        watermark: ls.watermark.share(),
+        metrics: ls.metrics.share(),
+    }
+    let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
+    match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+    (move hubs, .Some(move mon))
+}
+
+/// Shared non-blocking publisher for both `[[webhook]]` and `[[log_sink]]` consumers.
+/// Takes `engine.take_detailed()` once when at least one consumer is configured.
+/// Strictly zero-cost (two option checks) when neither webhooks nor log sinks are configured.
+priv fn publish_event_consumers(mut s: Server) needs { std.sys.Fs } {
+    if s.webhooks is .None && s.log_sinks is .None {
+        s.extra_webhook_events.clear()
+        return
+    }
+    let extra = std.mem.replace(mut s.extra_webhook_events, Vec.new<webhook.Event>())
+    let details = s.engine.take_detailed()
+    let has_wh = s.webhooks is .Some(_)
+    let has_ls = s.log_sinks is .Some(_)
+    if has_wh && has_ls {
+        let extra_copy = extra.clone()
+        let details_copy = details.clone()
+        publish_webhooks_with(mut s, move extra, move details)
+        publish_log_sinks_with(mut s, move extra_copy, move details_copy, true)
+    } else if has_wh {
+        publish_webhooks_with(mut s, move extra, move details)
+    } else {
+        publish_log_sinks_with(mut s, move extra, move details, false)
+    }
+}
+
+priv fn publish_log_sinks_with(mut s: Server, move extra: Vec<webhook.Event>, move details: Vec<mta.DetailedEvent>, webhooks_also_active: bool) needs { std.sys.Fs } {
+    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return }
+    defer {
+        let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
+        match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+    }
+    if !extra.is_empty() && !(ls.journal_mode && webhooks_also_active) {
+        for ev in move extra {
+            if ls.wal_retry.len() < 4096 { ls.wal_retry.push(move ev) }
+        }
+    }
+    if details.is_empty() && ls.wal_retry.is_empty() && !ls.journal_mode { return }
+    let woke = false
+    if ls.journal_mode {
+        let (stream, marks) = s.engine.event_marks()
+        if !ls.stream_registered && !stream.is_empty() {
+            let initial_cursor = s.engine.event_floor().first_retained_cursor
+            std.sync.Shared.with_mutex(ls.pending_acks, { mut list =>
+                for name in ls.sinks {
+                    let consumer = logsink.consumer_name(name)
+                    let exists = for item in list { if item.consumer == consumer { break true } } else { false }
+                    if !exists {
+                        list.push(webhook.ConsumerAckEvent {
+                            stream: stream.clone(),
+                            consumer,
+                            cursor: initial_cursor,
+                            updated_ms: 0,
+                        })
+                    }
+                }
+            })
+            ls.stream_registered = true
+        }
+        let added = 0u64
+        let admin_changed = false
+        let pending_admin = std.mem.replace(mut ls.wal_retry, Vec.new<webhook.Event>())
+        for d in move details {
+            if d.kind == "admin_rebind" {
+                if !webhooks_also_active {
+                    pending_admin.push(convert_detail(move d, ls.sources.view_of()))
+                }
+            } else {
+                added += 1
+            }
+        }
+        if webhooks_also_active {
+            // `publish_webhooks_with` already appended any admin/extra events to `admin-events.wlog`.
+            let observed = if s.webhooks is .Some(wh) { wh.admin_len } else { webhook.scan_admin_log_valid_end(ls.spool_dir) }
+            if observed != ls.admin_len {
+                ls.admin_len = observed
+                admin_changed = true
+            }
+        } else {
+            let admin_failed = false
+            for ev in move pending_admin {
+                if admin_failed {
+                    if ls.wal_retry.len() < 4096 { ls.wal_retry.push(move ev) }
+                    continue
+                }
+                match try webhook.append_admin_event(ls.spool_dir, stream, ev) {
+                    .Ok(new_len) => {
+                        ls.admin_len = new_len
+                        admin_changed = true
+                    }
+                    .Err(_) => {
+                        admin_failed = true
+                        ls.wal_errors = ls.wal_errors.saturating_add(1)
+                        s.disk_error = true
+                        if ls.wal_retry.len() < 4096 { ls.wal_retry.push(move ev) }
+                    }
+                }
+            }
+        }
+        let total_bytes = 0u64
+        for m in marks { total_bytes += m.committed_len }
+        let committed_grew = total_bytes != ls.journal_bytes
+        if added > 0 || admin_changed || committed_grew {
+            ls.journal_events += added
+            ls.journal_bytes = total_bytes
+            let cur_events = ls.journal_events
+            let cur_admin = ls.admin_len
+            std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+                wm.stream = stream.clone()
+                wm.total_events = cur_events
+                wm.total_bytes = total_bytes
+                wm.journal_marks = move marks
+                wm.admin_len = cur_admin
+            })
+            if committed_grew || admin_changed { woke = true }
+        }
+    } else if !details.is_empty() || !ls.wal_retry.is_empty() {
+        let converted = std.mem.replace(mut ls.wal_retry, Vec.new<webhook.Event>())
+        for d in move details { converted.push(convert_detail(move d, ls.sources.view_of())) }
+        let snap_opt: Option<webhook.WalSnapshot> = .None
+        if std.mem.replace(mut ls.wal, .None) is .Some(writer) {
+            match try writer.append_batch(converted.view_of(), true) {
+                .Ok(snap) => {
+                    ls.wal_failed = false
+                    snap_opt = .Some(move snap)
+                }
+                .Err(_) => {
+                    ls.wal_errors = ls.wal_errors.saturating_add(1)
+                    if !ls.wal_failed {
+                        ls.wal_failed = true
+                        s.disk_error = true
+                    }
+                    let keep = std.num.min(converted.len(), 4096)
+                    for i in 0..keep { ls.wal_retry.push(converted[i].clone()) }
+                }
+            }
+            let prev = std.mem.replace(mut ls.wal, .Some(move writer))
+            match move prev { .Some(old) => old.close(), .None => {} }
+        }
+        if move snap_opt is .Some(snap) {
+            std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+                wm.stream = snap.stream
+                wm.total_events = snap.total_events
+                wm.total_bytes = snap.total_bytes
+                wm.wal_segments = snap.segments
+            })
+            woke = true
+        }
+    }
+    if woke {
+        for sink in ls.wakes { let _ = sink.try_send(1u8) }
+    }
+}
+
+/// Reclaims old internal log-sink WAL segments acknowledged by every sink (non-journal mode only).
+priv fn reclaim_log_sink_wal(mut s: Server) needs { std.sys.Fs } {
+    if s.log_sinks is .None { return }
+    let .Some(ls) = std.mem.replace(mut s.log_sinks, .None) else { return }
+    defer {
+        let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
+        match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+    }
+    if ls.journal_mode { return }
+    let min_seg = std.sync.Shared.with_mutex(ls.metrics, { mut list =>
+        let floor = std.u64.MAX
+        for m in list { floor = std.num.min(floor, m.acked_segment) }
+        if floor == std.u64.MAX { 0u64 } else { floor }
+    })
+    if min_seg <= 1 { return }
+    if std.mem.replace(mut ls.wal, .None) is .Some(writer) {
+        if (try writer.reclaim_before(min_seg)) is .Ok(removed) && removed > 0 {
+            let snap = writer.snapshot()
+            std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+                wm.wal_segments = snap.segments
+            })
+        }
+        let prev = std.mem.replace(mut ls.wal, .Some(move writer))
+        match move prev { .Some(old) => old.close(), .None => {} }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus metrics, /v1/health section, and /api/admin/log-sinks/v1 endpoint
+// ---------------------------------------------------------------------------
+
+priv fn append_log_sink_metrics(mut out: std.bytes.Bytes, s: Server) {
+    let .Some(ls) = s.log_sinks else { return }
+    let (total_events, journal_mode, j_marks, w_segs) = std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+        (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone())
+    })
+    let rows = std.sync.Shared.with_mutex(ls.metrics, { mut list => list.clone() })
+    if rows.is_empty() { return }
+
+    out.push_str("# TYPE blodmta_log_sink_events_sent_total counter\n")
+    for r in rows {
+        out.push_str("blodmta_log_sink_events_sent_total{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} ${r.events_sent}\n")
+    }
+    out.push_str("# TYPE blodmta_log_sink_batches_failed_total counter\n")
+    for r in rows {
+        out.push_str("blodmta_log_sink_batches_failed_total{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} ${r.batches_failed}\n")
+    }
+    out.push_str("# TYPE blodmta_log_sink_retries_total counter\n")
+    for r in rows {
+        out.push_str("blodmta_log_sink_retries_total{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} ${r.retries}\n")
+    }
+    out.push_str("# TYPE blodmta_log_sink_lag_events gauge\n")
+    for r in rows {
+        let lag = total_events.saturating_sub(r.acked_source_events)
+        out.push_str("blodmta_log_sink_lag_events{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} $lag\n")
+    }
+    out.push_str("# TYPE blodmta_log_sink_lag_bytes gauge\n")
+    for r in rows {
+        let bbytes = if journal_mode {
+            webhook.journal_backlog_bytes(j_marks.view_of(), r.acked_segment, r.acked_offset)
+        } else {
+            let snap = webhook.WalSnapshot { stream: "", total_events, total_bytes: 0, segments: w_segs.clone() }
+            webhook.wal_backlog_bytes(snap, r.acked_segment, r.acked_offset)
+        }
+        out.push_str("blodmta_log_sink_lag_bytes{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} $bbytes\n")
+    }
+    out.push_str("# TYPE blodmta_log_sink_connected gauge\n")
+    for r in rows {
+        let c: u64 = if r.connected { 1 } else { 0 }
+        out.push_str("blodmta_log_sink_connected{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} $c\n")
+    }
+    out.push_str("# TYPE blodmta_log_sink_acknowledged_segment gauge\n")
+    for r in rows {
+        out.push_str("blodmta_log_sink_acknowledged_segment{sink=\"${r.name}\",kind=\"${r.kind.as_str()}\"} ${r.acked_segment}\n")
+    }
+}
+
+priv fn append_log_sink_health_json(mut out: std.bytes.Bytes, s: Server) {
+    let .Some(ls) = s.log_sinks else { return }
+    let total_events = std.sync.Shared.with_mutex(ls.watermark, { mut wm => wm.total_events })
+    let rows = std.sync.Shared.with_mutex(ls.metrics, { mut list => list.clone() })
+    out.push_str(",\"log_sinks\":[")
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let lag = total_events.saturating_sub(r.acked_source_events)
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, r.name)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, r.kind.as_str())
+        out.push_str(",\"connected\":${r.connected},\"lag_events\":$lag,\"sent\":${r.events_sent},\"failed\":${r.batches_failed},\"retried\":${r.retries}}")
+    }
+    out.push_byte(']')
+}
+
+priv fn admin_log_sinks_status(s: Server) -> Answer {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"sinks\":[")
+    if s.log_sinks is .Some(ls) {
+        let (total_events, journal_mode, j_marks, w_segs) = std.sync.Shared.with_mutex(ls.watermark, { mut wm =>
+            (wm.total_events, wm.journal_mode, wm.journal_marks.clone(), wm.wal_segments.clone())
+        })
+        let rows = std.sync.Shared.with_mutex(ls.metrics, { mut list => list.clone() })
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let lag_events = total_events.saturating_sub(r.acked_source_events)
+            let lag_bytes = if journal_mode {
+                webhook.journal_backlog_bytes(j_marks.view_of(), r.acked_segment, r.acked_offset)
+            } else {
+                let snap = webhook.WalSnapshot { stream: "", total_events, total_bytes: 0, segments: w_segs.clone() }
+                webhook.wal_backlog_bytes(snap, r.acked_segment, r.acked_offset)
+            }
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, r.name)
+            out.push_str(",\"kind\":")
+            std.json.push_str(mut out, r.kind.as_str())
+            out.push_str(",\"consumer\":")
+            std.json.push_str(mut out, logsink.consumer_name(r.name))
+            out.push_str(",\"connected\":${r.connected},\"lag_events\":$lag_events,\"lag_bytes\":$lag_bytes,\"sent\":${r.events_sent},\"failed\":${r.batches_failed},\"retried\":${r.retries},\"acknowledged_segment\":${r.acked_segment},\"acknowledged_cursor\":${r.acked_cursor}}")
+        }
+    }
+    out.push_str("]}")
+    Answer { status: 200, body: out.to_str() ?? "{\"sinks\":[]}" }
+}
+
+// ---------------------------------------------------------------------------
+// Generic TCP/TLS transport for external broker clients
+// ---------------------------------------------------------------------------
+
+priv linear struct SinkConn {
+    priv fd: std.os.Fd
+    priv tls: Option<secure.Id>
+    priv raw: std.bytes.Bytes
+    priv wire: std.bytes.Bytes
+    priv plain: std.bytes.Bytes
+    priv plain_pos: u64
+}
+
+priv fn close_sink_conn(move conn: SinkConn) needs { std.sys.Net, secure.Tls } {
+    let SinkConn { fd, tls, .. } = move conn
+    if tls is .Some(id) { secure.Tls.close(id) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn resolve_broker(mut cache: dns.Cache, resolver: dns.ResolverConfig, addr: logsink.BrokerAddr, now_s: u32, deadline_ns: u64, timeout_ms: u64) -> Vec<std.sys.SocketAddr> needs { dns.Transport, std.sys.Clock } fails { NetProblem } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    if addr.is_ip {
+        if (try std.sys.Ipv4Addr.parse(addr.host)) is .Ok(v4) {
+            out.push(std.sys.SocketAddr.v4(v4, addr.port))
+            return out
+        }
+        if (try std.sys.Ipv6Addr.parse(addr.host)) is .Ok(v6) {
+            out.push(std.sys.SocketAddr.v6(v6, addr.port))
+            return out
+        }
+        fail net_err("invalid broker IP address")
+    }
+    if addr.host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7F00_0001 }, addr.port))
+        out.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0, lo: 1 }, addr.port))
+        return out
+    }
+    let why = "no address found"
+    for kind in [dns.Kind.A, dns.Kind.Aaaa] {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            if !out.is_empty() { break }
+            fail net_err("DNS lookup timed out")
+        }
+        let left_ms = (deadline_ns - now_ns) / 1_000_000
+        if kind == .Aaaa && !out.is_empty() && left_ms < std.num.max(500u64, timeout_ms / 2) { break }
+        let query_timeout_ms = std.num.max(200u64, std.num.min(left_ms, resolver.timeout_ms.to_u64())).to_u32()
+        let bounded = dns.ResolverConfig {
+            timeout_ms: query_timeout_ms,
+            deadline_ms: std.num.max(1u64, std.num.min(left_ms, resolver.deadline_ms.to_u64())).to_u32(),
+            ..resolver.clone()
+        }
+        match try dns.resolve(mut cache, bounded, addr.host, kind, now_s) {
+            .Ok(.Found { data, .. }) => for d in data {
+                if d is .Address { address } {
+                    let sock: std.sys.SocketAddr = match address {
+                        .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, addr.port)
+                        .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, addr.port)
+                    }
+                    if out.len() < 8 { out.push(sock) }
+                }
+            }
+            .Ok(_) => {}
+            .Err(e) => why = e.why
+        }
+    }
+    if out.is_empty() { fail net_err("DNS lookup failed: $why") }
+    out
+}
+
+priv fn dial_sink_tcp(addrs: [std.sys.SocketAddr], deadline_ns: u64, stop: std.sync.Atomic<bool>) -> SinkConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetProblem } {
+    let last_err = "no address"
+    for addr in addrs {
+        if stop.load(.Acquire) { fail net_err("shutting down") }
+        if std.sys.Clock.now() >= deadline_ns { fail net_err("connect timed out") }
+        let started = std.sys.Net.connect_start(addr) catch { e => { last_err = "connect failed: ${e.kind.message()}"; continue } }
+        let (fd, waiting): (std.os.Fd, bool) = match move started {
+            .Connected { fd } => (move fd, false)
+            .InProgress { fd } => (move fd, true)
+        }
+        let ok = true
+        if waiting {
+            if (try poll_fd(fd, .Writable, deadline_ns, stop)) is .Err(e) { last_err = e.why; ok = false }
+            else if (try std.sys.Net.connect_finish(fd)) is .Err(e) { last_err = "connect failed: ${e.kind.message()}"; ok = false }
+        }
+        if !ok {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        return SinkConn {
+            fd: move fd,
+            tls: .None,
+            raw: std.bytes.Bytes.with_capacity(16_384),
+            wire: std.bytes.Bytes.with_capacity(16_384),
+            plain: std.bytes.Bytes.with_capacity(16_384),
+            plain_pos: 0,
+        }
+    }
+    fail net_err(last_err)
+}
+
+/// Upgrades an open `SinkConn` to verified TLS 1.2/1.3 (strict certificate & SNI/IP check).
+priv fn upgrade_sink_tls(mut conn: SinkConn, sni_host: str, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.tls is .Some(_) { return }
+    let tls_id = secure.Tls.connect(sni_host, true) catch { e => fail net_err("TLS setup failed: ${e.why}") }
+    let hs_res = try {
+        conn.wire.clear()
+        let progress = secure.Tls.handshake(tls_id, b"", mut conn.wire) catch { e => fail net_err("TLS handshake failed: ${e.why}") }
+        while progress == .NeedInput {
+            if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) { fail net_err("TLS handshake timeout") }
+            if !conn.wire.is_empty() {
+                write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)?
+                conn.wire.clear()
+            }
+            conn.raw.clear()
+            let n = recv_some_polled(conn.fd, mut conn.raw, deadline_ns, stop)?
+            if n == 0 { fail net_err("TLS peer closed during handshake") }
+            progress = secure.Tls.handshake(tls_id, conn.raw.view_of(), mut conn.wire) catch { e => fail net_err("TLS handshake failed: ${e.why}") }
+        }
+        if !conn.wire.is_empty() {
+            write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)?
+            conn.wire.clear()
+        }
+    }
+    if hs_res is .Err(e) {
+        secure.Tls.close(tls_id)
+        fail e
+    }
+    conn.tls = .Some(tls_id)
+}
+
+priv fn sink_send(mut conn: SinkConn, data: [u8], deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if data.is_empty() { return }
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        secure.Tls.seal(id, data, mut conn.wire) catch { e => fail net_err("TLS write failed: ${e.why}") }
+        write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)?
+        conn.wire.clear()
+    } else {
+        write_all_polled(conn.fd, data, deadline_ns, stop)?
+    }
+}
+
+/// Fills `conn.plain` with at least one more decrypted byte (returns `false` on clean EOF).
+/// Always drains any application bytes already buffered inside OpenSSL's rbio (e.g. TLS 1.3
+/// data pipelined alongside `Finished`) before blocking on the underlying socket.
+priv fn sink_fill(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.plain_pos < conn.plain.len() { return true }
+    conn.plain.clear()
+    conn.plain_pos = 0
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        let more = secure.Tls.open(id, b"", mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+        if !conn.wire.is_empty() {
+            let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+            conn.wire.clear()
+        }
+        if !conn.plain.is_empty() { return true }
+        if !more { return false }
+    }
+    loop {
+        if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) { fail net_err("broker read timed out") }
+        conn.raw.clear()
+        let n = recv_some_polled(conn.fd, mut conn.raw, deadline_ns, stop)?
+        if n == 0 { return false }
+        if conn.tls is .Some(id) {
+            conn.wire.clear()
+            let more = secure.Tls.open(id, conn.raw.view_of(), mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+            if !conn.wire.is_empty() {
+                let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+                conn.wire.clear()
+            }
+            if !conn.plain.is_empty() { return true }
+            if !more { return false }
+        } else {
+            conn.plain.push_bytes(conn.raw.view_of())
+            return true
+        }
+    }
+}
+
+/// Non-blocking peek/read on an idle broker connection:
+/// - `.None`: no bytes currently ready (connection still open)
+/// - `.Some(0)`: clean EOF / TLS close_notify
+/// - `.Some(n)`: `n` decrypted bytes now available in `conn.plain`
+priv fn sink_try_fill_nonblocking(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.plain_pos < conn.plain.len() { return .Some(conn.plain.len() - conn.plain_pos) }
+    conn.plain.clear()
+    conn.plain_pos = 0
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        let more = secure.Tls.open(id, b"", mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+        if !conn.wire.is_empty() {
+            let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+            conn.wire.clear()
+        }
+        if !conn.plain.is_empty() { return .Some(conn.plain.len()) }
+        if !more { return .Some(0) }
+    }
+    conn.raw.clear()
+    match try std.sys.Net.recv_upto(conn.fd, mut conn.raw, 16_384) {
+        .Ok(0) => .Some(0)
+        .Ok(_) => {
+            if conn.tls is .Some(id) {
+                conn.wire.clear()
+                let more = secure.Tls.open(id, conn.raw.view_of(), mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+                if !conn.wire.is_empty() {
+                    let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+                    conn.wire.clear()
+                }
+                if !conn.plain.is_empty() { return .Some(conn.plain.len()) }
+                if !more { return .Some(0) }
+                .None
+            } else {
+                conn.plain.push_bytes(conn.raw.view_of())
+                .Some(conn.plain.len())
+            }
+        }
+        .Err(e) => {
+            if is_retry(e.kind) { .None }
+            else { fail net_err("read failed: ${e.kind.message()}") }
+        }
+    }
+}
+
+/// Reads exactly `need` bytes into `out` (appending to `out`). Fails on EOF or timeout.
+priv fn sink_read_exact(mut conn: SinkConn, need: u64, mut out: std.bytes.Bytes, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let got = 0u64
+    while got < need {
+        if conn.plain_pos >= conn.plain.len() {
+            if !sink_fill(mut conn, deadline_ns, stop)? {
+                fail net_err("unexpected EOF from broker")
+            }
+        }
+        let avail = conn.plain.len() - conn.plain_pos
+        let take = std.num.min(avail, need - got)
+        out.push_bytes(conn.plain.view_of()[conn.plain_pos..conn.plain_pos + take])
+        conn.plain_pos += take
+        got += take
+        if conn.plain_pos == conn.plain.len() {
+            conn.plain.clear()
+            conn.plain_pos = 0
+        }
+    }
+}
+
+/// Returns a slice of newly available plaintext bytes for streaming parsers (NATS).
+priv fn sink_read_some(mut conn: SinkConn, mut out: std.bytes.Bytes, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.plain_pos >= conn.plain.len() {
+        if !sink_fill(mut conn, deadline_ns, stop)? { return 0 }
+    }
+    let avail = conn.plain.len() - conn.plain_pos
+    out.push_bytes(conn.plain.view_of()[conn.plain_pos..conn.plain.len()])
+    conn.plain.clear()
+    conn.plain_pos = 0
+    avail
+}
+
+priv fn sink_sni_host(cfg: logsink.SinkConfig, broker: logsink.BrokerAddr) -> str {
+    if !cfg.tls_server_name.is_empty() { cfg.tls_server_name.clone() } else { broker.host.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Kafka Producer Session (multi-broker partition leader routing)
+// ---------------------------------------------------------------------------
+
+priv linear struct KafkaBrokerConn {
+    priv node_id: i32
+    priv host: str
+    priv port: u16
+    priv conn: SinkConn
+    priv corr_id: i32
+    priv produce_version: i16
+}
+
+priv fn close_kafka_broker_conn(move bc: KafkaBrokerConn) needs { std.sys.Net, secure.Tls } {
+    let KafkaBrokerConn { conn, .. } = move bc
+    close_sink_conn(move conn)
+}
+
+priv linear struct KafkaCluster {
+    priv meta: Option<logsink.KafkaTopicMetadata>
+    priv conns: Vec<KafkaBrokerConn>
+    priv rr_seq: u64
+}
+
+priv fn new_kafka_cluster() -> KafkaCluster {
+    KafkaCluster {
+        meta: .None,
+        conns: Vec.new_linear<KafkaBrokerConn>(),
+        rr_seq: 0,
+    }
+}
+
+priv fn close_kafka_cluster(move kc: KafkaCluster) needs { std.sys.Net, secure.Tls } {
+    let KafkaCluster { conns, .. } = move kc
+    for bc in move conns { close_kafka_broker_conn(move bc) }
+}
+
+priv fn next_corr_id(mut id: i32) -> i32 {
+    if id >= std.i32.MAX - 1 { id = 1 } else { id += 1 }
+    id
+}
+
+priv fn kafka_rpc(mut conn: SinkConn, req: [u8], deadline_ns: u64, stop: std.sync.Atomic<bool>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    sink_send(mut conn, req, deadline_ns, stop)?
+    let hdr = std.bytes.Bytes.with_capacity(4)
+    sink_read_exact(mut conn, 4, mut hdr, deadline_ns, stop)?
+    let frame_len = logsink.parse_kafka_frame_len(hdr.view_of()) catch { e => fail net_err(e.why) }
+    let payload = std.bytes.Bytes.with_capacity(frame_len)
+    sink_read_exact(mut conn, frame_len, mut payload, deadline_ns, stop)?
+    payload
+}
+
+priv fn kafka_handshake_broker(
+    cfg: logsink.SinkConfig,
+    node_id: i32,
+    broker: logsink.BrokerAddr,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> KafkaBrokerConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    let addrs = resolve_broker(mut cache, resolver, broker, now_s, deadline_ns, cfg.timeout_ms)?
+    let conn = dial_sink_tcp(addrs.view_of(), deadline_ns, stop)?
+    let init_res = try {
+        if cfg.tls {
+            upgrade_sink_tls(mut conn, sink_sni_host(cfg, broker), deadline_ns, stop)?
+        }
+        let corr = 1i32
+        // 1. ApiVersions v3, falling back to v0 on UNSUPPORTED_VERSION (35).
+        let av_req = logsink.encode_kafka_api_versions(3, corr, cfg.client_id)
+        let av_payload = kafka_rpc(mut conn, av_req.view_of(), deadline_ns, stop)?
+        let av = logsink.decode_kafka_api_versions(3, av_payload.view_of(), corr) catch { e => fail net_err(e.why) }
+        if av.error_code == logsink.KAFKA_ERR_UNSUPPORTED_VERSION {
+            let c0 = next_corr_id(mut corr)
+            let req0 = logsink.encode_kafka_api_versions(0, c0, cfg.client_id)
+            let p0 = kafka_rpc(mut conn, req0.view_of(), deadline_ns, stop)?
+            av = logsink.decode_kafka_api_versions(0, p0.view_of(), c0) catch { e => fail net_err(e.why) }
+        }
+        if av.error_code != logsink.KAFKA_ERR_NONE {
+            fail net_err("Kafka ApiVersions failed with error ${av.error_code.to_i64()}")
+        }
+        // Negotiate highest Produce version in 3..=7 (all share the RecordBatch v2 Produce wire format).
+        let produce_version: i16 = match av.find(logsink.KAFKA_API_PRODUCE) {
+            .Some(r) => {
+                let hi = std.num.min(r.max_version, 7i16)
+                if r.min_version <= hi && hi >= 3i16 { hi }
+                else { fail net_err("Kafka broker does not support Produce v3..v7") }
+            }
+            .None => 3
+        }
+        let sasl_auth_version: i16 = match av.find(logsink.KAFKA_API_SASL_AUTHENTICATE) {
+            .Some(r) => {
+                let hi = std.num.min(r.max_version, 1i16)
+                if r.min_version <= hi && hi >= 0i16 { hi }
+                else { fail net_err("Kafka broker does not support SaslAuthenticate v0..v1") }
+            }
+            .None => 1
+        }
+
+        // 2. Optional SASL authentication (PLAIN or SCRAM-SHA-256).
+        if cfg.sasl_mechanism != .None {
+            let chs = next_corr_id(mut corr)
+            let hs_req = logsink.encode_kafka_sasl_handshake(chs, cfg.client_id, cfg.sasl_mechanism.kafka_name())
+            let hs_payload = kafka_rpc(mut conn, hs_req.view_of(), deadline_ns, stop)?
+            let (hs_err, _mechs) = logsink.decode_kafka_sasl_handshake(hs_payload.view_of(), chs) catch { e => fail net_err(e.why) }
+            if hs_err != logsink.KAFKA_ERR_NONE {
+                fail net_err("Kafka SaslHandshake failed with error ${hs_err.to_i64()}")
+            }
+            match cfg.sasl_mechanism {
+                .Plain => {
+                    let ca = next_corr_id(mut corr)
+                    let plain = logsink.encode_sasl_plain(cfg.username, cfg.password.view_of())
+                    let auth_req = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, ca, cfg.client_id, plain.view_of())
+                    let pr = plain.slice_mut(0, plain.len()); std.mem.volatile_zero(mut pr)
+                    let auth_res = try kafka_rpc(mut conn, auth_req.view_of(), deadline_ns, stop)
+                    let ar = auth_req.slice_mut(0, auth_req.len()); std.mem.volatile_zero(mut ar)
+                    let auth_payload = auth_res?
+                    let resp = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, auth_payload.view_of(), ca) catch { e => fail net_err(e.why) }
+                    if resp.error_code != logsink.KAFKA_ERR_NONE {
+                        fail net_err("Kafka SASL PLAIN authentication failed (code ${resp.error_code.to_i64()})")
+                    }
+                }
+                .ScramSha256 => {
+                    let nonce_rand = std.sys.Random.bytes(24) catch { _ => fail net_err("RNG failed for SCRAM nonce") }
+                    let (scram, cfirst) = logsink.ScramClient.start(cfg.username, nonce_rand.view_of())
+                    defer scram.wipe()
+                    let c1 = next_corr_id(mut corr)
+                    let r1 = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, c1, cfg.client_id, cfirst.view_of())
+                    let p1 = kafka_rpc(mut conn, r1.view_of(), deadline_ns, stop)?
+                    let resp1 = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, p1.view_of(), c1) catch { e => fail net_err(e.why) }
+                    if resp1.error_code != logsink.KAFKA_ERR_NONE {
+                        fail net_err("Kafka SCRAM step 1 failed (code ${resp1.error_code.to_i64()})")
+                    }
+                    let cfinal = scram.step(resp1.auth_bytes.view_of(), cfg.password.view_of()) catch { e => fail net_err(e.why) }
+                    let c2 = next_corr_id(mut corr)
+                    let r2 = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, c2, cfg.client_id, cfinal.view_of())
+                    let cf_raw = cfinal.slice_mut(0, cfinal.len()); std.mem.volatile_zero(mut cf_raw)
+                    let res2 = try kafka_rpc(mut conn, r2.view_of(), deadline_ns, stop)
+                    let r2_raw = r2.slice_mut(0, r2.len()); std.mem.volatile_zero(mut r2_raw)
+                    let p2 = res2?
+                    let resp2 = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, p2.view_of(), c2) catch { e => fail net_err(e.why) }
+                    if resp2.error_code != logsink.KAFKA_ERR_NONE {
+                        fail net_err("Kafka SCRAM authentication failed (code ${resp2.error_code.to_i64()})")
+                    }
+                    scram.verify_server_final(resp2.auth_bytes.view_of()) catch { e => fail net_err(e.why) }
+                }
+                .None => {}
+            }
+        }
+        (corr, produce_version)
+    }
+    match init_res {
+        .Ok((corr_id, produce_version)) => KafkaBrokerConn {
+            node_id,
+            host: broker.host.clone(),
+            port: broker.port,
+            conn: move conn,
+            corr_id,
+            produce_version,
+        }
+        .Err(e) => {
+            close_sink_conn(move conn)
+            fail e
+        }
+    }
+}
+
+priv fn kafka_fetch_metadata(
+    mut bc: KafkaBrokerConn,
+    cfg: logsink.SinkConfig,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> logsink.KafkaTopicMetadata needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let cm = next_corr_id(mut bc.corr_id)
+    let m_req = logsink.encode_kafka_metadata(cm, cfg.client_id, cfg.topic)
+    let m_payload = kafka_rpc(mut bc.conn, m_req.view_of(), deadline_ns, stop)?
+    let meta = logsink.decode_kafka_metadata(m_payload.view_of(), cm, cfg.topic) catch { e => fail net_err(e.why) }
+    if meta.error_code != logsink.KAFKA_ERR_NONE {
+        fail net_err("Kafka Metadata for topic \"${cfg.topic}\" returned error ${meta.error_code.to_i64()}")
+    }
+    if meta.partitions.is_empty() {
+        fail net_err("Kafka topic \"${cfg.topic}\" has no available partitions")
+    }
+    for br in meta.brokers {
+        let host_fmt = if br.host.contains(":") { "[${br.host}]:${br.port.to_u64()}" } else { "${br.host}:${br.port.to_u64()}" }
+        let _ = logsink.parse_broker_addr(host_fmt, br.port) catch { e => fail net_err("Kafka advertised invalid broker: ${e.why}") }
+    }
+    for p in meta.partitions {
+        if p.error_code != logsink.KAFKA_ERR_NONE || p.leader_id < 0 {
+            fail net_err("Kafka partition ${p.index.to_i64()} has unavailable leader (err=${p.error_code.to_i64()}, leader=${p.leader_id.to_i64()})")
+        }
+    }
+    meta
+}
+
+priv fn kafka_find_broker_addr(meta: logsink.KafkaTopicMetadata, node_id: i32) -> Option<logsink.BrokerAddr> {
+    for br in meta.brokers {
+        if br.node_id == node_id {
+            let host_fmt = if br.host.contains(":") { "[${br.host}]:${br.port.to_u64()}" } else { "${br.host}:${br.port.to_u64()}" }
+            if (try logsink.parse_broker_addr(host_fmt, br.port)) is .Ok(addr) {
+                return .Some(addr)
+            }
+        }
+    }
+    .None
+}
+
+priv fn kafka_ensure_metadata(
+    mut kc: KafkaCluster,
+    cfg: logsink.SinkConfig,
+    broker_rr: u64,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    if kc.meta is .Some(_) { return }
+    let last_err = "no Kafka brokers configured"
+    let n = cfg.brokers.len()
+    for step in 0..n {
+        let b = cfg.brokers[(broker_rr + step) % n]
+        let bc_res = try kafka_handshake_broker(cfg, -1, b, mut cache, resolver, now_s, deadline_ns, stop)
+        match move bc_res {
+            .Ok(bc) => {
+                match try kafka_fetch_metadata(mut bc, cfg, deadline_ns, stop) {
+                    .Ok(meta) => {
+                        // Adopt this bootstrap connection into the leader pool if its host:port matches an advertised broker.
+                        let matched_id = -1i32
+                        for adv in meta.brokers {
+                            if dns.to_lower(adv.host) == b.host && adv.port == b.port {
+                                matched_id = adv.node_id
+                                break
+                            }
+                        }
+                        if matched_id >= 0 {
+                            bc.node_id = matched_id
+                            kafka_replace_conn(mut kc, move bc)
+                        } else {
+                            close_kafka_broker_conn(move bc)
+                        }
+                        kc.meta = .Some(move meta)
+                        return
+                    }
+                    .Err(e) => {
+                        close_kafka_broker_conn(move bc)
+                        last_err = e.why
+                    }
+                }
+            }
+            .Err(e) => last_err = e.why
+        }
+    }
+    fail net_err(last_err)
+}
+
+priv fn kafka_take_conn(mut kc: KafkaCluster, node_id: i32, host: str, port: u16) -> Option<KafkaBrokerConn> needs { std.sys.Net, secure.Tls } {
+    let old_list = std.mem.replace(mut kc.conns, Vec.new_linear<KafkaBrokerConn>())
+    let found: Option<KafkaBrokerConn> = .None
+    for bc in move old_list {
+        if found is .None && bc.node_id == node_id && bc.host == host && bc.port == port {
+            match std.mem.replace(mut found, .Some(move bc)) {
+                .Some(old) => close_kafka_broker_conn(move old)
+                .None => {}
+            }
+        } else {
+            kc.conns.push_linear(move bc)
+        }
+    }
+    move found
+}
+
+priv fn kafka_replace_conn(mut kc: KafkaCluster, move fresh: KafkaBrokerConn) needs { std.sys.Net, secure.Tls } {
+    let old_list = std.mem.replace(mut kc.conns, Vec.new_linear<KafkaBrokerConn>())
+    let target_id = fresh.node_id
+    for bc in move old_list {
+        if bc.node_id == target_id {
+            close_kafka_broker_conn(move bc)
+        } else {
+            kc.conns.push_linear(move bc)
+        }
+    }
+    kc.conns.push_linear(move fresh)
+}
+
+priv fn kafka_drop_conn(mut kc: KafkaCluster, node_id: i32) needs { std.sys.Net, secure.Tls } {
+    let old_list = std.mem.replace(mut kc.conns, Vec.new_linear<KafkaBrokerConn>())
+    for bc in move old_list {
+        if bc.node_id == node_id {
+            close_kafka_broker_conn(move bc)
+        } else {
+            kc.conns.push_linear(move bc)
+        }
+    }
+}
+
+priv struct RawEventItem {
+    priv json: std.bytes.Bytes
+    priv fields: logsink.EventFields
+}
+
+priv fn kafka_produce_to_leader(
+    mut bc: KafkaBrokerConn,
+    cfg: logsink.SinkConfig,
+    p_batches: [logsink.KafkaPartitionBatch],
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if p_batches.is_empty() { return }
+    let cp = next_corr_id(mut bc.corr_id)
+    let timeout_i32 = std.num.min(cfg.timeout_ms, 60_000).to_i32()
+    let req = logsink.encode_kafka_produce(
+        bc.produce_version, cp, cfg.client_id, cfg.acks.wire_value(),
+        timeout_i32, cfg.topic, p_batches,
+    )
+    let resp_payload = kafka_rpc(mut bc.conn, req.view_of(), deadline_ns, stop)?
+    let resp = logsink.decode_kafka_produce(bc.produce_version, resp_payload.view_of(), cp, cfg.topic) catch {
+        e => fail net_err(e.why)
+    }
+    // Verify exact partition ID coverage and zero error_code on every sent partition.
+    let acked = Set.new<i32>()
+    for pr in resp.partitions {
+        if pr.error_code != logsink.KAFKA_ERR_NONE {
+            fail net_err("Kafka Produce partition ${pr.partition.to_i64()} returned error ${pr.error_code.to_i64()}")
+        }
+        let _ = acked.insert(pr.partition)
+    }
+    for pb in p_batches {
+        if !acked.contains(pb.partition) {
+            fail net_err("Kafka Produce response missing acknowledgment for partition ${pb.partition.to_i64()}")
+        }
+    }
+}
+
+priv fn deliver_kafka_once(
+    mut kc: KafkaCluster,
+    cfg: logsink.SinkConfig,
+    items: [RawEventItem],
+    broker_rr: u64,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    if items.is_empty() { return }
+    kafka_ensure_metadata(mut kc, cfg, broker_rr, mut cache, resolver, now_s, deadline_ns, stop)?
+    let .Some(meta) = kc.meta else { fail net_err("Kafka metadata unavailable") }
+    let part_count = meta.partitions.len()
+    if part_count == 0 {
+        kc.meta = .None
+        fail net_err("Kafka topic has no partitions")
+    }
+    let grouped = Vec.with_capacity<Vec<logsink.KafkaRecord>>(part_count)
+    for _ in 0..part_count { grouped.push(Vec.new<logsink.KafkaRecord>()) }
+    for item in items {
+        let key_str = logsink.extract_partition_key(cfg.partition_key, item.fields)
+        let key_bytes = if key_str.is_empty() { Vec.new<u8>() } else { std.bytes.of_str(key_str) }
+        let slot = logsink.kafka_partition_for_key(key_bytes.view_of(), part_count, kc.rr_seq)
+        kc.rr_seq += 1
+        let payload = std.bytes.Bytes.with_capacity(item.json.len())
+        payload.push_bytes(item.json.view_of())
+        grouped[slot].push(logsink.KafkaRecord {
+            timestamp_ms: item.fields.timestamp_ms,
+            key: move key_bytes,
+            value: move payload,
+        })
+    }
+
+    // Collect distinct leader_ids that have records in this batch.
+    let leaders = Vec.new<i32>()
+    for slot in 0..part_count {
+        if grouped[slot].is_empty() { continue }
+        let lid = meta.partitions[slot].leader_id
+        if !leaders.contains(lid) { leaders.push(lid) }
+    }
+
+    // Produce each leader's subset of partitions directly to that leader broker.
+    for lid in leaders {
+        let .Some(leader_addr) = kafka_find_broker_addr(meta, lid) else {
+            kc.meta = .None
+            fail net_err("Kafka Metadata missing broker address for leader ${lid.to_i64()}")
+        }
+        let leader_batches = Vec.new<logsink.KafkaPartitionBatch>()
+        for slot in 0..part_count {
+            if grouped[slot].is_empty() || meta.partitions[slot].leader_id != lid { continue }
+            let rb = logsink.encode_kafka_record_batch_v2(grouped[slot].view_of())
+            leader_batches.push(logsink.KafkaPartitionBatch {
+                partition: meta.partitions[slot].index,
+                batch_bytes: move rb,
+            })
+        }
+        // Try existing leader connection first; reconnect once on stale socket, refreshing metadata on broker error.
+        let sent = false
+        if kafka_take_conn(mut kc, lid, leader_addr.host, leader_addr.port) is .Some(existing) {
+            match try kafka_produce_to_leader(mut existing, cfg, leader_batches.view_of(), deadline_ns, stop) {
+                .Ok(_) => {
+                    kafka_replace_conn(mut kc, move existing)
+                    sent = true
+                }
+                .Err(_) => {
+                    close_kafka_broker_conn(move existing)
+                    if stop.load(.Acquire) { kc.meta = .None; fail net_err("shutting down") }
+                    if std.sys.Clock.now() >= deadline_ns { kc.meta = .None; fail net_err("timed out") }
+                }
+            }
+        }
+        if !sent {
+            let fresh = kafka_handshake_broker(cfg, lid, leader_addr, mut cache, resolver, now_s, deadline_ns, stop) catch {
+                e => {
+                    kafka_drop_conn(mut kc, lid)
+                    kc.meta = .None
+                    fail e
+                }
+            }
+            match try kafka_produce_to_leader(mut fresh, cfg, leader_batches.view_of(), deadline_ns, stop) {
+                .Ok(_) => kafka_replace_conn(mut kc, move fresh)
+                .Err(e) => {
+                    close_kafka_broker_conn(move fresh)
+                    kc.meta = .None
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AMQP 0-9-1 Publisher Session
+// ---------------------------------------------------------------------------
+
+priv linear struct AmqpSession {
+    priv conn: SinkConn
+    priv frame_max: u32
+    priv heartbeat_s: u16
+    priv next_tag: u64
+    priv last_io_ns: u64
+}
+
+priv fn close_amqp_session(move amqp: AmqpSession) needs { std.sys.Net, secure.Tls } {
+    let AmqpSession { conn, .. } = move amqp
+    close_sink_conn(move conn)
+}
+
+priv fn amqp_read_frame(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> logsink.AmqpFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let hdr = std.bytes.Bytes.with_capacity(7)
+    sink_read_exact(mut conn, 7, mut hdr, deadline_ns, stop)?
+    let (kind, channel, size) = logsink.parse_amqp_frame_header(hdr.view_of()) catch { e => fail net_err(e.why) }
+    let body = std.bytes.Bytes.with_capacity(size + 1)
+    sink_read_exact(mut conn, size + 1, mut body, deadline_ns, stop)?
+    let bv = body.view_of()
+    logsink.check_amqp_frame_end(bv[size]) catch { e => fail net_err(e.why) }
+    let payload = Vec.with_capacity<u8>(size)
+    for i in 0..size { payload.push(bv[i]) }
+    logsink.AmqpFrame { kind, channel, payload }
+}
+
+priv fn amqp_expect_method(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> (u16, logsink.AmqpMethod) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    loop {
+        let frame = amqp_read_frame(mut conn, deadline_ns, stop)?
+        if frame.kind == logsink.AMQP_FRAME_HEARTBEAT {
+            let hb = logsink.encode_amqp_heartbeat()
+            sink_send(mut conn, hb.view_of(), deadline_ns, stop)?
+            continue
+        }
+        if frame.kind == logsink.AMQP_FRAME_METHOD {
+            let method = logsink.decode_amqp_method(frame.payload.view_of()) catch { e => fail net_err(e.why) }
+            if method is .ConnectionClose { reply_code, reply_text } {
+                let ok = logsink.encode_amqp_conn_close_ok()
+                let _ = try sink_send(mut conn, ok.view_of(), deadline_ns, stop)
+                fail net_err("AMQP Connection.Close ${reply_code.to_u64()}: $reply_text")
+            }
+            if method is .ChannelClose { reply_code, reply_text } {
+                let ok = logsink.encode_amqp_chan_close_ok(frame.channel)
+                let _ = try sink_send(mut conn, ok.view_of(), deadline_ns, stop)
+                fail net_err("AMQP Channel.Close ${reply_code.to_u64()}: $reply_text")
+            }
+            return (frame.channel, move method)
+        }
+        // Drain unexpected header/body frames (e.g., Basic.Return body).
+    }
+}
+
+/// Drains a full AMQP content header + content body sequence (handling interleaved heartbeats).
+priv fn amqp_drain_content(mut conn: SinkConn, channel: u16, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let body_size = 0u64
+    loop {
+        let f = amqp_read_frame(mut conn, deadline_ns, stop)?
+        if f.kind == logsink.AMQP_FRAME_HEARTBEAT {
+            let hb = logsink.encode_amqp_heartbeat()
+            sink_send(mut conn, hb.view_of(), deadline_ns, stop)?
+            continue
+        }
+        if f.kind == logsink.AMQP_FRAME_HEADER && f.channel == channel {
+            body_size = logsink.parse_amqp_header_body_size(f.payload.view_of()) catch { e => fail net_err(e.why) }
+            break
+        }
+        fail net_err("expected AMQP Content Header frame")
+    }
+    let drained = 0u64
+    while drained < body_size {
+        let f = amqp_read_frame(mut conn, deadline_ns, stop)?
+        if f.kind == logsink.AMQP_FRAME_HEARTBEAT {
+            let hb = logsink.encode_amqp_heartbeat()
+            sink_send(mut conn, hb.view_of(), deadline_ns, stop)?
+            continue
+        }
+        if f.kind == logsink.AMQP_FRAME_BODY && f.channel == channel {
+            drained += f.payload.len()
+        } else {
+            fail net_err("unexpected AMQP frame while draining content body")
+        }
+    }
+}
+
+/// Non-blockingly drains pending AMQP broker frames (heartbeats, Connection.Close, Channel.Close).
+/// Fails if the broker closed the connection/channel or sent EOF.
+priv fn amqp_poll_incoming(mut amqp: AmqpSession, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    loop {
+        match sink_try_fill_nonblocking(mut amqp.conn, deadline_ns, stop)? {
+            .None => return
+            .Some(0) => fail net_err("AMQP broker closed connection")
+            .Some(_) => {
+                let frame = amqp_read_frame(mut amqp.conn, deadline_ns, stop)?
+                amqp.last_io_ns = std.sys.Clock.now()
+                if frame.kind == logsink.AMQP_FRAME_HEARTBEAT {
+                    let hb = logsink.encode_amqp_heartbeat()
+                    sink_send(mut amqp.conn, hb.view_of(), deadline_ns, stop)?
+                } else if frame.kind == logsink.AMQP_FRAME_METHOD {
+                    let method = logsink.decode_amqp_method(frame.payload.view_of()) catch { e => fail net_err(e.why) }
+                    if method is .ConnectionClose { reply_code, reply_text } {
+                        let ok = logsink.encode_amqp_conn_close_ok()
+                        let _ = try sink_send(mut amqp.conn, ok.view_of(), deadline_ns, stop)
+                        fail net_err("AMQP Connection.Close ${reply_code.to_u64()}: $reply_text")
+                    }
+                    if method is .ChannelClose { reply_code, reply_text } {
+                        let ok = logsink.encode_amqp_chan_close_ok(frame.channel)
+                        let _ = try sink_send(mut amqp.conn, ok.view_of(), deadline_ns, stop)
+                        fail net_err("AMQP Channel.Close ${reply_code.to_u64()}: $reply_text")
+                    }
+                    if method is .BasicReturn { reply_code, reply_text } {
+                        let _ = try amqp_drain_content(mut amqp.conn, frame.channel, deadline_ns, stop)
+                        fail net_err("AMQP Basic.Return ${reply_code.to_u64()}: $reply_text")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn connect_amqp(
+    cfg: logsink.SinkConfig,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> AmqpSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } fails { NetProblem } {
+    if cfg.brokers.is_empty() { fail net_err("no AMQP broker configured") }
+    let broker = cfg.brokers[0]
+    let addrs = resolve_broker(mut cache, resolver, broker, now_s, deadline_ns, cfg.timeout_ms)?
+    let conn = dial_sink_tcp(addrs.view_of(), deadline_ns, stop)?
+    let hs = try {
+        if cfg.tls {
+            upgrade_sink_tls(mut conn, sink_sni_host(cfg, broker), deadline_ns, stop)?
+        }
+        // 1. Send protocol header AMQP 0-9-1
+        sink_send(mut conn, logsink.AMQP_PROTOCOL_HEADER, deadline_ns, stop)?
+        // 2. Receive Connection.Start, verify 0-9 + PLAIN support, send Start-Ok
+        let (ch0, m0) = amqp_expect_method(mut conn, deadline_ns, stop)?
+        let .ConnectionStart { major, minor, mechanisms } = m0 else { fail net_err("expected AMQP Connection.Start") }
+        if ch0 != 0 || major != 0 || minor != 9 { fail net_err("unsupported AMQP protocol version ${major.to_u64()}.${minor.to_u64()}") }
+        if !logsink.amqp_has_mechanism(mechanisms, "PLAIN") { fail net_err("AMQP broker does not advertise PLAIN mechanism") }
+        let user = if cfg.username.is_empty() { "guest" } else { cfg.username }
+        let pw: [u8] = if cfg.password.is_empty() && cfg.username.is_empty() { b"guest" } else { cfg.password.view_of() }
+        let start_ok = logsink.encode_amqp_start_ok(user, pw)
+        let s_res = try sink_send(mut conn, start_ok.view_of(), deadline_ns, stop)
+        let s_raw = start_ok.slice_mut(0, start_ok.len()); std.mem.volatile_zero(mut s_raw)
+        s_res?
+        // 3. Receive Connection.Tune, send Tune-Ok + Connection.Open
+        let (ch1, m1) = amqp_expect_method(mut conn, deadline_ns, stop)?
+        let .ConnectionTune { channel_max, frame_max, heartbeat } = m1 else { fail net_err("expected AMQP Connection.Tune") }
+        if ch1 != 0 { fail net_err("Connection.Tune on non-zero channel") }
+        let (neg_ch, neg_fm, neg_hb) = logsink.negotiate_amqp_tune(channel_max, frame_max, heartbeat, cfg.heartbeat_s) catch {
+            e => fail net_err(e.why)
+        }
+        let tune_ok = logsink.encode_amqp_tune_ok(neg_ch, neg_fm, neg_hb)
+        sink_send(mut conn, tune_ok.view_of(), deadline_ns, stop)?
+        let open = logsink.encode_amqp_open(cfg.vhost)
+        sink_send(mut conn, open.view_of(), deadline_ns, stop)?
+        let (ch2, m2) = amqp_expect_method(mut conn, deadline_ns, stop)?
+        if ch2 != 0 || !(m2 is .ConnectionOpenOk) { fail net_err("expected AMQP Connection.Open-Ok") }
+        // 4. Open Channel 1
+        let ch_open = logsink.encode_amqp_channel_open(1)
+        sink_send(mut conn, ch_open.view_of(), deadline_ns, stop)?
+        let (ch3, m3) = amqp_expect_method(mut conn, deadline_ns, stop)?
+        if ch3 != 1 || !(m3 is .ChannelOpenOk) { fail net_err("expected AMQP Channel.Open-Ok") }
+        // 5. Optional Publisher Confirms (Confirm.Select)
+        if cfg.confirm {
+            let cs = logsink.encode_amqp_confirm_select(1)
+            sink_send(mut conn, cs.view_of(), deadline_ns, stop)?
+            let (ch4, m4) = amqp_expect_method(mut conn, deadline_ns, stop)?
+            if ch4 != 1 || !(m4 is .ConfirmSelectOk) { fail net_err("expected AMQP Confirm.Select-Ok") }
+        }
+        (neg_fm, neg_hb)
+    }
+    match hs {
+        .Ok((frame_max, heartbeat_s)) => AmqpSession {
+            conn: move conn,
+            frame_max,
+            heartbeat_s,
+            next_tag: 1,
+            last_io_ns: std.sys.Clock.now(),
+        }
+        .Err(e) => {
+            close_sink_conn(move conn)
+            fail e
+        }
+    }
+}
+
+priv fn amqp_publish_batch(
+    mut amqp: AmqpSession,
+    cfg: logsink.SinkConfig,
+    items: [RawEventItem],
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if items.is_empty() { return }
+    // Drain any async Close / Heartbeat frames before writing.
+    amqp_poll_incoming(mut amqp, deadline_ns, stop)?
+    let first_tag = amqp.next_tag
+    let wire = std.bytes.Bytes.with_capacity(items.len * 384)
+    for item in items {
+        let rkey = logsink.resolve_routing_template(cfg.routing_key, item.fields.kind)
+        logsink.append_amqp_publish(
+            mut wire, 1, cfg.exchange, rkey, item.fields.event_id,
+            item.fields.timestamp_ms / 1000, item.json.view_of(), amqp.frame_max,
+        )
+        amqp.next_tag += 1
+    }
+    sink_send(mut amqp.conn, wire.view_of(), deadline_ns, stop)?
+    if cfg.confirm {
+        let tracker = logsink.AmqpConfirmTracker.new(first_tag, items.len)
+        while !tracker.is_complete() {
+            let (ch, method) = amqp_expect_method(mut amqp.conn, deadline_ns, stop)?
+            if ch != 1 { continue }
+            match method {
+                .BasicAck { delivery_tag, multiple } => {
+                    tracker.apply_ack(delivery_tag, multiple) catch { e => fail net_err(e.why) }
+                }
+                .BasicNack { delivery_tag, .. } => {
+                    fail net_err("AMQP broker nacked delivery tag $delivery_tag")
+                }
+                .BasicReturn { reply_code, reply_text } => {
+                    let _ = try amqp_drain_content(mut amqp.conn, 1, deadline_ns, stop)
+                    fail net_err("AMQP Basic.Return ${reply_code.to_u64()}: $reply_text")
+                }
+                _ => {}
+            }
+        }
+    } else {
+        // Non-confirm mode: check immediately for async Channel.Close / Connection.Close.
+        amqp_poll_incoming(mut amqp, deadline_ns, stop)?
+    }
+    amqp.last_io_ns = std.sys.Clock.now()
+}
+
+// ---------------------------------------------------------------------------
+// NATS Core & JetStream Session
+// ---------------------------------------------------------------------------
+
+priv linear struct NatsSession {
+    priv conn: SinkConn
+    priv parser: logsink.NatsParser
+    priv info: logsink.NatsInfo
+    priv inbox_prefix: str
+    priv js_seq: u64
+}
+
+priv fn close_nats_session(move ns: NatsSession) needs { std.sys.Net, secure.Tls } {
+    let NatsSession { conn, .. } = move ns
+    close_sink_conn(move conn)
+}
+
+priv fn nats_next_frame(mut conn: SinkConn, mut parser: logsink.NatsParser, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> logsink.NatsFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        match parser.next() catch { e => fail net_err(e.why) } {
+            .Frame { frame } => return move frame
+            .NeedMore => {}
+        }
+        tmp.clear()
+        let n = sink_read_some(mut conn, mut tmp, deadline_ns, stop)?
+        if n == 0 { fail net_err("NATS server closed connection") }
+        parser.feed(tmp.view_of()) catch { e => fail net_err(e.why) }
+    }
+}
+
+priv fn nats_wait_pong(mut conn: SinkConn, mut parser: logsink.NatsParser, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    loop {
+        match nats_next_frame(mut conn, mut parser, deadline_ns, stop)? {
+            .Pong => return
+            .Ping => sink_send(mut conn, b"PONG\r\n", deadline_ns, stop)?
+            .Ok | .Info { .. } => {}
+            .Err { message } => fail net_err("NATS error: $message")
+            .Msg { .. } => {}
+        }
+    }
+}
+
+priv fn connect_nats(
+    cfg: logsink.SinkConfig,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> NatsSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    if cfg.brokers.is_empty() { fail net_err("no NATS server configured") }
+    let broker = cfg.brokers[0]
+    let addrs = resolve_broker(mut cache, resolver, broker, now_s, deadline_ns, cfg.timeout_ms)?
+    let conn = dial_sink_tcp(addrs.view_of(), deadline_ns, stop)?
+    let parser = logsink.NatsParser.new()
+    let hs = try {
+        if cfg.tls && cfg.tls_handshake_first {
+            upgrade_sink_tls(mut conn, sink_sni_host(cfg, broker), deadline_ns, stop)?
+        }
+        let first = nats_next_frame(mut conn, mut parser, deadline_ns, stop)?
+        let .Info { json } = first else { fail net_err("expected NATS INFO banner") }
+        let info = logsink.parse_nats_info(json.view_of()) catch { e => fail net_err(e.why) }
+        if cfg.tls && !cfg.tls_handshake_first {
+            if !info.tls_required && !info.tls_available {
+                fail net_err("NATS server does not advertise TLS support")
+            }
+            // Reject any pre-TLS pipelined plaintext bytes (STARTTLS injection defense).
+            if parser.has_buffered() || conn.plain_pos < conn.plain.len() {
+                fail net_err("NATS server sent unexpected plaintext bytes before TLS upgrade")
+            }
+            parser.clear()
+            upgrade_sink_tls(mut conn, sink_sni_host(cfg, broker), deadline_ns, stop)?
+        } else if !cfg.tls && info.tls_required {
+            fail net_err("NATS server requires TLS (set tls = true or use tls:// URL)")
+        }
+        let connect_wire = logsink.encode_nats_connect(cfg.tls, cfg.token.view_of(), cfg.username, cfg.password.view_of())
+        let c_res = try sink_send(mut conn, connect_wire.view_of(), deadline_ns, stop)
+        if !cfg.token.is_empty() || !cfg.password.is_empty() {
+            let cw = connect_wire.slice_mut(0, connect_wire.len()); std.mem.volatile_zero(mut cw)
+        }
+        c_res?
+        nats_wait_pong(mut conn, mut parser, deadline_ns, stop)?
+        let inbox_prefix = ""
+        if cfg.jetstream {
+            let rnd = std.sys.Random.bytes(8) catch { _ => fail net_err("RNG failed for NATS inbox") }
+            inbox_prefix = "_INBOX.${std.enc.hex_str(rnd.view_of())}"
+            let sub = logsink.encode_nats_sub("$inbox_prefix.*", "1")
+            let sub_ping = std.bytes.Bytes.with_capacity(sub.len() + 6)
+            sub_ping.push_bytes(sub.view_of())
+            sub_ping.push_str("PING\r\n")
+            sink_send(mut conn, sub_ping.view_of(), deadline_ns, stop)?
+            nats_wait_pong(mut conn, mut parser, deadline_ns, stop)?
+        }
+        (info, inbox_prefix)
+    }
+    match move hs {
+        .Ok((info, inbox_prefix)) => NatsSession {
+            conn: move conn,
+            parser: move parser,
+            info,
+            inbox_prefix,
+            js_seq: 0,
+        }
+        .Err(e) => {
+            close_sink_conn(move conn)
+            fail e
+        }
+    }
+}
+
+priv fn nats_publish_batch(
+    mut ns: NatsSession,
+    cfg: logsink.SinkConfig,
+    items: [RawEventItem],
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if items.is_empty() { return }
+    let wire = std.bytes.Bytes.with_capacity(items.len * 384)
+    if !cfg.jetstream {
+        for item in items {
+            if ns.info.max_payload > 0 && item.json.len() > ns.info.max_payload {
+                fail net_err("event payload exceeds NATS max_payload")
+            }
+            let subj = logsink.resolve_routing_template(cfg.subject, item.fields.kind)
+            logsink.append_nats_pub(mut wire, subj, "", item.json.view_of())
+        }
+        wire.push_str("PING\r\n")
+        sink_send(mut ns.conn, wire.view_of(), deadline_ns, stop)?
+        nats_wait_pong(mut ns.conn, mut ns.parser, deadline_ns, stop)?
+        return
+    }
+
+    // JetStream mode: publish each event with a unique reply inbox and wait for every PubAck.
+    let expected = Set.new<str>()
+    for item in items {
+        let total_size = if ns.info.headers {
+            logsink.nats_hpub_header_len(item.fields.event_id) + item.json.len()
+        } else {
+            item.json.len()
+        }
+        if ns.info.max_payload > 0 && total_size > ns.info.max_payload {
+            fail net_err("event payload exceeds NATS max_payload")
+        }
+        ns.js_seq += 1
+        let reply = "${ns.inbox_prefix}.${ns.js_seq}"
+        let _ = expected.insert(reply.clone())
+        let subj = logsink.resolve_routing_template(cfg.subject, item.fields.kind)
+        if ns.info.headers {
+            logsink.append_nats_hpub(mut wire, subj, reply, item.fields.event_id, item.json.view_of())
+        } else {
+            logsink.append_nats_pub(mut wire, subj, reply, item.json.view_of())
+        }
+    }
+    sink_send(mut ns.conn, wire.view_of(), deadline_ns, stop)?
+    while !expected.is_empty() {
+        match nats_next_frame(mut ns.conn, mut ns.parser, deadline_ns, stop)? {
+            .Msg { subject, headers, payload, .. } => {
+                if expected.remove(subject) {
+                    let _ack = logsink.parse_jetstream_pub_ack(headers.view_of(), payload.view_of()) catch {
+                        e => fail net_err(e.why)
+                    }
+                }
+            }
+            .Ping => sink_send(mut ns.conn, b"PONG\r\n", deadline_ns, stop)?
+            .Pong | .Ok | .Info { .. } => {}
+            .Err { message } => fail net_err("NATS JetStream error: $message")
+        }
+    }
+}
+
+/// Non-blockingly drains pending NATS server frames (answering server `PING` with `PONG`
+/// and detecting disconnects or `-ERR` while idle).
+priv fn nats_poll_idle(mut ns: NatsSession, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        match sink_try_fill_nonblocking(mut ns.conn, deadline_ns, stop)? {
+            .None => return
+            .Some(0) => fail net_err("NATS server closed idle connection")
+            .Some(_) => {
+                tmp.clear()
+                let avail = ns.conn.plain.len() - ns.conn.plain_pos
+                if avail > 0 {
+                    tmp.push_bytes(ns.conn.plain.view_of()[ns.conn.plain_pos..ns.conn.plain.len()])
+                    ns.conn.plain.clear()
+                    ns.conn.plain_pos = 0
+                    ns.parser.feed(tmp.view_of()) catch { e => fail net_err(e.why) }
+                }
+                loop {
+                    match ns.parser.next() catch { e => fail net_err(e.why) } {
+                        .NeedMore => break
+                        .Frame { frame } => match move frame {
+                            .Ping => sink_send(mut ns.conn, b"PONG\r\n", deadline_ns, stop)?
+                            .Err { message } => fail net_err("NATS server error: $message")
+                            .Pong | .Ok | .Info { .. } | .Msg { .. } => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background per-sink delivery worker
+// ---------------------------------------------------------------------------
+
+priv struct FrozenSinkBatch {
+    priv items: Vec<RawEventItem>
+    priv next_pos: logsink.ConsumerPosition
+    priv next_source_events: u64
+}
+
+priv fn publish_sink_ack(hub: LogSinkHub, pos: logsink.ConsumerPosition) {
+    if !hub.journal_mode || pos.stream.is_empty() { return }
+    let consumer = if pos.consumer.is_empty() { logsink.consumer_name(pos.sink) } else { pos.consumer.clone() }
+    std.sync.Shared.with_mutex(hub.pending_acks, { mut list =>
+        for i in 0..list.len() {
+            if list[i].consumer == consumer {
+                if pos.acknowledged_cursor > list[i].cursor {
+                    list[i].cursor = pos.acknowledged_cursor
+                    list[i].updated_ms = pos.updated_ms
+                }
+                return
+            }
+        }
+        list.push(webhook.ConsumerAckEvent {
+            stream: pos.stream.clone(),
+            consumer,
+            cursor: pos.acknowledged_cursor,
+            updated_ms: pos.updated_ms,
+        })
+    })
+}
+
+priv fn sink_metrics_connected(hub: LogSinkHub, idx: u64, connected: bool) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() { list[idx].connected = connected }
+    })
+}
+
+priv fn sink_metrics_success(hub: LogSinkHub, idx: u64, pos: logsink.ConsumerPosition, source_events: u64, delivered: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].acked_segment = pos.acknowledged_segment
+            list[idx].acked_offset = pos.acknowledged_offset
+            list[idx].acked_cursor = pos.acknowledged_cursor
+            list[idx].acked_source_events = source_events
+            list[idx].events_sent += delivered
+            list[idx].connected = true
+        }
+    })
+}
+
+priv fn sink_metrics_skip(hub: LogSinkHub, idx: u64, pos: logsink.ConsumerPosition, source_events: u64) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].acked_segment = pos.acknowledged_segment
+            list[idx].acked_offset = pos.acknowledged_offset
+            list[idx].acked_cursor = pos.acknowledged_cursor
+            list[idx].acked_source_events = source_events
+        }
+    })
+}
+
+priv fn sink_metrics_failure(hub: LogSinkHub, idx: u64, is_retry: bool) {
+    std.sync.Shared.with_mutex(hub.metrics, { mut list =>
+        if idx < list.len() {
+            list[idx].batches_failed += 1
+            if is_retry { list[idx].retries += 1 }
+            list[idx].connected = false
+        }
+    })
+}
+
+priv fn zero_vec(mut v: Vec<u8>) {
+    if !v.is_empty() {
+        let raw = v.view_of_mut()
+        std.mem.volatile_zero(mut raw)
+        v.clear()
+    }
+}
+
+/// Runs one external log sink worker task (Kafka, AMQP 0-9-1, or NATS) until `stop` is set.
+/// Must be provided its own task-local `secure.Tls` layer (`ossl.ClientTls`).
+pub fn run_log_sink(
+    hub: LogSinkHub,
+    move config: logsink.SinkConfig,
+    idx: u64,
+    resolver: dns.ResolverConfig,
+    flush: std.sync.Atomic<bool>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport, std.sys.Stdio } {
+    let cfg = move config
+    defer {
+        zero_vec(mut cfg.password)
+        zero_vec(mut cfg.token)
+    }
+    let pos: logsink.ConsumerPosition = match try logsink.load_consumer_position(hub.spool_dir, cfg.name) {
+        .Ok(.Some(existing)) => existing
+        _ => logsink.ConsumerPosition {
+            sink: cfg.name.clone(),
+            consumer: logsink.consumer_name(cfg.name),
+            source: if hub.journal_mode { logsink.SOURCE_JOURNAL } else { logsink.SOURCE_WAL },
+        }
+    }
+    let cache = dns.Cache.new(256) catch { std.sys.IoError { .. } => return }
+    let projector = webhook.JournalProjector.new(hub.sources, hub.smart_host_name, hub.smart_host_addr)
+    let rng = std.hash.mix64(std.sys.Clock.now() ^ (idx + 17).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+
+    let kafka_cluster = new_kafka_cluster()
+    defer close_kafka_cluster(move kafka_cluster)
+    let amqp_sess: Option<AmqpSession> = .None
+    defer { match move amqp_sess { .Some(a) => close_amqp_session(move a), .None => {} } }
+    let nats_sess: Option<NatsSession> = .None
+    defer { match move nats_sess { .Some(n) => close_nats_session(move n), .None => {} } }
+
+    let pending = Vec.new<RawEventItem>()
+    let pending_bytes = 0u64
+    let batch_deadline_ns = 0u64
+    let read_seg = pos.acknowledged_segment
+    let read_off = pos.acknowledged_offset
+    let read_cursor = pos.acknowledged_cursor
+    let read_seq = pos.acknowledged_event_seq
+    let read_admin_off = pos.acknowledged_admin_offset
+    let read_source_events = pos.acknowledged_event_seq
+
+    let frozen: Option<FrozenSinkBatch> = .None
+    let failures: u32 = 0
+    let broker_rr: u64 = 0
+    let last_err_ns: u64 = 0
+
+    while !stop.load(.Acquire) {
+        // 1. Deliver frozen batch (retrying with backoff until broker confirms).
+        if frozen is .Some(batch) {
+            let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
+            let deadline_ns = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+            let send_res: Result<(), NetProblem> = match cfg.kind {
+                .Kafka => try deliver_kafka_once(mut kafka_cluster, cfg, batch.items.view_of(), broker_rr, mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
+                .Amqp => try deliver_amqp_once(mut amqp_sess, cfg, batch.items.view_of(), mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
+                .Nats => try deliver_nats_once(mut nats_sess, cfg, batch.items.view_of(), mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
+            }
+            match send_res {
+                .Ok(_) => {
+                    let save_pos = logsink.ConsumerPosition {
+                        consumer: logsink.consumer_name(cfg.name),
+                        updated_ms: now_ms(),
+                        ..batch.next_pos.clone()
+                    }
+                    if (try logsink.save_consumer_position(hub.spool_dir, save_pos)) is .Ok(_) {
+                        pos = save_pos.clone()
+                        publish_sink_ack(hub, pos)
+                        sink_metrics_success(hub, idx, pos, batch.next_source_events, batch.items.len())
+                        failures = 0
+                        frozen = .None
+                    } else {
+                        if stop.load(.Acquire) { break }
+                        failures = failures.saturating_add(1)
+                        sink_metrics_failure(hub, idx, failures > 1)
+                        rng = std.hash.mix64(rng)
+                        sleep_backoff(webhook.next_backoff_ms(failures, cfg.retry_first_ms, cfg.retry_max_ms, .None, rng), stop)
+                    }
+                }
+                .Err(e) => {
+                    if stop.load(.Acquire) { break }
+                    broker_rr += 1
+                    failures = failures.saturating_add(1)
+                    sink_metrics_failure(hub, idx, failures > 1)
+                    let now_ns = std.sys.Clock.now()
+                    if last_err_ns == 0 || now_ns >= last_err_ns + 5_000_000_000 {
+                        std.sys.Stdio.eprintln("BloodMTA: log_sink \"${cfg.name}\" (${cfg.kind.as_str()}) delivery failed: ${e.why}")
+                        last_err_ns = now_ns
+                    }
+                    rng = std.hash.mix64(rng)
+                    sleep_backoff(webhook.next_backoff_ms(failures, cfg.retry_first_ms, cfg.retry_max_ms, .None, rng), stop)
+                }
+            }
+            continue
+        }
+
+        // Maintain idle broker sessions: drain incoming AMQP/NATS heartbeats/PINGs and detect closes promptly.
+        if cfg.kind == .Amqp {
+            if std.mem.replace(mut amqp_sess, .None) is .Some(a) {
+                let now_ns = std.sys.Clock.now()
+                let dl = now_ns + 2_000_000_000
+                let keep_a = (try amqp_poll_incoming(mut a, dl, stop)) is .Ok(_)
+                if keep_a && a.heartbeat_s > 0 {
+                    let half_ns = (a.heartbeat_s.to_u64() * 1_000_000_000) / 2
+                    if now_ns >= a.last_io_ns + half_ns {
+                        let hb = logsink.encode_amqp_heartbeat()
+                        if (try sink_send(mut a.conn, hb.view_of(), dl, stop)) is .Ok(_) {
+                            a.last_io_ns = now_ns
+                        } else {
+                            keep_a = false
+                        }
+                    }
+                }
+                if keep_a {
+                    let prev = std.mem.replace(mut amqp_sess, .Some(move a))
+                    match move prev { .Some(old) => close_amqp_session(move old), .None => {} }
+                } else {
+                    sink_metrics_connected(hub, idx, false)
+                    close_amqp_session(move a)
+                }
+            }
+        } else if cfg.kind == .Nats {
+            if std.mem.replace(mut nats_sess, .None) is .Some(n) {
+                let dl = std.sys.Clock.now() + 2_000_000_000
+                if (try nats_poll_idle(mut n, dl, stop)) is .Ok(_) {
+                    let prev = std.mem.replace(mut nats_sess, .Some(move n))
+                    match move prev { .Some(old) => close_nats_session(move old), .None => {} }
+                } else {
+                    sink_metrics_connected(hub, idx, false)
+                    close_nats_session(move n)
+                }
+            }
+        }
+
+        // 2. Read newly committed events from the retained journal or sink WAL.
+        let wm = std.sync.Shared.with_mutex(hub.watermark, { mut cur =>
+            LogSinkWatermark {
+                journal_mode: cur.journal_mode,
+                stream: cur.stream.clone(),
+                total_events: cur.total_events,
+                total_bytes: cur.total_bytes,
+                journal_marks: cur.journal_marks.clone(),
+                admin_len: cur.admin_len,
+                wal_segments: cur.wal_segments.clone(),
+            }
+        })
+        if !wm.stream.is_empty() && pos.stream.is_empty() { pos.stream = wm.stream.clone() }
+        let hit_limit = false
+        let read_err: Option<str> = .None
+
+        if wm.journal_mode {
+            if !wm.journal_marks.is_empty() && read_seg < wm.journal_marks[0].id {
+                read_seg = wm.journal_marks[0].id
+                read_off = 0
+            }
+            if !wm.journal_marks.is_empty() && pending.len() < cfg.batch_size {
+                let room_events = cfg.batch_size - pending.len()
+                let room_bytes = cfg.batch_bytes.saturating_sub(pending_bytes)
+                let proj_res = try projector.read_batch(
+                    hub.spool_dir, wm.stream, wm.journal_marks.view_of(),
+                    read_seg, read_off, read_seq, room_events, room_bytes,
+                    !pending.is_empty(), cfg.events.view_of(),
+                )
+                match proj_res {
+                    .Ok(batch) => {
+                        read_seg = batch.segment
+                        read_off = batch.offset
+                        read_cursor += batch.records
+                        read_source_events += batch.scanned_source
+                        read_seq = batch.next_seq
+                        for ev in move batch.events {
+                            let fields = logsink.fields_from_event(ev)
+                            let line = std.bytes.Bytes.with_capacity(320)
+                            webhook.append_event_json(mut line, ev)
+                            pending_bytes += line.len()
+                            pending.push(RawEventItem { json: move line, fields })
+                        }
+                        if batch.hit_bytes_limit || pending.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes {
+                            hit_limit = true
+                        }
+                    }
+                    .Err(why) => read_err = .Some("journal read failed: $why")
+                }
+            }
+            if read_err is .None && wm.admin_len > read_admin_off && pending.len() < cfg.batch_size && !hit_limit {
+                let admin_res = try webhook.read_admin_events(hub.spool_dir, read_admin_off, wm.admin_len) { rec =>
+                    let fields = logsink.parse_event_fields(rec.json.view_of())
+                    let wanted = cfg.matches_event(fields.kind)
+                    if wanted && !pending.is_empty() && pending_bytes + rec.json.len() > cfg.batch_bytes {
+                        hit_limit = true
+                        return false
+                    }
+                    read_admin_off = rec.next_offset
+                    if wanted {
+                        pending_bytes += rec.json.len()
+                        pending.push(RawEventItem { json: rec.json.clone(), fields })
+                        if pending.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes {
+                            hit_limit = true
+                            return false
+                        }
+                    }
+                    true
+                }
+                if admin_res is .Err(why) { read_err = .Some("admin log read failed: ${why.kind.message()}") }
+            }
+        } else {
+            if !wm.wal_segments.is_empty() && read_seg < wm.wal_segments[0].id {
+                read_seg = wm.wal_segments[0].id
+                read_off = 0
+            }
+            let snap = webhook.WalSnapshot {
+                stream: wm.stream.clone(), total_events: wm.total_events,
+                total_bytes: wm.total_bytes, segments: wm.wal_segments.clone(),
+            }
+            if !snap.segments.is_empty() && pending.len() < cfg.batch_size {
+                let wal_res = try webhook.read_wal_records_in(logsink.wal_dir(hub.spool_dir), snap, read_seg, read_off) { rec =>
+                    let fields = logsink.parse_event_fields(rec.json.view_of())
+                    let wanted = cfg.matches_event(fields.kind)
+                    if wanted && !pending.is_empty() && pending_bytes + rec.json.len() > cfg.batch_bytes {
+                        hit_limit = true
+                        return false
+                    }
+                    read_seg = rec.segment_id
+                    read_off = rec.next_offset
+                    read_cursor += 1
+                    read_seq = rec.seq
+                    read_source_events = rec.seq
+                    if wanted {
+                        pending_bytes += rec.json.len()
+                        pending.push(RawEventItem { json: rec.json.clone(), fields })
+                        if pending.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes {
+                            hit_limit = true
+                            return false
+                        }
+                    }
+                    true
+                }
+                if wal_res is .Err(why) { read_err = .Some("WAL read failed: ${why.kind.message()}") }
+            }
+        }
+
+        if read_err is .Some(msg) {
+            let now_ns = std.sys.Clock.now()
+            if last_err_ns == 0 || now_ns >= last_err_ns + 5_000_000_000 {
+                std.sys.Stdio.eprintln("BloodMTA: log_sink \"${cfg.name}\" $msg")
+                last_err_ns = now_ns
+            }
+            sleep_backoff(std.num.min(cfg.retry_max_ms, 1000), stop)
+            continue
+        }
+
+        let caught_up_disk = if wm.journal_mode {
+            let j_done = if wm.journal_marks.is_empty() { true } else {
+                let last = wm.journal_marks[wm.journal_marks.len() - 1]
+                read_seg > last.id || (read_seg == last.id && read_off >= last.committed_len)
+            }
+            j_done && read_admin_off >= wm.admin_len
+        } else {
+            if wm.wal_segments.is_empty() { true } else {
+                let last = wm.wal_segments[wm.wal_segments.len() - 1]
+                read_seg > last.id || (read_seg == last.id && read_off >= last.committed_len)
+            }
+        }
+
+        let unpersisted_skip = read_seg != pos.acknowledged_segment || read_off != pos.acknowledged_offset ||
+            read_admin_off != pos.acknowledged_admin_offset || read_cursor != pos.acknowledged_cursor ||
+            read_source_events != pos.acknowledged_event_seq
+        if pending.is_empty() {
+            if unpersisted_skip && (caught_up_disk || read_source_events >= pos.acknowledged_event_seq.saturating_add(4096) || flush.load(.Acquire)) {
+                let next_pos = logsink.ConsumerPosition {
+                    sink: cfg.name.clone(),
+                    consumer: logsink.consumer_name(cfg.name),
+                    source: if wm.journal_mode { logsink.SOURCE_JOURNAL } else { logsink.SOURCE_WAL },
+                    stream: wm.stream.clone(),
+                    acknowledged_segment: read_seg,
+                    acknowledged_offset: read_off,
+                    acknowledged_cursor: read_cursor,
+                    acknowledged_event_seq: read_seq,
+                    acknowledged_admin_offset: read_admin_off,
+                    updated_ms: now_ms(),
+                }
+                if (try logsink.save_consumer_position(hub.spool_dir, next_pos)) is .Ok(_) {
+                    pos = next_pos
+                    publish_sink_ack(hub, pos)
+                    sink_metrics_skip(hub, idx, pos, read_source_events)
+                } else {
+                    sleep_backoff(std.num.min(cfg.retry_max_ms, 1000), stop)
+                    continue
+                }
+            }
+            if !caught_up_disk { continue }
+            wait_interruptible(hub.wake, 200, stop)
+            continue
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if batch_deadline_ns == 0 {
+            batch_deadline_ns = now_ns.saturating_add(cfg.flush_ms.saturating_mul(1_000_000))
+        }
+        let ready = hit_limit || pending.len() >= cfg.batch_size || pending_bytes >= cfg.batch_bytes ||
+            now_ns >= batch_deadline_ns || flush.load(.Acquire)
+        if !ready {
+            if !caught_up_disk { continue }
+            let left_ms = std.num.max(1u64, (batch_deadline_ns - now_ns) / 1_000_000)
+            wait_interruptible(hub.wake, std.num.min(left_ms, 50), stop)
+            continue
+        }
+
+        let batch_items = std.mem.replace(mut pending, Vec.new<RawEventItem>())
+        let next_pos = logsink.ConsumerPosition {
+            sink: cfg.name.clone(),
+            consumer: logsink.consumer_name(cfg.name),
+            source: if wm.journal_mode { logsink.SOURCE_JOURNAL } else { logsink.SOURCE_WAL },
+            stream: wm.stream.clone(),
+            acknowledged_segment: read_seg,
+            acknowledged_offset: read_off,
+            acknowledged_cursor: read_cursor,
+            acknowledged_event_seq: read_seq,
+            acknowledged_admin_offset: read_admin_off,
+            updated_ms: 0,
+        }
+        frozen = .Some(FrozenSinkBatch {
+            items: move batch_items,
+            next_pos: move next_pos,
+            next_source_events: read_source_events,
+        })
+        pending_bytes = 0
+        batch_deadline_ns = 0
+    }
+    sink_metrics_connected(hub, idx, false)
+}
+
+priv fn deliver_amqp_once(
+    mut sess: Option<AmqpSession>,
+    cfg: logsink.SinkConfig,
+    items: [RawEventItem],
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls, dns.Transport } fails { NetProblem } {
+    if std.mem.replace(mut sess, .None) is .Some(existing) {
+        match try amqp_publish_batch(mut existing, cfg, items, deadline_ns, stop) {
+            .Ok(_) => {
+                let prev = std.mem.replace(mut sess, .Some(move existing))
+                match move prev { .Some(old) => close_amqp_session(move old), .None => {} }
+                return
+            }
+            .Err(_) => {
+                close_amqp_session(move existing)
+                if stop.load(.Acquire) { fail net_err("shutting down") }
+                if std.sys.Clock.now() >= deadline_ns { fail net_err("timed out") }
+            }
+        }
+    }
+    let fresh = connect_amqp(cfg, mut cache, resolver, now_s, deadline_ns, stop)?
+    match try amqp_publish_batch(mut fresh, cfg, items, deadline_ns, stop) {
+        .Ok(_) => {
+            let prev = std.mem.replace(mut sess, .Some(move fresh))
+            match move prev { .Some(old) => close_amqp_session(move old), .None => {} }
+        }
+        .Err(e) => {
+            close_amqp_session(move fresh)
+            fail e
+        }
+    }
+}
+
+priv fn deliver_nats_once(
+    mut sess: Option<NatsSession>,
+    cfg: logsink.SinkConfig,
+    items: [RawEventItem],
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    if std.mem.replace(mut sess, .None) is .Some(existing) {
+        match try nats_publish_batch(mut existing, cfg, items, deadline_ns, stop) {
+            .Ok(_) => {
+                let prev = std.mem.replace(mut sess, .Some(move existing))
+                match move prev { .Some(old) => close_nats_session(move old), .None => {} }
+                return
+            }
+            .Err(_) => {
+                close_nats_session(move existing)
+                if stop.load(.Acquire) { fail net_err("shutting down") }
+                if std.sys.Clock.now() >= deadline_ns { fail net_err("timed out") }
+            }
+        }
+    }
+    let fresh = connect_nats(cfg, mut cache, resolver, now_s, deadline_ns, stop)?
+    match try nats_publish_batch(mut fresh, cfg, items, deadline_ns, stop) {
+        .Ok(_) => {
+            let prev = std.mem.replace(mut sess, .Some(move fresh))
+            match move prev { .Some(old) => close_nats_session(move old), .None => {} }
+        }
+        .Err(e) => {
+            close_nats_session(move fresh)
+            fail e
+        }
+    }
+}

@@ -582,6 +582,114 @@ pub fn parse_config(source: str) -> Settings needs { std.sys.Fs } fails { Config
     parse_config_env(source, { _ => .None })?
 }
 
+/// Parses `[tenant_headers]` for opt-in header-selected tenant & campaign labels.
+priv fn parse_tenant_headers(doc: toml.Value) -> server.TenantHeaderConfig fails { ConfigError } {
+    let .Some(t) = doc.get("tenant_headers") else { return server.TenantHeaderConfig {} }
+    only(t, "tenant_headers.", ["enabled", "tenant_header", "campaign_header", "strip_headers", "allowlist", "default_tenant", "strict"])?
+    let enabled = opt_bool(t, "enabled", true)?
+    if !enabled { return server.TenantHeaderConfig {} }
+    let raw_th = text(t, "tenant_header", "X-Tenant")?
+    let raw_ch = text(t, "campaign_header", "X-Campaign")?
+    if !raw_th.is_empty() && !mail.valid_header_name(raw_th) {
+        fail bad("`tenant_headers.tenant_header` must be a valid RFC 5322 header name or empty")
+    }
+    if !raw_ch.is_empty() && !mail.valid_header_name(raw_ch) {
+        fail bad("`tenant_headers.campaign_header` must be a valid RFC 5322 header name or empty")
+    }
+    let th = dns.to_lower(raw_th)
+    let ch = dns.to_lower(raw_ch)
+    if !th.is_empty() && !ch.is_empty() && th == ch {
+        fail bad("`tenant_headers.tenant_header` and `campaign_header` must be distinct")
+    }
+    let strip_headers = opt_bool(t, "strip_headers", false)?
+    let strict = opt_bool(t, "strict", false)?
+    let allowlist = Vec.new<str>()
+    let seen = Set.new<str>()
+    for entry in texts(t, "allowlist")? {
+        if !mta.valid_label(entry) { fail bad("`tenant_headers.allowlist`: \"$entry\" is not a valid tenant label") }
+        if allowlist.len() >= 1024 { fail bad("`tenant_headers.allowlist` supports at most 1024 entries") }
+        if !seen.insert(entry.clone()) { fail bad("`tenant_headers.allowlist`: duplicate tenant \"$entry\"") }
+        allowlist.push(entry.clone())
+    }
+    let default_tenant = text(t, "default_tenant", "")?
+    if !default_tenant.is_empty() {
+        if !mta.valid_label(default_tenant) { fail bad("`tenant_headers.default_tenant` must be a valid tenant label") }
+        if !allowlist.is_empty() && !allowlist.contains(default_tenant) {
+            fail bad("`tenant_headers.default_tenant` must be present in `tenant_headers.allowlist`")
+        }
+    }
+    if th.is_empty() && ch.is_empty() && default_tenant.is_empty() {
+        fail bad("`[tenant_headers]` needs `tenant_header`, `campaign_header`, or `default_tenant`")
+    }
+    server.TenantHeaderConfig {
+        enabled: true, tenant_header: th, campaign_header: ch, strip_headers, allowlist, default_tenant, strict,
+    }
+}
+
+priv fn parse_tenant_limits(t: toml.Value, prefix: str, base: mta.TenantLimits) -> mta.TenantLimits fails { ConfigError } {
+    let max_queued = number(t, "max_queued", base.max_queued, 0, 10_000_000)?
+    let max_queued_bytes = number(t, "max_queued_bytes", base.max_queued_bytes, 0, std.i64.MAX.to_u64())?
+    let max_ready = number(t, "max_ready", base.scheduler.max_ready.to_u64(), 0, 10_000_000)?.to_u32()
+    let max_connections = number(t, "max_connections", base.scheduler.max_connections.to_u64(), 0, 100_000)?.to_u32()
+    let message_rate = rate(t, "message_rate", base.scheduler.message_rate)?
+    let intake_rate = rate(t, "intake_rate", base.intake_rate)?
+    let weight = number(t, "weight", base.scheduler.weight.to_u64(), 1, 100)?.to_u32()
+    if max_queued > 0 && max_ready.to_u64() > max_queued {
+        fail bad("`${prefix}max_ready` must not exceed `max_queued`")
+    }
+    mta.TenantLimits {
+        max_queued, max_queued_bytes, intake_rate,
+        scheduler: queue.TenantBudget { max_ready, max_connections, message_rate, weight },
+    }
+}
+
+/// Parses `[tenant_defaults]` and `[[tenant]]` sections.
+priv fn parse_tenant_budgets(doc: toml.Value) -> mta.TenantBudgets fails { ConfigError } {
+    let has_defaults = doc.get("tenant_defaults") is .Some(_)
+    let tenant_tables = sections(doc, "tenant")?
+    if !has_defaults && tenant_tables.is_empty() { return mta.TenantBudgets {} }
+    let defaults = mta.TenantLimits {}
+    if doc.get("tenant_defaults") is .Some(t) {
+        only(t, "tenant_defaults.", ["max_queued", "max_queued_bytes", "max_ready", "max_connections", "message_rate", "intake_rate", "weight"])?
+        defaults = parse_tenant_limits(t, "tenant_defaults.", defaults)?
+    }
+    let tenants = Vec.new<mta.NamedTenant>()
+    let seen = Set.new<str>()
+    for t in tenant_tables {
+        only(t, "tenant.", ["name", "max_queued", "max_queued_bytes", "max_ready", "max_connections", "message_rate", "intake_rate", "weight"])?
+        let name = text(t, "name", "")?
+        if !mta.valid_label(name) { fail bad("each [[tenant]] needs a valid `name` label") }
+        if !seen.insert(name.clone()) { fail bad("duplicate [[tenant]] \"$name\"") }
+        if tenants.len() >= 1024 { fail bad("at most 1024 [[tenant]] sections are supported") }
+        let limits = parse_tenant_limits(t, "tenant.", defaults)?
+        tenants.push(mta.NamedTenant { name, limits })
+    }
+    mta.TenantBudgets { enabled: true, defaults, tenants }
+}
+
+/// Parses `[memory]` global memory accounting and soft/hard pressure limits.
+priv fn parse_memory(doc: toml.Value) -> server.MemoryConfig fails { ConfigError } {
+    let .Some(t) = doc.get("memory") else { return server.MemoryConfig {} }
+    only(t, "memory.", ["soft_limit", "hard_limit", "low_thresh", "use_rss", "check_interval_ms", "soft_ready_cap"])?
+    let soft_limit = number(t, "soft_limit", 0, 0, std.i64.MAX.to_u64())?
+    let hard_limit = number(t, "hard_limit", 0, 0, std.i64.MAX.to_u64())?
+    let low_thresh = number(t, "low_thresh", 0, 0, std.i64.MAX.to_u64())?
+    let use_rss = opt_bool(t, "use_rss", true)?
+    let check_interval_ms = number(t, "check_interval_ms", 100, 10, 5000)?
+    let soft_ready_cap = number(t, "soft_ready_cap", 4, 1, 10_000)?.to_u32()
+    if soft_limit == 0 && hard_limit == 0 {
+        fail bad("`[memory]` requires at least one of `soft_limit` or `hard_limit` above 0")
+    }
+    if soft_limit > 0 && hard_limit > 0 && soft_limit > hard_limit {
+        fail bad("`memory.soft_limit` must not exceed `memory.hard_limit`")
+    }
+    if low_thresh > 0 {
+        let ceiling = if soft_limit > 0 { soft_limit } else { hard_limit }
+        if low_thresh > ceiling { fail bad("`memory.low_thresh` must not exceed `memory.soft_limit`") }
+    }
+    server.MemoryConfig { soft_limit, hard_limit, low_thresh, use_rss, check_interval_ms, soft_ready_cap }
+}
+
 pub fn parse_config_env(source: str, get_env: |str| -> Option<str>) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     parse_config_env_vault(source, get_env, true, { _, _, _ => .Err(.Network { why: "Vault resolution requires a live network context" }) })?
 }
@@ -629,7 +737,7 @@ pub fn parse_config_env_vault(
     fetch_secret_with_dns: |vault.VaultConfig, dns.ResolverConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
 ) -> Settings needs { std.sys.Fs } fails { ConfigError } {
     let doc = toml.parse(source) catch { e => fail ConfigError { why: "line ${e.line}: ${e.msg}" } }
-    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "proxy_protocol", "arc", "dmarc_reporting", "suppression", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "vault", "dkim", "dkim_files", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "http_delivery", "shaping_files", "lua", "policy_script", "cluster"])?
+    only(doc, "", ["workers", "hostname", "listen", "relay_from", "smtp_suppressed_recipients", "inbound_auth", "proxy_protocol", "arc", "dmarc_reporting", "suppression", "bounce_classifier", "verp", "tracking_header", "report_receiver", "spool", "smart_host", "smart_host_name", "remote_port", "dns", "tls", "transport_security", "outbound_tls", "max_message", "max_message_size", "max_inbound", "max_inbound_bytes", "max_outbound", "max_outbound_bytes", "limits", "retry", "vault", "dkim", "dkim_files", "source", "pool", "provider", "default_providers", "auth", "api", "webhook", "log_sink", "http_delivery", "shaping_files", "lua", "policy_script", "cluster", "tenant_headers", "tenant_defaults", "tenant", "memory"])?
     let hostname = text(doc, "hostname", "")?
     if !dns.is_host_name(hostname) { fail bad("`hostname` must be this server's full host name") }
     let listen = texts(doc, "listen")?
@@ -786,6 +894,8 @@ pub fn parse_config_env_vault(
     errdefer wipe_http_delivery_secrets(mut http_delivery)
     let (webhooks, webhook_sources) = parse_webhooks(doc, get_env, vault_cfg, { vc, spec => fetch_secret_with_dns(vc, resolver, spec) })?
     errdefer wipe_webhooks_secrets(mut webhooks)
+    let (log_sinks, log_sink_sources) = parse_log_sinks(doc, get_env, vault_cfg, { vc, spec => fetch_secret_with_dns(vc, resolver, spec) })?
+    errdefer wipe_log_sinks_secrets(mut log_sinks)
     let cluster_cfg = parse_cluster(doc, identity is .Some(_), auth, api, addresses, get_env, vault_cfg, { vc, spec => fetch_secret_with_dns(vc, resolver, spec) })?
     errdefer {
         let cl_err = std.mem.replace(mut cluster_cfg, .None)
@@ -836,6 +946,9 @@ pub fn parse_config_env_vault(
     let lua_cfg = parse_lua(doc)?
     let (inbound_auth, psl, psl_path, psl_icann_only, psl_digest) = parse_inbound_auth(doc, listen, hostname)?
     let proxy_protocol = parse_proxy_protocol(doc, listen)?
+    let tenant_headers = parse_tenant_headers(doc)?
+    let tenants = parse_tenant_budgets(doc)?
+    let memory = parse_memory(doc)?
     let (arc, arc_key_digests) = parse_arc(doc, listen, hostname, mut keys, mut hashes)?
     let dmarc_reporting = parse_dmarc_reporting(doc)?
     let suppression = parse_suppression(doc)?
@@ -868,7 +981,11 @@ pub fn parse_config_env_vault(
         if !report_receivers.is_empty() { fail bad("multiple workers do not support report_receiver") }
         if !http_delivery.is_empty() { fail bad("http_delivery requires a single worker") }
         if !webhooks.is_empty() { fail bad("multiple workers do not support webhooks") }
+        if !log_sinks.is_empty() { fail bad("multiple workers do not support log_sink") }
         if cluster_cfg is .Some(_) { fail bad("multiple workers do not support [cluster]") }
+        if tenant_headers.enabled { fail bad("multiple workers do not support [tenant_headers]") }
+        if tenants.enabled { fail bad("multiple workers do not support per-tenant budgets") }
+        if memory.enabled() { fail bad("multiple workers do not support [memory]") }
         if max_inbound < workers || limits.max_connections.to_u64() < workers || max_inbound_bytes / workers < 1024 {
             fail bad("each worker needs at least one inbound and outbound connection and 1024 bytes of input capacity")
         }
@@ -881,13 +998,21 @@ pub fn parse_config_env_vault(
         tls_cert_digest, tls_key_digest,
         max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
         !shaping_files.is_empty(), lua_cfg, inbound_auth.any({ a => a.mode != .Off }), psl_path, psl_icann_only, psl_digest,
-        !report_receivers.is_empty(), webhooks, webhook_sources,
-        transport, resolver.dane, http_delivery, cluster_cfg, proxy_protocol, arc, arc_key_digests, dmarc_reporting, suppression, api,
+        !report_receivers.is_empty(), webhooks, webhook_sources, log_sinks, log_sink_sources,
+        transport, resolver.dane, http_delivery, cluster_cfg, proxy_protocol,
+        tenant_headers, tenants, memory,
+        arc, arc_key_digests, dmarc_reporting, suppression, api,
     )
+    let strip_headers = if tenant_headers.enabled && tenant_headers.strip_headers {
+        let sh = Vec.new<str>()
+        if !tenant_headers.tenant_header.is_empty() { sh.push(tenant_headers.tenant_header.clone()) }
+        if !tenant_headers.campaign_header.is_empty() { sh.push(tenant_headers.campaign_header.clone()) }
+        move sh
+    } else { [] }
     Settings {
         workers,
         server: server.Config {
-            sources, webhooks, http_delivery,
+            sources, webhooks, log_sinks, http_delivery,
             cluster: move cluster_cfg,
             smart_host_name: if smart_host is .Some(_) { smart_host_name.clone() } else { "" },
             smart_host_addr,
@@ -905,8 +1030,13 @@ pub fn parse_config_env_vault(
             max_message, max_inbound, max_inbound_bytes, max_outbound, max_outbound_bytes,
             outbound_tls, signing, signing_policy, deferred_signing_policy,
             remote_port,
+            tenant_headers,
+            memory,
         },
-        engine: mta.Settings { hostname, retry, limits, per_connection, providers, pools, classifier, verp, tracking },
+        engine: mta.Settings {
+            hostname, retry, limits, per_connection, providers, pools, classifier, verp, tracking, tenants,
+            strip_headers,
+        },
         spool: spool_dir, smart_host, smart_host_name, resolver, transport, allow_local, keys, identity, shaping_files, lua: lua_cfg, dkim_files, psl, vault_ca_pem, baseline,
     }
 }
