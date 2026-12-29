@@ -1,0 +1,1112 @@
+/// RFC 8617 Authenticated Received Chain (ARC): inbound chain validation and outbound sealing.
+///
+/// Pure protocol code: no sockets, no filesystem, no ambient clock or randomness.
+/// Reuses `dkim.Verifier`, `dkim.Signer`, `dkim.BodyHasher`, `dkim.push_field`, and `dns.resolve`.
+namespace mailauth
+
+/// Maximum ARC chain length permitted by RFC 8617 section 4.1.1 / 5.1.1.
+pub const MAX_ARC_CHAIN: u64 = 50
+priv const MAX_ARC_HEADER_BYTES: u64 = 16_384
+priv const MAX_AAR_VALUE_BYTES: u64 = 2048
+
+/// RFC 8617 ARC chain validation status (`cv=` and `Authentication-Results` `arc=`).
+@derive(Copy, Eq, Show)
+pub enum ArcStatus {
+    None,
+    Pass,
+    Fail,
+}
+
+pub fn ArcStatus.label(s: ArcStatus) -> str {
+    match s {
+        .None => "none"
+        .Pass => "pass"
+        .Fail => "fail"
+    }
+}
+
+/// Summary of one ARC set (`i = 1..N`) extracted during chain validation.
+@derive(Eq, Show)
+pub struct ArcSetResult {
+    pub instance: u32
+    pub seal_domain: str
+    pub seal_selector: str
+    pub seal_algorithm: str
+    pub seal_cv: str
+    pub ams_domain: str
+    pub ams_selector: str
+    pub aar_authserv_id: str
+    pub aar_value: str
+    pub valid: bool
+    pub reason: str = ""
+}
+
+/// Complete inbound ARC chain validation result (RFC 8617).
+@derive(Eq, Show)
+pub struct ArcResult {
+    pub status: ArcStatus = .None
+    /// Highest `i=` instance found (0 when no ARC headers were present).
+    pub max_instance: u32 = 0
+    /// Oldest passing instance in an unbroken passing suffix (1 when whole chain passes, 0 otherwise).
+    pub oldest_pass: u32 = 0
+    /// True when ARC sets `1..=max_instance` are syntactically complete (one AAR, AMS, AS each).
+    pub chain_complete: bool = false
+    pub sets: Vec<ArcSetResult> = []
+    pub reason: str = ""
+}
+
+/// Returns true when the ARC chain validated as `.Pass` and at least one sealer in the chain
+/// (or the most recent sealer if `require_latest` is true) matches one of `trusted_sealers`.
+pub fn ArcResult.has_trusted_sealer(arc: ArcResult, trusted_sealers: [str], require_latest: bool) -> bool {
+    if arc.status != .Pass || arc.sets.is_empty() || trusted_sealers.is_empty() { return false }
+    if require_latest {
+        let last = arc.sets[arc.sets.len() - 1]
+        return matches_sealer(last.seal_domain, trusted_sealers)
+    }
+    for s in arc.sets {
+        if matches_sealer(s.seal_domain, trusted_sealers) { return true }
+    }
+    false
+}
+
+/// RFC 8617 section 7 / 8.2 trusted-sealer DMARC override check:
+/// Returns true ONLY when the ARC chain passed validation (`arc.status == .Pass`),
+/// a trusted sealer `k` recorded `dmarc=pass` in its `ARC-Authentication-Results`
+/// (matching `from_domain` when `header.from=` is present, with no conflicting `dmarc=fail`),
+/// AND every sealer from `k` through `max_instance` is in `trusted_sealers`.
+pub fn ArcResult.has_trusted_dmarc_pass(arc: ArcResult, trusted_sealers: [str], from_domain: str) -> bool {
+    if arc.status != .Pass || arc.sets.is_empty() || trusted_sealers.is_empty() { return false }
+    let want_from = normalize_domain(from_domain)
+    let idx = arc.sets.len()
+    while idx > 0 {
+        idx -= 1
+        let set = arc.sets[idx]
+        if !matches_sealer(set.seal_domain, trusted_sealers) {
+            // An untrusted sealer broke the trusted suffix; earlier sets cannot override DMARC.
+            return false
+        }
+        if aar_records_dmarc_pass(set.aar_value, want_from) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses an unfolded RFC 8601 `ARC-Authentication-Results` value (after `i=<n>;`) and
+/// checks whether it records an unambiguous `dmarc=pass` matching `want_from` (when
+/// `header.from=` is present on the clause).
+priv fn aar_records_dmarc_pass(aar_value: str, want_from: str) -> bool {
+    let bytes = std.bytes.of_str(aar_value)
+    // Split on ';' outside RFC 5322 comments and quoted strings.
+    let clauses = Vec.new<str>()
+    let cur = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    let depth: u64 = 0
+    let in_quote = false
+    while i < bytes.len() {
+        let c = bytes[i]
+        if in_quote {
+            cur.push_byte(c)
+            if c == '\\' && i + 1 < bytes.len() {
+                i += 1
+                cur.push_byte(bytes[i])
+            } else if c == '"' {
+                in_quote = false
+            }
+            i += 1
+            continue
+        }
+        if depth > 0 {
+            if c == '\\' && i + 1 < bytes.len() {
+                i += 2
+                continue
+            }
+            if c == '(' { depth += 1 }
+            else if c == ')' { depth -= 1 }
+            i += 1
+            continue
+        }
+        if c == '(' {
+            depth = 1
+            cur.push_byte(' ')
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_quote = true
+            cur.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == ';' {
+            clauses.push((cur.into_str() ?? "").trim())
+            cur = std.bytes.Bytes.with_capacity(64)
+            i += 1
+            continue
+        }
+        cur.push_byte(c)
+        i += 1
+    }
+    if !cur.is_empty() {
+        clauses.push((cur.into_str() ?? "").trim())
+    }
+    // Clause 0 is the authserv-id; resinfo clauses begin at index 1.
+    if clauses.len() < 2 { return false }
+    let saw_pass = false
+    let saw_non_pass = false
+    for ci in 1..clauses.len() {
+        let clause = clauses[ci]
+        if clause.is_empty() { continue }
+        let tokens = split_aar_tokens(clause)
+        if tokens.is_empty() { continue }
+        let (method_raw, result_raw) = split_eq_pair(tokens[0])
+        // Strip optional `/<version>` suffix on method (RFC 8601 section 2.2).
+        let method = match try std.text.find(method_raw, "/") {
+            .Ok(sl) => dns.to_lower(method_raw[0..sl])
+            .Err(_) => dns.to_lower(method_raw)
+        }
+        if method != "dmarc" { continue }
+        let res = dns.to_lower(result_raw)
+        // Inspect propspec tokens (`ptype.property=pvalue`) for `header.from`.
+        let prop_from_ok = true
+        for ti in 1..tokens.len() {
+            let (pname_raw, pval_raw) = split_eq_pair(tokens[ti])
+            if dns.to_lower(pname_raw) == "header.from" {
+                let cleaned = unquote_aar_value(pval_raw)
+                let dom = match try std.text.find(cleaned, "@") {
+                    .Ok(at) => normalize_domain(cleaned[(at + 1)..cleaned.len()])
+                    .Err(_) => normalize_domain(cleaned)
+                }
+                if !want_from.is_empty() && dom != want_from {
+                    prop_from_ok = false
+                }
+            }
+        }
+        if !prop_from_ok { continue }
+        if res == "pass" { saw_pass = true }
+        else { saw_non_pass = true }
+    }
+    saw_pass && !saw_non_pass
+}
+
+priv fn split_aar_tokens(clause: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(clause)
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let in_quote = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if in_quote {
+            cur.push_byte(c)
+            if c == '\\' && i + 1 < bytes.len() {
+                i += 1
+                cur.push_byte(bytes[i])
+            } else if c == '"' {
+                in_quote = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_quote = true
+            cur.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if !cur.is_empty() {
+                out.push(cur.into_str() ?? "")
+                cur = std.bytes.Bytes.new()
+            }
+            i += 1
+            continue
+        }
+        cur.push_byte(c)
+        i += 1
+    }
+    if !cur.is_empty() { out.push(cur.into_str() ?? "") }
+    // Coalesce `name = val` spaced around '=' into `name=val`.
+    let merged = Vec.new<str>()
+    let k: u64 = 0
+    while k < out.len() {
+        let tok = out[k]
+        if tok == "=" && !merged.is_empty() && k + 1 < out.len() {
+            let prev = merged[merged.len() - 1]
+            merged[merged.len() - 1] = "$prev=${out[k + 1]}"
+            k += 2
+            continue
+        }
+        if tok.ends_with("=") && k + 1 < out.len() {
+            merged.push("$tok${out[k + 1]}")
+            k += 2
+            continue
+        }
+        if tok.starts_with("=") && !merged.is_empty() {
+            let prev = merged[merged.len() - 1]
+            merged[merged.len() - 1] = "$prev$tok"
+            k += 1
+            continue
+        }
+        merged.push(tok.clone())
+        k += 1
+    }
+    merged
+}
+
+priv fn split_eq_pair(tok: str) -> (str, str) {
+    match try std.text.find(tok, "=") {
+        .Ok(eq) => (tok[0..eq].trim(), tok[(eq + 1)..tok.len()].trim())
+        .Err(_) => (tok.trim(), "")
+    }
+}
+
+priv fn unquote_aar_value(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner = std.bytes.of_str(s[1..(s.len() - 1)])
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let i: u64 = 0
+        while i < inner.len() {
+            if inner[i] == '\\' && i + 1 < inner.len() { i += 1 }
+            out.push_byte(inner[i])
+            i += 1
+        }
+        return (out.into_str() ?? "").trim()
+    }
+    s
+}
+
+priv fn matches_sealer(domain: str, trusted: [str]) -> bool {
+    let norm = normalize_domain(domain)
+    if norm.is_empty() { return false }
+    for t in trusted {
+        if normalize_domain(t) == norm { return true }
+    }
+    false
+}
+
+/// Outbound / relay ARC sealing configuration for one ADMD identity.
+@derive(Eq, Show)
+pub struct ArcSealSetup {
+    /// Key name recognized by `dkim.Signer` (RSA-SHA256 or Ed25519-SHA256).
+    pub key: str
+    /// Signing domain (`d=`) for `ARC-Message-Signature` and `ARC-Seal`.
+    pub domain: str
+    /// Selector (`s=`) for `<selector>._domainkey.<domain>`.
+    pub selector: str
+    /// RFC 8601 `authserv-id` for `ARC-Authentication-Results` (defaults to `domain`).
+    pub authserv_id: str = ""
+    /// Optional header names for `ARC-Message-Signature` `h=` (defaults to standard set; `arc-seal` is always excluded).
+    pub headers: Vec<str> = []
+    /// Whether to append a `cv=fail` set when incoming ARC failed validation (default true).
+    pub seal_on_fail: bool = true
+}
+
+/// Result of attempting to seal a message with a new ARC set.
+@derive(Eq, Show)
+pub enum ArcSealOutcome {
+    Sealed { instance: u32, cv: str },
+    Skipped { reason: str },
+}
+
+priv const DEFAULT_ARC_HEADERS: [str; 16] = [
+    "from", "to", "cc", "subject", "date", "message-id", "reply-to",
+    "in-reply-to", "references", "mime-version", "content-type",
+    "content-transfer-encoding", "list-id", "list-unsubscribe",
+    "list-unsubscribe-post", "dkim-signature",
+]
+
+@derive(Copy)
+priv struct IndexedArcSets {
+    priv max_i: u32
+    priv complete: bool
+}
+
+priv struct ArcHeaderSlots {
+    priv aar: Vec<Option<u64>>
+    priv ams: Vec<Option<u64>>
+    priv seal: Vec<Option<u64>>
+    priv max_i: u32
+    priv total_found: u64
+    priv error: str
+}
+
+/// Collects and strictly indexes all `ARC-Authentication-Results`, `ARC-Message-Signature`,
+/// and `ARC-Seal` header fields into 1-based slots (`1..=50`).
+priv fn collect_arc_headers(message: [u8], fields: Vec<dkim.Field>) -> ArcHeaderSlots {
+    let aar = Vec.filled<Option<u64>>(MAX_ARC_CHAIN + 1, .None)
+    let ams = Vec.filled<Option<u64>>(MAX_ARC_CHAIN + 1, .None)
+    let seal = Vec.filled<Option<u64>>(MAX_ARC_CHAIN + 1, .None)
+    let max_i: u32 = 0
+    let total: u64 = 0
+    let err = ""
+
+    for idx in 0..fields.len() {
+        let f = fields[idx]
+        let is_aar = dkim.has_name(message, f, "arc-authentication-results")
+        let is_ams = !is_aar && dkim.has_name(message, f, "arc-message-signature")
+        let is_as = !is_aar && !is_ams && dkim.has_name(message, f, "arc-seal")
+        if !is_aar && !is_ams && !is_as { continue }
+        total += 1
+        let raw = message[f.from..f.end]
+        if raw.len > MAX_ARC_HEADER_BYTES {
+            if err.is_empty() { err = "ARC header exceeds size limit" }
+            continue
+        }
+        let val_start = f.value - f.from
+        let inst_opt: Option<u32> = if is_aar {
+            match parse_aar_prefix(raw, val_start) {
+                .Some((i, _, _)) => .Some(i)
+                .None => .None
+            }
+        } else {
+            parse_tag_instance(raw, val_start)
+        }
+        let .Some(inst) = inst_opt else {
+            if err.is_empty() { err = "invalid or out-of-range ARC instance tag i" }
+            continue
+        }
+        if inst > max_i { max_i = inst }
+        let slot = inst.to_u64()
+        if is_aar {
+            if aar[slot] is .Some(_) {
+                if err.is_empty() { err = "duplicate ARC-Authentication-Results for i=$inst" }
+            } else { aar[slot] = .Some(idx) }
+        } else if is_ams {
+            if ams[slot] is .Some(_) {
+                if err.is_empty() { err = "duplicate ARC-Message-Signature for i=$inst" }
+            } else { ams[slot] = .Some(idx) }
+        } else {
+            if seal[slot] is .Some(_) {
+                if err.is_empty() { err = "duplicate ARC-Seal for i=$inst" }
+            } else { seal[slot] = .Some(idx) }
+        }
+    }
+
+    if total > 0 && err.is_empty() {
+        if max_i == 0 { err = "no valid ARC instance numbers" }
+        else {
+            for k in 1..(max_i.to_u64() + 1) {
+                if aar[k] is .None || ams[k] is .None || seal[k] is .None {
+                    err = "incomplete ARC set for i=$k"
+                    break
+                }
+            }
+        }
+    }
+    ArcHeaderSlots { aar, ams, seal, max_i, total_found: total, error: err }
+}
+
+/// Parses leading `i=<1..50>; <authserv-id>...` from an `ARC-Authentication-Results` field.
+/// Enforces RFC 8617 section 4.1.1 (`1*2DIGIT`, no leading zero, 1..=50, CFWS, case-insensitive `i`).
+priv fn parse_aar_prefix(raw: [u8], start: u64) -> Option<(u32, str, str)> {
+    // Reject control characters (other than CR, LF, TAB) and NUL bytes.
+    for c in raw[start..raw.len] {
+        if c == 0 || (c < 32 && c != '\t' && c != '\r' && c != '\n') || c == 127 { return .None }
+    }
+    let i = skip_cfws(raw, start)
+    if i >= raw.len || (raw[i] != 'i' && raw[i] != 'I') { return .None }
+    i += 1
+    i = skip_cfws(raw, i)
+    if i >= raw.len || raw[i] != '=' { return .None }
+    i += 1
+    i = skip_cfws(raw, i)
+    let num_start = i
+    while i < raw.len && is_digit(raw[i]) { i += 1 }
+    if i == num_start || i - num_start > 2 || raw[num_start] == '0' { return .None }
+    let .Ok(num_str) = try std.text.from_utf8_slice(raw[num_start..i]) else { return .None }
+    let n = parse_u64_strict(num_str)?
+    if n == 0 || n > MAX_ARC_CHAIN { return .None }
+    i = skip_cfws(raw, i)
+    if i >= raw.len || raw[i] != ';' { return .None }
+    let after_semi = i + 1
+    let authserv_id = extract_aar_authserv_id(raw[after_semi..raw.len])
+    let val = unfold_bounded(raw[after_semi..raw.len], MAX_AAR_VALUE_BYTES)
+    .Some((n.to_u32(), authserv_id, val))
+}
+
+priv fn extract_aar_authserv_id(bytes: [u8]) -> str {
+    let i = skip_cfws(bytes, 0)
+    if i >= bytes.len { return "" }
+    let out = std.bytes.Bytes.new()
+    if bytes[i] == '"' {
+        i += 1
+        while i < bytes.len && bytes[i] != '"' {
+            if bytes[i] == '\\' && i + 1 < bytes.len { i += 1; out.push_byte(bytes[i]) }
+            else if bytes[i] != '\r' && bytes[i] != '\n' { out.push_byte(bytes[i]) }
+            i += 1
+        }
+    } else {
+        while i < bytes.len {
+            let c = bytes[i]
+            if c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == '"' { break }
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    normalize_domain(out.into_str() ?? "")
+}
+
+priv fn unfold_bounded(bytes: [u8], limit: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(bytes.len, limit))
+    let i: u64 = 0
+    while i < bytes.len && out.len() < limit {
+        let c = bytes[i]
+        if c == '\r' && i + 1 < bytes.len && bytes[i + 1] == '\n' { i += 2; continue }
+        if c >= 32 && c < 127 { out.push_byte(c) }
+        else if c == '\t' { out.push_byte(' ') }
+        i += 1
+    }
+    (out.into_str() ?? "").trim()
+}
+
+priv fn parse_tag_instance(raw: [u8], start: u64) -> Option<u32> {
+    let tags = parse_tag_list(raw, start)?
+    let i_tag = find_tag(tags, "i")?
+    let val = tag_atomic(raw, i_tag)?
+    if val.is_empty() || val.len() > 2 || val.starts_with("0") { return .None }
+    let n = parse_u64_strict(val)?
+    if n == 0 || n > MAX_ARC_CHAIN { return .None }
+    .Some(n.to_u32())
+}
+
+/// Standalone RFC 8617 ARC chain validation for callers and unit tests.
+pub fn verify_arc(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    message: [u8],
+    now: u32,
+) -> ArcResult needs { dns.Transport, dkim.Verifier } {
+    let budget = new_budget(128, resolver.deadline_ms, now)
+    verify_arc_with_budget(mut cache, resolver, mut budget, message, now)
+}
+
+/// Validates an incoming ARC chain (RFC 8617 section 5.1 & 5.2) within the shared message budget.
+priv fn verify_arc_with_budget(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    message: [u8],
+    now: u32,
+) -> ArcResult needs { dns.Transport, dkim.Verifier } {
+    let (fields, body_at) = dkim.split_message(message) catch {
+        dkim.BadMessage.Header | dkim.BadMessage.TooManyFields => return ArcResult { status: .None }
+    }
+    let slots = collect_arc_headers(message, fields)
+    if slots.total_found == 0 {
+        return ArcResult { status: .None, max_instance: 0, oldest_pass: 0, chain_complete: false }
+    }
+    if !slots.error.is_empty() {
+        return ArcResult {
+            status: .Fail,
+            max_instance: slots.max_i,
+            oldest_pass: 0,
+            chain_complete: false,
+            reason: slots.error,
+        }
+    }
+
+    let n = slots.max_i.to_u64()
+    let sets = Vec.with_capacity<ArcSetResult>(n)
+    let cv_failed = false
+    let fail_reason = ""
+
+    // First pass: parse metadata and check cv= invariants (RFC 8617 section 5.1).
+    for k in 1..(n + 1) {
+        let .Some(aar_idx) = slots.aar[k] else {
+            return ArcResult { status: .Fail, max_instance: slots.max_i, chain_complete: false, reason: "missing AAR" }
+        }
+        let .Some(ams_idx) = slots.ams[k] else {
+            return ArcResult { status: .Fail, max_instance: slots.max_i, chain_complete: false, reason: "missing AMS" }
+        }
+        let .Some(as_idx) = slots.seal[k] else {
+            return ArcResult { status: .Fail, max_instance: slots.max_i, chain_complete: false, reason: "missing AS" }
+        }
+        let aar_f = fields[aar_idx]
+        let (_, aar_id, aar_val) = parse_aar_prefix(message[aar_f.from..aar_f.end], aar_f.value - aar_f.from) ?? (k.to_u32(), "", "")
+        let ams_f = fields[ams_idx]
+        let (ams_d, ams_s) = peek_arc_ds(message[ams_f.from..ams_f.end], ams_f.value - ams_f.from)
+        let as_f = fields[as_idx]
+        let (as_d, as_s, as_a, as_cv) = peek_arc_seal_meta(message[as_f.from..as_f.end], as_f.value - as_f.from)
+
+        let expected_cv = if k == 1 { "none" } else { "pass" }
+        let set_reason = ""
+        if as_cv != expected_cv {
+            cv_failed = true
+            set_reason = "invalid ARC-Seal cv=$as_cv at i=$k (expected $expected_cv)"
+            if fail_reason.is_empty() { fail_reason = set_reason.clone() }
+        }
+        sets.push(ArcSetResult {
+            instance: k.to_u32(),
+            seal_domain: as_d,
+            seal_selector: as_s,
+            seal_algorithm: as_a,
+            seal_cv: as_cv,
+            ams_domain: ams_d,
+            ams_selector: ams_s,
+            aar_authserv_id: aar_id,
+            aar_value: aar_val,
+            valid: set_reason.is_empty(),
+            reason: set_reason,
+        })
+    }
+
+    if cv_failed {
+        return ArcResult {
+            status: .Fail,
+            max_instance: slots.max_i,
+            oldest_pass: 0,
+            chain_complete: true,
+            sets,
+            reason: fail_reason,
+        }
+    }
+
+    // Step 1 (RFC 8617 section 5.1.1): validate the most recent ARC-Message-Signature (i = N).
+    let body = message[body_at..message.len]
+    let body_cache = Vec.new<CachedBodyHash>()
+    let .Some(latest_ams_idx) = slots.ams[n] else {
+        return ArcResult { status: .Fail, max_instance: slots.max_i, chain_complete: false, sets, reason: "missing latest AMS" }
+    }
+    let ams_err = verify_arc_message_signature(
+        mut cache, resolver, mut budget, message, fields, body, latest_ams_idx, n.to_u32(), now, mut body_cache,
+    )
+    if !ams_err.is_empty() {
+        sets[n - 1].valid = false
+        sets[n - 1].reason = ams_err.clone()
+        return ArcResult {
+            status: .Fail,
+            max_instance: slots.max_i,
+            oldest_pass: 0,
+            chain_complete: true,
+            sets,
+            reason: ams_err,
+        }
+    }
+
+    // Step 2 (RFC 8617 section 5.1.2): validate every ARC-Seal from i = N down to i = 1.
+    let oldest_pass: u32 = 0
+    let all_ok = true
+    let k = n
+    while k >= 1 {
+        let seal_err = verify_one_arc_seal(
+            mut cache, resolver, mut budget, message, fields, slots, k,
+        )
+        if !seal_err.is_empty() {
+            sets[k - 1].valid = false
+            sets[k - 1].reason = seal_err.clone()
+            all_ok = false
+            if fail_reason.is_empty() { fail_reason = seal_err }
+            break
+        }
+        oldest_pass = k.to_u32()
+        k -= 1
+    }
+
+    if !all_ok {
+        return ArcResult {
+            status: .Fail,
+            max_instance: slots.max_i,
+            oldest_pass,
+            chain_complete: true,
+            sets,
+            reason: fail_reason,
+        }
+    }
+
+    ArcResult {
+        status: .Pass,
+        max_instance: slots.max_i,
+        oldest_pass: 1,
+        chain_complete: true,
+        sets,
+        reason: "",
+    }
+}
+
+priv fn peek_arc_ds(raw: [u8], start: u64) -> (str, str) {
+    let .Some(tags) = parse_tag_list(raw, start) else { return ("", "") }
+    let d = match find_tag(tags, "d") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let s = match find_tag(tags, "s") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    (d, s)
+}
+
+priv fn peek_arc_seal_meta(raw: [u8], start: u64) -> (str, str, str, str) {
+    let .Some(tags) = parse_tag_list(raw, start) else { return ("", "", "", "") }
+    let d = match find_tag(tags, "d") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let s = match find_tag(tags, "s") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let a = match find_tag(tags, "a") { .Some(t) => dns.to_lower(tag_atomic(raw, t) ?? ""), .None => "" }
+    let cv = match find_tag(tags, "cv") { .Some(t) => dns.to_lower(tag_atomic(raw, t) ?? ""), .None => "" }
+    (d, s, a, cv)
+}
+
+/// Validates one `ARC-Message-Signature` (RFC 8617 section 4.1.2 & 5.1.1).
+/// Returns an empty string on pass, or an error description on failure.
+priv fn verify_arc_message_signature(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    message: [u8],
+    fields: Vec<dkim.Field>,
+    body: [u8],
+    own: u64,
+    expected_i: u32,
+    now: u32,
+    mut body_cache: Vec<CachedBodyHash>,
+) -> str needs { dns.Transport, dkim.Verifier } {
+    let f = fields[own]
+    let raw = message[f.from..f.end]
+    if raw.len > MAX_ARC_HEADER_BYTES { return "ARC-Message-Signature too large" }
+    let .Some(tags) = parse_tag_list(raw, f.value - f.from) else { return "malformed ARC-Message-Signature tag list" }
+
+    // RFC 8617 section 4.1.2: AMS MUST NOT contain a v= tag.
+    if find_tag(tags, "v") is .Some(_) { return "ARC-Message-Signature must not contain v tag" }
+    for needed in ["i", "a", "b", "bh", "d", "h", "s"] {
+        if find_tag(tags, needed) is .None { return "ARC-Message-Signature missing required tag $needed" }
+    }
+    let .Some(i_tag) = find_tag(tags, "i") else { return "missing i" }
+    let .Some(i_num) = parse_u64_strict(tag_atomic(raw, i_tag) ?? "") else { return "invalid i in AMS" }
+    if i_num != expected_i.to_u64() { return "mismatched i in AMS" }
+
+    let dom = match find_tag(tags, "d") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let sel = match find_tag(tags, "s") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    if dom.is_empty() || !dns.is_host_name(dom) || sel.is_empty() || !dns.is_host_name(sel) {
+        return "invalid d or s tag in AMS"
+    }
+
+    let alg = match find_tag(tags, "a") { .Some(t) => dns.to_lower(tag_atomic(raw, t) ?? ""), .None => "" }
+    let is_ed25519 = match alg {
+        "rsa-sha256" => false
+        "ed25519-sha256" => true
+        _ => return "unsupported algorithm $alg in AMS"
+    }
+
+    let (hdr_form, body_form) = match find_tag(tags, "c") {
+        .Some(c_tag) => {
+            let .Some(c_parts) = tag_split_trimmed(raw, c_tag, '/', 4) else { return "malformed c tag in AMS" }
+            let .Some(pair) = parse_canon_parts(c_parts) else { return "invalid canonicalization in AMS" }
+            pair
+        }
+        .None => (dkim.Form.Simple, dkim.Form.Simple)
+    }
+
+    let body_limit: Option<u64> = match find_tag(tags, "l") {
+        .Some(l_tag) => {
+            let .Some(l_str) = tag_atomic(raw, l_tag) else { return "malformed l tag in AMS" }
+            let .Some(n) = parse_u64_strict(l_str) else { return "invalid l tag in AMS" }
+            .Some(n)
+        }
+        .None => .None
+    }
+
+    let sig_t: Option<u64> = match find_tag(tags, "t") {
+        .Some(t_tag) => {
+            let .Some(t_str) = tag_atomic(raw, t_tag) else { return "malformed t tag in AMS" }
+            let .Some(n) = parse_u64_strict(t_str) else { return "invalid t tag in AMS" }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let sig_x: Option<u64> = match find_tag(tags, "x") {
+        .Some(x_tag) => {
+            let .Some(x_str) = tag_atomic(raw, x_tag) else { return "malformed x tag in AMS" }
+            let .Some(n) = parse_u64_strict(x_str) else { return "invalid x tag in AMS" }
+            .Some(n)
+        }
+        .None => .None
+    }
+    if sig_t is .Some(tv) && sig_x is .Some(xv) && xv <= tv { return "AMS x timestamp is not after t" }
+    if sig_x is .Some(xv) && now.to_u64() > xv { return "AMS signature expired" }
+
+    // RFC 8617 section 4.1.2: AMS MUST NOT include ARC-Seal in h= and MUST sign From (RFC 6376 section 5.4).
+    let .Some(h_tag) = find_tag(tags, "h") else { return "missing h tag in AMS" }
+    let .Some(h_parts) = tag_split_trimmed(raw, h_tag, ':', MAX_H_NAMES) else { return "malformed or oversized h tag in AMS" }
+    let h_names = Vec.new<str>()
+    let signs_from = false
+    for part in h_parts {
+        if part.is_empty() { return "empty header name in AMS h tag" }
+        let low = dns.to_lower(part)
+        if low == "arc-seal" { return "AMS must not sign ARC-Seal" }
+        if low == "from" { signs_from = true }
+        h_names.push(part.clone())
+    }
+    if h_names.is_empty() { return "empty h tag in AMS" }
+    if !signs_from { return "AMS h tag must include From" }
+
+    let .Some(bh_tag) = find_tag(tags, "bh") else { return "missing bh tag in AMS" }
+    let .Some(bh_str) = tag_squeezed(raw, bh_tag) else { return "malformed bh tag in AMS" }
+    let claimed_bh = std.enc.base64_decode_vec(std.bytes.of_str(bh_str), .Standard) catch {
+        std.Malformed { .. } => return "invalid base64 in AMS bh"
+    }
+    let .Some(b_tag) = find_tag(tags, "b") else { return "missing b tag in AMS" }
+    let .Some(b_str) = tag_squeezed(raw, b_tag) else { return "malformed b tag in AMS" }
+    if b_str.is_empty() { return "empty b tag in AMS" }
+    let sig_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b_str), .Standard) catch {
+        std.Malformed { .. } => return "invalid base64 in AMS b"
+    }
+
+    let .Some(actual_bh) = cached_body_hash(body, body_form, body_limit, mut body_cache) else {
+        return "AMS body length limit l exceeds canonical body"
+    }
+    if !std.bytes.eq(claimed_bh, actual_bh) { return "AMS body hash did not verify" }
+
+    let key_rec = lookup_arc_key(mut cache, resolver, mut budget, sel, dom, is_ed25519) catch {
+        e => return e.why
+    }
+
+    let empty_sig = std.bytes.Bytes.with_capacity(raw.len)
+    empty_sig.push_bytes(raw[0..b_tag.from])
+    empty_sig.push_bytes(raw[b_tag.to..raw.len])
+    let digest = dkim.signature_digest(message, fields, h_names, own, empty_sig.view_of(), hdr_form)
+
+    verify_arc_crypto(is_ed25519, key_rec.public_key, digest, sig_bytes, "AMS")
+}
+
+/// Validates one `ARC-Seal` at instance `k` (`1 <= k <= N`) per RFC 8617 section 5.1.2.
+priv fn verify_one_arc_seal(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    message: [u8],
+    fields: Vec<dkim.Field>,
+    slots: ArcHeaderSlots,
+    k: u64,
+) -> str needs { dns.Transport, dkim.Verifier } {
+    let .Some(as_idx) = slots.seal[k] else { return "missing ARC-Seal for i=$k" }
+    let f = fields[as_idx]
+    let raw = message[f.from..f.end]
+    if raw.len > MAX_ARC_HEADER_BYTES { return "ARC-Seal too large" }
+    let .Some(tags) = parse_tag_list(raw, f.value - f.from) else { return "malformed ARC-Seal tag list" }
+
+    // RFC 8617 section 4.1.3: ARC-Seal MUST NOT contain an h= tag.
+    if find_tag(tags, "h") is .Some(_) { return "ARC-Seal must not contain h tag" }
+    for needed in ["i", "a", "b", "cv", "d", "s"] {
+        if find_tag(tags, needed) is .None { return "ARC-Seal missing required tag $needed" }
+    }
+    let dom = match find_tag(tags, "d") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    let sel = match find_tag(tags, "s") { .Some(t) => normalize_domain(tag_atomic(raw, t) ?? ""), .None => "" }
+    if dom.is_empty() || !dns.is_host_name(dom) || sel.is_empty() || !dns.is_host_name(sel) {
+        return "invalid d or s tag in ARC-Seal"
+    }
+    let alg = match find_tag(tags, "a") { .Some(t) => dns.to_lower(tag_atomic(raw, t) ?? ""), .None => "" }
+    let is_ed25519 = match alg {
+        "rsa-sha256" => false
+        "ed25519-sha256" => true
+        _ => return "unsupported algorithm $alg in ARC-Seal"
+    }
+    if find_tag(tags, "t") is .Some(t_tag) {
+        let .Some(t_str) = tag_atomic(raw, t_tag) else { return "malformed t tag in ARC-Seal" }
+        if parse_u64_strict(t_str) is .None { return "invalid t tag in ARC-Seal" }
+    }
+    let .Some(b_tag) = find_tag(tags, "b") else { return "missing b tag in ARC-Seal" }
+    let .Some(b_str) = tag_squeezed(raw, b_tag) else { return "malformed b tag in ARC-Seal" }
+    if b_str.is_empty() { return "empty b tag in ARC-Seal" }
+    let sig_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b_str), .Standard) catch {
+        std.Malformed { .. } => return "invalid base64 in ARC-Seal b"
+    }
+
+    let key_rec = lookup_arc_key(mut cache, resolver, mut budget, sel, dom, is_ed25519) catch {
+        e => return e.why
+    }
+
+    // Build RFC 8617 section 5.1.2 canonicalized input (always relaxed):
+    // For j = 1..k-1: AAR[j], AMS[j], AS[j] (each with CRLF).
+    // For j = k: AAR[k] (with CRLF), AMS[k] (with CRLF), AS[k] with b= stripped (WITHOUT trailing CRLF).
+    let data = std.bytes.Bytes.with_capacity(2048)
+    for j in 1..k {
+        let .Some(a_idx) = slots.aar[j] else { return "missing AAR for i=$j" }
+        let .Some(m_idx) = slots.ams[j] else { return "missing AMS for i=$j" }
+        let .Some(s_idx) = slots.seal[j] else { return "missing AS for i=$j" }
+        dkim.push_field(mut data, message, fields[a_idx], .Relaxed)
+        dkim.push_field(mut data, message, fields[m_idx], .Relaxed)
+        dkim.push_field(mut data, message, fields[s_idx], .Relaxed)
+    }
+    let .Some(ak_idx) = slots.aar[k] else { return "missing AAR for i=$k" }
+    let .Some(mk_idx) = slots.ams[k] else { return "missing AMS for i=$k" }
+    dkim.push_field(mut data, message, fields[ak_idx], .Relaxed)
+    dkim.push_field(mut data, message, fields[mk_idx], .Relaxed)
+
+    let empty_seal = std.bytes.Bytes.with_capacity(raw.len)
+    empty_seal.push_bytes(raw[0..b_tag.from])
+    empty_seal.push_bytes(raw[b_tag.to..raw.len])
+    push_relaxed_field_no_crlf(mut data, empty_seal.view_of())
+
+    let digest = std.crypto.sha256(data.view_of())
+    verify_arc_crypto(is_ed25519, key_rec.public_key, digest, sig_bytes, "ARC-Seal")
+}
+
+priv fn push_relaxed_field_no_crlf(mut out: std.bytes.Bytes, field_bytes: [u8]) {
+    let colon = std.bytes.find_byte(field_bytes, 0, field_bytes.len, ':')
+    let name_end = colon
+    while name_end > 0 && (field_bytes[name_end - 1] == ' ' || field_bytes[name_end - 1] == '\t') {
+        name_end -= 1
+    }
+    let val_start = std.num.min(colon + 1, field_bytes.len)
+    let before = out.len()
+    dkim.push_field(mut out, field_bytes, dkim.Field { from: 0, name_end, value: val_start, end: field_bytes.len }, .Relaxed)
+    if out.len() >= before + 2 {
+        out.truncate(out.len() - 2)
+    }
+}
+
+priv fn lookup_arc_key(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    mut budget: Budget,
+    sel: str,
+    dom: str,
+    is_ed25519: bool,
+) -> DkimKeyRecord needs { dns.Transport } fails { ParseError } {
+    let qname = "$sel._domainkey.$dom"
+    if !dns.is_host_name(qname) { fail parse_err("invalid DNS key name for ARC") }
+    let ans = resolve_budgeted(mut cache, resolver, mut budget, qname, .Txt) catch {
+        e => fail parse_err("DNS lookup error for ARC key: ${e.why}")
+    }
+    let key_txt = match ans {
+        .NoName | .NoData => fail parse_err("no DNS key record for ARC $sel._domainkey.$dom")
+        .Found { data, .. } => {
+            let .Some(raw_key) = pick_dkim_key_txt(data) else { fail parse_err("no valid key record for ARC") }
+            raw_key
+        }
+    }
+    if key_txt.len() > MAX_KEY_RECORD_BYTES { fail parse_err("ARC key record too large") }
+    let key_rec = parse_dkim_key_record(key_txt)?
+    let expected_k = if is_ed25519 { "ed25519" } else { "rsa" }
+    if key_rec.key_type != expected_k { fail parse_err("ARC key type mismatch") }
+    if !key_rec.allows_sha256 { fail parse_err("ARC key does not allow sha256") }
+    if !key_rec.allows_email { fail parse_err("ARC key service type does not allow email") }
+    if key_rec.public_key.is_empty() { fail parse_err("ARC key revoked") }
+    key_rec
+}
+
+priv fn verify_arc_crypto(is_ed25519: bool, pub_key: Vec<u8>, digest: [u8; 32], sig_bytes: Vec<u8>, label: str) -> str needs { dkim.Verifier } {
+    let check = if is_ed25519 {
+        dkim.Verifier.verify_ed25519_sha256(pub_key, digest, sig_bytes)
+    } else {
+        dkim.Verifier.verify_rsa_sha256(pub_key, digest, sig_bytes)
+    }
+    match check {
+        .Valid => ""
+        .BadSignature => "$label signature did not verify"
+        .WeakKey => "$label weak key (below 1024 bits)"
+        .TooLargeKey => "$label key exceeds 4096 bits"
+        .BadKey => "$label unusable public key"
+    }
+}
+
+// ============================================================================
+// RFC 8617 Outbound / Relay ARC Sealing
+// ============================================================================
+
+priv fn arc_alg_tag(a: dkim.Algorithm) -> str {
+    match a {
+        .RsaSha256 => "rsa-sha256"
+        .Ed25519Sha256 => "ed25519-sha256"
+    }
+}
+
+priv fn push_arc_base64(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let text = std.enc.base64_str(bytes, .Standard)
+    let at: u64 = 0
+    while at < text.len() {
+        if at > 0 { out.push_str("\r\n\t ") }
+        let end = std.num.min(at + 72, text.len())
+        out.push_str(text[at..end])
+        at = end
+    }
+}
+
+/// Generates a new RFC 8617 ARC set (`ARC-Seal`, `ARC-Message-Signature`, `ARC-Authentication-Results`)
+/// and appends it to `out` in wire order (ready to prepend ahead of `message`).
+/// Never mutates `message`, preserving all existing `DKIM-Signature` headers.
+pub fn seal_arc(
+    message: [u8],
+    setup: ArcSealSetup,
+    auth: Option<MessageAuth>,
+    now: u32,
+    mut out: std.bytes.Bytes,
+) -> ArcSealOutcome needs { dkim.Signer } fails { dkim.SignError } {
+    seal_arc_split(b"", message, setup, auth, now, mut out)?
+}
+
+/// Zero-body-copy variant of `seal_arc`: logically prepends `prefix_headers` (e.g.
+/// `Authentication-Results:` + `Received:`) ahead of `message` headers without copying
+/// `message`'s body bytes.
+pub fn seal_arc_split(
+    prefix_headers: [u8],
+    message: [u8],
+    setup: ArcSealSetup,
+    auth: Option<MessageAuth>,
+    now: u32,
+    mut out: std.bytes.Bytes,
+) -> ArcSealOutcome needs { dkim.Signer } fails { dkim.SignError } {
+    let dom = normalize_domain(setup.domain)
+    let sel = normalize_domain(setup.selector)
+    if dom.is_empty() || !dns.is_host_name(dom) || sel.is_empty() || !dns.is_host_name(sel) {
+        fail .BadSetup
+    }
+    let authserv_id = if setup.authserv_id.is_empty() { dom.clone() } else { normalize_domain(setup.authserv_id) }
+    if authserv_id.is_empty() || !dns.is_host_name(authserv_id) { fail .BadSetup }
+
+    let (_, body_at) = dkim.split_message(message) catch { _ => fail .BadMessage }
+    let hdr_buf = std.bytes.Bytes.with_capacity(prefix_headers.len + body_at + 2)
+    if !prefix_headers.is_empty() { hdr_buf.push_bytes(prefix_headers) }
+    hdr_buf.push_bytes(message[0..body_at])
+    let hdr_bytes = hdr_buf.view_of()
+    let (fields, _) = dkim.split_message(hdr_bytes) catch { _ => fail .BadMessage }
+    let slots = collect_arc_headers(hdr_bytes, fields)
+    if slots.total_found > 0 {
+        if !slots.error.is_empty() {
+            return .Skipped { reason: "existing ARC headers are malformed: ${slots.error}" }
+        }
+        if slots.max_i.to_u64() >= MAX_ARC_CHAIN {
+            return .Skipped { reason: "ARC chain already at maximum length ($MAX_ARC_CHAIN)" }
+        }
+    }
+
+    let prev_max = slots.max_i.to_u64()
+    // RFC 8617 section 5.1 step 2: MUST NOT seal a chain whose existing ARC-Seal reports cv=fail
+    // (or invalid cv= sequence).
+    for k in 1..(prev_max + 1) {
+        let .Some(s_idx) = slots.seal[k] else {
+            return .Skipped { reason: "existing ARC chain is incomplete" }
+        }
+        let sf = fields[s_idx]
+        let (_, _, _, existing_cv) = peek_arc_seal_meta(hdr_bytes[sf.from..sf.end], sf.value - sf.from)
+        let expected_existing_cv = if k == 1 { "none" } else { "pass" }
+        if existing_cv != expected_existing_cv {
+            return .Skipped { reason: "existing ARC chain already has invalid cv=$existing_cv at i=$k" }
+        }
+    }
+
+    let next_i = (prev_max + 1).to_u32()
+    let cv: str = if prev_max == 0 {
+        "none"
+    } else {
+        match auth {
+            .Some(a) => match a.arc.status {
+                .Pass => "pass"
+                .Fail | .None => {
+                    if !setup.seal_on_fail { return .Skipped { reason: "incoming ARC chain failed validation" } }
+                    "fail"
+                }
+            }
+            // Never stamp cv=fail on an existing unverified chain when inbound_auth is disabled.
+            .None => return .Skipped { reason: "existing ARC chain unverified (inbound_auth disabled)" }
+        }
+    }
+
+    let algorithm = dkim.Signer.algorithm(setup.key)?
+
+    // 1. Build ARC-Authentication-Results (i = next_i).
+    let aar = std.bytes.Bytes.with_capacity(384)
+    aar.push_str("ARC-Authentication-Results: i=")
+    aar.push_u64(next_i.to_u64())
+    aar.push_str("; ")
+    push_safe_token(mut aar, authserv_id)
+    match auth {
+        .Some(a) => push_auth_results_clauses(mut aar, a)
+        .None => aar.push_str("; none")
+    }
+    aar.push_str("\r\n")
+
+    // 2. Build ARC-Message-Signature (i = next_i) streaming the body slice directly (zero body copy).
+    let hasher = dkim.BodyHasher.new(.Relaxed)
+    hasher.update(message[body_at..message.len])
+    let body_hash = hasher.finish()
+
+    let wanted = Vec.new<str>()
+    let source_headers = if setup.headers.is_empty() { DEFAULT_ARC_HEADERS.to_vec() } else { setup.headers.clone() }
+    for h in source_headers {
+        let low = dns.to_lower(h.trim())
+        if low.is_empty() || low == "arc-seal" || wanted.contains(low) { continue }
+        wanted.push(low)
+    }
+    if !wanted.contains("from") { wanted.push("from") }
+
+    let h_names = std.bytes.Bytes.with_capacity(128)
+    let ams_hdr_data = std.bytes.Bytes.with_capacity(2048)
+    let line_len: u64 = 3
+    for name in wanted {
+        for offset in 0..fields.len() {
+            let f = fields[fields.len() - offset - 1]
+            if !dkim.has_name(hdr_bytes, f, name) { continue }
+            if !h_names.is_empty() { h_names.push_byte(':') }
+            if line_len + name.len() > 70 { h_names.push_str("\r\n\t "); line_len = 2 }
+            h_names.push_str(name)
+            line_len += name.len() + 1
+            dkim.push_field(mut ams_hdr_data, hdr_bytes, f, .Relaxed)
+        }
+    }
+    if h_names.is_empty() { h_names.push_str("from") }
+
+    let ams = std.bytes.Bytes.with_capacity(768)
+    ams.push_str("ARC-Message-Signature: i=")
+    ams.push_u64(next_i.to_u64())
+    ams.push_str("; a=")
+    ams.push_str(arc_alg_tag(algorithm))
+    ams.push_str("; c=relaxed/relaxed;\r\n\td=")
+    ams.push_str(dom)
+    ams.push_str("; s=")
+    ams.push_str(sel)
+    ams.push_str("; t=")
+    ams.push_u64(now.to_u64())
+    ams.push_str(";\r\n\th=")
+    ams.push_bytes(h_names.view_of())
+    ams.push_str(";\r\n\tbh=")
+    push_arc_base64(mut ams, body_hash)
+    ams.push_str(";\r\n\tb=")
+
+    push_relaxed_field_no_crlf(mut ams_hdr_data, ams.view_of())
+    let ams_digest = std.crypto.sha256(ams_hdr_data.view_of())
+    let ams_sig = dkim.Signer.sign(setup.key, ams_digest)?
+    push_arc_base64(mut ams, ams_sig)
+    ams.push_str("\r\n")
+
+    // 3. Build ARC-Seal (i = next_i).
+    let seal = std.bytes.Bytes.with_capacity(512)
+    seal.push_str("ARC-Seal: i=")
+    seal.push_u64(next_i.to_u64())
+    seal.push_str("; a=")
+    seal.push_str(arc_alg_tag(algorithm))
+    seal.push_str("; cv=")
+    seal.push_str(cv)
+    seal.push_str(";\r\n\td=")
+    seal.push_str(dom)
+    seal.push_str("; s=")
+    seal.push_str(sel)
+    seal.push_str("; t=")
+    seal.push_u64(now.to_u64())
+    seal.push_str(";\r\n\tb=")
+
+    // Hash prior sets j = 1..prev_max, then new AAR, new AMS, and new AS (without b= value or CRLF).
+    let seal_data = std.bytes.Bytes.with_capacity(2048)
+    for j in 1..(prev_max + 1) {
+        if slots.aar[j] is .Some(a_idx) { dkim.push_field(mut seal_data, hdr_bytes, fields[a_idx], .Relaxed) }
+        if slots.ams[j] is .Some(m_idx) { dkim.push_field(mut seal_data, hdr_bytes, fields[m_idx], .Relaxed) }
+        if slots.seal[j] is .Some(s_idx) { dkim.push_field(mut seal_data, hdr_bytes, fields[s_idx], .Relaxed) }
+    }
+    push_raw_relaxed_field(mut seal_data, aar.view_of())
+    push_raw_relaxed_field(mut seal_data, ams.view_of())
+    push_relaxed_field_no_crlf(mut seal_data, seal.view_of())
+
+    let seal_digest = std.crypto.sha256(seal_data.view_of())
+    let seal_sig = dkim.Signer.sign(setup.key, seal_digest)?
+    push_arc_base64(mut seal, seal_sig)
+    seal.push_str("\r\n")
+
+    // Prepend order: ARC-Seal, ARC-Message-Signature, ARC-Authentication-Results.
+    out.push_bytes(seal.view_of())
+    out.push_bytes(ams.view_of())
+    out.push_bytes(aar.view_of())
+    .Sealed { instance: next_i, cv }
+}
+
+priv fn push_raw_relaxed_field(mut out: std.bytes.Bytes, raw: [u8]) {
+    let colon = std.bytes.find_byte(raw, 0, raw.len, ':')
+    let name_end = colon
+    while name_end > 0 && (raw[name_end - 1] == ' ' || raw[name_end - 1] == '\t') { name_end -= 1 }
+    let val_start = std.num.min(colon + 1, raw.len)
+    dkim.push_field(mut out, raw, dkim.Field { from: 0, name_end, value: val_start, end: raw.len }, .Relaxed)
+}

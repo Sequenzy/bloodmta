@@ -231,3 +231,53 @@ int64_t blodmta_rsa_verify(uint64_t key, const uint8_t *digest, size_t digest_le
     ERR_clear_error();
     return result;
 }
+
+/* Loads an Ed25519 private key in PEM (PKCS#8) form. Returns 256 on success, < 0 on error. */
+int64_t blodmta_ed25519_load(const uint8_t *pem, size_t len, uint64_t *out) {
+    if (!out) { ERR_clear_error(); return BAD_KEY; }
+    *out = 0;
+    if (!pem || len == 0 || len > INT_MAX) { ERR_clear_error(); return BAD_KEY; }
+    BIO *bio = BIO_new_mem_buf(pem, (int)len);
+    if (!bio) { ERR_clear_error(); return FAILED; }
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL);
+    BIO_free(bio);
+    if (!key) { ERR_clear_error(); return BAD_KEY; }
+    if (!EVP_PKEY_is_a(key, "ED25519")) {
+        EVP_PKEY_free(key);
+        ERR_clear_error();
+        return NOT_RSA;
+    }
+    EVP_PKEY_CTX *check = EVP_PKEY_CTX_new(key, NULL);
+    int ok = check ? EVP_PKEY_check(check) : 0;
+    EVP_PKEY_CTX_free(check);
+    if (ok != 1) {
+        EVP_PKEY_free(key);
+        ERR_clear_error();
+        return BAD_KEY;
+    }
+    *out = (uint64_t)(uintptr_t)key;
+    ERR_clear_error();
+    return 256;
+}
+
+void blodmta_ed25519_free(uint64_t key) {
+    EVP_PKEY *pkey = (EVP_PKEY *)(uintptr_t)key;
+    if (pkey) EVP_PKEY_free(pkey);
+}
+
+/* Signs a 32-byte SHA-256 digest with Ed25519 (RFC 8463). Returns 64 on success. */
+int64_t blodmta_ed25519_sign(uint64_t key, const uint8_t *digest, size_t digest_len, uint8_t *out, size_t cap) {
+    EVP_PKEY *pkey = (EVP_PKEY *)(uintptr_t)key;
+    if (!pkey || !digest || digest_len != 32 || !out || cap < 64) { ERR_clear_error(); return FAILED; }
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    size_t sig_len = cap;
+    int64_t result = FAILED;
+    if (mctx && EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey) == 1
+            && EVP_DigestSign(mctx, out, &sig_len, digest, digest_len) == 1
+            && sig_len == 64) {
+        result = 64;
+    }
+    EVP_MD_CTX_free(mctx);
+    ERR_clear_error();
+    return result;
+}

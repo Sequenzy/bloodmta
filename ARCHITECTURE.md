@@ -20,7 +20,7 @@ real sockets.
 | `pkg/mail` | stored envelope, durable metadata, header edits, trace headers, bounce messages | `[]` |
 | `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[.Random]` |
 | `pkg/dkim` | canonicalization, signing and verification service, behind `Signer` and `Verifier` | `[]` |
-| `pkg/mailauth` | inbound SPF, DKIM, DMARC, PSL and `Authentication-Results`, no sockets | `[.Random]` |
+| `pkg/mailauth` | inbound SPF, DKIM, DMARC, ARC (RFC 8617) verify/seal, DMARC `rua`/`ruf` reports, PSL and `Authentication-Results`, no sockets | `[.Random]` |
 | `pkg/reports` | bounce classifier (linear-time NFA), VERP, AEAD tracking headers, RFC 3464/5965 parsers | `[.Random]` |
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |

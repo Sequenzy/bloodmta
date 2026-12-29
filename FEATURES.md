@@ -71,7 +71,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Offline parser](docs/mail-reports.md) for a subset of synthetic DSN and ARF reports
 - [x] [Collector-authenticated feedback import](docs/feedback.md) and reviewed suppression proposals
 - [x] [Built-in ARF feedback collection and tracking headers](docs/bounces-feedback.md)
-- [ ] Automated complaint handling and suppression
+- [x] [Automated complaint and hard-bounce suppression](docs/arc-and-complaints.md) (durable crash-safe store, TTL, O(1) intake & delivery enforcement, `/api/admin/suppression/v1`, explicit `suppressed` events)
 - [x] [Native Static injection](docs/kumo-native.md) with durable per-recipient metadata, a journal receipt and required idempotency key
 - [x] [Large HTTP submissions](docs/configuration.md#large-http-submissions) with shared upload backpressure
 - [x] [HTTP queue delivery](docs/configuration.md#http-queue-delivery) with per-domain workers, retry, bounce and expiry
@@ -102,7 +102,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] [Shared throttles (Redis), moving queues between nodes](docs/multi-node.md) (pooled non-blocking Redis client with local lease batching, `fail_local`/`strict_hold` degraded modes, `pkg/policy`/`pkg/shaping` composition, and crash-safe HTTPS queue transfer & node drain)
 - [ ] [MTA-STS, TLS-RPT daily export and DANE with a validating resolver](docs/transport-security.md) (implemented on the feature branch, pending main review)
 - [x] [SPF, DKIM and DMARC checks on inbound mail](docs/inbound-auth.md)
-- [ ] ARC (Authenticated Received Chain)
+- [x] [ARC (RFC 8617) verification & sealing and DMARC `rua`/`ruf` reporting](docs/arc-and-complaints.md)
 - [x] [HAProxy PROXY protocol and SOCKS5 egress](docs/proxy-protocol-socks5.md) (per-listener inbound PROXY v1/v2 with fail-closed `trusted_proxies` CIDRs and per-source non-blocking outbound RFC 1928/1929 SOCKS5 with auth, remote DNS, and STARTTLS)
 - [ ] Log sinks: Kafka, AMQP, NATS
 - [ ] Secrets from Vault

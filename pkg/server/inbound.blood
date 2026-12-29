@@ -69,7 +69,7 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
     if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, place) }
     if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
-    if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
+    if !s.config.report_receivers.is_empty() || !s.config.arc.is_empty() { set_report_listener(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
         close_inbound(mut s, place)
         return
@@ -220,7 +220,7 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
                 judge_sender(mut s, i)
             }
             .Rcpt { to } => {
-                judge_recipient(mut s, i, to)
+                judge_recipient(mut s, i, to, now)
                 if s.inbound[i].waiting { break }
             }
             .Message => {
@@ -257,7 +257,7 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
     if !healthy || (s.inbound[i].link.closing && is_flushed(s.inbound[i].link)) { close_inbound(mut s, i) }
 }
 
-priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } {
+priv fn judge_recipient(mut s: Server, i: u64, to: str, now: u64) needs { policy.Policy } {
     if !s.config.report_receivers.is_empty() {
         let listener = report_listener_of(s, i)
         let rx = match_report_receiver(s.config.report_receivers, listener, to)
@@ -287,6 +287,10 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
     } else if smtp.domain_of(to).is_empty() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.1.1", text: "No local mailboxes here" })
     } else if s.config.smtp_suppressed_recipients is .Some(policy_list) && recipient_blocked(policy_list, to) {
+        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Recipient suppressed" })
+    } else if s.suppression is .Some(supp) && s.config.suppression_action() == .Reject && supp.check(to, now) is .Some(entry) {
+        let sender = s.inbound[i].session.sender().address
+        emit_suppressed_event(mut s, "smtp_intake", "reject", sender, to, entry, now)
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Recipient suppressed" })
     } else if !policy.Policy.active().rcpt {
         s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
@@ -437,16 +441,45 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
     }
 }
 
-priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
+priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
     // A failed job may no longer own a body. Refuse it immediately, even
     // when the next successfully prepared message must wait for a new batch.
     if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
+    // When dynamic suppression is configured with `action = "drop"`, partition recipients ONCE
+    // before spooling/quota and emit explicit `suppressed` events only once the outcome is accepted.
+    let kept = Vec.new<str>()
+    let dropped = Vec.new<DroppedRecipient>()
+    if top is .Ok(_) {
+        if s.suppression is .Some(supp) && s.config.suppression_action() == .Drop {
+            let sender = s.inbound[w.at].session.sender().address
+            for rcpt in s.inbound[w.at].session.recipients() {
+                match supp.check(rcpt, now) {
+                    .Some(entry) => dropped.push(DroppedRecipient { sender: sender.clone(), recipient: rcpt.clone(), entry })
+                    .None => kept.push(rcpt.clone())
+                }
+            }
+            if kept.is_empty() {
+                for item in dropped {
+                    emit_suppressed_event(mut s, "smtp_intake", "drop", item.sender, item.recipient, item.entry, now)
+                }
+                if !s.auth_slots.is_empty() { clear_auth_message(mut s, w.at) }
+                if !s.tracking_ids.is_empty() && w.at < s.tracking_ids.len() { s.tracking_ids[w.at] = "" }
+                clear_inbound_policy(mut s.inbound[w.at])
+                s.inbound[w.at].waiting = false
+                s.inbound[w.at].session.accept(mut s.inbound[w.at].link.out, "Suppressed")
+                pump_inbound(mut s, w.at, now)
+                return
+            }
+        } else {
+            kept = s.inbound[w.at].session.recipients().to_vec()
+        }
+    }
     let result: Result<(), smtp.Refusal> = match top {
         .Ok(bytes) => {
-            if s.auth_slots.is_empty() {
-                store_for_login(mut s, w.at, bytes.view_of(), now)
+            if s.auth_slots.is_empty() && s.config.arc.is_empty() {
+                store_for_login(mut s, w.at, move kept, bytes.view_of(), now)
             } else {
-                store_with_auth_header(mut s, w.at, bytes.view_of(), now)
+                store_with_auth_and_arc(mut s, w.at, move kept, bytes.view_of(), now)
             }
         }
         .Err(why) => {
@@ -457,7 +490,12 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     }
     clear_inbound_policy(mut s.inbound[w.at])
     match result {
-        .Ok(_) => s.waiting.push(w)
+        .Ok(_) => {
+            for item in dropped {
+                emit_suppressed_event(mut s, "smtp_intake", "drop", item.sender, item.recipient, item.entry, now)
+            }
+            s.waiting.push(w)
+        }
         .Err(why) => {
             s.inbound[w.at].waiting = false
             let from = if s.trace_in > 0 { s.inbound[w.at].link.out.len() } else { 0 }
@@ -472,17 +510,17 @@ priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, m
     }
 }
 
-priv fn store_message(mut s: Server, i: u64, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
+priv fn store_message(mut s: Server, i: u64, move recipients: Vec<str>, top: [u8], now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let tid = take_tracking_id(mut s, i)
-    stage_client(mut s.engine, s.inbound[i], top, tid, inbound_client_port(s, i), inbound_proxy_ip(s, i), now)
+    stage_client(mut s.engine, s.inbound[i], move recipients, top, tid, inbound_client_port(s, i), inbound_proxy_ip(s, i), now)
 }
 
-priv fn stage_client(mut engine: mta.Engine, client: Inbound, top: [u8], tracking_id: str, client_port: u16, proxy_ip: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
+priv fn stage_client(mut engine: mta.Engine, client: Inbound, move recipients: Vec<str>, top: [u8], tracking_id: str, client_port: u16, proxy_ip: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let c = client.session
     let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => c.identity() }
     let campaign = match client.policy_campaign { .Some(v) => v.clone(), .None => "" }
     let m = mta.Incoming {
-        sender: c.sender().address, recipients: c.recipients().to_vec(),
+        sender: c.sender().address, recipients,
         eight_bit: c.body_is_eight_bit() || client.policy_eight_bit,
         utf8: c.sender().utf8 || client.policy_eight_bit,
         tenant, campaign, pool: client.policy_pool.clone(), routing_domain: client.policy_route.clone(), meta: client.policy_meta.clone(),
