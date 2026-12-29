@@ -59,7 +59,7 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Weighted source IP pools, EHLO name for each source
 - [x] Shaping: connections, connection rate and message rate by provider and source
 - [x] Login selects a queue tenant with a per-account recipient rate shared across SMTP workers
-- [ ] Header-selected tenants, separate queue and connection budgets
+- [x] [Header-selected tenants, separate queue, rate and connection budgets](docs/tenant-budgets-memory.md)
 - [x] Provider defaults (Gmail, Microsoft, Yahoo, Apple)
 - [x] TLS-only SMTP AUTH (PLAIN, LOGIN), IPv4 CIDR relay rules and IPv6 host matches
 - [x] Local submission API for raw UTF-8 mail, subject and text, batch recipients, validation and receipts
@@ -89,11 +89,11 @@ reviewed on `main`. Nothing else counts as done.
 - [x] Single-worker outbound connection and message buffer limits, bounded MX lookups and [idle route cleanup](docs/route-retention.md)
 - [x] [Receipt expiry and capacity checks](docs/receipt-capacity.md) for indefinite journal operation (`v12`–`v16`, up to 10,000,000 concurrent receipts) and offline event recovery
 - [x] [Static DKIM identities](docs/dkim-identities.md) and certificate verification for a fixed relay
-- [ ] Global memory accounting including outbound mail, TLS and queues
+- [x] [Global memory accounting](docs/tenant-budgets-memory.md#3-global-memory-accounting-and-softhard-limits-memory) including inbound, outbound mail, TLS, queues, body cache, and Linux RSS with soft/hard backpressure
 - [x] [Static recipient suppression](API.md#http-recipient-suppression) for new HTTP submissions
 - [x] [Static SMTP recipient suppression](docs/configuration.md#smtp-recipient-suppression) at RCPT time
+- [x] [Durable cancellation of already queued mail by recipient](docs/tenant-budgets-memory.md#4-cancel-queued-mail-by-recipient) (`POST /api/admin/cancel/v1`, recipient-scoped `/api/admin/bounce/v1`, and `tools/queue_cli.py cancel`)
 - [x] [Zero-downtime live configuration reload](docs/configuration.md#live-configuration-reload) (`POST /api/admin/reload/v1` and `SIGHUP`) for DKIM domains/keys (`[[dkim]]` and `dkim_files`), egress sources/pools, suppression/relay/auth tables, traffic shaping, and compiled `policy.Policy.on_reload` notifications with strict rollback
-- [ ] Cancellation of already queued mail by recipient
 
 ## M3: KumoMTA parity
 
