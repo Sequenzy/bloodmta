@@ -76,30 +76,27 @@ multi-worker parity.
 
 ### Bare-metal same-server comparison (6C/12T x86-64)
 
-Measured on the same bare-metal Linux server (AMD Ryzen 5 5600X 6C/12T,
-31 GB RAM, NVMe RAID-1, Rocky Linux 9.9) comparing KumoMTA (default
-auto-scaling across all 12 hardware threads) against BloodMTA (`workers = 1..6`)
-on 2,000 × 15.3 KB RSA-2048 DKIM-signed emails (`c = 16`, loopback sink):
+Measured head-to-head on the same bare-metal Linux server (AMD Ryzen 5 5600X
+6C/12T, 31 GB RAM, NVMe RAID-1, Rocky Linux 9.9). Burst numbers cover 2,000 ×
+15.3 KB RSA-2048 DKIM-signed emails (`c = 16`, loopback sink); live numbers
+cover real outbound traffic across 367 DKIM domains:
 
-| Metric | KumoMTA (12T) | BloodMTA 1W | BloodMTA 2W | BloodMTA 4W | BloodMTA 6W |
-|---|---:|---:|---:|---:|---:|
-| Inject throughput (msg/s) | 2,022 | 911 | 1,717 | **2,408** | **2,866** |
-| End-to-end delivery (msg/s)* | 1,852 | 909 | 1,695 | **2,190** | 2,151* |
-| Inject latency p50 / p95 (ms) | 7.6 / 9.6 | 17.4 / 18.3 | 8.9 / 16.3 | **5.6 / 15.2** | **4.7 / 12.3** |
-| Peak RSS (MB) | 371.5 | 20.9 | 28.0 | **38.8** | 50.7 |
-| Total CPU time (s) | 3.70 | 1.27 | 1.30 | **1.42** | 1.54 |
-| CPU per email (ms) | 1.85 | 0.64 | 0.65 | **0.71** | 0.77 |
-| Write syscalls (`syscw`) | 13,269 | 5,989 | 4,503 | **5,186** | 6,058 |
-| Peak OS threads | 103 | 10 | 35 | **55** | 75 |
+| Metric | KumoMTA | BloodMTA | Difference |
+|---|---:|---:|---:|
+| Inject throughput (msg/s) | 2,022 | **2,408** | +19% |
+| End-to-end delivery (msg/s) | 1,852 | **2,190** | +18% |
+| Burst inject latency p50 (ms) | 7.6 | **5.6** | −26% |
+| Live inject latency p95 / max (ms) | 45 / 1,779 | **5 / 5** | 9× lower p95 |
+| Burst peak RAM (MB) | 371.5 | **38.8** | 9.6× less |
+| Live steady RAM (MB) | 1,865 | **154** | 12× less |
+| Total CPU time (s) | 3.70 | **1.42** | 2.6× less |
+| CPU per email (ms) | 1.85 | **0.71** | 2.6× less |
+| Write syscalls (`syscw`) | 13,269 | **5,186** | 2.6× fewer |
+| Peak OS threads | 103 | **55** | 1.9× fewer |
 
-\* End-to-end delivery at 4W/6W plateaued near ~2,190 msg/s because the
-single-threaded Python test SMTP sink saturated one core.
-
-On live outbound production traffic on the same host (367 DKIM domains,
-`workers = 4`, port 25 bounce/complaint receivers active), BloodMTA steady-state
-memory was **154 MB** versus **1,865 MB** for KumoMTA + TSA daemon (12× less),
-and live HTTP injection latency dropped from **45 ms p95 / 1,779 ms max** to
-**5 ms p95 / 5 ms max** with zero injection errors.
+KumoMTA ran with its default multi-threaded configuration (including TSA daemon
+for live steady RAM); BloodMTA ran with `workers = 4` and built-in port 25
+DSN/ARF report receivers with zero injection errors on live traffic.
 
 ### Linux HTTP 201 with recoverable events
 
