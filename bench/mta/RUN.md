@@ -1,7 +1,8 @@
 # Running the performance gate
 
-See [the 10× results](SCALING.md) and [earlier paired runs](RESULTS.md)
-for individual measurements. To isolate RSA signing, use the
+See [the 10× results](SCALING.md), [earlier paired runs](RESULTS.md),
+and the [post-merge benchmark audit](POST_MERGE_AUDIT.md) (reproducible via
+`bench/mta/post_merge_bench.py`) for individual measurements. To isolate RSA signing, use the
 [provider and worker scaling benchmark](signing_provider.md). Measure the time
 for two signatures on spare CPUs with the [latency probe](signing_latency.md). To measure
 two-key signing through durable HTTP and SMTP, use the

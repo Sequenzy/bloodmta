@@ -65,6 +65,53 @@ priv fn run_webhook_worker(inbox: std.sync.Channel<WebhookWork>, resolver: dns.R
     }
 }
 
+priv linear struct RedisWork {
+    priv hub: server.RedisHub
+    priv cfg: cluster.RedisConfig
+}
+
+priv fn run_cluster_redis_worker(inbox: std.sync.Channel<RedisWork>, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.NativeTls } {
+    let .Ok(RedisWork { hub, cfg }) = try inbox.recv() else { return }
+    defer hub.release()
+    let ca_pem = cfg.ca_pem.clone()
+    let result = try {
+        provide { SocketTransport(stop), ossl.ClientTls(move ca_pem) } {
+            server.run_redis_worker(hub, cfg, resolver, stop)
+        }
+    }
+    if result is .Err(e) {
+        say("cluster Redis TLS context failed: ${e.why}")
+    }
+}
+
+priv linear struct XferWork {
+    priv hub: server.XferHub
+    priv ca_pem: Option<Vec<u8>>
+}
+
+priv fn run_cluster_xfer_worker(inbox: std.sync.Channel<XferWork>, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.NativeTls } {
+    let .Ok(XferWork { hub, ca_pem }) = try inbox.recv() else { return }
+    defer hub.release()
+    let result = try {
+        provide { SocketTransport(stop), ossl.ClientTls(move ca_pem) } {
+            server.run_xfer_worker(hub, resolver, stop)
+        }
+    }
+    if result is .Err(e) {
+        say("cluster transfer TLS context failed: ${e.why}")
+    }
+}
+
+priv fn cluster_worker_count(cfg: Option<cluster.ClusterConfig>) -> u64 {
+    let .Some(c) = cfg else { return 0 }
+    let n = 0u64
+    if c.redis is .Some(_) { n += 1 }
+    if !c.xfer_token.is_empty() { n += 1 }
+    n
+}
+
 /// Runs the server loop until a signal arrives at `watcher` and connections drain.
 @inline priv fn run_server_loop(mut s: server.Server, reserved: u64, listen: str, messages: u64,
     watcher: std.sys.SignalWatcher, config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing) -> u8
@@ -146,14 +193,15 @@ priv fn run_webhook_worker(inbox: std.sync.Channel<WebhookWork>, resolver: dns.R
     res
 }
 
-priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, messages: u64,
+priv fn serve_with_background(move s: server.Server, reserved: u64, listen: str, messages: u64,
     watcher: std.sys.SignalWatcher, move hubs: Vec<server.WebhookHub>, move mon: Option<server.WebhookMonitor>,
-    webhook_cfgs: Vec<webhook.EndpointConfig>, resolver_cfg: dns.ResolverConfig,
-    auth_on: bool, auth_w: u64, psl: mailauth.Psl, stop: std.sync.Atomic<bool>,
+    webhook_cfgs: Vec<webhook.EndpointConfig>, move redis_hub: Option<server.RedisHub>, redis_cfg: Option<cluster.RedisConfig>,
+    move xfer_hub: Option<server.XferHub>, xfer_ca: Option<Vec<u8>>,
+    resolver_cfg: dns.ResolverConfig, auth_on: bool, auth_w: u64, psl: mailauth.Psl, stop: std.sync.Atomic<bool>,
     config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing) -> u8
     needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, ossl.Native, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
     let wh_count = hubs.len()
-    let wh_inbox = std.sync.Channel.new<WebhookWork>(wh_count)
+    let wh_inbox = std.sync.Channel.new<WebhookWork>(std.num.max(wh_count, 1))
     let idx = 0u64
     for hub in move hubs {
         let ep = webhook_cfgs[idx].clone()
@@ -166,17 +214,48 @@ priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, m
         }
         idx += 1
     }
+    let has_redis = redis_hub is .Some(_) && redis_cfg is .Some(_)
+    let redis_inbox = std.sync.Channel.new<RedisWork>(1)
+    if move redis_hub is .Some(rh) {
+        if redis_cfg is .Some(rc) {
+            match redis_inbox.try_send(RedisWork { hub: move rh, cfg: rc.clone() }) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let RedisWork { hub: dropped, .. } = move item
+                    dropped.release()
+                }
+            }
+        } else { rh.release() }
+    }
+    let has_xfer = xfer_hub is .Some(_)
+    let xfer_inbox = std.sync.Channel.new<XferWork>(1)
+    if move xfer_hub is .Some(xh) {
+        match xfer_inbox.try_send(XferWork { hub: move xh, ca_pem: xfer_ca.clone() }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let XferWork { hub: dropped, .. } = move item
+                dropped.release()
+            }
+        }
+    }
     let wh_flush = std.sync.Atomic.new(false)
-    let wh_stop = std.sync.Atomic.new(false)
+    let bg_stop = std.sync.Atomic.new(false)
     let left: u64 = 0
     let finish_failed = false
     let code: u8 = 0
     scope {
         let wh_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..wh_count {
-            wh_tasks.push_linear(fork { run_webhook_worker(wh_inbox, resolver_cfg, wh_flush, wh_stop) })
+            wh_tasks.push_linear(fork { run_webhook_worker(wh_inbox, resolver_cfg, wh_flush, bg_stop) })
         }
-        code = run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop, config_path, baseline, ring)
+        let cl_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if has_redis {
+            cl_tasks.push_linear(fork { run_cluster_redis_worker(redis_inbox, resolver_cfg, bg_stop) })
+        }
+        if has_xfer {
+            cl_tasks.push_linear(fork { run_cluster_xfer_worker(xfer_inbox, resolver_cfg, bg_stop) })
+        }
+        code = run_loop_with_delivery(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop, config_path, baseline, ring)
         match try s.finish() {
             .Ok(n) => left = n
             .Err(why) => {
@@ -192,13 +271,24 @@ priv fn serve_with_webhooks(move s: server.Server, reserved: u64, listen: str, m
                     std.sys.Clock.sleep(std.time.millis(20))
                 }
             }
-            wh_stop.store(true, .Release)
-            std.sync.Channel.close(wh_inbox)
         }
+        bg_stop.store(true, .Release)
+        std.sync.Channel.close(wh_inbox)
+        std.sync.Channel.close(redis_inbox)
+        std.sync.Channel.close(xfer_inbox)
         std.Vec.drain_with(move wh_tasks) { move t => std.tasks.Task.join_ok(move t) }
+        std.Vec.drain_with(move cl_tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.close_drain(move wh_inbox) { move item =>
         let WebhookWork { hub: dropped, .. } = move item
+        dropped.release()
+    }
+    std.sync.Channel.close_drain(move redis_inbox) { move item =>
+        let RedisWork { hub: dropped, .. } = move item
+        dropped.release()
+    }
+    std.sync.Channel.close_drain(move xfer_inbox) { move item =>
+        let XferWork { hub: dropped, .. } = move item
         dropped.release()
     }
     match move mon { .Some(m) => m.release(), .None => {} }
@@ -213,9 +303,13 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
         settings.server.reuse_relay = true
     }
     let webhook_cfgs = settings.server.webhooks.clone()
+    let cl_w = cluster_worker_count(settings.server.cluster)
+    let redis_cfg: Option<cluster.RedisConfig> = if settings.server.cluster is .Some(c) { c.redis.clone() } else { .None }
+    let xfer_ca: Option<Vec<u8>> = if settings.server.cluster is .Some(c) { c.xfer_ca_pem.clone() } else { .None }
     let auth_on = settings.server.has_inbound_auth()
-    let (lookup_w, auth_w) = worker_widths(settings.smart_host is .None, auth_on, webhook_cfgs.len())
-    let reserved: u64 = lookup_w + auth_w + webhook_cfgs.len()
+    let channels = webhook_cfgs.len() + settings.server.delivery_workers() + cl_w
+    let (lookup_w, auth_w) = worker_widths(settings.smart_host is .None, auth_on, channels)
+    let reserved: u64 = lookup_w + auth_w + channels
     let Settings { server: config, engine, spool: dir, resolver: resolver_cfg, psl, .. } = move settings
     if auth_on && auth_w == 0 {
         if move shaping_handle is .Some(sh) { sh.release() }
@@ -223,6 +317,7 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
     }
     let listen = std.text.join(config.listen, ", ")
     if config.api is .Some(api) { let port = api.port; listen.push(", HTTP 127.0.0.1:$port") }
+    if config.cluster is .Some(c) && !c.xfer_listen.is_empty() { listen.push(", HTTPS ${c.xfer_listen}") }
     let placed = server.delivery_plan(config, reserved)
     if config.api is .Some(api) && api.auto_placement && !placed.is_empty() {
         let signers = placed.len() - 1
@@ -243,12 +338,16 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
     if report.lost_data() { say("WARNING: the spool is damaged, accepted mail may be missing. ${report.damage.len()} damaged parts") }
     for d in report.damage { say("spool damage: $d") }
     let (hubs, mon) = s.take_webhook_hubs()
-    if !hubs.is_empty() {
-        return serve_with_webhooks(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, resolver_cfg, auth_on, auth_w, psl, stop, config_path, baseline, ring)
+    let redis_hub = s.take_redis_hub()
+    let xfer_hub = s.take_xfer_hub()
+    if !hubs.is_empty() || redis_hub is .Some(_) || xfer_hub is .Some(_) {
+        return serve_with_background(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, move redis_hub, redis_cfg, move xfer_hub, xfer_ca, resolver_cfg, auth_on, auth_w, psl, stop, config_path, baseline, ring)
     }
     for hub in move hubs { hub.release() }
     match move mon { .Some(m) => m.release(), .None => {} }
-    let code = run_loop_with_auth(mut s, reserved, listen, report.messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop, config_path, baseline, ring)
+    if move redis_hub is .Some(rh) { rh.release() }
+    if move xfer_hub is .Some(xh) { xh.release() }
+    let code = run_loop_with_delivery(mut s, reserved, listen, report.messages, watcher, auth_on, auth_w, resolver_cfg, psl, stop, config_path, baseline, ring)
     let left = s.finish() catch { why => { say("stopped, but the last results could not be saved, some mail may be sent twice: $why"); return 1 } }
     say("stopped, $left messages stay in the spool")
     code
@@ -256,7 +355,8 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
 
 /// Serves with MX lookups on background tasks.
 priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>, move shaping_handle: Option<shaping.Handle>, config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, ossl.Native, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Journal, policy.Policy } {
-    let (width, _) = worker_widths(true, settings.server.has_inbound_auth(), settings.server.webhooks.len())
+    let cl_w = cluster_worker_count(settings.server.cluster)
+    let (width, _) = worker_widths(true, settings.server.has_inbound_auth(), settings.server.webhooks.len() + settings.server.delivery_workers() + cl_w)
     if width == 0 {
         if move shaping_handle is .Some(sh) { sh.release() }
         say("cannot start an MX worker within the system thread limit"); return 1
@@ -268,12 +368,19 @@ priv fn serve_with_lookups(move settings: Settings, watcher: std.sys.SignalWatch
     let answers = std.sync.Channel.new<server.Found>(LOOKUP_SLOTS)
     let config = settings.resolver.clone()
     let allow_local = settings.allow_local
+    let options = settings.transport.clone()
+    let policies = std.sync.Shared.new_mutex<server.PolicyCache>(server.PolicyCache.new())
+    defer std.sync.Shared.release_mutex(move policies)
     let code: u8 = provide { SocketTransport(stop) } {
         scope {
             // Not `par_for`: that runs only as many at once as there are CPUs.
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for i in 0..width {
-                workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width)) })
+                if options.sts || options.rpt || config.dane != .Off {
+                    workers.push_linear(fork { policy_worker(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width), options, policies, stop) })
+                } else {
+                    workers.push_linear(fork { look_up_forever(jobs, answers, config, allow_local, portion(CACHE_SIZE, i, width)) })
+                }
             }
             let code = provide { BackgroundLookup(jobs, answers) } { serve(move settings, watcher, stop, move shaping_handle, config_path, baseline, ring) }
             // A lookup in progress could take many seconds more, and nobody waits for it now.
@@ -333,17 +440,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             defer ring.release()
             stamp_dkim_generation(mut settings.server.signing, ring.generation())
             provide { ossl.LiveRsaSigner(ring) } {
-                let wh_len = settings.server.webhooks.len()
+                let wh_len = settings.server.webhooks.len() + settings.server.delivery_workers()
+                let cl_len = cluster_worker_count(settings.server.cluster)
                 let direct_mx = host is .None
                 let auth_on = settings.server.has_inbound_auth()
-                let min_carriers: u64 = wh_len + 2 + (if direct_mx { 1 } else { 0 }) + (if auth_on { 1 } else { 0 })
-                if wh_len > 0 && std.tasks.Tasks.carrier_limit() < min_carriers {
-                    let msg = "cannot start $wh_len webhook worker(s) within the system thread limit (need at least $min_carriers carriers)"
+                let min_carriers: u64 = wh_len + cl_len + 2 + (if direct_mx { 1 } else { 0 }) + (if auth_on { 1 } else { 0 })
+                if (wh_len > 0 || cl_len > 0) && std.tasks.Tasks.carrier_limit() < min_carriers {
+                    let msg = "cannot start background workers within the system thread limit (need at least $min_carriers carriers)"
                     if json { return diagnostic(false, "config_invalid", msg) }
                     say(msg)
                     return 1
                 }
-                let (lookup_w, auth_w) = worker_widths(direct_mx, auth_on, wh_len)
+                let (lookup_w, auth_w) = worker_widths(direct_mx, auth_on, wh_len + cl_len)
                 if direct_mx && lookup_w == 0 {
                     let msg = "cannot start an MX worker within the system thread limit"
                     if json { return diagnostic(false, "config_invalid", msg) }
@@ -356,7 +464,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                     say(msg)
                     return 1
                 }
-                if server.placement_problem(settings.server.api, lookup_w + auth_w + wh_len) is .Some(problem) {
+                if server.placement_problem(settings.server.api, lookup_w + auth_w + wh_len + cl_len) is .Some(problem) {
                     if json { return diagnostic(false, "config_invalid", problem) }
                     say(problem)
                     return 1
@@ -367,6 +475,26 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                             secure.Failed { why } => {
                                 if json { return diagnostic(false, "tls_identity", "Cannot load webhook CA bundle") }
                                 say("webhook \"${ep.name}\" ca_file cannot be used: $why")
+                                return 1
+                            }
+                        }
+                    }
+                }
+                if settings.server.cluster is .Some(cc) {
+                    if cc.xfer_ca_pem is .Some(ca) {
+                        ossl.validate_ca_bundle(ca) catch {
+                            secure.Failed { why } => {
+                                if json { return diagnostic(false, "tls_identity", "Cannot load cluster xfer CA bundle") }
+                                say("cluster.xfer_ca_file cannot be used: $why")
+                                return 1
+                            }
+                        }
+                    }
+                    if cc.redis is .Some(rc) && rc.ca_pem is .Some(ca) {
+                        ossl.validate_ca_bundle(ca) catch {
+                            secure.Failed { why } => {
+                                if json { return diagnostic(false, "tls_identity", "Cannot load cluster Redis CA bundle") }
+                                say("cluster.redis.ca_file cannot be used: $why")
                                 return 1
                             }
                         }

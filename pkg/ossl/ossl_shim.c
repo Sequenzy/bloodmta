@@ -45,7 +45,7 @@ static int no_password(char *buf, int size, int writing, void *arg) {
     return -1;
 }
 
-static int64_t keep_rsa(EVP_PKEY *key, uint64_t *out) {
+static int64_t keep_rsa(EVP_PKEY *key, uint32_t is_private, uint64_t *out) {
     if (!key) return BAD_KEY;
     int bits = EVP_PKEY_get_bits(key);
     int64_t result = !EVP_PKEY_is_a(key, "RSA") ? NOT_RSA
@@ -55,6 +55,13 @@ static int64_t keep_rsa(EVP_PKEY *key, uint64_t *out) {
     if (result < 0) {
         EVP_PKEY_free(key);
         return result;
+    }
+    EVP_PKEY_CTX *check = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
+    int valid = check && (is_private ? EVP_PKEY_check(check) : EVP_PKEY_public_check_quick(check)) == 1;
+    EVP_PKEY_CTX_free(check);
+    if (!valid) {
+        EVP_PKEY_free(key);
+        return BAD_KEY;
     }
     rsa_key *held = calloc(1, sizeof(*held));
     if (!held) { EVP_PKEY_free(key); return FAILED; }
@@ -121,6 +128,9 @@ static void choose_signer(rsa_key *held) {
         if (i > 0 && dt_ours < dt_theirs) ++wins;
     }
     EVP_PKEY_CTX_free(ctx);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    OPENSSL_cleanse(a, sizeof(a));
+    OPENSSL_cleanse(b, sizeof(b));
     if (ok && wins > (TURNS - 1) / 2) { held->slots[0].fast = state; return; }
     fast_state_free(state);
     fast_key_free(held->fast);
@@ -130,22 +140,15 @@ static void choose_signer(rsa_key *held) {
 
 /* Reads a PEM key, private or public. Returns its size in bits. */
 int64_t blodmta_rsa_load(const uint8_t *pem, size_t len, uint32_t is_private, uint64_t *out) {
+    if (!out) { ERR_clear_error(); return BAD_KEY; }
     *out = 0;
-    if (len == 0 || len > INT_MAX) return BAD_KEY;
+    if (!pem || len == 0 || len > INT_MAX) { ERR_clear_error(); return BAD_KEY; }
     BIO *bio = BIO_new_mem_buf(pem, (int)len);
     if (!bio) { ERR_clear_error(); return FAILED; }
     EVP_PKEY *key = is_private ? PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL)
                                : PEM_read_bio_PUBKEY(bio, NULL, no_password, NULL);
     BIO_free(bio);
     if (key && is_private && EVP_PKEY_is_a(key, "RSA")) {
-        EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new(key, NULL);
-        int ok = vctx && EVP_PKEY_private_check(vctx) == 1;
-        EVP_PKEY_CTX_free(vctx);
-        if (!ok) {
-            EVP_PKEY_free(key);
-            ERR_clear_error();
-            return BAD_KEY;
-        }
         EVP_PKEY_CTX *sctx = context(key, 1);
         if (!sctx) {
             EVP_PKEY_free(key);
@@ -154,7 +157,7 @@ int64_t blodmta_rsa_load(const uint8_t *pem, size_t len, uint32_t is_private, ui
         }
         EVP_PKEY_CTX_free(sctx);
     }
-    int64_t result = keep_rsa(key, out);
+    int64_t result = keep_rsa(key, is_private, out);
 #ifdef RSA_FAST
     if (result > 0 && is_private) choose_signer((rsa_key *)(uintptr_t)*out);
 #endif
@@ -244,7 +247,9 @@ int64_t blodmta_rsa_sign(uint64_t key, const uint8_t *digest, size_t digest_len,
 /* Returns 1 for a good signature, 0 for a bad one. */
 int64_t blodmta_rsa_verify(uint64_t key, const uint8_t *digest, size_t digest_len, const uint8_t *sig, size_t sig_len) {
     rsa_key *held = (rsa_key *)(uintptr_t)key;
-    EVP_PKEY_CTX *ctx = held && digest_len == 32 ? context(held->pkey, 0) : NULL;
+    if (!held || !digest || digest_len != 32) { ERR_clear_error(); return FAILED; }
+    if (!sig || sig_len == 0) { ERR_clear_error(); return 0; }
+    EVP_PKEY_CTX *ctx = context(held->pkey, 0);
     int ok = ctx ? EVP_PKEY_verify(ctx, sig, sig_len, digest, digest_len) : -1;
     int64_t result = ctx ? (ok == 1) : FAILED;
     EVP_PKEY_CTX_free(ctx);
