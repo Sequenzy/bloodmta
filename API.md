@@ -10,12 +10,16 @@ credential. See [static DKIM profiles](docs/dkim-identities.md) and
 [retained events](#retained-event-journal) for additional opt-in settings.
 
 For KumoMTA clients, enable [native Static injection](docs/kumo-native.md)
-to post raw MIME to `/api/inject/v1` with a journal account. The separate
+to post raw MIME to `/api/inject/v1` with a journal account, or enable
+[native templates](docs/templates.md) (`templates = true`) for MiniJinja
+templates, structured MIME content, per-recipient substitutions, and
+crash-safe deferred body generation directly on both `/api/inject/v1` and
+`/v1/submissions`. The separate
 [Python adapter](docs/kumo-static.md) also supports a single-recipient
 [MIME builder](docs/kumo-builder.md) and opt-in
-[simple substitutions](docs/kumo-substitutions.md). Both paths require
-a bearer token and a stable key. Both confirm a durable receipt before
-returning HTTP 200, even with a zero deferred-generation counter.
+[simple substitutions](docs/kumo-substitutions.md). All paths require
+a bearer token and a stable key, and confirm a durable receipt before
+returning HTTP 200/201, even with a zero deferred-generation counter.
 Keep the original path for recovery because the adapter hashes translated JSON.
 
 ## What we learned from KumoMTA
@@ -38,7 +42,7 @@ response cannot infer the original result from those counts alone.
 |---|---|---|
 | Discover how to submit | Read limits and supported content through `GET /v1/capabilities` | One account per listener |
 | Check a request first | `POST /v1/validate` checks parsing and policy and exercises the configured DKIM keys | No DNS, delivery, free-space or future capacity guarantee |
-| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply | Shared content only. Personalization requires separate requests. No deferred generation queue |
+| Send to a group | One accepted batch, IDs in recipient order, no silent partial success in the reply; opt-in `api.templates` supports multi-recipient Jinja/Static personalization, structured MIME, and crash-safe deferred generation | Deferred generation requires eager mode if `on_message` must change routing labels |
 | Resolve a lost response | Look up a durable key and compare `request_sha256` with the exact body | Interrupted writes can require operator reconciliation |
 | Observe deliveries | Inspect a receipt's remaining entries, match IDs to JSON events and read Prometheus gauges. Optional retained journals (`v10`/`v11`, and legacy `v8`/`v9`) support [live admin reads](docs/live-events.md) and offline export | One reader per relay. A crash can lose stdout events. Older layouts cannot reconstruct every verdict |
 | Manage queued mail | An optional admin token permits inspection, suspension, bounce and label changes | Temporary rules persist until removed or expired. Assigned work can still finish. No live trace or routing changes |
@@ -136,7 +140,9 @@ the identical bytes with the same key. The CLI exposes this as `retry_after_seco
 
 By default each HTTP/1.1 connection serves one request. Supply Host, Content-Length and
 `Content-Type: application/json` for POST. Headers may occupy 8 KiB and the UTF-8 request
-body 1 MiB. The server rejects duplicate framing headers, transfer encodings, Expect and
+body 1 MiB by default. See [large HTTP submissions](docs/configuration.md#large-http-submissions)
+for `api.max_request_bytes` (up to 40 MiB) and retryable 503 `inbound_busy`.
+The server rejects duplicate framing headers, transfer encodings, Expect and
 bytes following a complete request in the same buffer. It allows up to 16 connections and
 sets a ten-second deadline starting at accept. Excess connections can close without a reply.
 
@@ -152,9 +158,19 @@ section with exactly one nonempty From field and a blank line before the body. A
 with `subject` and `text` produces UTF-8 plain text addressed to undisclosed recipients.
 Each line may occupy up to 998 bytes. LF becomes CRLF. Bare CR, NUL, malformed headers,
 unknown properties and repeated JSON keys fail validation. A missing Date and Message-ID
-are added before signing. Normalized message bytes including Date, multiplied by the number
-of recipients, must fit in 32 MiB. Queue records have separate space for trace, signatures
+are added before signing. Raw MIME headers must fit in 1 MiB. For two or more
+recipients, normalized message bytes including Date multiplied by recipient count
+must fit in 32 MiB. A single recipient uses the configured message limit. Queue records have separate space for trace, signatures
 and envelope metadata.
+
+With `templates = true` in `[api]`, `/v1/submissions`, `/v1/validate`, and
+(when `journal_receipts = true`) `/api/inject/v1` also accept bounded
+MiniJinja/Static templates, `global_substitutions` (and `substitutions` on
+`/api/inject/v1`), per-recipient `name` and `substitutions`, structured MIME
+`content` (`from`, `reply_to`, `subject`, `text_body`, `html_body`,
+`amp_html_body`, `headers`, `attachments`), and `deferred_generation`. Plain
+raw-body and `{"subject", "text"}` requests stay on the existing zero-overhead
+fast path. See [templates and deferred generation](docs/templates.md).
 
 With `queue_labels = true` in `[api]`, a trusted client may also specify
 `queue_tenant` and `queue_campaign` as [queue labels](docs/queue-admin.md).
@@ -163,6 +179,13 @@ to the request. The client keeps the metadata. `queue_signing_domain`
 asserts an exact customer signing domain. It cannot select another signer.
 These four fields are rejected when labels are off. They all participate
 in the receipt hash.
+
+Only the native Static route accepts [`recipients[].metadata`](docs/kumo-native.md#recipient-metadata).
+Its bearer token and idempotency key are mandatory on loopback. Each recipient's
+durable `meta` accompanies delivery events and [HTTP queue deliveries](docs/configuration.md#http-queue-delivery).
+
+For event-only bounce and expiry reporting without a retained journal, see
+[`api.suppress_dsn`](docs/configuration.md#http-failure-reporting).
 
 ## Submission and recovery
 
@@ -664,8 +687,9 @@ returns 503 `queue_unavailable`. Only retry the read if `retryable` is true.
 `GET /v1/health` returns JSON with `live` and `ready`. Readiness is false on detected spool
 damage at startup, the last failed commit or receipt write, exhausted receipt capacity,
 a full retained journal or a detected failure writing the event log. It describes local state only.
-`GET /v1/metrics` returns Prometheus text gauges for held messages, SMTP connections by
-direction, SMTP input buffer bytes and their limit, and receipt count. Neither endpoint
+`GET /v1/metrics` returns Prometheus text gauges for held messages, connections by
+direction (including active HTTP deliveries), SMTP input bytes plus HTTP upload
+reservations and their shared limit, and receipt count. Neither endpoint
 includes message content or credentials. The metric prefix retains its original spelling.
 
 | Gauge | Meaning |

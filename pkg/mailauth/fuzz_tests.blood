@@ -1,0 +1,212 @@
+/// Fuzzing tests for SPF, DKIM (signature + key record + canonicalization),
+/// DMARC (TXT record + RFC 5322 From parser), PSL, and Authentication-Results.
+namespace mailauth
+
+@derive(Copy)
+priv struct FzRng { priv s: u64 }
+
+priv fn fz_next(mut r: FzRng) -> u64 {
+    r.s = std.hash.mix64(r.s.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    r.s
+}
+
+priv fn fz_pick(mut r: FzRng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    fz_next(mut r) % n
+}
+
+priv fn fz_mutate(mut r: FzRng, seed: [u8], tokens: [[u8]], max_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(seed.len + 64, max_len))
+    out.push_bytes(seed[0..std.num.min(seed.len, max_len)])
+    let ops = 1 + fz_pick(mut r, 6)
+    for _ in 0..ops {
+        let len = out.len()
+        match fz_pick(mut r, 6) {
+            0 => if len > 0 {
+                let idx = fz_pick(mut r, len)
+                out.set(idx, out.byte(idx) ^ (1u8 << fz_pick(mut r, 8).to_u8()))
+            }
+            1 => if len > 0 {
+                out.set(fz_pick(mut r, len), (fz_next(mut r) & 0xFF).to_u8())
+            }
+            2 => if tokens.len > 0 && len < max_len {
+                let tok = tokens[fz_pick(mut r, tokens.len)]
+                let take = std.num.min(tok.len, max_len - len)
+                let at = fz_pick(mut r, len + 1)
+                let next = std.bytes.Bytes.with_capacity(len + take)
+                next.push_bytes(out.view_range(0, at))
+                next.push_bytes(tok[0..take])
+                next.push_bytes(out.view_range(at, len))
+                out = move next
+            }
+            3 => if len > 1 {
+                let a = fz_pick(mut r, len)
+                let span = 1 + fz_pick(mut r, std.num.min(len - a, 16))
+                let next = std.bytes.Bytes.with_capacity(len - span)
+                next.push_bytes(out.view_range(0, a))
+                next.push_bytes(out.view_range(a + span, len))
+                out = move next
+            }
+            4 => if len > 0 && len < max_len {
+                let a = fz_pick(mut r, len)
+                let take = std.num.min(1 + fz_pick(mut r, std.num.min(len - a, 16)), max_len - len)
+                let copy = out.view_range(a, a + take).to_vec()
+                out.push_bytes(copy.view_of())
+            }
+            _ => if len > 0 { out.truncate(fz_pick(mut r, len)) }
+        }
+    }
+    out
+}
+
+priv layer FzNullDns(): dns.Transport {
+    fn exchange(server: str, query: [u8], question: dns.Question, tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { dns.TransportError } {
+        if server.is_empty() && query.len == 0 && question.name.is_empty() && tcp && timeout_ms == 0 { fail .TimedOut }
+        fail .Failed
+    }
+    fn now_ms() -> u64 { 1000 }
+    fn fresh_id() -> u16 { 1 }
+}
+
+priv layer FzNullVerifier(): dkim.Verifier {
+    fn verify_rsa_sha256(public_key_der: [u8], digest: [u8], signature: [u8]) -> dkim.KeyCheck {
+        if public_key_der.len == 0 && digest.len == 0 && signature.len == 0 { return .BadKey }
+        .BadSignature
+    }
+    fn verify_ed25519_sha256(public_key: [u8], digest: [u8], signature: [u8]) -> dkim.KeyCheck {
+        if public_key.len == 0 && digest.len == 0 && signature.len == 0 { return .BadKey }
+        .BadSignature
+    }
+}
+
+priv const FZ_SPF_SEEDS: [[u8]; 5] = [
+    b"v=spf1 ip4:192.0.2.0/24 ip6:2001:db8::/32 a:mx.example.org/24//64 mx -all",
+    b"v=spf1 include:_spf.example.org exists:%{i}._spf.%{d} redirect=other.example.org",
+    b"v=spf1 ptr:example.org exp=explain.%{d} ~all",
+    b"v=spf1 +a/24 ?mx//64 -ip4:192.0.2.1 -all",
+    b"v=spf1 %{l1r+-}.%{s}.%{o}.%{h}.example.org -all",
+]
+
+priv const FZ_SPF_TOKENS: [[u8]; 12] = [
+    b"v=spf1 ", b"ip4:", b"ip6:", b"include:", b"exists:", b"redirect=", b"%{", b"}", b"//", b" -all",
+    b"\xC3\xA9", b"\xE4\xB8\xAD",
+]
+
+test "fuzz spf record and macro parser" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0x59F0_0001) }
+    // Regression: non-ASCII / multi-byte UTF-8 inputs straddling byte 6 must fail cleanly, never trap.
+    assert (try parse_spf_record("\u{00E9}\u{00E9}\u{00E9}\u{00E9}")) is .Err(_)
+    assert (try parse_spf_record("a\u{00E9}\u{00E9}\u{00E9}")) is .Err(_)
+    assert (try parse_spf_record("v=spf1 \u{4E2D} -all")) is .Err(_)
+    for i in 0..350u64 {
+        let wire = fz_mutate(mut rng, FZ_SPF_SEEDS[i % FZ_SPF_SEEDS.len], FZ_SPF_TOKENS, 512)
+        if (try std.text.from_utf8_slice(wire.view_of())) is .Ok(rec) {
+            let _ = try parse_spf_record(rec)
+            let _ = try validate_macro_string(rec, i % 2 == 0)
+            let _ = try validate_domain_spec(rec)
+        }
+    }
+}
+
+priv const FZ_DKIM_MSG_SEEDS: [[u8]; 3] = [
+    b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.org; s=s1; h=from:subject; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA\r\nFrom: ann@example.org\r\nSubject: test\r\n\r\n",
+    b"DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; d=example.org; s=ed1; i=@sub.example.org; l=5; t=100; x=200; h=From; bh=AAAA; b=BBBB\r\nFrom: ann@example.org\r\n\r\nhello\r\n",
+    b"DKIM-Signature: v=1;\r\n\ta=rsa-sha256; d=example.org; s=s1; q=dns/txt; h=from; bh=AAAA; b=BBBB\r\nFrom: ann@example.org\r\n\r\nbody\r\n",
+]
+
+priv const FZ_DKIM_KEY_SEEDS: [[u8]; 3] = [
+    b"v=DKIM1; k=rsa; h=sha256; s=email; t=y:s; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQ==",
+    b"v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    b"v=DKIM1; p=",
+]
+
+priv const FZ_DKIM_TOKENS: [[u8]; 10] = [
+    b"v=1;", b"a=rsa-sha256;", b"d=example.org;", b"s=s1;", b"h=from;", b"bh=", b"b=", b"c=relaxed/relaxed;", b";", b"\r\n\t",
+]
+
+test "fuzz dkim signature, key record, and dkim canonicalizer" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0xD11A_0002) }
+    provide { std.sys.Random.Fixed, FzNullDns, FzNullVerifier } {
+        let cache = dns.Cache.new(32)?
+        let res = dns.ResolverConfig { servers: ["127.0.0.1"] }
+        for i in 0..300u64 {
+            let msg = fz_mutate(mut rng, FZ_DKIM_MSG_SEEDS[i % FZ_DKIM_MSG_SEEDS.len], FZ_DKIM_TOKENS, 2048)
+            let _ = verify_dkim(mut cache, res, msg.view_of(), 150, 4)
+            let _ = dkim.verify(msg.view_of(), 0, { _, _, _, _, _ => false })
+            let _ = try dkim.split_message(msg.view_of())
+
+            let key = fz_mutate(mut rng, FZ_DKIM_KEY_SEEDS[i % FZ_DKIM_KEY_SEEDS.len], FZ_DKIM_TOKENS, 512)
+            let _ = try parse_dkim_key_record(key.view_of())
+        }
+    }
+}
+
+priv const FZ_DMARC_SEEDS: [[u8]; 3] = [
+    b"v=DMARC1; p=reject; sp=quarantine; adkim=s; aspf=r; pct=50; fo=1; ri=3600; rua=mailto:d@example.org",
+    b"v=DMARC1; p=none; np=reject; psd=n; ruf=mailto:f@example.org",
+    b"v=DMARC1; p=quarantine; unknown=ignored;",
+]
+
+priv const FZ_FROM_SEEDS: [[u8]; 5] = [
+    b"From: Ann <ann@example.org>\r\n\r\nhi",
+    b"From: \"Quoted, (comment) <fake@bad.test>\" <ann@example.org>\r\n\r\nhi",
+    b"From: (nested (comment)) ann@example.org (tail)\r\n\r\nhi",
+    b"From: Team: a@example.org, b@example.org;\r\n\r\nhi",
+    b"From: <@route.example.net:ann@example.org>\r\n\r\nhi",
+]
+
+priv const FZ_FROM_TOKENS: [[u8]; 10] = [
+    b"(", b")", b"\"", b"\\", b"<", b">", b"@", b":", b";", b",",
+]
+
+test "fuzz dmarc record, rfc5322 from parser, auth-results, and psl" (seed: u64) {
+    let rng = FzRng { s: std.hash.mix64(seed ^ 0xDAA0_0003) }
+    let psl = Psl.builtin()
+    for i in 0..300u64 {
+        let d_wire = fz_mutate(mut rng, FZ_DMARC_SEEDS[i % FZ_DMARC_SEEDS.len], FZ_DKIM_TOKENS, 512)
+        let _ = try parse_dmarc_record(d_wire.view_of(), i % 2 == 0)
+
+        let f_wire = fz_mutate(mut rng, FZ_FROM_SEEDS[i % FZ_FROM_SEEDS.len], FZ_FROM_TOKENS, 1024)
+        let _ = try extract_from_domain(f_wire.view_of())
+
+        // Forged Authentication-Results stripping (both copy and in-place must agree)
+        let ar_seed = b"Authentication-Results: (c) mx.example.org; spf=pass\r\nFrom: a@example.org\r\n\r\nhi"
+        let ar_wire = fz_mutate(mut rng, ar_seed, FZ_FROM_TOKENS, 1024)
+        let copy_res = strip_forged_auth_results(ar_wire.view_of(), "mx.example.org")
+        let inplace = ar_wire.clone()
+        let changed = strip_forged_auth_results_in_place(mut inplace, "mx.example.org")
+        match copy_res {
+            .Some(expected) => assert changed && std.bytes.eq(expected.view_of(), inplace.view_of())
+            .None => assert !changed && std.bytes.eq(ar_wire.view_of(), inplace.view_of())
+        }
+    }
+
+    let psl_seed = b"// comment\nco.uk\n*.ck\n!www.ck\n// ===BEGIN PRIVATE DOMAINS===\nexample.org\n"
+    let psl_tokens: [[u8]; 5] = [b"\n", b"*.", b"!", b"// ", b"."]
+    for i in 0..150u64 {
+        let p_wire = fz_mutate(mut rng, psl_seed, psl_tokens, 512)
+        if (try std.text.from_utf8_slice(p_wire.view_of())) is .Ok(text) {
+            if (try Psl.parse(text, i % 2 == 0)) is .Ok(custom) {
+                let _ = custom.organizational_domain("a.b.co.uk")
+            }
+            let _ = psl.organizational_domain(text)
+        }
+    }
+}
+
+test "fuzz mailauth adversarial nesting and oversized inputs" {
+    // Deeply nested RFC 5322 comments in From header must finish in O(N).
+    let nasty_from = std.bytes.Bytes.with_capacity(18_000)
+    nasty_from.push_str("From: ")
+    for _ in 0..4000 { nasty_from.push_byte('(') }
+    for _ in 0..4000 { nasty_from.push_byte(')') }
+    nasty_from.push_str(" a@example.org\r\n\r\nhi")
+    assert extract_from_domain(nasty_from.view_of())? == "example.org"
+
+    // Oversized >16 KiB From header is rejected cleanly.
+    let huge_from = std.bytes.Bytes.with_capacity(17_000)
+    huge_from.push_str("From: ")
+    for _ in 0..16_500 { huge_from.push_byte(' ') }
+    huge_from.push_str("a@example.org\r\n\r\nhi")
+    assert (try extract_from_domain(huge_from.view_of())) is .Err(_)
+}

@@ -1,0 +1,503 @@
+/// Deterministic end-to-end network-failure simulation across inbound SMTP sessions,
+/// the durable MTA engine, a faulty DNS transport (timeouts, truncated UDP, TCP fallback
+/// failures, malformed replies, partitions), and outbound SMTP client sessions over
+/// arbitrary byte splits and abrupt TCP resets.
+namespace mta
+
+@derive(Copy)
+priv struct NfRng { priv s: u64 }
+
+priv fn nf_next(mut r: NfRng) -> u64 {
+    r.s = std.hash.mix64(r.s.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    r.s
+}
+
+priv fn nf_pick(mut r: NfRng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    nf_next(mut r) % n
+}
+
+priv struct NfDnsState {
+    priv rng: NfRng
+    priv partitioned: bool
+    priv calm: bool
+    priv clock_ms: u64
+    priv faults_injected: u64
+}
+
+priv service NfDnsCtl {
+    fn set_mode(partitioned: bool, calm: bool);
+    fn seed(s: u64);
+    fn faults() -> u64;
+}
+
+priv fn nf_dns_name(name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for label in name.split(".") {
+        if label.is_empty() { continue }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+    out
+}
+
+priv fn nf_dns_reply(id: u16, name: str, kind: dns.Kind, flags: u16, answers: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(id)
+    out.push_u16_be(flags)
+    out.push_u16_be(1)
+    out.push_u16_be(answers)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_bytes(nf_dns_name(name).view_of())
+    let code: u16 = match kind { .A => 1, .Aaaa => 28, .Mx => 15, .Txt => 16, .Ptr => 12, .Tlsa => 52 }
+    out.push_u16_be(code)
+    out.push_u16_be(1)
+    out
+}
+
+priv fn nf_dns_push_rr(mut out: std.bytes.Bytes, owner: str, rtype: u16, rdata: [u8]) {
+    out.push_bytes(nf_dns_name(owner).view_of())
+    out.push_u16_be(rtype)
+    out.push_u16_be(1)
+    out.push_u32_be(60)
+    out.push_u16_be(rdata.len.to_u16())
+    out.push_bytes(rdata)
+}
+
+priv fn nf_dns_exchange(mut st: NfDnsState, q: dns.Question, tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { dns.TransportError } {
+    if st.partitioned {
+        st.faults_injected += 1
+        st.clock_ms += timeout_ms.to_u64()
+        fail .TimedOut
+    }
+    if !st.calm {
+        match nf_pick(mut st.rng, 10) {
+            0 => { st.faults_injected += 1; st.clock_ms += timeout_ms.to_u64(); fail .TimedOut }
+            1 => { st.faults_injected += 1; fail .Failed }
+            2 => if !tcp {
+                // Truncated UDP forces TCP fallback.
+                st.faults_injected += 1
+                return nf_dns_reply(q.id, q.name, q.kind, 0x8380, 0)
+            }
+            3 => {
+                // Malformed packet with compression pointer loop / truncated header.
+                st.faults_injected += 1
+                let bad = nf_dns_reply(q.id, q.name, q.kind, 0x8180, 1)
+                let pos = bad.len()
+                bad.push_u16_be((0xC000 | pos).to_u16())
+                return bad
+            }
+            4 => {
+                // SERVFAIL (temporary server error, never NXDOMAIN).
+                st.faults_injected += 1
+                return nf_dns_reply(q.id, q.name, q.kind, 0x8182, 0)
+            }
+            _ => {}
+        }
+    }
+    if q.kind == .Mx {
+        let pkt = nf_dns_reply(q.id, q.name, q.kind, 0x8180, 1)
+        let rdata = std.bytes.Bytes.new()
+        rdata.push_u16_be(10)
+        rdata.push_bytes(nf_dns_name("mx.${q.name}").view_of())
+        nf_dns_push_rr(mut pkt, q.name, 15, rdata.view_of())
+        return pkt
+    }
+    if q.kind == .A {
+        let pkt = nf_dns_reply(q.id, q.name, q.kind, 0x8180, 1)
+        nf_dns_push_rr(mut pkt, q.name, 1, [192u8, 0, 2, 10])
+        return pkt
+    }
+    nf_dns_reply(q.id, q.name, q.kind, 0x8180, 0)
+}
+
+priv layer FaultDns(): dns.Transport, NfDnsCtl {
+    let state: std.sync.Shared<std.sync.Mutex<NfDnsState>> = std.sync.Shared.new_mutex<NfDnsState>(NfDnsState {
+        rng: NfRng { s: 1 }, partitioned: false, calm: false, clock_ms: 1000, faults_injected: 0,
+    })
+    fn exchange(server: str, query: [u8], question: dns.Question, tcp: bool, timeout_ms: u32) -> std.bytes.Bytes fails { dns.TransportError } {
+        let _ = (server.len(), query.len)
+        let got: Result<std.bytes.Bytes, dns.TransportError> = .Err(.Failed)
+        std.sync.Shared.with_mutex(state, { mut st => got = try nf_dns_exchange(mut st, question, tcp, timeout_ms) })
+        match move got { .Ok(b) => b, .Err(e) => fail e }
+    }
+    fn now_ms() -> u64 {
+        let t = 0u64
+        std.sync.Shared.with_mutex(state, { mut st => t = st.clock_ms })
+        t
+    }
+    fn fresh_id() -> u16 {
+        let id = 1u16
+        std.sync.Shared.with_mutex(state, { mut st => id = (nf_next(mut st.rng) & 0xFFFF).to_u16() })
+        id
+    }
+    fn set_mode(partitioned: bool, calm: bool) {
+        std.sync.Shared.with_mutex(state, { mut st => st.partitioned = partitioned; st.calm = calm })
+    }
+    fn seed(s: u64) {
+        std.sync.Shared.with_mutex(state, { mut st => st.rng = NfRng { s }; st.faults_injected = 0 })
+    }
+    fn faults() -> u64 {
+        let n = 0u64
+        std.sync.Shared.with_mutex(state, { mut st => n = st.faults_injected })
+        n
+    }
+}
+
+priv struct DeliveredMail {
+    priv key: str
+    priv body: std.bytes.Bytes
+}
+
+/// Drives one inbound SMTP transaction over arbitrary byte chunks (DATA or BDAT),
+/// optionally injecting an abrupt TCP reset before the final `250 OK`.
+/// Returns `true` only when the sender actually received `250` after durable commit.
+priv fn nf_submit_inbound(
+    mut e: Engine,
+    mut rng: NfRng,
+    id_num: u64,
+    recipient: str,
+    payload: [u8],
+    use_bdat: bool,
+    drop_mid_tx: bool,
+    now: u32,
+) -> bool needs { spool.Hardware, std.sys.Fs, policy.Policy } {
+    let out = std.bytes.Bytes.new()
+    let cfg = smtp.ServerConfig { hostname: "mx.example.org", max_message: 1_048_576 }
+    let sess = smtp.Session.new(move cfg, false, mut out)
+
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("EHLO sender.example.org\r\nMAIL FROM:<ann@example.org>\r\nRCPT TO:<$recipient>\r\n")
+    if use_bdat {
+        let split = payload.len / 2
+        wire.push_str("BDAT $split\r\n")
+        wire.push_bytes(payload[0..split])
+        wire.push_str("BDAT ${payload.len - split} LAST\r\n")
+        wire.push_bytes(payload[split..payload.len])
+    } else {
+        wire.push_str("DATA\r\n")
+        smtp.push_data(mut wire, payload)
+    }
+    wire.push_str("QUIT\r\n")
+
+    let limit = if drop_mid_tx {
+        // Cut off strictly before the final message terminator so no 250 can ever be emitted.
+        let cut_max = if wire.len() > 14 { wire.len() - 14 } else { 1 }
+        1 + nf_pick(mut rng, cut_max)
+    } else {
+        wire.len()
+    }
+
+    let pos: u64 = 0
+    let acked = false
+    for _ in 0..4096 {
+        let ev = sess.step(mut out)
+        match ev {
+            .NeedInput => {
+                if pos >= limit { break }
+                // Slow 1-byte or small random TCP segmentation
+                let step = if nf_pick(mut rng, 4) == 0 { 1 } else { 1 + nf_pick(mut rng, 29) }
+                let end = std.num.min(pos + step, limit)
+                sess.feed(wire.view_range(pos, end))
+                pos = end
+            }
+            .Mail | .Rcpt { .. } => sess.accept(mut out, "OK")
+            .Message => {
+                let inc = Incoming {
+                    sender: sess.sender().address,
+                    recipients: sess.recipients().to_vec(),
+                    eight_bit: sess.body_is_eight_bit(),
+                    helo: sess.helo_name(),
+                    client_ip: "192.0.2.5",
+                    protocol: sess.protocol(),
+                }
+                if (try e.accept(inc, b"", sess.body(), now)) is .Ok(_) && (try e.commit(now)) is .Ok(_) {
+                    sess.accept(mut out, "Queued-$id_num")
+                    acked = true
+                } else {
+                    sess.refuse(mut out, smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Try later" })
+                }
+            }
+            .StartTls => sess.tls_started()
+            .Close => break
+        }
+    }
+    if drop_mid_tx { assert !acked }
+    acked
+}
+
+/// Simulates one outbound SMTP delivery attempt over arbitrary byte chunks with
+/// optional fault injection: TCP reset mid-handshake, mid-envelope, mid-DATA/BDAT,
+/// slow 1-byte replies, or ambiguous reset right after `.` before `250`.
+priv fn nf_deliver_attempt(
+    mut e: Engine,
+    mut rng: NfRng,
+    site: u32,
+    move m: Outbound,
+    calm: bool,
+    partitioned: bool,
+    mut received: Vec<DeliveredMail>,
+    mut net_faults: u64,
+    now: u32,
+) needs { policy.Policy } {
+    if partitioned {
+        net_faults += 1
+        e.interrupted(move m, "mx.example.net", "partitioned", now)
+        e.closed(site)
+        return
+    }
+    // Fault modes: 0=drop before 220, 1=drop mid-EHLO, 2=drop mid-MAIL/RCPT,
+    // 3=drop mid-DATA, 4=ambiguous drop after DATA kept before 250, 5+=healthy (possibly slow 1-byte).
+    let fault = if calm { 9 } else { nf_pick(mut rng, 10) }
+    if fault == 0 {
+        net_faults += 1
+        e.interrupted(move m, "mx.example.net", "reset before greeting", now)
+        e.closed(site)
+        return
+    }
+
+    let c = smtp.Client.new("mx.example.org", .Off, false)
+    let client_out = std.bytes.Bytes.new()
+    let server_out = std.bytes.Bytes.new()
+    let srv_cfg = smtp.ServerConfig { hostname: "mx.example.net", max_message: 1_048_576 }
+    let srv = smtp.Session.new(move srv_cfg, false, mut server_out)
+
+    let rcpt_key = m.message.recipient.clone()
+    let sender_addr = m.message.sender.clone()
+    let eight_bit = m.message.eight_bit
+    let utf8 = m.message.utf8
+    let body = m.bytes.view_range(m.body_from, m.bytes.len()).to_vec()
+    let pending: Option<Outbound> = .Some(move m)
+    let sent_envelope = false
+    let server_got_msg = false
+    let server_body = std.bytes.Bytes.new()
+
+    let step_budget = match fault {
+        1 => 2u64   // reset mid-EHLO
+        2 => 4u64   // reset mid-MAIL/RCPT
+        3 => 6u64   // reset mid-DATA
+        _ => 4096u64
+    }
+
+    for turn in 0..step_budget {
+        // Move server -> client in small/1-byte chunks
+        if !server_out.is_empty() {
+            let chunk = if fault == 5 { 1 } else { 1 + nf_pick(mut rng, 24) }
+            let take = std.num.min(chunk, server_out.len())
+            c.feed(server_out.view_range(0, take))
+            server_out.consume(take)
+        }
+        // Step client
+        let cev = c.step(mut client_out)
+        match move cev {
+            .NeedInput => {}
+            .Ready => {
+                if !sent_envelope {
+                    sent_envelope = true
+                    c.send(smtp.Outgoing {
+                        sender: sender_addr.clone(),
+                        recipient: rcpt_key.clone(),
+                        size: body.len(),
+                        eight_bit,
+                        utf8,
+                    }, mut client_out)
+                } else {
+                    c.quit(mut client_out)
+                }
+            }
+            .SendBody => c.push_body(body.view_of(), mut client_out)
+            .Delivered { reply: rep } => {
+                if std.mem.replace(mut pending, .None) is .Some(msg) { e.delivered(move msg, rep) }
+                e.closed(site)
+                break
+            }
+            .Refused { reply: rep } => {
+                if std.mem.replace(mut pending, .None) is .Some(msg) { e.refused(move msg, "mx.example.net", rep, now) }
+                e.closed(site)
+                break
+            }
+            .Down { why } => {
+                if std.mem.replace(mut pending, .None) is .Some(msg) { e.interrupted(move msg, "mx.example.net", why, now) }
+                e.closed(site)
+                break
+            }
+            .StartTls => {
+                if std.mem.replace(mut pending, .None) is .Some(msg) { e.interrupted(move msg, "mx.example.net", "unexpected tls", now) }
+                e.closed(site)
+                break
+            }
+        }
+        // Move client -> server in small chunks
+        if !client_out.is_empty() {
+            let take = std.num.min(1 + nf_pick(mut rng, 31), client_out.len())
+            srv.feed(client_out.view_range(0, take))
+            client_out.consume(take)
+        }
+        // Step remote SMTP server
+        let sev = srv.step(mut server_out)
+        match sev {
+            .NeedInput => {}
+            .Mail | .Rcpt { .. } => srv.accept(mut server_out, "OK")
+            .Message => {
+                server_got_msg = true
+                server_body.clear()
+                server_body.push_bytes(srv.body())
+                if fault == 4 {
+                    // Ambiguous fault: remote server durably kept the message, then TCP RST
+                    // dropped the 250 reply! BloodMTA must retry without losing the mail.
+                    net_faults += 1
+                    break
+                }
+                srv.accept(mut server_out, "Kept")
+            }
+            .StartTls => srv.tls_started()
+            .Close => break
+        }
+        let _ = turn
+    }
+
+    if server_got_msg {
+        received.push(DeliveredMail { key: rcpt_key, body: move server_body })
+    }
+    if std.mem.replace(mut pending, .None) is .Some(msg) {
+        net_faults += 1
+        e.interrupted(move msg, "mx.example.net", "tcp reset", now)
+        e.closed(site)
+    }
+}
+
+test "network simulation: resets, partitions, DNS failures, and slow peers never lose or corrupt mail" (seed: u64) {
+    provide { spool.Hardware, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, policy.Default, FaultDns } {
+        let rng = NfRng { s: std.hash.mix64(seed ^ 0x4E7F_A017) }
+        NfDnsCtl.seed(std.hash.mix64(seed ^ 0xD45F_A017))
+        let now: u32 = START
+        let now_ms: u64 = now.to_u64() * 1000
+
+        let cfg = Settings {
+            hostname: "mx.example.org",
+            retry: queue.RetryPolicy { first: 10, longest: 60, max_age: 100_000_000 },
+            limits: queue.Limits { max_connections: 4, backoff_ms: 1000, longest_backoff_ms: 5000 },
+        }
+        let cache = dns.Cache.new(128)?
+        let res_cfg = dns.ResolverConfig { servers: ["192.0.2.53", "192.0.2.54"], timeout_ms: 500, attempts: 2, deadline_ms: 2000 }
+        let (e, report) = Engine.open("/q", cfg, 11, now)?
+        assert !report.lost_data()
+
+        // Expected SHA-256 of the user payload for every acknowledged (250) recipient.
+        let promised = Map.new<str, [u8; 32]>()
+        let aborted = std.Set.new<str>()
+        let received = Vec.new<DeliveredMail>()
+        let net_faults: u64 = 0
+
+        // Phase 1: submit 36 messages (mix of DATA, BDAT, clean, and mid-tx dropped resets)
+        // while alternating DNS partitions, outbound partitions, and mid-protocol TCP resets.
+        for i in 0..36u64 {
+            let partitioned = i >= 10 && i < 20
+            NfDnsCtl.set_mode(partitioned, false)
+
+            let rcpt = "u$i@d${i % 4}.example.net"
+            let payload = std.bytes.Bytes.new()
+            payload.push_str("From: ann@example.org\r\nTo: $rcpt\r\nSubject: netfault-$i\r\n\r\n")
+            payload.push_str(".leading-dot-check-$i\r\n..double-dot-$i\r\n")
+            for k in 0..(4 + (i % 7)) { payload.push_str("line-$i-$k-payload-integrity\r\n") }
+
+            let drop = (i % 4) == 3
+            let use_bdat = (i % 3) == 1
+            let acked = nf_submit_inbound(mut e, mut rng, i, rcpt, payload.view_of(), use_bdat, drop, now)
+            if drop {
+                assert !acked
+                let _ = aborted.insert(rcpt.clone())
+            } else {
+                assert acked
+                promised.insert(rcpt.clone(), std.crypto.sha256(payload.view_of()))
+            }
+
+            // Route any unresolved queues through the faulty DNS transport.
+            e.advance(now)
+            while e.unresolved() is .Some((q, domain)) {
+                match try dns.delivery_route(mut cache, res_cfg, domain, nf_next(mut rng), now, true) {
+                    .Ok(route) => e.routed(q, route, now)
+                    .Err(.Temporary { why }) => e.unroutable(q, .Temporary { why }, now)
+                    .Err(_) => assert false // Network/DNS faults must NEVER look like permanent NXDOMAIN/NullMX!
+                }
+            }
+
+            // Attempt outbound delivery under active network faults/partitions.
+            while e.connect(now_ms) is .Some((site, _)) {
+                if partitioned || nf_pick(mut rng, 5) == 0 {
+                    net_faults += 1
+                    e.connect_failed(site, "connection refused/reset", now_ms)
+                    continue
+                }
+                e.connected(site)
+                if e.take(site, now_ms) is .Send { message } {
+                    nf_deliver_attempt(mut e, mut rng, site, move message, false, partitioned, mut received, mut net_faults, now)
+                } else {
+                    e.closed(site)
+                }
+            }
+            let _ = try e.commit(now)
+            now += 5
+            now_ms = now.to_u64() * 1000
+        }
+
+        // Phase 2: Heal DNS and network partitions, then drain the queue cleanly.
+        NfDnsCtl.set_mode(false, true)
+        let rounds: u64 = 0
+        while e.held() > 0 && rounds < 2000 {
+            rounds += 1
+            e.advance(now)
+            while e.unresolved() is .Some((q, domain)) {
+                let route = dns.delivery_route(mut cache, res_cfg, domain, nf_next(mut rng), now, true) catch { _ => { assert false; break } }
+                e.routed(q, route, now)
+            }
+            while e.connect(now_ms) is .Some((site, _)) {
+                e.connected(site)
+                if e.take(site, now_ms) is .Send { message } {
+                    nf_deliver_attempt(mut e, mut rng, site, move message, true, false, mut received, mut net_faults, now)
+                } else {
+                    e.closed(site)
+                }
+            }
+            let _ = try e.commit(now)
+            let _ = try e.tidy(now)
+            if e.wake_ms() is .Some(at) {
+                now_ms = std.num.max(now_ms + 1000, at)
+                now = (now_ms / 1000).to_u32()
+            } else {
+                now += 1
+                now_ms = now.to_u64() * 1000
+            }
+        }
+        assert e.held() == 0
+        e.close(now)?
+
+        // Verify all invariants:
+        // 1. Faults actually occurred on both DNS and SMTP paths.
+        assert net_faults > 0 && NfDnsCtl.faults() > 0
+        // 2. Zero aborted/reset inbound transactions ever leaked into delivery.
+        for item in received {
+            assert !aborted.contains(item.key)
+        }
+        // 3. Every promised (250 OK) message arrived byte-for-byte intact (exact suffix SHA-256).
+        for i in 0..36u64 {
+            if (i % 4) == 3 { continue }
+            let rcpt = "u$i@d${i % 4}.example.net"
+            let want_hash = promised.get(rcpt)?
+            let marker = std.bytes.of_str("From: ann@example.org\r\nTo: $rcpt\r\n")
+            let matched = false
+            for item in received {
+                if item.key != rcpt { continue }
+                let raw = item.body.view_of()
+                let at = std.bytes.find(raw, 0, raw.len, marker)
+                assert at < raw.len
+                let user_part = raw[at..raw.len]
+                assert std.bytes.eq(std.crypto.sha256(user_part), want_hash)
+                matched = true
+            }
+            assert matched
+        }
+    }
+}

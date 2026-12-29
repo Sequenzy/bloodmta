@@ -26,6 +26,8 @@ pub struct Config {
     pub smtp_suppressed_recipients: Option<RecipientPolicy> = .None
     /// Optional per-listener inbound SPF, DKIM and DMARC verification. Off by default.
     pub inbound_auth: Vec<ListenerAuth> = []
+    /// Optional per-listener HAProxy PROXY protocol (v1/v2) enforcement. Off by default.
+    pub proxy_protocol: Vec<ListenerProxyProtocol> = []
     /// Optional bounce classifier for SMTP refusals, deferrals, expiry and OOB DSNs.
     pub classifier: Option<reports.Classifier> = .None
     /// Optional VERP configuration for outbound rewriting and inbound decoding.
@@ -50,14 +52,20 @@ pub struct Config {
     /// Signatures to add, chosen by the domain of the sender.
     pub signing: Vec<dkim.Setup> = []
     pub signing_policy: str = ""
+    /// Fingerprint of the ordered DKIM policy for deferred-template signing even without v6 sign_on_delivery.
+    pub deferred_signing_policy: str = ""
     pub outbound_tls: OutboundTls = .Opportunistic
     /// Our addresses to send from. The engine's pools use their names.
     pub sources: Vec<Source> = []
+    /// Exact routing domains that use HTTP in place of SMTP.
+    pub http_delivery: Vec<HttpDelivery> = []
     /// Optional remote webhook endpoints for committed mail events.
     pub webhooks: Vec<webhook.EndpointConfig> = []
     /// Fixed relay name and address, for enriching smart-host webhook events.
     pub smart_host_name: str = ""
     pub smart_host_addr: str = ""
+    /// Optional multi-node cluster coordination (Redis shared throttles & queue transfers).
+    pub cluster: Option<cluster.ClusterConfig> = .None
 }
 
 pub struct Source {
@@ -68,6 +76,8 @@ pub struct Source {
     pub ipv6: Option<std.sys.Ipv6Addr> = .None
     /// The name to greet with, which should belong to the address.
     pub ehlo: str
+    /// Optional outbound SOCKS5 proxy configuration (RFC 1928 / RFC 1929).
+    pub socks5: Option<Socks5Config> = .None
 }
 
 /// How mail leaves.
@@ -101,6 +111,7 @@ pub service Lookup {
 pub struct Found {
     pub queue: u32
     pub result: Result<dns.Route, dns.NoRoute>
+    pub policy_events: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// A write contains one or more complete newline-terminated JSON records.
@@ -147,6 +158,7 @@ priv struct Inbound {
     /// Pending recipient address for async Hook 1 (`on_rcpt`).
     priv pending_rcpt: str = ""
     /// Hook 2 (`on_message`) outputs attached to the current message.
+    priv policy_route: str = ""
     priv policy_meta: Vec<mail.Meta> = []
     priv policy_tenant: Option<str> = .None
     priv policy_campaign: Option<str> = .None
@@ -156,6 +168,7 @@ priv struct Inbound {
 }
 
 priv struct Target {
+    priv host_index: u64 = 0
     priv name: str
     priv address: std.sys.SocketAddr
     /// Our own address to use.
@@ -172,6 +185,8 @@ priv struct Outbound {
     priv ehlo: str
     priv site: u32
     priv targets: Vec<Target>
+    priv security: Vec<dns.TransportPolicy> = []
+    priv reported: bool = false
     priv at: u64
     /// The TCP connection is not up yet.
     priv dialing: bool
@@ -237,11 +252,25 @@ pub linear struct Server {
     priv receipt_error: bool = false
     /// Once the event stream has a gap, later successful writes cannot repair it.
     priv event_log_failed: bool = false
+    priv tls_events: std.bytes.Bytes = std.bytes.Bytes.new()
     /// One shared stdout stream across all SMTP workers in dispatch mode.
     priv worker_log_failure: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
     /// Optional runtime handle for TOML traffic shaping (inspection, reload, metrics, events).
     priv shaping: Option<shaping.Handle> = .None
     priv shaping_version: u64 = 0
+    /// Optional multi-node shared throttle and queue transfer state (`.None`/empty when unconfigured).
+    priv throttle: Option<cluster.ThrottleHandle> = .None
+    priv redis_wake: Option<std.sync.Sink<u8>> = .None
+    priv redis_rx: Option<std.sync.Channel<u8>> = .None
+    priv xfer_dedup: Option<cluster.XferDedup> = .None
+    priv xfer_jobs: Vec<XferJob> = []
+    priv xfer_inflight: u64 = 0
+    priv xfer_draining: bool = false
+    priv xfer_work_tx: Option<std.sync.Sink<XferWorkItem>> = .None
+    priv xfer_work_rx: Option<std.sync.Channel<XferWorkItem>> = .None
+    priv xfer_done_rx: Option<std.sync.Channel<XferWorkResult>> = .None
+    priv xfer_done_tx: Option<std.sync.Sink<XferWorkResult>> = .None
+    priv xfer_metrics: XferMetrics = XferMetrics {}
     priv inbound: Vec<Inbound>
     priv adopted: u64 = 0
     priv inbound_bytes: u64 = 0
@@ -286,10 +315,20 @@ pub linear struct Server {
     priv raw: std.bytes.Bytes
     /// Lookups that have not ended.
     priv looking: u64
+    priv delivering: u64 = 0
+    priv delivery_pool: Option<DeliveryPool> = .None
     priv auth_pool: Option<AuthPool> = .None
     priv auth_slots: Vec<InboundAuthSlot> = []
     priv authenticating: u64 = 0
     priv auth_counter: u64 = 0
+    priv proxy_slots: Vec<ProxySlot> = []
+    priv socks5_slots: Vec<Socks5Slot> = []
+    priv proxy_accepted: u64 = 0
+    priv proxy_rejected_untrusted: u64 = 0
+    priv proxy_rejected_invalid: u64 = 0
+    priv proxy_rejected_timeout: u64 = 0
+    priv socks5_connected: u64 = 0
+    priv socks5_failed: u64 = 0
     priv report_store: Option<ReportStore> = .None
     priv report_listeners: Vec<u64> = []
     priv tracking_ids: Vec<str> = []
@@ -330,6 +369,9 @@ priv fn seconds(ms: u64) -> u32 { (ms / 1000).to_u32() }
 
 /// Opens the spool and starts to listen.
 pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) -> (Server, spool.Report) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, std.sys.Random, policy.Policy } fails { StartError } {
+    if !config.http_delivery.is_empty() && (config.worker != 0 || !valid_delivery_routes(config)) {
+        fail .Spool { why: .BadOption }
+    }
     let outbound_slot: u64 = 0
     if config.max_outbound > 0 || config.max_outbound_bytes > 0 {
         if config.worker != 0 || config.max_message > MAX_MESSAGE || config.max_outbound > 1_000_000 { fail .Spool { why: .BadOption } }
@@ -343,6 +385,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     let salt_bytes = std.sys.Random.bytes(16) catch { _ => fail .Listen { kind: .Invalid } }
     let now = now_ms()
     settings.max_stored = config.max_message + HEADROOM
+    settings.max_message = config.max_message
     settings.worker_id = config.worker
     if settings.classifier is .None && config.classifier is .Some(c) { settings.classifier = .Some(c.clone()) }
     if settings.verp is .None && config.verp is .Some(v) { settings.verp = .Some(v.clone()) }
@@ -376,6 +419,7 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
     }
     if config.api is .Some(a) {
         let max_allowed = if a.journal_receipts { spool.MAX_PROOFS } else { spool.LEGACY_MAX_PROOFS }
+        if a.max_request_bytes < 1024 || a.max_request_bytes > MAX_REQUEST_BYTES { fail .Spool { why: .BadOption } }
         if a.max_receipts == 0 || a.max_receipts > max_allowed { fail .Spool { why: .BadOption } }
     }
     if event_bytes > 0 && (event_bytes < min_event_journal_bytes(settings.reserved_journal) || event_bytes > MAX_EVENT_JOURNAL_BYTES ||
@@ -405,6 +449,9 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
         }
         settings.signing_policy = config.signing_policy.clone()
     } else { settings.signing_policy = "" }
+    settings.deferred_signing_policy = if !config.deferred_signing_policy.is_empty() {
+        config.deferred_signing_policy.clone()
+    } else { config.signing_policy.clone() }
     if settings.journal {
         if config.worker != 0 || config.api is .Some(a) && a.group_receipts { fail .Spool { why: .BadOption } }
         settings.recent_slots = 64
@@ -448,6 +495,33 @@ pub fn Server.start(move config: Config, dir: str, move settings: mta.Settings) 
         else { s.receipt_count = open_receipts(dir, s.receipts) catch { std.sys.IoError { kind, .. } => { s.stop_now(); fail .Receipts { kind } } } }
         listen_on(mut s, address, API_LISTENER) catch { why => { s.stop_now(); fail why } }
     }
+    if s.config.cluster is .Some(cc) {
+        if !cc.xfer_listen.is_empty() {
+            if !secure.Tls.can_accept() { s.stop_now(); fail .Spool { why: .BadOption } }
+            let xaddr = cc.xfer_listen.clone()
+            listen_on(mut s, xaddr, XFER_LISTENER) catch { why => { s.stop_now(); fail why } }
+        }
+        if cc.xfer_token_sha256 is .Some(_) {
+            let dedup = cluster.XferDedup.new(cluster.MAX_XFER_DEDUP) catch { std.sys.IoError { kind, .. } => { s.stop_now(); fail .Listen { kind } } }
+            s.xfer_dedup = .Some(move dedup)
+        }
+        if !cc.xfer_token.is_empty() {
+            let wch = std.sync.Channel.new<XferWorkItem>(std.num.max(cc.xfer_concurrency * 2, 8))
+            let dch = std.sync.Channel.new<XferWorkResult>(std.num.max(cc.xfer_concurrency * 2, 8))
+            if std.mem.replace(mut s.xfer_work_tx, .Some(wch.sink())) is .Some(old) { std.sync.Sink.release(move old) }
+            if std.mem.replace(mut s.xfer_work_rx, .Some(move wch)) is .Some(old) { std.sync.Channel.close(old); std.sync.Channel.release(move old) }
+            if std.mem.replace(mut s.xfer_done_tx, .Some(dch.sink())) is .Some(old) { std.sync.Sink.release(move old) }
+            if std.mem.replace(mut s.xfer_done_rx, .Some(move dch)) is .Some(old) { std.sync.Channel.close(old); std.sync.Channel.release(move old) }
+        }
+        if cc.redis is .Some(rcfg) {
+            let th = cluster.ThrottleHandle.new(rcfg) catch { std.sys.IoError { kind, .. } => { s.stop_now(); fail .Listen { kind } } }
+            s.engine.use_throttle(th.share())
+            let rch = std.sync.Channel.new<u8>(1)
+            if std.mem.replace(mut s.redis_wake, .Some(rch.sink())) is .Some(old) { std.sync.Sink.release(move old) }
+            if std.mem.replace(mut s.redis_rx, .Some(move rch)) is .Some(old) { std.sync.Channel.close(old); std.sync.Channel.release(move old) }
+            if std.mem.replace(mut s.throttle, .Some(move th)) is .Some(old) { old.release() }
+        }
+    }
     sync_initial_webhook_acks(mut s) catch { why => { s.stop_now(); fail why } }
     (move s, report)
 }
@@ -477,4 +551,4 @@ pub fn Server.port(s: Server, i: u64) -> u16 needs { std.sys.Net } { with_fd(s.l
 pub fn Server.held(s: Server) -> u64 { s.engine.held() }
 
 /// Open connections, in and out.
-pub fn Server.connections(s: Server) -> (u64, u64) { (s.inbound.len() - s.free_inbound.len(), s.outbound.len() - s.free_outbound.len()) }
+pub fn Server.connections(s: Server) -> (u64, u64) { (s.inbound.len() - s.free_inbound.len(), s.outbound.len() - s.free_outbound.len() + s.delivering) }
