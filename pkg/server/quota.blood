@@ -57,6 +57,25 @@ priv fn check_quota(quotas: Vec<Quota>, username: str, recipients: u64, now_ms: 
     .None
 }
 
+/// Direct O(1) quota check at `index` (used by Map-indexed per-tenant intake buckets).
+priv fn check_quota_at(quotas: Vec<Quota>, index: u64, recipients: u64, now_ms: u64) -> Option<Debit> fails { OverQuota } {
+    if index >= quotas.len() { return .None }
+    let q = quotas[index]
+    let count = q.rate.count.to_u64()
+    if count == 0 { return .None }
+    if recipients > count { fail .Split { max: q.rate.count } }
+    let period = q.rate.per_ms.to_u64()
+    let cost = recipients * period
+    let elapsed = std.num.min(now_ms.saturating_sub(q.at_ms), period)
+    let available = std.num.min(q.credit.saturating_add(elapsed * count), period * count)
+    if available < cost {
+        let refill_ms = (cost - available - 1) / count + 1
+        let wait_ms = q.at_ms.saturating_sub(now_ms).saturating_add(refill_ms)
+        fail .Wait { seconds: (wait_ms - 1) / 1000 + 1 }
+    }
+    .Some(Debit { index, credit: available - cost, at_ms: std.num.max(now_ms, q.at_ms) })
+}
+
 /// Charge only after staging succeeds. A later disk failure may leave the
 /// outcome uncertain, so it cannot safely refund a staged submission.
 priv fn charge_quota(mut quotas: Vec<Quota>, debit: Option<Debit>) {
@@ -83,26 +102,39 @@ pub fn Server.use_login_budget(mut s: Server, budget: std.sync.Shared<std.sync.M
     match move old { .Some(previous) => std.sync.Shared.release_mutex(move previous), .None => {} }
 }
 
-priv fn store_for_login(mut s: Server, i: u64, move recipients: Vec<str>, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock, policy.Policy } {
+priv fn store_for_login(mut s: Server, i: u64, move recipients: Vec<str>, top: [u8], now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Fs, std.sys.Clock, policy.Policy } {
     // Recheck after DATA or BDAT, including asynchronous signing completions.
     if s.event_log_failed || worker_log_failed(s) { return .Err(refusal_for(.Busy)) }
+    if s.config.memory.hard_limit > 0 && memory_intake_blocked(mut s, now) {
+        return .Err(smtp.Refusal { code: 452, enhanced: "4.3.1", text: "Memory limit exceeded, try again later" })
+    }
+    let tenant_debit: Option<Debit> = if s.engine.tenants_enabled() {
+        let vis_tenant = visible_tenant_name(resolved_smtp_tenant(s.inbound[i]))
+        check_tenant_intake_quota(mut s, vis_tenant, recipients.len(), std.sys.Clock.now() / 1_000_000) catch {
+            over => return .Err(tenant_quota_smtp_refusal(over))
+        }
+    } else { .None }
     if s.quotas.is_empty() || !s.inbound[i].session.authenticated() {
         if store_message(mut s, i, move recipients, top, now) is .Err(why) { return .Err(refusal_for(why)) }
+        charge_quota(mut s.tenant_quotas, tenant_debit)
         return .Ok(())
     }
     let tid = take_tracking_id(mut s, i)
     let cport = inbound_client_port(s, i)
     let pip = inbound_proxy_ip(s, i)
-    if s.worker_quotas is .Some(budget) {
+    let res = if s.worker_quotas is .Some(budget) {
         // Keep the check, in-memory stage and debit indivisible. Neither
         // signing nor disk I/O runs in this critical section.
-        return std.sync.Shared.with_mutex(budget, { mut shared =>
+        std.sync.Shared.with_mutex(budget, { mut shared =>
             // A sibling may have failed while we waited for the quota lock.
             if worker_log_failed(s) { .Err(refusal_for(.Busy)) }
             else { stage_metered(mut s.engine, s.inbound[i], move recipients, mut shared.quotas, top, tid.clone(), cport, pip.clone(), now) }
         })
+    } else {
+        stage_metered(mut s.engine, s.inbound[i], move recipients, mut s.quotas, top, tid, cport, pip, now)
     }
-    stage_metered(mut s.engine, s.inbound[i], move recipients, mut s.quotas, top, tid, cport, pip, now)
+    if res is .Ok(_) { charge_quota(mut s.tenant_quotas, tenant_debit) }
+    res
 }
 
 priv fn stage_metered(mut engine: mta.Engine, client: Inbound, move recipients: Vec<str>, mut quotas: Vec<Quota>, top: [u8], tracking_id: str, client_port: u16, proxy_ip: str, now: u64) -> Result<(), smtp.Refusal> needs { spool.Hardware, std.sys.Clock, policy.Policy } {

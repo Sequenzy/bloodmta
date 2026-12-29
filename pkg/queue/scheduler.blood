@@ -31,6 +31,11 @@ priv struct Queue {
     priv bound_until: u32
     priv head: u32
     priv tail: u32
+    /// Overflow FIFO for messages held back by tenant `max_ready` or soft memory shedding.
+    priv over_head: u32 = NIL
+    priv over_tail: u32 = NIL
+    priv overflow: u32 = 0
+    priv over_listed: bool = false
     /// Neighbours in the same site's turn list.
     priv next: u32
     priv prev: u32
@@ -41,6 +46,10 @@ priv struct Queue {
     priv delayed: u32 = 0
     priv place: Place
     priv paused: bool = false
+    priv tenant: u32 = 0
+    priv tenant_gen: u64 = 0
+    /// Messages currently popped from this queue and awaiting `release_tenant`.
+    priv in_flight: u32 = 0
 }
 
 /// Connections and rates, and how much of them is used.
@@ -147,6 +156,13 @@ pub struct Scheduler {
     priv parkings: u64
     priv due: Vec<u32>
     priv ready: u64
+    priv overflow_total: u64 = 0
+    priv shed_ready_cap: u32 = 0
+    priv tenants_enabled: bool = false
+    priv default_tenant: TenantBudget = TenantBudget {}
+    priv tenant_budgets: std.SecureMap<str, TenantBudget>
+    priv tenant_ids: std.SecureMap<str, u32>
+    priv tenants: Vec<TenantState>
 }
 
 priv fn new_site(limits: Limits) -> Site {
@@ -160,11 +176,12 @@ pub fn Scheduler.new(now: u32) -> Scheduler needs { std.sys.Random } fails { std
     Scheduler {
         wheel: wheel_new(now), queues: [], names: std.SecureMap.new()?, sites: [new_site(Limits {})],
         site_names: std.SecureMap.new()?, groups: [], group_names: std.SecureMap.new()?, hungry: std.VecDeque.new(), parked: [], parkings: 0, due: [], ready: 0,
+        tenant_budgets: std.SecureMap.new()?, tenant_ids: std.SecureMap.new()?, tenants: [],
     }
 }
 
 /// Messages waiting for their time, and messages ready to go.
-pub fn Scheduler.counts(s: Scheduler) -> (u64, u64) { (s.wheel.waiting, s.ready) }
+pub fn Scheduler.counts(s: Scheduler) -> (u64, u64) { (s.wheel.waiting + s.overflow_total, s.ready) }
 
 /// The queue with this name, created on first use. Queues are kept for the scheduler's life.
 pub fn Scheduler.queue(mut s: Scheduler, name: str) -> u32 {
@@ -179,6 +196,18 @@ pub fn Scheduler.queue(mut s: Scheduler, name: str) -> u32 {
 /// [[Scheduler.take]]. A message leaves the scheduler when taken: to retry it, add it again.
 pub fn Scheduler.add(mut s: Scheduler, queue: u32, token: u32, due: u32) {
     let at = wheel_alloc(mut s.wheel, token, queue, due)
+    if s.tenants_enabled {
+        let q = s.queues[queue.to_u64()]
+        let tid = q.tenant.to_u64()
+        if q.ready == 0 && q.overflow == 0 && q.delayed == 0 && q.in_flight == 0 &&
+            (tid >= s.tenants.len() || s.tenants[tid].gen != q.tenant_gen) {
+            if q.over_listed { unlink_over_queue(mut s, q.tenant, queue) }
+            s.queues[queue.to_u64()].tenant = 0
+            s.queues[queue.to_u64()].tenant_gen = s.tenants[0].gen
+            tid = 0
+        }
+        if tid < s.tenants.len() { s.tenants[tid].queued += 1 }
+    }
     if due <= s.wheel.now { make_ready(mut s, at) } else {
         s.queues[queue.to_u64()].delayed += 1
         wheel_insert(mut s.wheel, at)
@@ -199,22 +228,35 @@ pub fn Scheduler.advance(mut s: Scheduler, now: u32) {
 }
 
 priv fn make_ready(mut s: Scheduler, at: u32) {
+    let id = s.wheel.items[at.to_u64()].queue
+    if (s.tenants_enabled || s.shed_ready_cap > 0) && ready_capped(s, id) {
+        push_overflow(mut s, id, at)
+        return
+    }
+    make_ready_direct(mut s, at)
+}
+
+priv fn make_ready_direct(mut s: Scheduler, at: u32) {
     s.wheel.items[at.to_u64()].next = NIL
     let id = s.wheel.items[at.to_u64()].queue
     let q = s.queues[id.to_u64()]
     if q.head == NIL { q.head = at } else { s.wheel.items[q.tail.to_u64()].next = at }
     q.tail = at
     q.ready += 1
-    if q.place == .Idle && s.wheel.now >= q.bound_until { q.site = 0 }
+    // Only reset an expired route binding when this queue had no other active items
+    // already counted on its previous site (otherwise `take_queue`/`drain_site` moves all items together).
+    if q.place == .Idle && (q.ready == 1 || q.paused) && s.wheel.now >= q.bound_until { q.site = 0 }
     s.queues[id.to_u64()] = q
     s.ready += 1
     if q.paused { return }
+    if s.tenants_enabled { s.tenants[q.tenant.to_u64()].ready += 1 }
     s.sites[q.site.to_u64()].ready += 1
     if q.place == .Idle { list_queue(mut s, id) } else { seek(mut s, q.site) }
 }
 
 /// Puts a queue at the end of its site's turn list.
 priv fn list_queue(mut s: Scheduler, id: u32) {
+    if s.queues[id.to_u64()].place == .Listed { return }
     let site = s.queues[id.to_u64()].site
     let last = s.sites[site.to_u64()].last
     s.queues[id.to_u64()].next = NIL
@@ -232,11 +274,14 @@ priv fn unlist(mut s: Scheduler, id: u32) {
         if q.prev == NIL { s.sites[q.site.to_u64()].first = q.next } else { s.queues[q.prev.to_u64()].next = q.next }
         if q.next == NIL { s.sites[q.site.to_u64()].last = q.prev } else { s.queues[q.next.to_u64()].prev = q.prev }
     }
+    s.queues[id.to_u64()].next = NIL
+    s.queues[id.to_u64()].prev = NIL
     s.queues[id.to_u64()].place = .Idle
 }
 
-/// Moves a queue that is in no turn list, with its ready mail, to another site.
+/// Moves a queue, with its ready mail, to another site.
 priv fn move_queue(mut s: Scheduler, id: u32, site: u32) {
+    if s.queues[id.to_u64()].place == .Listed { unlist(mut s, id) }
     let q = s.queues[id.to_u64()]
     if q.paused { s.queues[id.to_u64()].site = site; return }
     s.sites[q.site.to_u64()].ready -= q.ready
@@ -503,7 +548,19 @@ priv fn pop_message(mut s: Scheduler, queue: u32) -> Option<u32> {
     wheel_free(mut s.wheel, at)
     s.queues[queue.to_u64()].ready -= 1
     s.ready -= 1
-    if !s.queues[queue.to_u64()].paused { s.sites[s.queues[queue.to_u64()].site.to_u64()].ready -= 1 }
+    let was_paused = s.queues[queue.to_u64()].paused
+    if !was_paused { s.sites[s.queues[queue.to_u64()].site.to_u64()].ready -= 1 }
+    if s.tenants_enabled {
+        let tid = s.queues[queue.to_u64()].tenant
+        if s.tenants[tid.to_u64()].queued > 0 { s.tenants[tid.to_u64()].queued -= 1 }
+        if !was_paused && s.tenants[tid.to_u64()].ready > 0 { s.tenants[tid.to_u64()].ready -= 1 }
+        if !was_paused && !s.tenants[tid.to_u64()].over_queues.is_empty() { promote_tenant_overflow(mut s, tid) }
+    } else if !was_paused && s.queues[queue.to_u64()].over_head != NIL {
+        promote_queue_overflow(mut s, queue)
+    }
+    if s.queues[queue.to_u64()].ready == 0 && s.queues[queue.to_u64()].place == .Listed {
+        unlist(mut s, queue)
+    }
     .Some(item.token)
 }
 
@@ -550,6 +607,22 @@ pub fn Scheduler.connect(mut s: Scheduler, now_ms: u64) -> Option<u32> {
             until = connect_time(m, now_ms)
         }
         if until <= now_ms {
+            if s.tenants_enabled {
+                match tenant_dial_check(mut s, site, now_ms) {
+                    .Allow => {}
+                    .Wait { until_ms } => {
+                        s.sites[site.to_u64()].seeking = true
+                        s.parkings += 1
+                        heap_push(mut s.parked, Parked { until: until_ms, order: s.parkings, site })
+                        call_next(mut s, group)
+                        continue
+                    }
+                    .Blocked => {
+                        call_next(mut s, group)
+                        continue
+                    }
+                }
+            }
             count_connection(mut s.sites[site.to_u64()].meter, now_ms)
             if group != NIL { count_connection(mut s.groups[group.to_u64()].meter, now_ms) }
             s.sites[site.to_u64()].starting += 1
@@ -629,6 +702,7 @@ pub fn Scheduler.drain_site(mut s: Scheduler, site: u32) -> Vec<Dropped> {
         if queue == NIL { break }
         unlist(mut s, queue)
         while pop_message(mut s, queue) is .Some(token) { out.push(Dropped { token, queue }) }
+        unlist(mut s, queue)
     }
     out
 }
@@ -673,6 +747,12 @@ pub fn Scheduler.closed_and_park(mut s: Scheduler, site: u32, until_ms: u64) {
 /// The next message for a connection to `site`. Queues take turns, so one sender's backlog
 /// does not hold up another's mail.
 pub fn Scheduler.take(mut s: Scheduler, site: u32, now_ms: u64) -> Take {
+    s.take_queue(site, .None, now_ms)
+}
+
+/// Like [[Scheduler.take]], optionally popping a specific queue already pre-approved by
+/// [[Scheduler.check_take_skipping]] (for example after passing a shared Redis throttle).
+pub fn Scheduler.take_queue(mut s: Scheduler, site: u32, preferred: Option<u32>, now_ms: u64) -> Take {
     let queue = s.sites[site.to_u64()].first
     if queue == NIL { return .Empty }
     let own = s.sites[site.to_u64()].meter
@@ -681,12 +761,57 @@ pub fn Scheduler.take(mut s: Scheduler, site: u32, now_ms: u64) -> Take {
     if group != NIL {
         let shared = s.groups[group.to_u64()].meter
         until_ms = std.num.max(until_ms, bucket_wait(shared.messages, shared.limits.message_rate, now_ms) ?? 0)
-        if until_ms <= now_ms { bucket_spend(mut s.groups[group.to_u64()].meter.messages, shared.limits.message_rate, now_ms) }
     }
     if until_ms > now_ms { return .Wait { until_ms } }
+    if s.tenants_enabled {
+        let chosen: Option<u32> = match preferred {
+            .Some(pq) => if pq.to_u64() < s.queues.len() && s.queues[pq.to_u64()].site == site && s.queues[pq.to_u64()].place == .Listed {
+                let tid = s.queues[pq.to_u64()].tenant.to_u64()
+                let ts = s.tenants[tid]
+                let conn_ok = ts.budget.max_connections == 0 || ts.in_flight < ts.budget.max_connections
+                if conn_ok && bucket_wait(ts.messages, ts.budget.message_rate, now_ms) is .None { .Some(pq) } else { .None }
+            } else { .None }
+            .None => .None
+        }
+        match chosen {
+            .Some(id) => {
+                queue = id
+                let tid = s.queues[queue.to_u64()].tenant.to_u64()
+                if s.tenants[tid].turn_used >= std.num.max(s.tenants[tid].budget.weight, 1) {
+                    reset_site_tenant_turns(mut s, site)
+                }
+            }
+            .None => {
+                match pick_tenant_queue(mut s, site, now_ms) {
+                    .Empty => return .Empty
+                    .Wait { until_ms: tw } => return .Wait { until_ms: tw }
+                    .Queue { id } => queue = id
+                }
+            }
+        }
+        let tid = s.queues[queue.to_u64()].tenant.to_u64()
+        let rate = s.tenants[tid].budget.message_rate
+        bucket_spend(mut s.tenants[tid].messages, rate, now_ms)
+        s.tenants[tid].in_flight += 1
+        s.queues[queue.to_u64()].in_flight += 1
+        s.tenants[tid].turn_used += 1
+    } else if preferred is .Some(pq) && pq.to_u64() < s.queues.len() && s.queues[pq.to_u64()].site == site && s.queues[pq.to_u64()].place == .Listed {
+        queue = pq
+    }
+    if group != NIL {
+        let shared = s.groups[group.to_u64()].meter
+        bucket_spend(mut s.groups[group.to_u64()].meter.messages, shared.limits.message_rate, now_ms)
+    }
     bucket_spend(mut s.sites[site.to_u64()].meter.messages, own.limits.message_rate, now_ms)
     unlist(mut s, queue)
-    let .Some(token) = pop_message(mut s, queue) else { return .Empty }
+    let .Some(token) = pop_message(mut s, queue) else {
+        if s.tenants_enabled {
+            let tid = s.queues[queue.to_u64()].tenant.to_u64()
+            if s.tenants[tid].in_flight > 0 { s.tenants[tid].in_flight -= 1 }
+            if s.queues[queue.to_u64()].in_flight > 0 { s.queues[queue.to_u64()].in_flight -= 1 }
+        }
+        return .Empty
+    }
     let expired = s.wheel.now >= s.queues[queue.to_u64()].bound_until
     move_queue(mut s, queue, if expired { 0 } else { site })
     .Message { token, queue }
@@ -759,6 +884,12 @@ pub enum TakeReady {
 /// Checks whether `site` has a ready message and local message-rate capacity right now,
 /// without spending any local rate tokens or popping a queue item.
 pub fn Scheduler.check_take(s: Scheduler, site: u32, now_ms: u64) -> TakeReady {
+    s.check_take_skipping(site, now_ms, [])
+}
+
+/// Like [[Scheduler.check_take]], skipping any queues in `skip` (for example queues
+/// already found to be throttled by an external cluster rate limiter during this turn).
+pub fn Scheduler.check_take_skipping(s: Scheduler, site: u32, now_ms: u64, skip: [u32]) -> TakeReady {
     let queue = s.sites[site.to_u64()].first
     if queue == NIL { return .Empty }
     let own = s.sites[site.to_u64()].meter
@@ -769,7 +900,20 @@ pub fn Scheduler.check_take(s: Scheduler, site: u32, now_ms: u64) -> TakeReady {
         until_ms = std.num.max(until_ms, bucket_wait(shared.messages, shared.limits.message_rate, now_ms) ?? 0)
     }
     if until_ms > now_ms { return .Wait { until_ms } }
-    .Ready { queue }
+    if s.tenants_enabled {
+        match peek_tenant_queue_skipping(s, site, now_ms, skip) {
+            .Empty => return .Empty
+            .Wait { until_ms: tw } => return .Wait { until_ms: tw }
+            .Queue { id } => return .Ready { queue: id }
+        }
+    }
+    while queue != NIL {
+        let skipped = false
+        for sq in skip { if sq == queue { skipped = true; break } }
+        if !skipped { return .Ready { queue } }
+        queue = s.queues[queue.to_u64()].next
+    }
+    .Empty
 }
 
 /// Rotates the head ready queue of `site` to the back of its turn list so another
@@ -780,6 +924,18 @@ pub fn Scheduler.rotate_site_queue(mut s: Scheduler, site: u32) -> bool {
     if first == NIL || s.queues[first.to_u64()].next == NIL { return false }
     unlist(mut s, first)
     list_queue(mut s, first)
+    true
+}
+
+/// Moves `queue` to the back of `site`'s turn list when another ready queue exists on `site`.
+pub fn Scheduler.rotate_queue(mut s: Scheduler, site: u32, queue: u32) -> bool {
+    let first = s.sites[site.to_u64()].first
+    if first == NIL || s.queues[first.to_u64()].next == NIL { return false }
+    if queue.to_u64() >= s.queues.len() || s.queues[queue.to_u64()].site != site || s.queues[queue.to_u64()].place != .Listed {
+        return false
+    }
+    unlist(mut s, queue)
+    list_queue(mut s, queue)
     true
 }
 
@@ -805,6 +961,22 @@ pub fn Scheduler.connect_gated(mut s: Scheduler, now_ms: u64, gate: |u32| -> Opt
             until = connect_time(m, now_ms)
         }
         if until <= now_ms {
+            if s.tenants_enabled {
+                match tenant_dial_check(mut s, site, now_ms) {
+                    .Allow => {}
+                    .Wait { until_ms: tw } => {
+                        s.sites[site.to_u64()].seeking = true
+                        s.parkings += 1
+                        heap_push(mut s.parked, Parked { until: tw, order: s.parkings, site })
+                        call_next(mut s, group)
+                        continue
+                    }
+                    .Blocked => {
+                        call_next(mut s, group)
+                        continue
+                    }
+                }
+            }
             if gate(site) is .Some(shared_until) && shared_until > now_ms {
                 until = shared_until
             } else {

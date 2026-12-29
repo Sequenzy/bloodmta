@@ -359,3 +359,37 @@ completes RFC 1928 method negotiation, optional RFC 1929 username/password auth
 (wiping password bytes after queuing), and RFC 1928 `CONNECT` (`ATYP` 1/3/4)
 before feeding any pipelined target banner into `smtp.Client`. `STARTTLS`,
 MTA-STS, DANE, and connection pooling operate transparently over the tunnel.
+
+### Per-tenant budgets, global memory accounting, and cancel-by-recipient
+
+When `[tenant_headers]`, `[tenant_defaults]`/`[[tenant]]`, or `[memory]` are
+unconfigured, their runtime flags stay false/zero so the default scheduler,
+engine, and socket loops execute no extra lookups or allocations.
+
+- **Header-selected tenants (`pkg/server/tenant_headers.blood`):** Single-pass
+  header extraction (`mail.first_header_value`) reads only up to the blank line
+  without copying the body. Optional stripping (`mail.strip_headers_ci`) runs
+  before DKIM signing so outbound signatures cover the exact transmitted headers.
+- **Per-tenant scheduling and spool budgets (`pkg/queue/tenants.blood`,
+  `pkg/mta/tenants.blood`):** `Engine` tracks live and staged message/byte
+  counts per tenant via an O(1) slot-charge table indexed by `ref.token()`,
+  rebuilding counts from the spool on recovery and updating them on commit,
+  abort, finish, quarantine, transfer, and rebind. `Scheduler` enforces
+  per-tenant `max_ready` via a per-queue FIFO overflow list in the existing
+  wheel arena, enforces per-tenant `max_connections` and `message_rate` across
+  shared MX sites without starving peer tenants, and schedules ready queues by
+  tenant weight (`weight`) rather than raw queue count.
+- **Global memory accounting (`pkg/server/memory.blood`):** Periodically sums
+  exact inbound, outbound, TLS session/wire, spool/scheduler index, and
+  first-delivery body cache bytes alongside Linux `/proc/self/status` `VmRSS`
+  and glibc `mallinfo2()`. Crossing `soft_limit` evicts `Engine.recent`, shrinks
+  scratch buffers, caps per-queue ready promotion to `soft_ready_cap`, pauses
+  prefetch, and triggers `malloc_trim(0)`. Crossing `hard_limit` applies SMTP
+  (`421`/`452`) and HTTP (`503`) intake backpressure while outbound draining
+  continues until pressure recovers below `low_thresh`.
+- **Cancel-by-recipient (`pkg/mta/admin.blood`, `pkg/queue/admin.blood`):**
+  `Scheduler.withdraw_matching` selectively removes matching tokens from ready,
+  overflow, and retry-wheel lists while keeping non-matching messages untouched
+  in place. `Engine.admin_cancel` narrows candidate queues by recipient domain,
+  stages durable finish/verdict records, commits (`fsync`) before returning
+  `200 OK`, and emits `admin_bounce` events unless `suppress_logging` is set.

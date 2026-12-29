@@ -10,8 +10,8 @@ before sending the token.
 [Enable the admin API](queue-admin.md#enable-the-api) and supply its
 separate `bm1_` token in `BLOODMTA_ADMIN_TOKEN`. Keep it out of arguments,
 URLs and logs. Anyone with this credential can use other API clients
-for destructive actions. This client exposes only queue counts and
-temporary suspensions.
+for destructive actions. This client exposes queue counts,
+temporary suspensions, and targeted recipient cancellation.
 
 ## Read first
 
@@ -85,6 +85,19 @@ both commands. The client lists holds first, checks the exact single-name
 selector and UUID, then sends one DELETE for that ID. It refuses field
 selectors and multi-queue holds. A rule can expire between requests.
 Other matching holds remain active. Recheck both lists if mail stays held.
+
+## Cancel queued mail by recipient
+
+Immediately and durably cancel already-queued messages for one recipient address
+(optionally scoped by `--tenant`, `--campaign`, `--domain`, or `--routing-domain`,
+and `--suppress-logging`):
+
+```sh
+python3 -B tools/queue_cli.py cancel alice@example.org 'recipient unsubscribed' --tenant acme
+```
+
+This sends `POST /api/admin/cancel/v1`, leaves other recipients in the same queue
+untouched, and prints `{"cancelled":N,"ids":[...],"by_queue":{...},"truncated":false}`.
 
 ## Exit status
 

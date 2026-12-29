@@ -115,6 +115,9 @@ priv fn clear_inbound_policy(mut c: Inbound) {
     c.policy_pool = ""
     c.policy_eight_bit = false
     c.policy_checked = false
+    c.header_tenant = ""
+    c.header_campaign = ""
+    c.header_checked = false
 }
 
 priv fn inbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, policy.Policy } {
@@ -213,6 +216,11 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
             .Mail => {
                 if s.xfer_draining {
                     s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 421, enhanced: "4.3.2", text: "Node is draining, try again later" })
+                    s.inbound[i].link.closing = true
+                    break
+                }
+                if s.config.memory.hard_limit > 0 && memory_intake_blocked_fast(mut s) {
+                    s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 421, enhanced: "4.3.2", text: "Memory limit exceeded, try again later" })
                     s.inbound[i].link.closing = true
                     break
                 }
@@ -363,9 +371,18 @@ priv fn take_tracking_id(mut s: Server, at: u64) -> str {
 }
 
 /// Inline preparation for the unsigned server or a single turn without workers.
-priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
+priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, dkim.Signer, std.tasks.Tasks, std.sys.Clock, policy.Policy } {
     let arrived = std.mem.replace(mut s.arrived, Vec.new<Waiting>())
     if arrived.is_empty() { return }
+    if s.config.tenant_headers.enabled {
+        let kept = Vec.with_capacity<Waiting>(arrived.len())
+        for w in arrived {
+            if !is_there(s, w) { continue }
+            if s.inbound[w.at].policy_checked || apply_smtp_tenant_headers(mut s, w, now) { kept.push(w) }
+        }
+        arrived = move kept
+        if arrived.is_empty() { return }
+    }
     let active = policy.Policy.active()
     if active.message {
         let kept = Vec.with_capacity<Waiting>(arrived.len())
@@ -403,12 +420,12 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
                 try mta.prepare_with_tracking(
                     config.signing, config.hostname, message_tag(config.worker, round, w.at),
                     client.session.sender().address, single_recipient(client.session),
-                    client.session.identity(), "", client.session.body(), seconds(now),
+                    resolved_smtp_tenant(client), resolved_smtp_campaign(client), client.session.body(), seconds(now),
                     config.worker, config.tracking,
                 )
             } else {
-                let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => client.session.identity() }
-                let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
+                let tenant = resolved_smtp_tenant(client)
+                let campaign = resolved_smtp_campaign(client)
                 prepare_with_dkim_policy_tracking(
                     config, message_tag(config.worker, round, w.at), client.session.sender().address,
                     client.session.recipients().to_vec(), [], single_recipient(client.session),
@@ -444,12 +461,12 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
             try mta.prepare_with_tracking(
                 s.config.signing, s.config.hostname, message_tag(s.config.worker, round, w.at),
                 session.sender().address, single_recipient(session),
-                session.identity(), "", session.body(), seconds(now),
+                resolved_smtp_tenant(client), resolved_smtp_campaign(client), session.body(), seconds(now),
                 s.config.worker, s.config.tracking,
             )
         } else {
-            let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => session.identity() }
-            let campaign = match client.policy_campaign { .Some(c) => c.clone(), .None => "" }
+            let tenant = resolved_smtp_tenant(client)
+            let campaign = resolved_smtp_campaign(client)
             prepare_with_dkim_policy_tracking(
                 s.config, message_tag(s.config.worker, round, w.at), session.sender().address,
                 session.recipients().to_vec(), [], single_recipient(session),
@@ -466,7 +483,7 @@ priv fn store_arrived(mut s: Server, now: u64) needs { spool.Hardware, std.sys.N
     }
 }
 
-priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
+priv fn store_prepared(mut s: Server, w: Waiting, top: Result<std.bytes.Bytes, mta.Rejection>, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, std.sys.Clock, dkim.Signer, policy.Policy } {
     // A failed job may no longer own a body. Refuse it immediately, even
     // when the next successfully prepared message must wait for a new batch.
     if top is .Ok(_) && !s.waiting.is_empty() && s.engine.batch_full() { s.arrived.push(w); return }
@@ -549,8 +566,8 @@ priv fn store_message(mut s: Server, i: u64, move recipients: Vec<str>, top: [u8
 
 priv fn stage_client(mut engine: mta.Engine, client: Inbound, move recipients: Vec<str>, top: [u8], tracking_id: str, client_port: u16, proxy_ip: str, now: u64) -> Result<(), mta.Rejection> needs { spool.Hardware, policy.Policy } {
     let c = client.session
-    let tenant = match client.policy_tenant { .Some(t) => t.clone(), .None => c.identity() }
-    let campaign = match client.policy_campaign { .Some(v) => v.clone(), .None => "" }
+    let tenant = resolved_smtp_tenant(client)
+    let campaign = resolved_smtp_campaign(client)
     let m = mta.Incoming {
         sender: c.sender().address, recipients,
         eight_bit: c.body_is_eight_bit() || client.policy_eight_bit,
@@ -569,6 +586,8 @@ priv fn refusal_for(why: mta.Rejection) -> smtp.Refusal {
         .BadHeaders => smtp.Refusal { code: 550, enhanced: "5.6.0", text: "The header needs exactly one From field, and valid lines" }
         .BadEnvelope => smtp.Refusal { code: 550, enhanced: "5.5.4", text: "Address too long" }
         .Busy => smtp.Refusal { code: 451, enhanced: "4.3.0", text: "Cannot take the message now, try again later" }
+        .TenantQueueFull => smtp.Refusal { code: 452, enhanced: "4.7.1", text: "Tenant queue limit exceeded, try again later" }
+        .TenantBytesFull => smtp.Refusal { code: 452, enhanced: "4.7.1", text: "Tenant byte budget exceeded, try again later" }
     }
 }
 
