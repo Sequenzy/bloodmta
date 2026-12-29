@@ -1,11 +1,10 @@
 const byId = id => document.getElementById(id);
 const theme = byId('theme');
-const system = matchMedia('(prefers-color-scheme: dark)');
 function setTheme(dark) {
   document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
   theme.setAttribute('aria-pressed', dark);
 }
-setTheme(system.matches);
+setTheme(true);
 theme.hidden = false;
 theme.onclick = () => setTheme(theme.getAttribute('aria-pressed') !== 'true');
 
@@ -104,7 +103,7 @@ function render(data) {
     const title = document.createElement('strong');
     title.textContent = row.label;
     const badge = document.createElement('span');
-    badge.className = 'tag';
+    badge.className = 'ratio';
     badge.textContent = badgeText(metric, row, policy);
     caption.append(title, badge);
     group.append(caption);
