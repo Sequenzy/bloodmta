@@ -22,6 +22,7 @@ pub shareable service Policy default Default {
     fn site_config(ctx: SiteContext, base: SiteConfig) -> SiteConfig;
     fn dkim_sign(ctx: DkimContext, available: [dkim.Setup], default_setups: Vec<dkim.Setup>) -> Vec<dkim.Setup>;
     fn observe_log(record: LogRecord);
+    fn on_reload(ctx: ReloadContext) -> ReloadDecision;
 }
 ```
 
@@ -134,6 +135,19 @@ Invoked for every emitted event: `Accepted`, `Delivered`, `Deferred`, `Bounced`,
   `550`, `250`) so shaping layers built on hooks 3, 5, and 7 (including the
   built-in TOML [traffic shaping](traffic-shaping.md) layer `shaping.Layer`) can
   react directly to provider responses.
+
+### 8. Live reload notification (`on_reload`)
+
+Invoked on `POST /api/admin/reload/v1` and `SIGHUP` when `active().reload` is
+`true`, after BloodMTA has validated its own configuration, DKIM keys, and
+traffic shaping files and before committing them.
+
+- **Input:** `ReloadContext { epoch, trigger (.AdminApi | .Sighup), ms, config_path, dkim_setups, sources, pools }`.
+- **Output:** `ReloadDecision.Accept` or `ReloadDecision.Reject { why }`.
+- Returning `Reject { why }` aborts the entire reload cleanly with HTTP `422`
+  (`code: "policy_rejected"`), emits `config_reload_failed`, and leaves both
+  BloodMTA's previous configuration and any staged DKIM keys/shaping files
+  rolled back.
 
 ## Slow work without stalling other connections
 

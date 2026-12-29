@@ -34,6 +34,44 @@ Start with the [local test](../README.md#try-it-on-loopback). Keep the smart hos
     #   name = "example"
     #   mx = ["mx.example.net"]     # the domain of its mail servers, or `domains` of recipients
 
+## Live configuration reload
+
+Trigger an atomic, zero-downtime configuration reload with `SIGHUP` or
+`POST /api/admin/reload/v1` (authenticated with `api.admin_token_sha256` and an
+empty `{}` JSON body). BloodMTA reads, parses, and validates every updated file
+before swapping any active state:
+
+- **Strict rollback guarantee:** if any configuration file, external `dkim_files`
+  entry, DKIM private key PEM/permission check, `shaping_files` entry, restart-only
+  check, or compiled `policy.Policy.on_reload` hook fails, BloodMTA returns HTTP
+  `422` with structured diagnostics, emits a `config_reload_failed` JSON-lines
+  event, increments `bloodmta_config_reload_errors_total`, and leaves the previous
+  valid snapshot untouched while active mail continues flowing.
+- **Zero dropped connections:** in-flight SMTP and HTTP sessions drain cleanly;
+  new submissions and outbound connections immediately observe reloaded keys,
+  pools, sources, limits, and access tables. Open outbound connections whose
+  source IP or EHLO changed finish their current delivery and close cleanly so
+  the next delivery dials with the new source identity.
+- **Observability:** successful reloads emit `config_reloaded` (with `trigger`,
+  `epoch`, counts, `shaping_reloaded`, and `policy_notified`) and update
+  `bloodmta_config_reload_epoch`, `bloodmta_config_reloads_total`,
+  `bloodmta_config_reload_errors_total`, and
+  `bloodmta_config_last_reload_timestamp_seconds` on `/metrics` and `/v1/metrics`.
+- **Multi-worker mode (`workers = 2..8`):** `SIGHUP` validates and stages keys
+  once on the dispatcher, commits the shared atomic-refcounted key ring, updates
+  shared login quotas, and broadcasts the validated snapshot to every worker.
+
+### Hot-reloadable vs restart-only settings
+
+| Category | Hot-reloadable (`POST /api/admin/reload/v1` / `SIGHUP`) | Restart-only (rejected with HTTP `422` `restart_required`) |
+|---|---|---|
+| **DKIM & keys** | Inline `[[dkim]]`, external `dkim_files`, PEM rotation on disk (private keys must not be group-writable or world-accessible: use `0600` or `0640`) | — |
+| **Egress & routing** | `[[source]]` (`ipv4`, `ipv6`, `ehlo`), `[[pool]]` (names, weights, `sender_domains`, `default`), `[limits]`, `[[provider]]`, `default_providers`, `[retry]`, `outbound_tls` | `smart_host`, `smart_host_name`, `remote_port`, `[dns]` |
+| **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]` |
+| **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver` |
+| **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
+| **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[api]` spool/journal/receipt/async flags |
+
 ## Automatic traffic shaping
 
 Set `shaping_files` at the top level (single-worker mode) to load one or more
@@ -140,8 +178,9 @@ The `required` mode requires encryption but does not check the peer identity.
 
 ## SMTP recipient suppression
 
-Set this optional list at the top level, before any tables. Restart after
-editing it. Omit the setting to disable the check.
+Set this optional list at the top level, before any tables. Omit the setting to
+disable the check. Changes take effect without restart on `POST /api/admin/reload/v1`
+or `SIGHUP`.
 
 ```toml
 smtp_suppressed_recipients = ["blocked@example.test", "other@example.test"]

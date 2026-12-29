@@ -92,7 +92,8 @@ reviewed on `main`. Nothing else counts as done.
 - [ ] Global memory accounting including outbound mail, TLS and queues
 - [x] [Static recipient suppression](API.md#http-recipient-suppression) for new HTTP submissions
 - [x] [Static SMTP recipient suppression](docs/configuration.md#smtp-recipient-suppression) at RCPT time
-- [ ] Live policy updates and cancellation of already queued mail by recipient
+- [x] [Zero-downtime live configuration reload](docs/configuration.md#live-configuration-reload) (`POST /api/admin/reload/v1` and `SIGHUP`) for DKIM domains/keys (`[[dkim]]` and `dkim_files`), egress sources/pools, suppression/relay/auth tables, traffic shaping, and compiled `policy.Policy.on_reload` notifications with strict rollback
+- [ ] Cancellation of already queued mail by recipient
 
 ## M3: KumoMTA parity
 

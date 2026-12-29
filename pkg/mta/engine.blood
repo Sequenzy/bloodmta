@@ -66,6 +66,21 @@ pub struct Settings {
     pub record_details: bool = false
 }
 
+/// Hot-reloadable subset of [[Settings]] applied atomically by [[Engine.apply_reload]].
+pub struct ReloadPatch {
+    pub retry: queue.RetryPolicy
+    pub limits: queue.Limits
+    pub per_connection: u32
+    pub providers: Vec<Provider>
+    pub pools: Vec<Pool>
+    pub outbound_tls: policy.TlsMode
+    pub classifier: Option<reports.Classifier> = .None
+    pub verp: Option<reports.VerpConfig> = .None
+    pub tracking: Option<reports.TrackingConfig> = .None
+    pub signing_policy: str = ""
+    pub deferred_signing_policy: str = ""
+}
+
 /// A message as it arrived.
 pub struct Incoming {
     pub suppress_dsn: bool = false
@@ -140,6 +155,8 @@ pub struct Outbound {
     pub queue: u32
     /// The queue may be rebound while we are waiting for an SMTP verdict.
     priv site: u32
+    /// Engine pool generation captured at dispatch so retries never reuse a stale lane.
+    priv pool_gen: u64 = 0
     pub id: u64
     pub message: smtp.Outgoing
     pub envelope: mail.Envelope
@@ -166,6 +183,9 @@ pub linear struct Engine {
     priv scheduler: queue.Scheduler
     priv admin: Admin = Admin {}
     priv settings: Settings
+    priv spool_dir: str = ""
+    priv prior_policies: Vec<str> = []
+    priv pool_generation: u64 = 0
     /// Delivery callbacks without a timestamp use the loop's last clock.
     priv now: u32 = 0
     priv observe_log: bool = false
@@ -211,7 +231,22 @@ priv struct Closing {
 
 priv struct PendingBounce { priv envelopes: Vec<mail.Envelope>, priv body: std.bytes.Bytes }
 
-priv struct Arrival { priv ref: spool.Ref, priv queue: str, priv lane: Lane, priv due: u32 = 0, priv event: Event, priv detail: Option<DetailedEvent> = .None }
+priv struct Arrival {
+    priv ref: spool.Ref
+    priv queue: str
+    priv lane: Lane
+    priv due: u32 = 0
+    priv pool_gen: u64 = 0
+    priv sender: str = ""
+    priv recipient: str = ""
+    priv raw_tenant: str = ""
+    priv raw_campaign: str = ""
+    priv env_pool: str = ""
+    priv routing_domain: str = ""
+    priv meta: Vec<mail.Meta> = []
+    priv event: Event
+    priv detail: Option<DetailedEvent> = .None
+}
 
 /// From where to where.
 priv struct Lane {
@@ -222,6 +257,7 @@ priv struct Lane {
     priv tenant: str = ""
     priv campaign: str = ""
     priv policy_held: bool = false
+    priv pool_gen: u64 = 0
     priv shared_throttle_key: str = ""
     priv shared_throttle_rate: queue.Rate = queue.Rate {}
 }
@@ -230,7 +266,10 @@ priv struct Lane {
 pub struct Way {
     pub http_delivery: Option<u64> = .None
     priv provider: Option<u64> = .None
+    priv provider_name: str = ""
     pub route: dns.Route
+    /// Original MX site label (before `mx_rollup = false` overrides `route.site`), used on reload.
+    priv orig_site: str = ""
     /// The name of the source to send from, or an empty text for any address.
     pub source: str
     /// The name of the pool that selected `source`, or empty if unnamed/none.
@@ -284,9 +323,10 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
     }
     let recent = Vec.filled<Option<Recent>>(std.num.min(settings.recent_slots, 1024), .None)
     let e = Engine {
-        recent, now, observe_log: policy.Policy.active().log, store: move store, scheduler: move scheduler, settings: move settings, lanes: [], routes: Map.new(),
+        recent, now, observe_log: policy.Policy.active().log, store: move store, scheduler: move scheduler, settings: move settings, spool_dir: dir.clone(), lanes: [], routes: Map.new(),
         arriving: [], closing: [], unread: [], events: [], trace: std.bytes.load_u64_le(seed, 0),
     }
+    load_signing_policies(mut e, dir) catch { why => { e.abandon(); fail why } }
     load_labels(mut e, dir) catch { why => { e.abandon(); fail why } }
     load_controls(mut e, dir, now, report) catch { why => { e.abandon(); fail why } }
     for ref in e.store.refs() {
@@ -296,6 +336,114 @@ pub fn Engine.open(dir: str, move settings: Settings, salt: u64, now: u32) -> (E
         if !schedule(mut e, ref, due) { e.abandon(); fail .BadOption }
     }
     (move e, move report)
+}
+
+priv const SIGNING_POLICIES_FILE: str = "signing-policies-v1"
+priv const MAX_SIGNING_POLICIES_BYTES: u64 = 131_072
+
+@derive(std.Json)
+priv struct SigningPolicyState {
+    priv current: str = ""
+    priv prior: Vec<str> = []
+    @std.Json(omit_empty) priv fallback_current: str = ""
+    @std.Json(omit_empty) priv fallback_prior: Vec<str> = []
+}
+
+priv fn signing_policies_image(json: str) -> str {
+    let digest = label_hash("signing-policies-v1\n$json")
+    "$digest\n$json"
+}
+
+priv fn valid_policy_list(items: Vec<str>) -> bool {
+    for h in items { if !label_digest(h) { return false } }
+    true
+}
+
+priv fn load_signing_policies(mut e: Engine, dir: str) needs { std.sys.Fs } fails { spool.Error } {
+    let path = std.path.join(dir, SIGNING_POLICIES_FILE)
+    let .Some(raw) = read_control(path)? else { return }
+    if (raw.find("\n") ?? 0) != 64 { fail .Corrupt }
+    let json = raw[65..raw.len()]
+    if raw != signing_policies_image(json) { fail .Corrupt }
+    let state = std.json.decode<SigningPolicyState>(json) catch { _ => fail spool.Error.Corrupt }
+    if (!state.current.is_empty() && !label_digest(state.current)) || !valid_policy_list(state.prior) ||
+        (!state.fallback_current.is_empty() && !label_digest(state.fallback_current)) || !valid_policy_list(state.fallback_prior) {
+        fail .Corrupt
+    }
+    // Bind durable prior compatibility strictly to the validated successor policy
+    // (or the pre-reload fallback policy if interrupted before commit). Unrelated
+    // startup configurations never inherit historical hashes.
+    let eff_policy = if !e.settings.signing_policy.is_empty() {
+        e.settings.signing_policy
+    } else {
+        e.settings.deferred_signing_policy
+    }
+    if !eff_policy.is_empty() {
+        if state.current == eff_policy {
+            e.prior_policies = move state.prior
+        } else if !state.fallback_current.is_empty() && state.fallback_current == eff_policy {
+            e.prior_policies = move state.fallback_prior
+        }
+    }
+}
+
+/// Durable prior signing policy hashes accepted across live DKIM reloads.
+pub fn Engine.prior_policies(e: Engine) -> Vec<str> { e.prior_policies.clone() }
+
+/// Whether the spool has ever recorded deferred-template messages (`LOCK/deferred-v1`).
+pub fn Engine.has_deferred_marker(e: Engine) -> bool { e.store.has_deferred_marker() }
+
+/// Updates the in-memory list of accepted prior signing policy hashes.
+pub fn Engine.set_prior_policies(mut e: Engine, policies: Vec<str>) {
+    e.prior_policies = policies.clone()
+}
+
+/// Atomically persists a generation-bound signing-policy compatibility snapshot inside
+/// the spool directory (with SHA-256 header + fsync + rename + dir fsync) so crash
+/// recovery reopens mixed-generation queues ONLY under the validated successor policy
+/// or the pre-reload fallback policy, never under an unrelated configuration.
+pub fn Engine.persist_signing_policy_state(
+    mut e: Engine,
+    current: str,
+    prior: Vec<str>,
+    fallback_current: str,
+    fallback_prior: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.spool_dir.is_empty() { return }
+    let path = std.path.join(e.spool_dir, SIGNING_POLICIES_FILE)
+    let state = SigningPolicyState {
+        current: current.clone(),
+        prior: prior.clone(),
+        fallback_current: fallback_current.clone(),
+        fallback_prior: fallback_prior.clone(),
+    }
+    let data = signing_policies_image(std.json.encode(state))
+    if data.len() > MAX_SIGNING_POLICIES_BYTES { fail std.sys.io(.Invalid, "too many signing policy generations") }
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(std.bytes.of_str(data)) catch {
+        err => { file.abort(); fail err }
+    }
+    match try file.commit_durable_staged(.Stable) {
+        .Ok(_) => {}
+        .Err(_) => fail std.sys.io(.Invalid, "cannot sync signing-policies-v1")
+    }
+}
+
+/// Returns the first pool name referenced by a live durable rebind label that does
+/// not exist in `new_pools`, if any.
+pub fn Engine.has_removed_label_pool(e: Engine, new_pools: [Pool]) -> Option<str> {
+    if e.admin.labels.is_empty() { return .None }
+    let missing = ""
+    e.store.visit_live { r =>
+        if e.admin.labels.get_view(r.id) is .Some(row) && !row.egress_pool.is_empty() {
+            if !has_pool(new_pools.to_vec(), row.egress_pool) {
+                missing = row.egress_pool.clone()
+                return false
+            }
+        }
+        true
+    }
+    if missing.is_empty() { .None } else { .Some(missing) }
 }
 
 /// Schedules a held message whose queue is not known.
@@ -321,7 +469,7 @@ priv fn schedule(mut e: Engine, ref: spool.Ref, due: u32) -> bool needs { std.sy
         } else {
             e.settings.signing_policy
         }
-        if s.policy != expected {
+        if s.policy != expected && !e.prior_policies.contains(s.policy) {
             e.unread.push(ref)
             return false
         }
@@ -463,6 +611,7 @@ priv fn queue_name(m: mail.Envelope, lane: Lane) -> str {
 
 priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 needs { policy.Policy } {
     let lane = lane_of(e.settings, envelope, id)
+    lane.pool_gen = e.pool_generation
     if e.admin.labels.len() > 0 && e.admin.labels.lookup(id) is .Some(labels) {
         if !labels.egress_pool.is_empty() {
             if source_for_pool(e.settings.pools, labels.egress_pool, pool_key(e.settings, id)) is .Some(src) {
@@ -478,9 +627,214 @@ priv fn queue_for(mut e: Engine, envelope: mail.Envelope, id: u64) -> u32 needs 
     lane_queue(mut e, queue_name(envelope, lane), lane)
 }
 
+/// Returns `old_queue` in O(1) when the message was dispatched under the current
+/// pool generation; otherwise recomputes its lane against the reloaded pool table.
+priv fn current_queue_for_gen(mut e: Engine, old_queue: u32, dispatched_gen: u64, envelope: mail.Envelope, id: u64) -> u32 needs { policy.Policy } {
+    if dispatched_gen == e.pool_generation {
+        return old_queue
+    }
+    queue_for(mut e, envelope, id)
+}
+
 pub fn Engine.has_pool(e: Engine, name: str) -> bool { has_pool(e.settings.pools, name) }
 
+/// Names of configured egress pools (unnamed pools are represented by `""`).
+pub fn Engine.pool_names(e: Engine) -> Vec<str> {
+    let out = Vec.with_capacity<str>(e.settings.pools.len())
+    for p in e.settings.pools { out.push(p.name.clone()) }
+    out
+}
+
 pub fn Engine.default_retry(e: Engine) -> queue.RetryPolicy { e.settings.retry }
+
+/// Configured source name for a bound site, if known.
+pub fn Engine.site_source(e: Engine, site: u32) -> Option<str> {
+    let .Some(way) = e.routes.get_view(site) else { return .None }
+    .Some(way.source.clone())
+}
+
+/// Effective outbound TLS mode for a bound site, if known.
+pub fn Engine.site_tls(e: Engine, site: u32) -> Option<policy.TlsMode> {
+    let .Some(way) = e.routes.get_view(site) else { return .None }
+    .Some(way.tls)
+}
+
+/// Whether at least one queue is still bound to `site`.
+pub fn Engine.site_is_active(e: Engine, site: u32) -> bool {
+    e.scheduler.site_has_queues(site)
+}
+
+priv fn pools_equal(a: Vec<Pool>, b: Vec<Pool>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].is_default != b[i].is_default ||
+            a[i].sender_domains != b[i].sender_domains || a[i].members.len() != b[i].members.len() {
+            return false
+        }
+        for j in 0..a[i].members.len() {
+            if a[i].members[j].source != b[i].members[j].source || a[i].members[j].weight != b[i].members[j].weight {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Pre-validated envelopes loaded read-only during Phase 1 so pool migration during
+/// Phase 2 commit cannot fail on disk I/O or quarantine messages.
+pub struct PoolMigration {
+    priv envelopes: Map<u32, mail.Envelope>
+}
+
+/// Phase 1 helper: when `new_pools` differs from the active pool table, verifies that every
+/// live queued message's envelope can be read and decoded cleanly (read-only, without
+/// quarantining) BEFORE any reload state is committed.
+pub fn Engine.prepare_pool_migration(e: Engine, new_pools: [Pool]) -> Result<Option<PoolMigration>, spool.Error> needs { std.sys.Fs } {
+    if pools_equal(e.settings.pools, new_pools.to_vec()) || e.held() == 0 {
+        return .Ok(.None)
+    }
+    let envelopes = Map.new<u32, mail.Envelope>()
+    let bytes = std.bytes.Bytes.new()
+    for r in e.store.refs() {
+        let info = match try e.store.info(r) {
+            .Ok(i) => i
+            .Err(err) => return .Err(err)
+        }
+        if info.env_len.to_u64() > mail.MAX_ENVELOPE { return .Err(.Corrupt) }
+        bytes.clear()
+        if (try e.store.load_envelope(r, mut bytes)) is .Err(err) { return .Err(err) }
+        let env = match try mail.Envelope.decode(bytes.view_of()) {
+            .Ok(v) => v
+            .Err(_) => return .Err(.Corrupt)
+        }
+        envelopes.insert(r.token(), move env)
+    }
+    .Ok(.Some(PoolMigration { envelopes: move envelopes }))
+}
+
+/// Atomically applies validated hot-reloadable engine settings (pools, limits,
+/// providers, retry policy, outbound TLS, bounce classifier, VERP, tracking header,
+/// and delivery signing policy).
+pub fn Engine.apply_reload(mut e: Engine, move patch: ReloadPatch) needs { std.sys.Fs, policy.Policy } {
+    e.apply_reload_with(move patch, .None)
+}
+
+/// Like [[Engine.apply_reload]], using envelopes pre-validated in Phase 1 via
+/// [[Engine.prepare_pool_migration]] so Phase 2 performs zero disk reads or quarantining.
+pub fn Engine.apply_reload_with(mut e: Engine, move patch: ReloadPatch, move migration: Option<PoolMigration>) needs { std.sys.Fs, policy.Policy } {
+    let pools_changed = !pools_equal(e.settings.pools, patch.pools)
+    let old_lanes_len = e.lanes.len()
+
+    e.settings.retry = patch.retry
+    e.settings.limits = patch.limits
+    e.settings.per_connection = patch.per_connection
+    e.settings.providers = move patch.providers
+    e.settings.pools = move patch.pools
+    e.settings.outbound_tls = patch.outbound_tls
+    e.settings.classifier = move patch.classifier
+    e.settings.verp = move patch.verp
+    e.settings.tracking = move patch.tracking
+    e.settings.signing_policy = move patch.signing_policy
+    e.settings.deferred_signing_policy = move patch.deferred_signing_policy
+
+    if pools_changed {
+        e.pool_generation = e.pool_generation.wrapping_add(1)
+    }
+
+    // Recompute lanes for all ready and delayed queued messages when pools changed,
+    // preserving retry deadlines and leaving already-dispatched in-flight deliveries untouched.
+    if pools_changed && old_lanes_len > 0 {
+        let mask = Vec.filled<bool>(old_lanes_len, true)
+        let moved = Vec.new<queue.Scheduled>()
+        loop {
+            let batch = e.scheduler.withdraw(mask.clone(), 1024)
+            if batch.is_empty() { break }
+            for item in batch { moved.push(item) }
+        }
+        let scratch = std.bytes.Bytes.new()
+        for item in moved {
+            let .Some(r) = e.store.by_token(item.token) else { continue }
+            let env_opt: Option<mail.Envelope> = match migration {
+                .Some(m) => m.envelopes.get_cloned(item.token)
+                .None => {
+                    scratch.clear()
+                    if (try e.store.load_envelope(r, mut scratch)) is .Ok(_) {
+                        (try mail.Envelope.decode(scratch.view_of())).ok()
+                    } else { .None }
+                }
+            }
+            let new_q = match move env_opt {
+                .Some(env) => queue_for(mut e, env, r.id)
+                .None => item.queue
+            }
+            e.scheduler.add(new_q, item.token, item.due)
+        }
+    }
+
+    // Rebind every queue whose DNS binding is still live (unexpired and targets retained)
+    // while preserving its original DNS TTL expiration; explicitly detach expired or
+    // targetless bindings back to unresolved so they never deliver under obsolete policy/TLS.
+    let rebind = Vec.new<(u32, dns.Route, u32)>()
+    for q in 0..e.lanes.len() {
+        let qid = q.to_u32()
+        let site = e.scheduler.queue_site(qid)
+        if site == 0 { continue }
+        let until = e.scheduler.queue_bound_until(qid)
+        let .Some(way) = e.routes.get_view(site) else {
+            e.scheduler.unbind(qid)
+            continue
+        }
+        if way.http_delivery is .Some(_) { continue }
+        if until <= e.now || way.route.hosts.is_empty() {
+            e.scheduler.unbind(qid)
+            continue
+        }
+        let orig_site = if !way.orig_site.is_empty() { way.orig_site.clone() } else { way.route.site.clone() }
+        rebind.push((qid, dns.Route { site: orig_site, ..way.route.clone() }, until))
+    }
+    for (q, route, until) in rebind {
+        e.scheduler.expire_binding(q)
+        e.routed(q, route, e.now)
+        e.scheduler.set_bound_until(q, until)
+        let new_site = e.scheduler.queue_site(q)
+        if new_site != 0 && e.routes.get_view(new_site) is .Some(w) {
+            if w.provider is .Some(pi) && pi < e.settings.providers.len() {
+                e.scheduler.update_group_base(new_site, e.settings.providers[pi].limits)
+            } else if !w.route.security.is_empty() {
+                e.scheduler.update_group_base(new_site, e.settings.limits)
+            }
+        }
+    }
+
+    // Reconcile all provider groups and MTA-STS/DANE shared MX groups AFTER unbind/rebind
+    // so expired queues are already detached and active sites already carry the reloaded limits.
+    for p in e.settings.providers {
+        e.scheduler.update_provider_groups(p.name, p.limits)
+    }
+    e.scheduler.update_mx_groups(e.settings.limits)
+
+    let active = policy.Policy.active()
+    if active.queue {
+        for lane in mut e.lanes {
+            let cfg = policy.Policy.queue_config(policy.QueueContext {
+                domain: lane.domain.clone(), tenant: lane.tenant.clone(), campaign: lane.campaign.clone(),
+                sender: "", pool: lane.pool.clone(), source: lane.source.clone(),
+            }, policy.QueueConfig { retry: e.settings.retry, pool: lane.pool.clone() })
+            lane.policy_held = cfg.suspended
+            match cfg.shared_throttle {
+                .Some(st) => {
+                    lane.shared_throttle_key = st.key
+                    lane.shared_throttle_rate = st.message_rate
+                }
+                .None => {
+                    lane.shared_throttle_key = ""
+                    lane.shared_throttle_rate = queue.Rate {}
+                }
+            }
+        }
+    }
+    for i in 0..e.lanes.len() { refresh_hold(mut e, i.to_u32()) }
+}
 
 pub fn Engine.site_trace_info(e: Engine, site: u32) -> (str, str, str) {
     let .Some(way) = e.routes.get_view(site) else { return ("", "", "") }
@@ -509,9 +863,17 @@ priv fn lane_queue(mut e: Engine, name: str, lane: Lane) -> u32 {
     let id = e.scheduler.queue(name)
     if id.to_u64() == e.lanes.len() {
         let held = lane.policy_held
-        e.lanes.push(lane.clone())
+        let fresh = Lane { pool_gen: e.pool_generation, ..lane.clone() }
+        e.lanes.push(fresh)
         if e.settings.queue_admin { register_queue(mut e, name, id) }
         else if held { refresh_hold(mut e, id) }
+    } else {
+        e.lanes[id.to_u64()].pool_gen = e.pool_generation
+        e.lanes[id.to_u64()].pool = lane.pool.clone()
+        if e.lanes[id.to_u64()].policy_held != lane.policy_held {
+            e.lanes[id.to_u64()].policy_held = lane.policy_held
+            refresh_hold(mut e, id)
+        }
     }
     id
 }
@@ -704,6 +1066,7 @@ pub fn Engine.accept_many_with_ids(
         let envelope = envelopes[i]
         let tid = tracking_ids[i]
         let lane = lane_of(e.settings, envelope, refs[i].id)
+        lane.pool_gen = e.pool_generation
         let detail: Option<DetailedEvent> = if e.settings.record_details {
             let d = detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0)
             if !ev_proxy_ip.is_empty() {
@@ -714,7 +1077,11 @@ pub fn Engine.accept_many_with_ids(
             .Some(move d)
         } else { .None }
         e.arriving.push(Arrival {
-            ref: refs[i], queue: queue_name(envelope, lane), lane,
+            ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
+            sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
+            raw_tenant: envelope.tenant.clone(), raw_campaign: envelope.campaign.clone(),
+            env_pool: envelope.pool.clone(), routing_domain: envelope.routing_domain.clone(),
+            meta: envelope.meta.clone(),
             event: .Accepted {
                 id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
                 tracking_id: tid.clone(), meta: envelope.meta.clone(),
@@ -821,6 +1188,7 @@ pub fn Engine.accept_deferred_with_ids(
     for i in 0..refs.len() {
         let envelope = envelopes[i]
         let lane = lane_of(e.settings, envelope, refs[i].id)
+        lane.pool_gen = e.pool_generation
         let detail: Option<DetailedEvent> = if e.settings.record_details {
             let d = detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0)
             if !ev_proxy_ip.is_empty() {
@@ -830,7 +1198,11 @@ pub fn Engine.accept_deferred_with_ids(
             .Some(move d)
         } else { .None }
         e.arriving.push(Arrival {
-            ref: refs[i], queue: queue_name(envelope, lane), lane,
+            ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
+            sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
+            raw_tenant: envelope.tenant.clone(), raw_campaign: envelope.campaign.clone(),
+            env_pool: envelope.pool.clone(), routing_domain: envelope.routing_domain.clone(),
+            meta: envelope.meta.clone(),
             event: .Accepted {
                 id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
                 tracking_id: "", meta: envelope.meta.clone(),
@@ -1020,6 +1392,7 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
     for i in 0..refs.len() {
         let envelope = envelopes[i]
         let lane = lane_of(e.settings, envelope, refs[i].id)
+        lane.pool_gen = e.pool_generation
         let detail: Option<DetailedEvent> = if e.settings.record_details {
             let d = detailed_for(e, "accepted", refs[i].id, envelope, now, "", "", "", "", 0, "", "", "", 0, 0)
             if !ev_proxy_ip.is_empty() {
@@ -1032,7 +1405,11 @@ priv fn stage(mut e: Engine, envelopes: Vec<mail.Envelope>, prefix: [u8], conten
             .Some(move d)
         } else { .None }
         e.arriving.push(Arrival {
-            ref: refs[i], queue: queue_name(envelope, lane), lane,
+            ref: refs[i], queue: queue_name(envelope, lane), lane, pool_gen: e.pool_generation,
+            sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
+            raw_tenant: envelope.tenant.clone(), raw_campaign: envelope.campaign.clone(),
+            env_pool: envelope.pool.clone(), routing_domain: envelope.routing_domain.clone(),
+            meta: envelope.meta.clone(),
             event: .Accepted {
                 id: refs[i].id, sender: envelope.sender.clone(), recipient: envelope.recipient.clone(),
                 tracking_id: tracking_id.clone(), meta: envelope.meta.clone(),
@@ -1173,7 +1550,23 @@ priv fn publish(mut e: Engine, move arriving: Vec<Arrival>, move closing: Vec<Cl
     let admin_on = e.settings.queue_admin
     let now_ms = if admin_on { now.to_u64() * 1000 } else { 0 }
     for a in move arriving {
-        let id = lane_queue(mut e, a.queue, a.lane)
+        let id = if a.pool_gen == e.pool_generation {
+            lane_queue(mut e, a.queue, a.lane)
+        } else {
+            let env = mail.Envelope {
+                sender: a.sender,
+                recipient: a.recipient,
+                received: now,
+                eight_bit: false,
+                utf8: false,
+                tenant: a.raw_tenant,
+                campaign: a.raw_campaign,
+                pool: a.env_pool,
+                routing_domain: a.routing_domain,
+                meta: a.meta,
+            }
+            queue_for(mut e, env, a.ref.id)
+        }
         e.scheduler.add(id, a.ref.token(), if a.due > 0 { a.due } else { now })
         if admin_on { touch_queue(mut e, id, now_ms) }
         e.events.push(move a.event)

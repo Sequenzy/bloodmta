@@ -178,7 +178,11 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         id
     } else {
         let id = e.scheduler.bind(queue, "$source\n\n$binding", effective.limits, until)
-        if scoped { e.scheduler.share(id, "$source\nmx:\n${route.site}", effective.limits) }
+        if scoped {
+            e.scheduler.share(id, "$source\nmx:\n${route.site}", base_limits)
+            if effective.limits != base_limits { e.scheduler.update_site_limits(id, effective.limits) }
+            e.scheduler.update_group_base(id, base_limits)
+        }
         id
     }
     let mx_rollup = effective.mx_rollup
@@ -205,7 +209,8 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
     }
     let at = e.routes.put(site, Way {
         provider,
-        route: move stored_route, source, pool, per_connection: effective.per_connection,
+        provider_name: provider_name.clone(),
+        route: move stored_route, orig_site: route.site.clone(), source, pool, per_connection: effective.per_connection,
         tls: effective.tls, idle_timeout_ms: effective.idle_timeout_ms,
         mx_rollup, suspended: effective.suspended,
         shared_limits: effective.shared_limits,
@@ -228,7 +233,7 @@ pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
     let .Some(i) = e.routes.index_of_opt(site) else { return }
     let way = e.routes.values_view()[i]
     if way.http_delivery is .Some(_) { return }
-    let provider_name = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
+    let provider_name = way.provider_name.clone()
     let cfg = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
         source: way.source.clone(), site: way.route.site.clone(), provider: provider_name,
         ready_name: ready_label(way),
@@ -356,10 +361,9 @@ pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
         .None => e.scheduler.connect(now_ms)?
         .Some(th) => {
             let routes = e.routes
-            let providers = e.settings.providers
             e.scheduler.connect_gated(now_ms) { s_id =>
                 let .Some(way) = routes.get_view(s_id) else { return .None }
-                let pname = if way.provider is .Some(p) { providers[p].name.clone() } else { "" }
+                let pname = way.provider_name.clone()
                 let ctx = cluster.ThrottleContext {
                     source: way.source.clone(),
                     site: way.route.site.clone(),
@@ -387,6 +391,10 @@ pub fn Engine.current_policy(e: Engine, site: u32, security: Vec<dns.TransportPo
 }
 
 pub fn Engine.connected(mut e: Engine, site: u32) { e.scheduler.connected(site) }
+
+/// Releases a pending dial slot cancelled by live-reload draining without applying
+/// backoff or draining ready mail on the site.
+pub fn Engine.connect_cancelled(mut e: Engine, site: u32) { e.scheduler.connect_cancelled(site) }
 
 /// None of the site's servers could be reached. All its ready mail waits for another try.
 pub fn Engine.connect_failed(mut e: Engine, site: u32, why: str, now_ms: u64) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
@@ -433,10 +441,11 @@ pub fn Unsigned.error_reason(job: Unsigned) -> str {
     }
 }
 
-priv fn Unsigned.signing_start(job: Unsigned, policy_hash: str) -> Option<u64> {
+priv fn Unsigned.signing_start_allowing(job: Unsigned, policy_hash: str, prior_policies: [str]) -> Option<u64> {
     let .Some(s) = job.message.envelope.signing else { return .None }
     let start = job.message.body_from + s.trace_bytes.to_u64()
-    if s.policy != policy_hash || start >= job.message.bytes.len() { return .None }
+    if start >= job.message.bytes.len() { return .None }
+    if s.policy != policy_hash && !prior_policies.any({ p => p == s.policy }) { return .None }
     .Some(start)
 }
 
@@ -459,10 +468,16 @@ priv fn account_of_tenant(tenant: str) -> str {
     if (try tenant.find("/")) is .Ok(i) { tenant[0..i].clone() } else { tenant.clone() }
 }
 
-priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
+priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str, prior_policies: [str]) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
     if job.message.envelope.signing is .Some(s) {
         let expected_policy = if !job.deferred_signing_policy.is_empty() { job.deferred_signing_policy } else { policy_hash }
-        if s.policy != expected_policy {
+        let ok_policy = !expected_policy.is_empty() && s.policy == expected_policy
+        if !ok_policy {
+            for p in prior_policies {
+                if s.policy == p { ok_policy = true; break }
+            }
+        }
+        if !ok_policy {
             return .Err(move job)
         }
     }
@@ -694,10 +709,16 @@ priv fn materialize_and_sign(move job: Unsigned, signing: Vec<dkim.Setup>, polic
 }
 
 pub fn Unsigned.sign(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
+    job.sign_allowing(signing, policy_hash, [])
+}
+
+/// Like [[Unsigned.sign]], also accepting in-flight messages accepted under a prior
+/// signing policy from an earlier reload epoch of this same server process.
+pub fn Unsigned.sign_allowing(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str, prior_policies: [str]) -> Result<Outbound, Unsigned> needs { dkim.Signer, policy.Policy } {
     if job.message.envelope.deferred_trace_bytes > 0 {
-        return materialize_and_sign(move job, signing, policy_hash)
+        return materialize_and_sign(move job, signing, policy_hash, prior_policies)
     }
-    let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
+    let .Some(start) = job.signing_start_allowing(policy_hash, prior_policies) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
     let domain = dns.to_lower(smtp.domain_of(job.message.envelope.sender))
     if policy.Policy.active().dkim {
@@ -764,9 +785,14 @@ pub struct SignPair {
 
 /// If the job cannot be split, return it unchanged for ordinary signing.
 pub fn Unsigned.prepare_pair(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str) -> Result<(SignPair, dkim.SignInput, dkim.SignInput), Unsigned> needs { dkim.Signer, policy.Policy } {
+    job.prepare_pair_allowing(signing, policy_hash, [])
+}
+
+/// Like [[Unsigned.prepare_pair]], also accepting in-flight messages from prior live reload epochs.
+pub fn Unsigned.prepare_pair_allowing(move job: Unsigned, signing: Vec<dkim.Setup>, policy_hash: str, prior_policies: [str]) -> Result<(SignPair, dkim.SignInput, dkim.SignInput), Unsigned> needs { dkim.Signer, policy.Policy } {
     if job.message.envelope.deferred_trace_bytes > 0 { return .Err(move job) }
     if policy.Policy.active().dkim { return .Err(move job) }
-    let .Some(start) = job.signing_start(policy_hash) else { return .Err(move job) }
+    let .Some(start) = job.signing_start_allowing(policy_hash, prior_policies) else { return .Err(move job) }
     let body = job.message.bytes.view_range(start, job.message.bytes.len())
     let domain = smtp.domain_of(job.message.envelope.sender)
     if job.tracking is .Some(_) {
@@ -843,14 +869,14 @@ pub fn Engine.sign_failed(mut e: Engine, move job: Unsigned, now: u32) needs { p
             "${code.to_u64()} $enhanced ${job.deferred_error}"
         } else { job.deferred_error.clone() }
         if code < 500 {
-            retry_later(mut e, ref, m.queue, .None, m.envelope, b"", "", "", code, enhanced, job.deferred_error, why, now)
+            retry_later(mut e, ref, m.queue, m.pool_gen, .None, m.envelope, b"", "", "", code, enhanced, job.deferred_error, why, now)
         } else {
             close_message(mut e, ref, m.queue, .None, m.envelope, b"", "", "", code, enhanced, job.deferred_error, why, false, now)
         }
         return
     }
     let body_slice = if m.envelope.deferred_trace_bytes > 0 { b"" } else { m.bytes.view_range(m.body_from, m.bytes.len()) }
-    retry_later(mut e, ref, m.queue, .None, m.envelope, body_slice, "", "", 0, "4.3.0", "DKIM signing failed", "DKIM signing failed", now)
+    retry_later(mut e, ref, m.queue, m.pool_gen, .None, m.envelope, body_slice, "", "", 0, "4.3.0", "DKIM signing failed", "DKIM signing failed", now)
 }
 
 pub enum Next {
@@ -886,7 +912,7 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                         }
                         if start_queue is .None { start_queue = .Some(queue) }
                         if e.routes.get_view(site) is .Some(way) {
-                            let pname = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
+                            let pname = way.provider_name.clone()
                             let lane = if queue.to_u64() < e.lanes.len() { e.lanes[queue.to_u64()].clone() }
                                 else { Lane { source: way.source.clone(), domain: way.domain.clone() } }
                             let ctx = cluster.ThrottleContext {
@@ -935,7 +961,7 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
                     reports.rewrite_sender(vcfg, envelope.sender, ref.id, e.settings.worker_id, envelope.received)
                 } else { envelope.sender.clone() }
                 let message = smtp.Outgoing { sender: wire_sender, recipient: envelope.recipient.clone(), size: bytes.len() - body_from, eight_bit: envelope.eight_bit, utf8: envelope.utf8 }
-                let item = Outbound { token, queue, site, id: ref.id, message, envelope, bytes, body_from }
+                let item = Outbound { token, queue, site, pool_gen: e.pool_generation, id: ref.id, message, envelope, bytes, body_from }
                 if item.envelope.signing is .Some(_) || item.envelope.deferred_trace_bytes > 0 {
                     return .Sign { job: Unsigned {
                         message: move item, delivery_buffer: e.settings.delivery_buffer,
@@ -973,8 +999,7 @@ priv fn attempt_labels(e: Engine, attempted: Option<u32>) -> (str, str) {
 priv fn attempt_policy_info(e: Engine, attempted: Option<u32>) -> (str, Vec<str>) {
     let .Some(site) = attempted else { return ("", Vec.new<str>()) }
     let .Some(way) = e.routes.get_view(site) else { return ("", Vec.new<str>()) }
-    let pname = if way.provider is .Some(p) { e.settings.providers[p].name.clone() } else { "" }
-    (pname, way.mx_hosts.clone())
+    (way.provider_name.clone(), way.mx_hosts.clone())
 }
 
 priv fn effective_event_labels(e: Engine, id: u64, envelope: mail.Envelope) -> (str, str) {
@@ -1064,7 +1089,7 @@ pub fn Engine.refused_from(mut e: Engine, move m: Outbound, server: str, peer_ad
     let text = reply_body_text(reply)
     if reply.is_temporary() {
         if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
-        retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, peer_addr, reply.code, status, text, reply.summary(), now)
+        retry_later(mut e, ref, m.queue, m.pool_gen, .Some(m.site), m.envelope, content, server, peer_addr, reply.code, status, text, reply.summary(), now)
     } else {
         if e.settings.queue_admin { e.admin.traffic.permanent = e.admin.traffic.permanent.saturating_add(1) }
         close_message(mut e, ref, m.queue, .Some(m.site), m.envelope, content, server, peer_addr, reply.code, status, text, reply.summary(), false, now)
@@ -1080,7 +1105,7 @@ pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str
 pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, why: str, now: u32) needs { policy.Policy } {
     let .Some(ref) = held_ref(e, m) else { return }
     if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
-    retry_later(mut e, ref, m.queue, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, peer_addr, 0, "4.4.2", why, why, now)
+    retry_later(mut e, ref, m.queue, m.pool_gen, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, peer_addr, 0, "4.4.2", why, why, now)
 }
 
 /// [[retry_later]] for a message that is still on disk. Most of these only wait for a server to
@@ -1088,13 +1113,14 @@ pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, pee
 priv fn defer_unread(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
     if !e.recent.is_empty() { let _ = forget(mut e, ref) }
     let envelope = load_envelope(mut e, ref) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
+    let gen = if queue.to_u64() < e.lanes.len() { e.lanes[queue.to_u64()].pool_gen } else { e.pool_generation }
     if next_try(e, ref, envelope, now) is .Some(_) || event_only(e, ref) {
-        retry_later(mut e, ref, queue, attempted, envelope, b"", "", "", 0, status, why, why, now)
+        retry_later(mut e, ref, queue, gen, attempted, envelope, b"", "", "", 0, status, why, why, now)
         return
     }
     let got = load(mut e, ref, std.bytes.Bytes.new()) catch { Unreadable {} => { keep(mut e, ref, queue, now); return } }
     let body_slice = if got.envelope.deferred_trace_bytes > 0 { b"" } else { got.bytes.view_range(got.body_from, got.bytes.len()) }
-    retry_later(mut e, ref, queue, attempted, envelope, body_slice, "", "", 0, status, why, why, now)
+    retry_later(mut e, ref, queue, gen, attempted, envelope, body_slice, "", "", 0, status, why, why, now)
 }
 
 priv fn give_up_unread(mut e: Engine, ref: spool.Ref, queue: u32, status: str, why: str, now: u32) needs { spool.Hardware, std.sys.Fs, policy.Policy } {
@@ -1157,7 +1183,7 @@ priv fn next_try(e: Engine, ref: spool.Ref, envelope: mail.Envelope, now: u32) -
 }
 
 /// Schedules another try, or expires the message.
-priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, now: u32) needs { policy.Policy } {
+priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, dispatched_gen: u64, attempted: Option<u32>, envelope: mail.Envelope, content: [u8], server: str, peer_addr: str, reply_code: u16, status: str, reply_text: str, why: str, now: u32) needs { policy.Policy } {
     let .Some(due) = next_try(e, ref, envelope, now) else {
         close_message(mut e, ref, queue, attempted, envelope, content, server, peer_addr, reply_code, "4.4.7", reply_text, "Too old to try again. The last problem was: $why", true, now)
         return
@@ -1178,7 +1204,8 @@ priv fn retry_later(mut e: Engine, ref: spool.Ref, queue: u32, attempted: Option
             reply_code, status, reply_text, why, attempts, due)
         .Some(with_category(move d, category))
     } else { .None }
-    record_verdict_detailed(mut e, ref, queue, .Deferred {
+    let target_queue = current_queue_for_gen(mut e, queue, dispatched_gen, envelope, ref.id)
+    record_verdict_detailed(mut e, ref, target_queue, .Deferred {
         id: ref.id, recipient: envelope.recipient.clone(), attempts, until: due, why: why.clone(),
         source, site, category, meta: envelope.meta.clone(), tenant, campaign, provider, mx_hosts,
     }, move detail, now)
@@ -1270,9 +1297,10 @@ priv fn stage_bounce(mut e: Engine, ref: spool.Ref, queue: u32, move event: Even
 
 /// A connection closed before the preceding DATA had its verdict. The
 /// next envelope never sent any content and gets a fresh connection.
-pub fn Engine.put_back(mut e: Engine, move m: Outbound, now: u32) {
+pub fn Engine.put_back(mut e: Engine, move m: Outbound, now: u32) needs { policy.Policy } {
     let .Some(ref) = held_ref(e, m) else { return }
-    e.scheduler.add(m.queue, ref.token(), now)
+    let target_queue = current_queue_for_gen(mut e, m.queue, m.pool_gen, m.envelope, ref.id)
+    e.scheduler.add(target_queue, ref.token(), now)
 }
 
 /// Reserve work for free connections before pipelining another envelope.
