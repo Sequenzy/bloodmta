@@ -1,0 +1,236 @@
+/// Parsing and validation for `[cluster]`, `[cluster.redis]`, and `[[cluster.throttle]]`.
+namespace bloodmta
+
+priv fn read_secret_opt(t: toml.Value, env_key: str, file_key: str, prefix: str, get_env: |str| -> Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    let has_env = t.get(env_key) is .Some(_)
+    let has_file = t.get(file_key) is .Some(_)
+    if has_env && has_file { fail bad("specify at most one of `$prefix$env_key` or `$prefix$file_key`") }
+    if has_env {
+        let var_name = text(t, env_key, "")?
+        if var_name.is_empty() { fail bad("`$prefix$env_key` must name an environment variable") }
+        let val = get_env(var_name) ?? { fail bad("`$prefix$env_key`: environment variable \"$var_name\" is not set") }
+        if val.is_empty() || val.len() > 512 { fail bad("`$prefix$env_key` value must be 1 to 512 bytes") }
+        return std.bytes.of_str(val)
+    }
+    if has_file {
+        let path = text(t, file_key, "")?
+        if path.is_empty() { fail bad("`$prefix$file_key` must name a file") }
+        let raw = read_file(path, "$prefix$file_key")?
+        if raw.len() >= 2 && raw[raw.len() - 2] == '\r' && raw[raw.len() - 1] == '\n' {
+            raw.truncate(raw.len() - 2)
+        } else if raw.len() >= 1 && raw[raw.len() - 1] == '\n' {
+            raw.truncate(raw.len() - 1)
+        }
+        if raw.is_empty() || raw.len() > 512 { fail bad("`$prefix$file_key` value must be 1 to 512 bytes") }
+        return move raw
+    }
+    []
+}
+
+priv fn valid_throttle_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_key_prefix(s: str) -> bool {
+    if s.is_empty() || s.len() > cluster.MAX_KEY_PREFIX { return false }
+    for b in std.bytes.of_str(s) {
+        if b <= 32 || b >= 127 { return false }
+    }
+    true
+}
+
+priv fn parse_cluster(
+    doc: toml.Value,
+    has_tls: bool,
+    logins: Vec<server.Login>,
+    api: Option<server.ApiConfig>,
+    listen: Vec<std.sys.SocketAddr>,
+    get_env: |str| -> Option<str>,
+) -> Option<cluster.ClusterConfig> needs { std.sys.Fs } fails { ConfigError } {
+    let .Some(t) = doc.get("cluster") else { return .None }
+    only(t, "cluster.", [
+        "node_id", "xfer_listen", "xfer_token_sha256", "xfer_token_env", "xfer_token_file",
+        "xfer_ca_file", "allowed_peers", "xfer_timeout_ms", "xfer_concurrency",
+        "redis", "throttle",
+    ])?
+
+    let node_id = text(t, "node_id", "")?
+    if !node_id.is_empty() && !cluster.valid_node_id(node_id) {
+        fail bad("`cluster.node_id` must be 1 to 128 ASCII letters, digits, '.', '_' or '-'")
+    }
+
+    let xfer_listen = text(t, "xfer_listen", "")?
+    if !xfer_listen.is_empty() {
+        if !has_tls { fail bad("`cluster.xfer_listen` requires a `[tls]` certificate and key") }
+        let xaddr = std.sys.SocketAddr.parse_bytes(std.bytes.of_str(xfer_listen)) catch {
+            _ => fail bad("`cluster.xfer_listen`: \"$xfer_listen\" is not an address with a port")
+        }
+        for l in listen {
+            if l == xaddr { fail bad("`cluster.xfer_listen` conflicts with an SMTP `listen` address") }
+        }
+        if api is .Some(a) && xaddr is .V4 { ip, port } && port == a.port && (ip.addr == 0 || ip.addr == 0x7F00_0001) {
+            fail bad("`cluster.xfer_listen` conflicts with `api.port`")
+        }
+    }
+
+    let xfer_token_sha256: Option<[u8; 32]> = .None
+    if t.get("xfer_token_sha256") is .Some(_) {
+        let hex = text(t, "xfer_token_sha256", "")?
+        let digest = [0u8; 32]
+        if hex.len() != 64 || (try std.enc.hex_decode(hex, mut digest)) is .Err(_) {
+            fail bad("`cluster.xfer_token_sha256` must contain exactly 64 hexadecimal digits")
+        }
+        if logins.any({ a => std.crypto.ct_eq_fixed(a.token_sha256, digest) }) {
+            fail bad("use a separate token for `cluster.xfer_token_sha256` (must not match `[[auth]]`)")
+        }
+        if api is .Some(a) {
+            if std.crypto.ct_eq_fixed(a.login.token_sha256, digest) {
+                fail bad("use a separate token for `cluster.xfer_token_sha256` (must not match `api.token_sha256`)")
+            }
+            if a.admin_token_sha256 is .Some(ad) && std.crypto.ct_eq_fixed(ad, digest) {
+                fail bad("use a separate token for `cluster.xfer_token_sha256` (must not match `api.admin_token_sha256`)")
+            }
+        }
+        xfer_token_sha256 = .Some(digest)
+    }
+    if !xfer_listen.is_empty() && xfer_token_sha256 is .None {
+        fail bad("`cluster.xfer_listen` requires `cluster.xfer_token_sha256`")
+    }
+
+    let xfer_token = read_secret_opt(t, "xfer_token_env", "xfer_token_file", "cluster.", get_env)?
+    if !xfer_token.is_empty() {
+        if xfer_token[0] == '=' {
+            fail bad("`cluster.xfer_token` must be a valid RFC 6750 bearer token")
+        }
+        let padding = false
+        for b in xfer_token {
+            if b == '=' { padding = true; continue }
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+                b == '-' || b == '_' || b == '.' || b == '~' || b == '+' || b == '/'
+            if padding || !ok {
+                fail bad("`cluster.xfer_token` must be a valid RFC 6750 bearer token (A-Za-z0-9-_.~+/ and trailing =)")
+            }
+        }
+    }
+    let xfer_ca_pem: Option<Vec<u8>> = if t.get("xfer_ca_file") is .Some(_) {
+        let path = text(t, "xfer_ca_file", "")?
+        if path.is_empty() { fail bad("`cluster.xfer_ca_file` must name a PEM file") }
+        .Some(read_file(path, "cluster xfer CA")?)
+    } else { .None }
+
+    let allowed_peers = Vec.new<cluster.PeerUrl>()
+    for raw in texts(t, "allowed_peers")? {
+        if allowed_peers.len() >= cluster.MAX_ALLOWED_PEERS {
+            fail bad("`cluster.allowed_peers` accepts at most ${cluster.MAX_ALLOWED_PEERS} peers")
+        }
+        let peer = cluster.parse_peer_url(raw) catch {
+            cluster.BadUrl { why } => fail bad("`cluster.allowed_peers`: $why")
+        }
+        if !allowed_peers.any({ p => p.normalized == peer.normalized }) {
+            allowed_peers.push(peer)
+        }
+    }
+
+    let xfer_timeout_ms = number(t, "xfer_timeout_ms", cluster.DEFAULT_XFER_TIMEOUT_MS, cluster.MIN_XFER_TIMEOUT_MS, cluster.MAX_XFER_TIMEOUT_MS)?
+    let xfer_concurrency = number(t, "xfer_concurrency", cluster.DEFAULT_XFER_CONCURRENCY, 1, cluster.MAX_XFER_CONCURRENCY)?
+
+    let rules = Vec.new<cluster.ThrottleRule>()
+    if t.get("throttle") is .Some(_) {
+        let arr = t.get_array("throttle") ?? { fail bad("write each shared throttle as a [[cluster.throttle]] section") }
+        for item in arr {
+            if rules.len() >= cluster.MAX_THROTTLE_RULES {
+                fail bad("at most ${cluster.MAX_THROTTLE_RULES} [[cluster.throttle]] rules are supported")
+            }
+            only(item, "cluster.throttle.", [
+                "name", "scope", "source", "site", "provider", "domain", "tenant", "campaign",
+                "message_rate", "connect_rate", "lease_batch", "lease_ttl_ms",
+            ])?
+            let name = text(item, "name", "")?
+            if !valid_throttle_name(name) {
+                fail bad("each [[cluster.throttle]] needs a `name` of 1 to 64 ASCII letters, digits, '.', '_' or '-'")
+            }
+            if rules.any({ r => r.name == name }) { fail bad("two [[cluster.throttle]] rules are called \"$name\"") }
+            let scope_raw = text(item, "scope", "")?
+            let scope = cluster.ThrottleScope.parse(scope_raw) ?? {
+                fail bad("`cluster.throttle.scope` for \"$name\" must be one of global, source, site, provider, domain, tenant, campaign, source_site, tenant_domain")
+            }
+            let message_rate = rate(item, "message_rate", queue.Rate {})?
+            let connect_rate = rate(item, "connect_rate", queue.Rate {})?
+            if message_rate.count == 0 && connect_rate.count == 0 {
+                fail bad("`cluster.throttle` \"$name\" needs `message_rate` or `connect_rate`")
+            }
+            let lease_batch = number(item, "lease_batch", 0, 1, cluster.MAX_LEASE_BATCH.to_u64())?.to_u32()
+            let lease_ttl_ms = number(item, "lease_ttl_ms", 0, cluster.MIN_LEASE_TTL_MS.to_u64(), cluster.MAX_LEASE_TTL_MS.to_u64())?.to_u32()
+            let domain = dns.to_lower(text(item, "domain", "")?)
+            if !domain.is_empty() && !dns.is_host_name(domain) { fail bad("`cluster.throttle.domain` for \"$name\" is not a domain") }
+            rules.push(cluster.ThrottleRule {
+                name,
+                scope,
+                source: text(item, "source", "")?,
+                site: dns.to_lower(text(item, "site", "")?),
+                provider: dns.to_lower(text(item, "provider", "")?),
+                domain,
+                tenant: text(item, "tenant", "")?,
+                campaign: text(item, "campaign", "")?,
+                message_rate,
+                connect_rate,
+                lease_batch,
+                lease_ttl_ms,
+            })
+        }
+    }
+
+    let redis: Option<cluster.RedisConfig> = .None
+    if t.get("redis") is .Some(rt) {
+        only(rt, "cluster.redis.", [
+            "url", "username", "password_env", "password_file", "ca_file",
+            "pool_size", "timeout_ms", "key_prefix", "degraded_mode",
+            "shared_site_limits", "lease_batch", "lease_ttl_ms",
+        ])?
+        let url_raw = text(rt, "url", "")?
+        let url = cluster.parse_redis_url(url_raw) catch {
+            cluster.BadUrl { why } => fail bad("`cluster.redis.url`: $why")
+        }
+        let username = text(rt, "username", "")?
+        let password = read_secret_opt(rt, "password_env", "password_file", "cluster.redis.", get_env)?
+        if !username.is_empty() && password.is_empty() {
+            fail bad("`cluster.redis.username` requires `password_env` or `password_file`")
+        }
+        let ca_pem: Option<Vec<u8>> = if rt.get("ca_file") is .Some(_) {
+            let path = text(rt, "ca_file", "")?
+            if path.is_empty() { fail bad("`cluster.redis.ca_file` must name a PEM file") }
+            .Some(read_file(path, "cluster Redis CA")?)
+        } else { .None }
+        let pool_size = number(rt, "pool_size", cluster.DEFAULT_REDIS_POOL, 1, cluster.MAX_REDIS_POOL)?
+        let timeout_ms = number(rt, "timeout_ms", cluster.DEFAULT_REDIS_TIMEOUT_MS, cluster.MIN_REDIS_TIMEOUT_MS, cluster.MAX_REDIS_TIMEOUT_MS)?
+        let key_prefix = text(rt, "key_prefix", cluster.DEFAULT_KEY_PREFIX)?
+        if !valid_key_prefix(key_prefix) { fail bad("`cluster.redis.key_prefix` must be 1 to 128 visible ASCII characters") }
+        let degraded_mode: cluster.DegradedMode = match text(rt, "degraded_mode", "fail_local")? {
+            "fail_local" => .FailLocal
+            "strict_hold" => .StrictHold
+            _ => fail bad("`cluster.redis.degraded_mode` must be \"fail_local\" or \"strict_hold\"")
+        }
+        let shared_site_limits = if rt.get("shared_site_limits") is .Some(_) {
+            rt.get_bool("shared_site_limits") ?? { fail bad("`cluster.redis.shared_site_limits` must be true or false") }
+        } else { true }
+        let lease_batch = number(rt, "lease_batch", 0, 0, cluster.MAX_LEASE_BATCH.to_u64())?.to_u32()
+        let lease_ttl_ms = number(rt, "lease_ttl_ms", cluster.DEFAULT_LEASE_TTL_MS.to_u64(), cluster.MIN_LEASE_TTL_MS.to_u64(), cluster.MAX_LEASE_TTL_MS.to_u64())?.to_u32()
+        redis = .Some(cluster.RedisConfig {
+            url, url_raw, username, password, ca_pem, pool_size, timeout_ms,
+            key_prefix, degraded_mode, shared_site_limits, lease_batch, lease_ttl_ms, rules: move rules,
+        })
+    } else if !rules.is_empty() {
+        fail bad("`[[cluster.throttle]]` requires `[cluster.redis]`")
+    }
+
+    .Some(cluster.ClusterConfig {
+        node_id, xfer_listen, xfer_token_sha256, xfer_token, xfer_ca_pem,
+        allowed_peers, xfer_timeout_ms, xfer_concurrency, redis,
+    })
+}

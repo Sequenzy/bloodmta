@@ -1,0 +1,300 @@
+/// Unit tests for `pkg/cluster`: RESP codec, URL validation, shared throttle lease
+/// batching, degraded modes, bounded eviction, transfer framing, and deduplication.
+namespace cluster
+
+test "redis url parsing and secret hygiene" {
+    let u1 = parse_redis_url("redis://127.0.0.1:6379/2")?
+    assert !u1.tls && u1.host == "127.0.0.1" && u1.port == 6379 && u1.db == 2 && u1.is_ip
+
+    let u2 = parse_redis_url("rediss://redis.example.org")?
+    assert u2.tls && u2.host == "redis.example.org" && u2.port == 6379 && u2.db == 0 && !u2.is_ip
+
+    let u3 = parse_redis_url("redis://[::1]:6380/0")?
+    assert !u3.tls && u3.host == "::1" && u3.port == 6380 && u3.is_ip
+
+    // Credentials embedded in URL are rejected to keep secrets out of config URLs/logs.
+    assert (try parse_redis_url("redis://:secret@127.0.0.1:6379")) is .Err(_)
+    assert (try parse_redis_url("http://127.0.0.1:6379")) is .Err(_)
+    assert (try parse_redis_url("redis://127.0.0.1:6379/16")) is .Err(_)
+    assert (try parse_redis_url("redis://127.0.0.1:0")) is .Err(_)
+}
+
+test "resp encoding and streaming parser edge cases" {
+    let cmd = std.bytes.Bytes.new()
+    encode_auth(mut cmd, "svc", b"s3cr3t")
+    assert cmd.to_str()? == "*3\r\n$4\r\nAUTH\r\n$3\r\nsvc\r\n$6\r\ns3cr3t\r\n"
+
+    // Simple string, integer, bulk, null bulk, array, error.
+    assert parse_resp(b"+PONG\r\n") == .Value { value: .Simple("PONG"), consumed: 7 }
+    assert parse_resp(b"-NOSCRIPT No matching script\r\n") == .Value { value: .Error("NOSCRIPT No matching script"), consumed: 30 }
+    assert parse_resp(b":42\r\n") == .Value { value: .Int(42), consumed: 5 }
+    assert parse_resp(b"$-1\r\n") == .Value { value: .Bulk(.None), consumed: 5 }
+    assert parse_resp(b"$4\r\nabcd\r\n") == .Value { value: .Bulk(.Some(std.bytes.of_str("abcd"))), consumed: 10 }
+
+    // Partial frame returns NeedMore without trapping.
+    assert parse_resp(b"*3\r\n:5\r\n:0\r\n") == .NeedMore
+    let full = parse_resp(b"*3\r\n:5\r\n:0\r\n:95\r\n")
+    if full is .Value { value, consumed } {
+        assert consumed == 17
+        assert parse_lease_reply(value) == .Some((5u32, 0u64, 95u32))
+    } else { assert false }
+
+    // Malformed / oversized frames fail cleanly without trapping.
+    assert parse_resp(b"!bogus\r\n") is .Invalid { .. }
+    assert parse_resp(b"$99999999\r\n") is .Invalid { .. }
+    assert parse_resp(b"*99999\r\n") is .Invalid { .. }
+    assert parse_resp(b"$3\r\nabcXX") is .Invalid { .. }
+}
+
+test "shared throttle lease batching and prefetch" {
+    provide { std.sys.Host } {
+    let url = parse_redis_url("redis://127.0.0.1:6379")?
+    let cfg = RedisConfig {
+        url,
+        url_raw: "redis://127.0.0.1:6379",
+        shared_site_limits: true,
+        lease_batch: 8,
+        lease_ttl_ms: 5_000,
+    }
+    let h = ThrottleHandle.new(cfg)?
+    defer h.release()
+    h.set_health(true, false, 2, false)
+
+    let ctx = ThrottleContext {
+        source: "a",
+        site: "mx.example.net",
+        domain: "example.net",
+        site_rate: queue.Rate { count: 100, per_ms: 1000 },
+        share_site: true,
+    }
+    // First check triggers async refill and asks caller to wait briefly.
+    let first = h.acquire(.Message, ctx, 10_000)
+    assert first is .Wait { .. }
+    let reqs = h.drain_refills(10)
+    assert reqs.len() == 1
+    assert reqs[0].batch == 8
+    assert reqs[0].redis_key == "bloodmta:throttle:msg:site:a->site:mx.example.net"
+
+    // Redis grants a batch of 8 tokens.
+    h.apply_lease_reply(reqs[0].key, 8, 0, 5_000, 1, 10_005)
+    // Next 8 acquires succeed locally with zero Redis round-trips!
+    for i in 0..8u64 {
+        assert h.acquire(.Message, ctx, 10_010 + i) == .Allow
+    }
+    let m = h.metrics()
+    assert m.local_hits_total == 8
+    assert m.leases_granted_total == 1
+    assert m.tokens_leased_total == 8
+    // Low-water prefetch should already have queued a second refill before hitting 0.
+    let next_reqs = h.drain_refills(10)
+    assert next_reqs.len() == 1
+
+    // When lease TTL expires, remaining tokens are discarded.
+    h.apply_lease_reply(next_reqs[0].key, 5, 0, 500, 1, 10_020)
+    assert h.acquire(.Message, ctx, 10_600) is .Wait { .. }
+    }
+}
+
+test "degraded mode fail_local vs strict_hold" {
+    provide { std.sys.Host } {
+    let url = parse_redis_url("redis://127.0.0.1:6379")?
+    let ctx = ThrottleContext {
+        source: "a",
+        site: "mx.example.org",
+        domain: "example.org",
+        site_rate: queue.Rate { count: 2, per_ms: 1000 },
+        share_site: true,
+    }
+
+    // FailLocal falls back to local per-node rate enforcement when Redis is unreachable.
+    let h_local = ThrottleHandle.new(RedisConfig {
+        url: url.clone(),
+        url_raw: "redis://127.0.0.1:6379",
+        degraded_mode: .FailLocal,
+        shared_site_limits: true,
+    })?
+    defer h_local.release()
+    h_local.set_health(false, true, 0, false)
+    assert h_local.is_degraded() && !h_local.is_strict_holding()
+    assert h_local.acquire(.Message, ctx, 1_000) == .Allow
+    assert h_local.metrics().fallback_total == 1
+    // Local bucket enforces the 2/s rate (burst 1 => next immediate send waits ~500ms).
+    assert h_local.acquire(.Message, ctx, 1_000) is .Wait { .. }
+    assert h_local.acquire(.Message, ctx, 1_500) == .Allow
+
+    // StrictHold blocks delivery until Redis recovers.
+    let h_strict = ThrottleHandle.new(RedisConfig {
+        url,
+        url_raw: "redis://127.0.0.1:6379",
+        degraded_mode: .StrictHold,
+        shared_site_limits: true,
+    })?
+    defer h_strict.release()
+    h_strict.set_health(false, true, 0, false)
+    assert h_strict.is_degraded() && h_strict.is_strict_holding()
+    assert h_strict.acquire(.Message, ctx, 1_000) is .Wait { until_ms: 2_000 }
+    assert h_strict.metrics().strict_holds_total == 1
+    assert h_strict.metrics().fallback_total == 0
+    }
+}
+
+test "multi-rule atomic check does not leak tokens when second rule blocks" {
+    provide { std.sys.Host } {
+    let url = parse_redis_url("redis://127.0.0.1:6379")?
+    let cfg = RedisConfig {
+        url,
+        url_raw: "redis://127.0.0.1:6379",
+        shared_site_limits: false,
+        rules: [
+            ThrottleRule { name: "r1", scope: .Domain, message_rate: queue.Rate { count: 10, per_ms: 1000 }, lease_batch: 4 },
+            ThrottleRule { name: "r2", scope: .Tenant, message_rate: queue.Rate { count: 10, per_ms: 1000 }, lease_batch: 4 },
+        ],
+    }
+    let h = ThrottleHandle.new(cfg)?
+    defer h.release()
+    h.set_health(true, false, 1, false)
+    let ctx = ThrottleContext { domain: "example.org", tenant: "acme" }
+    assert h.acquire(.Message, ctx, 1000) is .Wait { .. }
+    let reqs = h.drain_refills(10)
+    assert reqs.len() == 2
+    // Grant only rule 1, deny rule 2.
+    h.apply_lease_reply(reqs[0].key, 4, 0, 5000, 1, 1005)
+    h.apply_lease_reply(reqs[1].key, 0, 500, 5000, 1, 1005)
+    assert h.acquire(.Message, ctx, 1010) is .Wait { .. }
+    // Rule 1 must still have all 4 tokens intact!
+    let snap = h.snapshot(10)
+    let r1_tokens = 0u32
+    for k in snap.keys { if k.key == reqs[0].key { r1_tokens = k.local_tokens } }
+    assert r1_tokens == 4
+    }
+}
+
+test "peer url validation and xfer binary and json roundtrip" {
+    let p1 = parse_peer_url("https://node-b.example.org:8443/")?
+    assert p1.https && p1.host == "node-b.example.org" && p1.port == 8443 && p1.normalized == "https://node-b.example.org:8443"
+
+    let p2 = parse_peer_url("http://127.0.0.1:8001")?
+    assert !p2.https && p2.host == "127.0.0.1" && p2.port == 8001
+
+    // Plain HTTP to non-loopback is forbidden.
+    assert (try parse_peer_url("http://192.0.2.10:8001")) is .Err(_)
+    assert (try parse_peer_url("http://node-b.example.org:8001")) is .Err(_)
+
+    // Binary BLODXFR1 roundtrip with non-UTF-8 bytes, metadata, pool, attempts, expiry.
+    let meta = XferMeta {
+        xfer_id: "node-a:job1:42",
+        source_node: "node-a",
+        sender: "sender@example.org",
+        recipient: "rcpt@example.net",
+        received: 1_700_000_000,
+        due: 1_700_000_900,
+        attempts: 3,
+        expires_at: 1_700_086_400,
+        eight_bit: true,
+        utf8: true,
+        tenant: "acme",
+        campaign: "launch",
+        pool: "backup",
+        routing_domain: "relay.example.net",
+        meta: [XferMetaEntry { key: "trace", value: "abc123" }],
+    }
+    let body = b"From: sender@example.org\r\nSubject: Hi\r\n\r\nraw\xFF\xFE\x00bytes\r\n"
+    let frame = encode_xfer_binary(meta, body)?
+    let decoded = decode_xfer_binary(frame.view_of(), 1_048_576)?
+    assert decoded.meta == meta
+    assert std.bytes.eq(decoded.body.view_of(), body)
+
+    // Corrupt frames return errors without trapping.
+    assert (try decode_xfer_binary(b"BADMAGIC1234", 1024)) is .Err(_)
+    assert (try decode_xfer_binary(b"BLODXFR1\xFF\xFF\xFF\xFF", 1024)) is .Err(_)
+
+    // JSON roundtrip with base64 body.
+    let b64 = std.enc.base64_str(body, .Standard)
+    let j = std.json.encode(XferJsonMessage {
+        xfer_id: "node-a:job2:99",
+        source_node: "node-a",
+        sender: "sender@example.org",
+        recipient: "rcpt@example.net",
+        received: 1_700_000_000,
+        due: 1_700_000_100,
+        attempts: 2,
+        expires_at: 1_700_050_000,
+        pool: "primary",
+        body_base64: b64,
+    })
+    let jdec = decode_xfer_json(j, 1_048_576)?
+    assert jdec.meta.attempts == 2 && jdec.meta.expires_at == 1_700_050_000 && jdec.meta.pool == "primary"
+    assert std.bytes.eq(jdec.body.view_of(), body)
+}
+
+test "xfer dedup ring bounds memory and deduplicates" {
+    provide { std.sys.Host } {
+    let d = XferDedup.new(16)?
+    for i in 0..20u64 {
+        d.record("id-$i", 100 + i)
+    }
+    assert d.len() == 16
+    assert d.lookup("id-0") is .None
+    assert d.lookup("id-19") == .Some(119)
+    }
+}
+
+test "strict_hold readiness before initial connect and xfer validation rejects control chars" {
+    provide { std.sys.Host } {
+        let url = parse_redis_url("redis://127.0.0.1:6379")?
+        let cfg = RedisConfig {
+            url,
+            url_raw: "redis://127.0.0.1:6379",
+            degraded_mode: .StrictHold,
+        }
+        let h = ThrottleHandle.new(cfg)?
+        defer h.release()
+        // Before initial connect, StrictHold must report holding (not ready).
+        assert h.is_strict_holding()
+        assert !h.take_wake_ready()
+        h.set_health(true, false, 1, false)
+        assert !h.is_strict_holding()
+        assert h.take_wake_ready()
+        assert !h.take_wake_ready()
+
+        // Control chars and invalid addresses rejected by validate_xfer_meta.
+        let bad_rcpt = XferMeta {
+            xfer_id: "x-1",
+            sender: "s@example.org",
+            recipient: "bad-no-at",
+            received: 1_700_000_000,
+            due: 1_700_000_000,
+        }
+        assert (try validate_xfer_meta(bad_rcpt)) is .Err(_)
+
+        let bad_ctrl = XferMeta {
+            xfer_id: "x-2",
+            sender: "s@example.org",
+            recipient: "r@example.net",
+            received: 1_700_000_000,
+            due: 1_700_000_000,
+            tenant: "bad\r\ntenant",
+        }
+        assert (try validate_xfer_meta(bad_ctrl)) is .Err(_)
+
+        let bad_local = XferMeta {
+            xfer_id: "x-3",
+            sender: "s@example.org",
+            recipient: "bad space@example.net",
+            received: 1_700_000_000,
+            due: 1_700_000_000,
+        }
+        assert (try validate_xfer_meta(bad_local)) is .Err(_)
+
+        // Valid IP-literal recipient and multiline metadata value are accepted.
+        let ok_ip_meta = XferMeta {
+            xfer_id: "x-4",
+            sender: "s@example.org",
+            recipient: "user@[192.0.2.1]",
+            received: 1_700_000_000,
+            due: 1_700_000_000,
+            meta: [XferMetaEntry { key: "note", value: "line1\n\tline2" }],
+        }
+        validate_xfer_meta(ok_ip_meta)?
+    }
+}

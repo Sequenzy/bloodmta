@@ -80,6 +80,37 @@ With `queue_labels = true` in `[api]`, a trusted client may include
 The server requires an exact customer profile match or returns HTTP 422.
 This assertion participates in the receipt digest.
 
+## External identity files and live reload
+
+In addition to inline `[[dkim]]` sections in the main configuration file, you
+may list up to 64 external TOML files in top-level `dkim_files`:
+
+```toml
+dkim_files = ["/etc/bloodmta/dkim-customers.toml"]
+```
+
+Each external file contains only `[[dkim]]` sections and is validated together
+with inline entries (including profile rules, strict DNS label checks, and
+conflicting-key checks). Both external `dkim_files` and private key files must
+be regular files (not symlinks on the final path component; replace atomically
+via rename of a regular file). Private key files must be non-empty, up to 1 MiB,
+and without group-write or world-access permission bits (for example `0600` or
+`0640`).
+
+Trigger `POST /api/admin/reload/v1` or `SIGHUP` to add new signing domains,
+update external `dkim_files`, or rotate private keys on disk with zero downtime.
+BloodMTA pre-parses and runs OpenSSL private-key consistency checks on every
+new/changed RSA key before publishing an immutable, generation-pinned key table
+(signing workers cache their retained generation table in thread-local storage,
+so steady-state signing takes zero locks and in-flight single or parallel-split
+signatures always complete on one consistent generation). Unchanged keys reuse
+their existing OpenSSL handles. Under `api.sign_on_delivery = true`, prior
+signing-policy fingerprints are durably persisted to `<spool>/signing-policies-v1`
+before commit so mixed-generation queues reopen cleanly after a crash or restart,
+while removing a signing domain that still has queued or in-flight mail is
+rejected with HTTP `422` (`code: "dkim_in_use"`). If any key or file fails
+validation, the reload returns HTTP `422` and keeps the previous key ring active.
+
 ## Boundaries
 
 - Existing entries without a `profile` retain their header policy and

@@ -25,7 +25,9 @@ real sockets.
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
 | `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
+| `pkg/template` | bounded safe MiniJinja-subset template compiler/evaluator, structured MIME builder, and `BLODTPL1` deferred codec | `[]` |
 | `pkg/shaping` | KumoMTA-compatible TOML traffic shaping, bounded Thompson NFA regex, dynamic slowdown/suspension layer | `[.Fs, .Clock, .Random]` |
+| `pkg/cluster` | Redis RESP codec, bounded local-lease shared throttle state machine, and crash-safe queue transfer framing | `[.Random]` |
 | `pkg/server` | SMTP and loopback HTTP, policy workers, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random, .Scheduler, .Stdio]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
@@ -68,6 +70,19 @@ could keep the finish and lose the bounce.
 
 `spool.finish` is written after the remote server accepts the message. A crash between
 the two repeats the delivery, which is the safe direction.
+
+## Outbound transport security
+
+For [policy-aware MX delivery](docs/transport-security.md), the DNS workers
+discover STS, TLSA and reporting records. Each worker owns a client TLS
+context for verified HTTPS. The shared policy cache serializes disk access
+and keeps network operations outside the lock. Only explicitly configured
+loopback validators can supply trusted DNSSEC status. The engine includes
+the routing domain in the site binding while retaining provider limits.
+The socket loop applies the selected MX policy before STARTTLS and checks
+the current binding before reusing a connection. OpenSSL verifies TLSA
+associations during the handshake. Session results go to the JSONL journal
+for offline daily aggregation.
 
 ## Parallel smart-host relay
 
@@ -319,3 +334,27 @@ An overlapping write or sync error withdraws unconfirmed arrivals, keeps
 earlier confirmed receipts, and prevents further use of that writer. The
 server stops with the segment unsealed so recovery can examine both
 groups. A later error syncing a prewritten suffix follows the same rule.
+
+### Inbound PROXY protocol and outbound SOCKS5
+
+Per-listener HAProxy PROXY protocol (`pkg/server/proxy_protocol.blood`) and
+per-source outbound SOCKS5 (`pkg/server/socks5.blood`) keep all per-connection
+state in side tables (`Server.proxy_slots`, `Server.socks5_slots`) that remain
+empty when unconfigured so the default socket path pays zero extra allocation
+or framing work.
+
+On a PROXY-enabled SMTP or HTTP listener, `add_client_on` / `accept_http_listener`
+checks the raw socket peer IP against pre-parsed IPv4/IPv6 `trusted_proxies`
+CIDRs before reading any bytes or emitting a `220` greeting, closing untrusted
+peers immediately. Trusted connections buffer at most 4112 bytes with a bounded
+handshake deadline, preserve any pipelined trailing bytes, normalize IPv4-mapped
+IPv6 addresses, and propagate the resolved client IP/port and proxy peer IP to
+`relay_from`, `Received:`, `pkg/mailauth` SPF checks, `pkg/policy`, live traces,
+and accepted event logs.
+
+On a SOCKS5-configured `[[source]]`, `dial_site` connects non-blockingly to the
+configured proxy address (optionally bound to `socks5_proxy_source_address`),
+completes RFC 1928 method negotiation, optional RFC 1929 username/password auth
+(wiping password bytes after queuing), and RFC 1928 `CONNECT` (`ATYP` 1/3/4)
+before feeding any pipelined target banner into `smtp.Client`. `STARTTLS`,
+MTA-STS, DANE, and connection pooling operate transparently over the tunnel.

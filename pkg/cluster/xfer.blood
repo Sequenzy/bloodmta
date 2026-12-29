@@ -1,0 +1,377 @@
+/// Queue transfer and node drain framing, peer URL validation, and bounded deduplication.
+/// Pure protocol code: no sockets, never traps on untrusted input.
+namespace cluster
+
+pub const XFER_MAGIC: [u8; 8] = b"BLODXFR1"
+pub const MAX_XFER_META_BYTES: u64 = 65_536
+pub const MAX_XFER_JOBS: u64 = 32
+pub const MAX_XFER_DEDUP: u64 = 16_384
+pub const DEFAULT_XFER_TIMEOUT_MS: u64 = 10_000
+pub const MIN_XFER_TIMEOUT_MS: u64 = 1_000
+pub const MAX_XFER_TIMEOUT_MS: u64 = 120_000
+pub const DEFAULT_XFER_CONCURRENCY: u64 = 4
+pub const MAX_XFER_CONCURRENCY: u64 = 16
+pub const MAX_ALLOWED_PEERS: u64 = 64
+
+/// Parsed peer transfer base URL (`https://host[:port]` or loopback `http://127.0.0.1[:port]`).
+@derive(Eq, Show)
+pub struct PeerUrl {
+    pub https: bool
+    pub host: str
+    pub port: u16
+    pub is_ip: bool
+    /// Normalized base URL (`scheme://host:port`, no trailing slash).
+    pub normalized: str
+}
+
+priv fn is_loopback_host(host: str, is_ip: bool) -> bool {
+    if host == "localhost" { return true }
+    if !is_ip { return false }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) { return (v4.addr >> 24) == 127 }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) { return v6.hi == 0 && v6.lo == 1 }
+    false
+}
+
+/// Validates a peer transfer target URL. Plain HTTP is strictly limited to loopback.
+pub fn parse_peer_url(raw: str) -> PeerUrl fails { BadUrl } {
+    if raw.is_empty() || raw.len() > 512 { fail bad_url("peer URL must be 1 to 512 characters") }
+    for b in std.bytes.of_str(raw) {
+        if b < 32 || b == 127 || b == ' ' { fail bad_url("peer URL contains invalid control or space character") }
+    }
+    let (https, rest): (bool, str) = if (try raw.strip_prefix("https://")) is .Ok(r) {
+        (true, r)
+    } else if (try raw.strip_prefix("http://")) is .Ok(r) {
+        (false, r)
+    } else {
+        fail bad_url("peer URL scheme must be https:// (or http:// for loopback only)")
+    }
+    if rest.contains("?") || rest.contains("#") || rest.contains("@") {
+        fail bad_url("peer URL must not contain credentials, query strings, or fragments")
+    }
+    let trimmed = rest.strip_suffix("/") ?? rest
+    if trimmed.contains("/") { fail bad_url("peer URL must be a base origin without a path") }
+    let default_port: u16 = if https { 443 } else { 80 }
+    let (host, port, is_ip) = parse_host_port(trimmed, default_port)?
+    if !https && !is_loopback_host(host, is_ip) {
+        fail bad_url("plain http:// peer transfer is restricted to loopback addresses; use https://")
+    }
+    let scheme = if https { "https" } else { "http" }
+    let host_disp = if host.contains(":") { "[$host]" } else { host.clone() }
+    let normalized = "$scheme://$host_disp:${port.to_u64()}"
+    PeerUrl { https, host, port, is_ip, normalized }
+}
+
+/// Validates a node identifier (1..128 ASCII letters, digits, '.', '_', '-').
+pub fn valid_node_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a transfer idempotency identifier (1..128 safe ASCII characters).
+pub fn valid_xfer_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == ':' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Wire metadata carried in every transferred message (both `BLODXFR1` binary and JSON forms).
+@derive(Eq, Show, std.Json)
+pub struct XferMeta {
+    pub xfer_id: str
+    pub source_node: str = ""
+    pub sender: str
+    pub recipient: str
+    pub received: u32
+    pub due: u32
+    pub attempts: u16 = 0
+    pub expires_at: u32 = 0
+    pub eight_bit: bool = false
+    pub utf8: bool = false
+    pub suppress_dsn: bool = false
+    pub tenant: str = ""
+    pub campaign: str = ""
+    pub pool: str = ""
+    pub routing_domain: str = ""
+    pub meta: Vec<XferMetaEntry> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct XferMetaEntry {
+    pub key: str
+    pub value: str
+}
+
+/// JSON payload variant for `POST /api/xfer/inject/v1` with `Content-Type: application/json`.
+@derive(Eq, Show, std.Json)
+pub struct XferJsonMessage {
+    pub xfer_id: str
+    @std.Json(omit_empty) pub source_node: str = ""
+    pub sender: str
+    pub recipient: str
+    pub received: u32
+    pub due: u32
+    pub attempts: u16 = 0
+    pub expires_at: u32 = 0
+    pub eight_bit: bool = false
+    pub utf8: bool = false
+    pub suppress_dsn: bool = false
+    @std.Json(omit_empty) pub tenant: str = ""
+    @std.Json(omit_empty) pub campaign: str = ""
+    @std.Json(omit_empty) pub pool: str = ""
+    @std.Json(omit_empty) pub routing_domain: str = ""
+    @std.Json(omit_empty) pub meta: Vec<XferMetaEntry> = []
+    pub body_base64: str
+}
+
+/// Decoded transfer message ready for durable spool acceptance on destination.
+pub struct XferMessage {
+    pub meta: XferMeta
+    pub body: std.bytes.Bytes
+}
+
+@derive(Eq, Show)
+pub struct BadXfer {
+    pub code: str
+    pub why: str
+}
+
+priv fn bad_xfer(code: str, why: str) -> BadXfer { BadXfer { code: code.clone(), why: why.clone() } }
+
+/// Converts `mail.Meta` slices into wire `XferMetaEntry` lists.
+pub fn to_xfer_meta_entries(entries: [mail.Meta]) -> Vec<XferMetaEntry> {
+    let out = Vec.with_capacity<XferMetaEntry>(entries.len)
+    for m in entries { out.push(XferMetaEntry { key: m.key.clone(), value: m.value.clone() }) }
+    out
+}
+
+/// Converts wire `XferMetaEntry` slices into validated, sorted `mail.Meta`.
+pub fn to_mail_meta(entries: [XferMetaEntry]) -> Vec<mail.Meta> fails { BadXfer } {
+    if entries.is_empty() { return [] }
+    let raw = Vec.with_capacity<mail.Meta>(entries.len)
+    for e in entries { raw.push(mail.Meta { key: e.key.clone(), value: e.value.clone() }) }
+    mail.normalize_meta(raw.view_of()) catch {
+        mail.BadEnvelope {} => fail bad_xfer("invalid_meta", "metadata exceeds bounds or contains invalid key")
+    }
+}
+
+priv fn has_ctrl(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn valid_xfer_addr(addr: str, allow_empty: bool) -> bool {
+    if addr.is_empty() { return allow_empty }
+    if addr.len() > 1024 { return false }
+    smtp.is_utf8_address(std.bytes.of_str(addr))
+}
+
+/// Validates wire metadata invariants before encoding or accepting a transferred message.
+pub fn validate_xfer_meta(m: XferMeta) fails { BadXfer } {
+    if !valid_xfer_id(m.xfer_id) { fail bad_xfer("invalid_xfer_id", "xfer_id must be 1..128 safe ASCII chars") }
+    if !m.source_node.is_empty() && !valid_node_id(m.source_node) {
+        fail bad_xfer("invalid_source_node", "source_node is invalid")
+    }
+    if !valid_xfer_addr(m.recipient, false) || !valid_xfer_addr(m.sender, true) {
+        fail bad_xfer("invalid_address", "sender or recipient address is invalid")
+    }
+    if m.received == 0 { fail bad_xfer("invalid_received", "received timestamp must be positive") }
+    if m.tenant.len() > 1024 || m.campaign.len() > 1024 || m.pool.len() > 255 ||
+        has_ctrl(m.tenant) || has_ctrl(m.campaign) || has_ctrl(m.pool) {
+        fail bad_xfer("invalid_label", "queue label exceeds maximum length or contains control characters")
+    }
+    if !m.routing_domain.is_empty() && (!dns.is_host_name(m.routing_domain) || m.routing_domain != dns.to_lower(m.routing_domain)) {
+        fail bad_xfer("invalid_routing_domain", "routing_domain must be a lowercase hostname")
+    }
+    let _ = to_mail_meta(m.meta.view_of())?
+}
+
+/// Encodes one message in compact binary `BLODXFR1` framing (zero Base64 expansion, binary-safe).
+pub fn encode_xfer_binary(meta: XferMeta, body: [u8]) -> std.bytes.Bytes fails { BadXfer } {
+    validate_xfer_meta(meta)?
+    let json = std.json.encode(meta)
+    if json.len() > MAX_XFER_META_BYTES {
+        fail bad_xfer("meta_too_large", "transfer metadata exceeds 64 KiB")
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + json.len() + body.len)
+    out.push_bytes(XFER_MAGIC)
+    out.push_u32_le(json.len().to_u32())
+    out.push_str(json)
+    out.push_bytes(body)
+    out
+}
+
+/// Decodes one `BLODXFR1` binary frame. Never traps on arbitrary untrusted input.
+pub fn decode_xfer_binary(frame: [u8], max_body: u64) -> XferMessage fails { BadXfer } {
+    if frame.len < 12 || !std.bytes.eq(frame[0..8], XFER_MAGIC) {
+        fail bad_xfer("invalid_frame", "missing BLODXFR1 magic header")
+    }
+    let meta_len = std.bytes.load_u32_le(frame, 8).to_u64()
+    if meta_len == 0 || meta_len > MAX_XFER_META_BYTES || meta_len > frame.len - 12 {
+        fail bad_xfer("invalid_frame", "invalid metadata length")
+    }
+    let body_len = frame.len - 12 - meta_len
+    if body_len == 0 || body_len > max_body {
+        fail bad_xfer("invalid_body", "message body is empty or exceeds max_message")
+    }
+    let meta_str = std.text.from_utf8_slice(frame[12..12 + meta_len]) catch {
+        _ => fail bad_xfer("invalid_utf8", "metadata is not valid UTF-8")
+    }
+    let meta = std.json.decode<XferMeta>(meta_str) catch {
+        _ => fail bad_xfer("invalid_json", "malformed transfer metadata JSON")
+    }
+    validate_xfer_meta(meta)?
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    body.push_bytes(frame[12 + meta_len..frame.len])
+    XferMessage { meta, body }
+}
+
+/// Decodes one JSON transfer message (`Content-Type: application/json`) with `body_base64`.
+pub fn decode_xfer_json(raw: str, max_body: u64) -> XferMessage fails { BadXfer } {
+    let parsed = std.json.decode<XferJsonMessage>(raw) catch {
+        _ => fail bad_xfer("invalid_json", "malformed transfer JSON payload")
+    }
+    let meta = XferMeta {
+        xfer_id: parsed.xfer_id,
+        source_node: parsed.source_node,
+        sender: parsed.sender,
+        recipient: parsed.recipient,
+        received: parsed.received,
+        due: parsed.due,
+        attempts: parsed.attempts,
+        expires_at: parsed.expires_at,
+        eight_bit: parsed.eight_bit,
+        utf8: parsed.utf8,
+        suppress_dsn: parsed.suppress_dsn,
+        tenant: parsed.tenant,
+        campaign: parsed.campaign,
+        pool: parsed.pool,
+        routing_domain: parsed.routing_domain,
+        meta: parsed.meta,
+    }
+    validate_xfer_meta(meta)?
+    if parsed.body_base64.is_empty() {
+        fail bad_xfer("invalid_body", "body_base64 must not be empty")
+    }
+    let max_b64 = ((max_body + 2) / 3) * 4 + 4
+    if parsed.body_base64.len() > max_b64 {
+        fail bad_xfer("invalid_body", "body_base64 exceeds maximum message size")
+    }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(parsed.body_base64), .Standard) catch {
+        _ => fail bad_xfer("invalid_base64", "body_base64 is not valid standard Base64")
+    }
+    if decoded.is_empty() || decoded.len() > max_body {
+        fail bad_xfer("invalid_body", "decoded body is empty or exceeds max_message")
+    }
+    let body = std.bytes.Bytes.with_capacity(decoded.len())
+    body.push_bytes(decoded.view_of())
+    XferMessage { meta, body }
+}
+
+/// Builds an HTTP/1.1 POST request carrying a `BLODXFR1` binary frame to `/api/xfer/inject/v1`.
+pub fn build_xfer_http_request(peer: PeerUrl, token: [u8], xfer_id: str, frame: [u8]) -> std.bytes.Bytes {
+    let host_header = if peer.host.contains(":") {
+        "[${peer.host}]:${peer.port.to_u64()}"
+    } else {
+        "${peer.host}:${peer.port.to_u64()}"
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + token.len + xfer_id.len() + frame.len)
+    out.push_str("POST /api/xfer/inject/v1 HTTP/1.1\r\nHost: ")
+    out.push_str(host_header)
+    out.push_str("\r\nAuthorization: Bearer ")
+    out.push_bytes(token)
+    out.push_str("\r\nContent-Type: application/octet-stream\r\nIdempotency-Key: ")
+    out.push_str(xfer_id)
+    out.push_str("\r\nConnection: keep-alive\r\nContent-Length: ")
+    out.push_u64(frame.len)
+    out.push_str("\r\n\r\n")
+    out.push_bytes(frame)
+    out
+}
+
+/// Bounded in-memory deduplication ring for destination `/api/xfer/inject/v1` idempotency.
+/// Prevents duplicate spool entries if a network drop happens after destination fsync.
+pub struct XferDedup {
+    priv map: std.SecureMap<str, u64>
+    priv ring: Vec<str>
+    priv head: u64 = 0
+    priv cap: u64
+}
+
+pub fn XferDedup.new(cap: u64) -> XferDedup needs { std.sys.Random } fails { std.sys.IoError } {
+    XferDedup {
+        map: std.SecureMap.new()?,
+        ring: Vec.new<str>(),
+        head: 0,
+        cap: std.num.clamp(cap, 16, MAX_XFER_DEDUP),
+    }
+}
+
+pub fn XferDedup.lookup(d: XferDedup, xfer_id: str) -> Option<u64> {
+    d.map.get_cloned(xfer_id)
+}
+
+pub fn XferDedup.record(mut d: XferDedup, xfer_id: str, dest_id: u64) {
+    if d.map.contains(xfer_id) { return }
+    if d.ring.len() < d.cap {
+        d.ring.push(xfer_id.clone())
+    } else {
+        let evicted = d.ring[d.head].clone()
+        let _ = d.map.remove(evicted)
+        d.ring[d.head] = xfer_id.clone()
+        d.head = (d.head + 1) % d.cap
+    }
+    d.map.insert(xfer_id.clone(), dest_id)
+}
+
+pub fn XferDedup.len(d: XferDedup) -> u64 { d.map.len() }
+
+/// Status of an outbound queue transfer / node drain job.
+@derive(Copy, Eq, Show)
+pub enum XferStatus {
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+pub fn XferStatus.as_str(st: XferStatus) -> str {
+    match st {
+        .Running => "running"
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+    }
+}
+
+/// Outbound cluster configuration attached to `server.Config`.
+pub struct ClusterConfig {
+    pub node_id: str = ""
+    pub xfer_listen: str = ""
+    pub xfer_token_sha256: Option<[u8; 32]> = .None
+    pub xfer_token: Vec<u8> = []
+    pub xfer_ca_pem: Option<Vec<u8>> = .None
+    pub allowed_peers: Vec<PeerUrl> = []
+    pub xfer_timeout_ms: u64 = DEFAULT_XFER_TIMEOUT_MS
+    pub xfer_concurrency: u64 = DEFAULT_XFER_CONCURRENCY
+    pub redis: Option<RedisConfig> = .None
+}
+
+/// Checks whether a target peer URL is permitted by `allowed_peers` (empty list allows any valid peer URL).
+pub fn ClusterConfig.peer_allowed(c: ClusterConfig, peer: PeerUrl) -> bool {
+    if c.allowed_peers.is_empty() { return true }
+    for allowed in c.allowed_peers {
+        if allowed.normalized == peer.normalized { return true }
+    }
+    false
+}
