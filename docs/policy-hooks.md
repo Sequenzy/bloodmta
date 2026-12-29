@@ -85,9 +85,11 @@ or expiry time (`next_try`), and when refreshing policy holds.
 - **Input:** `QueueContext { domain, tenant, campaign, sender, pool, meta }` and
   `base: QueueConfig { retry: queue.RetryPolicy, pool: str, suspended: bool }`.
 - **Output:** `QueueConfig` overriding `retry.first`, `retry.longest`,
-  `retry.max_age`, `pool`, and/or `suspended` (holds the scheduled queue until
-  cleared). Scheduling and retry see envelope metadata. Periodic queue-wide hold
-  refresh has no individual message and receives empty metadata.
+  `retry.max_age`, `pool`, `routing_domain` (including matching configured
+  `[[http_delivery]]` routes), `shared_throttle`, and/or `suspended` (holds the
+  scheduled queue until cleared). Scheduling and retry see envelope metadata.
+  Periodic queue-wide hold refresh has no individual message and receives empty
+  metadata.
 
 ### 4. Source selection (`select_source`)
 
@@ -106,8 +108,9 @@ Controls delivery behavior per `(source, destination site)` pair:
 - **Output:** `SiteConfig` setting `limits.max_connections`, `limits.connect_rate`,
   `limits.message_rate`, `per_connection`, `tls` (`Off`, `Opportunistic`,
   `Required`, `Verified`), `idle_timeout_ms`, `mx_rollup` (`false` isolates a
-  domain into its own site instead of sharing an MX rollup), and `suspended`
-  (holds all queues bound to that site).
+  domain into its own site instead of sharing an MX rollup), `suspended`
+  (holds all queues bound to that site), `shared_limits`, and optional
+  `ehlo_domain` (`policy.EhloOverride` hostname overriding the wire EHLO).
 - **Runtime changes without restart:** Whenever `active().site` or
   `active().queue` is `true`, BloodMTA re-evaluates `site_config` and
   `queue_config` holds immediately after `observe_log` emits events and every
@@ -214,3 +217,7 @@ See [examples/custom-policy](../examples/custom-policy/README.md) for a minimal
 standalone package that depends on BloodMTA's packages by Git URL and commit
 SHA and compiles its own binary. Run `python3 tests/external_policy.py` to
 verify the full external-consumer build and all seven hooks on loopback.
+
+Operators who prefer runtime scripting over compiled Blood policy packages can
+enable the optional embedded Lua 5.4 layer (`[lua]` / `policy_script`) built
+directly on `pkg/policy`; see [Optional Lua Policy Scripting](lua-scripting.md).
