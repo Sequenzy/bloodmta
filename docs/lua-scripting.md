@@ -130,11 +130,11 @@ end)
   user scripts cannot bypass instruction/timeout budgets or catch/swallow
   instruction-limit, wall-clock timeout, or OOM aborts. `__gc` table finalizers
   are disallowed in sandbox mode and bounded during GC and VM teardown.
-  `kumo.json_encode` and hook result serialization enforce both instruction and
-  wall-clock budgets even on large or sparse table graphs. Note that Lua 5.4's
-  standard C pattern-matching functions (`string.find`, `string.match`,
-  `string.gsub`) execute inside C without bytecode hook checkpoints, so scripts
-  should avoid catastrophic backtracking patterns on untrusted input. A runaway
+  `collectgarbage`, `kumo.json_encode`/`json_decode`, `string.find`/`match`/
+  `gmatch`/`gsub`/`rep` (including plain substring search and backtracking
+  patterns), `table.move`/`insert`/`remove`/`sort`/`concat`, and emergency GC
+  cycles all enforce instruction and wall-clock budgets so C-level stdlib loops
+  and pathological patterns cannot hang worker threads. A runaway
   script fails closed with `451` (SMTP) or `503` (HTTP) by default (or
   accepts if `on_error = "accept"`). Any VM that hits `max_memory_bytes` is
   marked poisoned, discarded, and replaced with a fresh VM on the next call.

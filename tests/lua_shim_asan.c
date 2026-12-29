@@ -586,6 +586,140 @@ static void test_security_regressions(void) {
     rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
     assert(rc == -3 || rc == -4);
     blodmta_lua_free(vm);
+
+    /* 16. Bounded stdlib C-loop DoS defenses: string.rep, table.move, table.insert/remove fake __len, table.sort */
+    static const char s_str_rep_zero[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  assert(string.rep('', math.maxinteger) == '')\n"
+        "  assert(string.rep('ab', 3, '-') == 'ab-ab-ab')\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_str_rep_zero, sizeof(s_str_rep_zero) - 1,
+                           (const uint8_t *)"sr0.lua", 7, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 0);
+    blodmta_lua_free(vm);
+
+    static const char s_tmove_dos[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  table.move({}, 1, math.maxinteger, 1)\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_tmove_dos, sizeof(s_tmove_dos) - 1,
+                           (const uint8_t *)"tm.lua", 6, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_tinsert_dos[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local t = setmetatable({}, { __len = function() return 1000000000000 end })\n"
+        "  table.insert(t, 1, 'x')\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_tinsert_dos, sizeof(s_tinsert_dos) - 1,
+                           (const uint8_t *)"ti.lua", 6, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_tremove_dos[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local t = setmetatable({}, { __len = function() return 1000000000000 end })\n"
+        "  table.remove(t, 1)\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_tremove_dos, sizeof(s_tremove_dos) - 1,
+                           (const uint8_t *)"tr.lua", 6, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_tsort_dos[] =
+        "local arr = {}\n"
+        "for i = 1, 20000 do arr[i] = 20001 - i end\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 200 do table.sort(arr) end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_tsort_dos, sizeof(s_tsort_dos) - 1,
+                           (const uint8_t *)"ts.lua", 6, 100000, 16 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    /* 17. Bounded pattern matching: ReDoS in find/match/gsub/gmatch + quadratic plain lmemfind */
+    static const char s_redos_find[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  string.find(string.rep('a', 400), '.*.*.*.*.*b')\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_redos_find, sizeof(s_redos_find) - 1,
+                           (const uint8_t *)"rf.lua", 6, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_redos_gsub[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  string.gsub(string.rep('a', 400), '.*.*.*.*.*b', 'x')\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_redos_gsub, sizeof(s_redos_gsub) - 1,
+                           (const uint8_t *)"rg.lua", 6, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_redos_gmatch[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for m in string.gmatch(string.rep('a', 400), '.*.*.*.*.*b') do end\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_redos_gmatch, sizeof(s_redos_gmatch) - 1,
+                           (const uint8_t *)"rgm.lua", 7, 10000, 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    static const char s_plain_lmemfind[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local h = string.rep('a', 1000000)\n"
+        "  local n = string.rep('a', 200000) .. 'b'\n"
+        "  string.find(h, n, 1, true)\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_plain_lmemfind, sizeof(s_plain_lmemfind) - 1,
+                           (const uint8_t *)"lm.lua", 6, 100000, 8 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4);
+    blodmta_lua_free(vm);
+
+    /* 18. Emergency-GC thrashing inside tight allocation loop obeys budget/timeout */
+    static const char s_egc_thrash[] =
+        "local hold = {}\n"
+        "for i = 1, 25000 do hold[i] = { i, i + 1 } end\n"
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 2000 do\n"
+        "    local tmp = string.rep('x', 400000)\n"
+        "  end\n"
+        "  return { accept = true, n = #hold }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_egc_thrash, sizeof(s_egc_thrash) - 1,
+                           (const uint8_t *)"egt.lua", 7, 1000000, 5 * 1024 * 1024, 50, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == -3 || rc == -4 || rc == -5);
+    blodmta_lua_free(vm);
 }
 
 int main(void) {
