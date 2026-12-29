@@ -28,10 +28,17 @@ priv fn http_worker(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.s
     }
 }
 
-priv fn http_worker_chan(config: Config, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, wake_armed: std.sync.Channel<u8>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
+priv fn http_worker_chan(live: LiveConfig, jobs: std.sync.Channel<HttpJob>, done: std.sync.Channel<HttpResult>, wake: Option<std.sys.Waker>, wake_armed: std.sync.Channel<u8>) needs { std.sys.Fs, dkim.Signer, policy.Policy } {
+    let (pin, snap) = live_register_pin(live)
+    defer {
+        live_end_job(pin)
+        std.sync.Shared.release_atomic(move pin)
+    }
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let result = try prepare_submit(config, "", job.counted, job.quotas, job.request, job.known, job.events, job.receipts, job.round, job.now, job.ticks)
+        live_begin_job(live, pin, mut snap)
+        let result = try prepare_submit(snap.config, "", job.counted, job.quotas, job.request, job.known, job.events, job.receipts, job.round, job.now, job.ticks)
+        live_end_job(pin)
         if done.try_send(HttpResult { client: job.client, result: move result }) is .Err(_) { return }
         if wake is .Some(signal) && wake_armed.try_recv() is .Ok(_) { signal.wake() }
     }
@@ -55,7 +62,7 @@ priv struct InboundChannels {
     priv unpin_err: std.sync.Channel<bool>
 }
 
-priv fn inbound_worker(mode: u8, config: Config, ch: InboundChannels, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, Placement, policy.Policy } {
+priv fn inbound_worker(mode: u8, live: LiveConfig, ch: InboundChannels, wake: Option<std.sys.Waker>) needs { std.sys.Fs, dkim.Signer, Placement, policy.Policy } {
     if mode == 2 {
         // Acquire an unpinned carrier before the loop enters with_sealers/with_signers.
         let _ = ch.ready.try_send(1u8)
@@ -69,7 +76,7 @@ priv fn inbound_worker(mode: u8, config: Config, ch: InboundChannels, wake: Opti
         bound = Placement.pin_fast()
         let _ = ch.ready.try_send(1u8)
     }
-    http_worker_chan(config, ch.jobs, ch.done, wake, ch.wake_armed)
+    http_worker_chan(live, ch.jobs, ch.done, wake, ch.wake_armed)
     if bound && !Placement.unpin() { let _ = ch.unpin_err.try_send(true) }
 }
 
@@ -78,7 +85,8 @@ priv fn inbound_worker(mode: u8, config: Config, ch: InboundChannels, wake: Opti
     let workers_n = if policy_mode { policy_width } else { width }
     let mode: u8 = if policy_mode { 2 } else if fast_only && workers_n > 0 { 1 } else { 0 }
     let wake: Option<std.sys.Waker> = if workers_n > 0 { .Some(s.waker()?) } else { .None }
-    let config = s.config.clone()
+    let live = ensure_live_config(mut s)
+    defer release_live_config_val(move live)
     let ch = InboundChannels {
         jobs: std.sync.Channel.new<HttpJob>(0),
         done: std.sync.Channel.new<HttpResult>(0),
@@ -94,7 +102,9 @@ priv fn inbound_worker(mode: u8, config: Config, ch: InboundChannels, wake: Opti
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if workers_n > 0 {
-            for _ in 0..workers_n { workers.push_linear(fork { inbound_worker(mode, config, ch, wake) }) }
+            for _ in 0..workers_n {
+                workers.push_linear(fork { inbound_worker(mode, live, ch, wake) })
+            }
             if mode == 2 {
                 for _ in 0..workers_n { let _ = try ch.ready.recv() }
             } else if mode == 1 {
@@ -143,6 +153,17 @@ priv fn start_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, now: u64) nee
         let w = s.api_ready[i]
         if s.api_clients[w.at].working { continue }
         let .Some(req) = s.api_clients[w.at].request else { break }
+        if s.suppression is .Some(_) && s.config.api is .Some(api) {
+            let kumo = req.path == "/api/inject/v1" && req.method == "POST" && kumo_enabled(api)
+            let is_submit = (req.path == "/v1/submissions" && req.method == "POST") || kumo
+            if is_submit && !req.key.is_empty() {
+                if suppressed_receipt_answer(s, receipt_name(api.login.username, req.key), fingerprint(req.body), kumo, req.body) is .Some(ans) {
+                    s.api_clients[w.at].working = true
+                    s.api_clients[w.at].prepared = .Some(.Err(move ans))
+                    continue
+                }
+            }
+        }
         s.rounds = s.rounds.wrapping_add(1)
         let job = HttpJob {
             client: w, request: req.clone(), known: journal_lookup(s, req, ""), counted: s.receipt_count,
@@ -189,18 +210,33 @@ priv fn drive_http(mut s: Server, jobs: std.sync.Channel<HttpJob>, done: std.syn
         if s.api_clients[w.at].link.serial == w.serial && s.api_clients[w.at].working {
             if std.mem.replace(mut s.api_clients[w.at].prepared, .None) is .Some(value) {
                 clients.push(w)
-                items.push(move value)
+                if s.suppression is .Some(_) {
+                    match move value {
+                        .Ok(intent) => items.push(try filter_http_intent_suppression(mut s, move intent, now))
+                        .Err(ans) => items.push(.Err(move ans))
+                    }
+                } else {
+                    items.push(move value)
+                }
+            }
+        }
+    }
+    // Enforce hard memory pressure before staging any newly prepared worker intents.
+    if s.config.memory.hard_limit > 0 && memory_intake_blocked(mut s, now) {
+        for idx in 0..items.len() {
+            if items[idx] is .Ok(_) {
+                items[idx] = .Err(Answer { retry_after: 5, ..problem(503, "memory_limit_exceeded", "memory", true) })
             }
         }
     }
     // Keep these senders in the admission prefix during the sync. Concurrent
     // reads still see their keys, request byte charges and receipt reservations.
-    let (answers, pending) = stage_journal_tail(mut s, move items, now)
+    let (answers, pending, pending_dropped) = stage_journal_tail(mut s, move items, now)
     let problem: Option<std.sys.IoError> = .None
     if !pending.is_empty() {
         let (safe, error) = sync_http(mut s, jobs, wake, now, clients.len(), live)
         problem = move error
-        resolve_journal(mut answers, pending, safe)
+        resolve_journal(mut s, mut answers, pending, pending_dropped, safe, now)
     }
     publish_webhooks(mut s)
     let until = now_ms() + API_TIMEOUT_MS

@@ -20,17 +20,21 @@ real sockets.
 | `pkg/mail` | stored envelope, durable metadata, header edits, trace headers, bounce messages | `[]` |
 | `pkg/dns` | DNS codec, MX planning, cache, resolver over a transport service | `[.Random]` |
 | `pkg/dkim` | canonicalization, signing and verification service, behind `Signer` and `Verifier` | `[]` |
-| `pkg/mailauth` | inbound SPF, DKIM, DMARC, PSL and `Authentication-Results`, no sockets | `[.Random]` |
+| `pkg/mailauth` | inbound SPF, DKIM, DMARC, ARC (RFC 8617) verify/seal, DMARC `rua`/`ruf` reports, PSL and `Authentication-Results`, no sockets | `[.Random]` |
 | `pkg/reports` | bounce classifier (linear-time NFA), VERP, AEAD tracking headers, RFC 3464/5965 parsers | `[.Random]` |
 | `pkg/spool` | durable message store and optional native CRC32C acceleration | `[.Fs]` |
 | `pkg/queue` | scheduling, retry, throttles; time is an argument | `[.Random]` |
 | `pkg/policy` | compiled policy hook service (`Policy`) and zero-cost `Default` layer | `[.Random]` |
+| `pkg/template` | bounded safe MiniJinja-subset template compiler/evaluator, structured MIME builder, and `BLODTPL1` deferred codec | `[]` |
 | `pkg/shaping` | KumoMTA-compatible TOML traffic shaping, bounded Thompson NFA regex, dynamic slowdown/suspension layer | `[.Fs, .Clock, .Random]` |
+| `pkg/cluster` | Redis RESP codec, bounded local-lease shared throttle state machine, and crash-safe queue transfer framing | `[.Random]` |
 | `pkg/server` | SMTP and loopback HTTP, policy workers, signing jobs, admission and receipts | `[.Net, .Clock, .Fs, .Random, .Scheduler, .Stdio]` |
 | `pkg/peer` | FFI: the address of a socket's other end, and choosing our own | FFI |
 | `pkg/secure` | what the server needs from a TLS library | `[]` |
 | `pkg/ossl` | FFI: OpenSSL. Implements `dkim.Signer`, `dkim.Verifier` and `secure.Tls` | FFI |
 | `pkg/webhook` | Webhook URL validation, payload format, HMAC signing, HTTP/1.1 framing, retry policy, durable consumer positions and event WAL | `[.Fs, .Random]` |
+| `pkg/logsink` | External log sink config, durable `sink.<name>` positions, and pure-Blood Kafka, AMQP 0-9-1, and NATS/JetStream codecs | `[.Fs, .Random]` |
+| `pkg/vault` | HashiCorp Vault URL/reference validation, strict HTTP/1.1 framing (redirect refusal), KV v1/v2 and AppRole JSON parsers, lease tracking, TTL cache, and redaction | `[]` |
 | `pkg/mta` | engine and scheduling without sockets | `[.Fs, .Random]` |
 | `app` | the program: configuration, signals, logs, a test sink | what it needs |
 
@@ -68,6 +72,19 @@ could keep the finish and lose the bounce.
 
 `spool.finish` is written after the remote server accepts the message. A crash between
 the two repeats the delivery, which is the safe direction.
+
+## Outbound transport security
+
+For [policy-aware MX delivery](docs/transport-security.md), the DNS workers
+discover STS, TLSA and reporting records. Each worker owns a client TLS
+context for verified HTTPS. The shared policy cache serializes disk access
+and keeps network operations outside the lock. Only explicitly configured
+loopback validators can supply trusted DNSSEC status. The engine includes
+the routing domain in the site binding while retaining provider limits.
+The socket loop applies the selected MX policy before STARTTLS and checks
+the current binding before reusing a connection. OpenSSL verifies TLSA
+associations during the handshake. Session results go to the JSONL journal
+for offline daily aggregation.
 
 ## Parallel smart-host relay
 
@@ -319,3 +336,61 @@ An overlapping write or sync error withdraws unconfirmed arrivals, keeps
 earlier confirmed receipts, and prevents further use of that writer. The
 server stops with the segment unsealed so recovery can examine both
 groups. A later error syncing a prewritten suffix follows the same rule.
+
+### Inbound PROXY protocol and outbound SOCKS5
+
+Per-listener HAProxy PROXY protocol (`pkg/server/proxy_protocol.blood`) and
+per-source outbound SOCKS5 (`pkg/server/socks5.blood`) keep all per-connection
+state in side tables (`Server.proxy_slots`, `Server.socks5_slots`) that remain
+empty when unconfigured so the default socket path pays zero extra allocation
+or framing work.
+
+On a PROXY-enabled SMTP or HTTP listener, `add_client_on` / `accept_http_listener`
+checks the raw socket peer IP against pre-parsed IPv4/IPv6 `trusted_proxies`
+CIDRs before reading any bytes or emitting a `220` greeting, closing untrusted
+peers immediately. Trusted connections buffer at most 4112 bytes with a bounded
+handshake deadline, preserve any pipelined trailing bytes, normalize IPv4-mapped
+IPv6 addresses, and propagate the resolved client IP/port and proxy peer IP to
+`relay_from`, `Received:`, `pkg/mailauth` SPF checks, `pkg/policy`, live traces,
+and accepted event logs.
+
+On a SOCKS5-configured `[[source]]`, `dial_site` connects non-blockingly to the
+configured proxy address (optionally bound to `socks5_proxy_source_address`),
+completes RFC 1928 method negotiation, optional RFC 1929 username/password auth
+(wiping password bytes after queuing), and RFC 1928 `CONNECT` (`ATYP` 1/3/4)
+before feeding any pipelined target banner into `smtp.Client`. `STARTTLS`,
+MTA-STS, DANE, and connection pooling operate transparently over the tunnel.
+
+### Per-tenant budgets, global memory accounting, and cancel-by-recipient
+
+When `[tenant_headers]`, `[tenant_defaults]`/`[[tenant]]`, or `[memory]` are
+unconfigured, their runtime flags stay false/zero so the default scheduler,
+engine, and socket loops execute no extra lookups or allocations.
+
+- **Header-selected tenants (`pkg/server/tenant_headers.blood`):** Single-pass
+  header extraction (`mail.first_header_value`) reads only up to the blank line
+  without copying the body. Optional stripping (`mail.strip_headers_ci`) runs
+  before DKIM signing so outbound signatures cover the exact transmitted headers.
+- **Per-tenant scheduling and spool budgets (`pkg/queue/tenants.blood`,
+  `pkg/mta/tenants.blood`):** `Engine` tracks live and staged message/byte
+  counts per tenant via an O(1) slot-charge table indexed by `ref.token()`,
+  rebuilding counts from the spool on recovery and updating them on commit,
+  abort, finish, quarantine, transfer, and rebind. `Scheduler` enforces
+  per-tenant `max_ready` via a per-queue FIFO overflow list in the existing
+  wheel arena, enforces per-tenant `max_connections` and `message_rate` across
+  shared MX sites without starving peer tenants, and schedules ready queues by
+  tenant weight (`weight`) rather than raw queue count.
+- **Global memory accounting (`pkg/server/memory.blood`):** Periodically sums
+  exact inbound, outbound, TLS session/wire, spool/scheduler index, and
+  first-delivery body cache bytes alongside Linux `/proc/self/status` `VmRSS`
+  and glibc `mallinfo2()`. Crossing `soft_limit` evicts `Engine.recent`, shrinks
+  scratch buffers, caps per-queue ready promotion to `soft_ready_cap`, pauses
+  prefetch, and triggers `malloc_trim(0)`. Crossing `hard_limit` applies SMTP
+  (`421`/`452`) and HTTP (`503`) intake backpressure while outbound draining
+  continues until pressure recovers below `low_thresh`.
+- **Cancel-by-recipient (`pkg/mta/admin.blood`, `pkg/queue/admin.blood`):**
+  `Scheduler.withdraw_matching` selectively removes matching tokens from ready,
+  overflow, and retry-wheel lists while keeping non-matching messages untouched
+  in place. `Engine.admin_cancel` narrows candidate queues by recipient domain,
+  stages durable finish/verdict records, commits (`fsync`) before returning
+  `200 OK`, and emits `admin_bounce` events unless `suppress_logging` is set.

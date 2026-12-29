@@ -1,0 +1,780 @@
+/// Pure-Blood Kafka binary wire protocol codec.
+///
+/// Supports:
+/// - `ApiVersions` v0..v3 (with automatic v3 -> v0 fallback negotiation)
+/// - `SaslHandshake` v1 + `SaslAuthenticate` v0..v1 (`PLAIN` and `SCRAM-SHA-256`)
+/// - `Metadata` v1 (broker discovery & topic partition leadership)
+/// - `Produce` v3 / v7 with RecordBatch v2 + Castagnoli CRC32C (`std.hash.crc32c`)
+/// - Kafka-compatible Murmur2 32-bit partitioner
+///
+/// Every decoder strictly bounds frame, array, string, and tag sizes and never traps
+/// on malformed or truncated broker responses.
+namespace logsink
+
+pub const MAX_KAFKA_FRAME_BYTES: u64 = 4_194_304
+priv const MAX_KAFKA_ARRAY_LEN: u64 = 4096
+priv const MAX_KAFKA_STRING_LEN: u64 = 65_536
+priv const MAX_KAFKA_BYTES_LEN: u64 = 262_144
+priv const MAX_KAFKA_TAG_FIELDS: u64 = 64
+
+pub const KAFKA_API_PRODUCE: i16 = 0
+pub const KAFKA_API_METADATA: i16 = 3
+pub const KAFKA_API_SASL_HANDSHAKE: i16 = 17
+pub const KAFKA_API_API_VERSIONS: i16 = 18
+pub const KAFKA_API_SASL_AUTHENTICATE: i16 = 36
+
+pub const KAFKA_ERR_NONE: i16 = 0
+pub const KAFKA_ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
+pub const KAFKA_ERR_NOT_LEADER_OR_FOLLOWER: i16 = 6
+pub const KAFKA_ERR_REQUEST_TIMED_OUT: i16 = 7
+pub const KAFKA_ERR_UNSUPPORTED_VERSION: i16 = 35
+pub const KAFKA_ERR_SASL_AUTHENTICATION_FAILED: i16 = 58
+
+@derive(Eq, Show)
+pub struct CodecError { pub why: str }
+
+priv fn codec_err(why: str) -> CodecError { CodecError { why: why.clone() } }
+
+// ---------------------------------------------------------------------------
+// Bounded big-endian cursor reader
+// ---------------------------------------------------------------------------
+
+priv struct KafkaReader {
+    priv pos: u64 = 0
+}
+
+priv fn KafkaReader.remaining(r: KafkaReader, buf: [u8]) -> u64 {
+    if r.pos >= buf.len { 0 } else { buf.len - r.pos }
+}
+
+priv fn KafkaReader.read_u8(mut r: KafkaReader, buf: [u8]) -> u8 fails { CodecError } {
+    if r.remaining(buf) < 1 { fail codec_err("truncated Kafka frame") }
+    let v = buf[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn KafkaReader.read_i16(mut r: KafkaReader, buf: [u8]) -> i16 fails { CodecError } {
+    if r.remaining(buf) < 2 { fail codec_err("truncated Kafka i16") }
+    let v = std.bytes.load_u16_be(buf, r.pos).to_i16()
+    r.pos += 2
+    v
+}
+
+priv fn KafkaReader.read_i32(mut r: KafkaReader, buf: [u8]) -> i32 fails { CodecError } {
+    if r.remaining(buf) < 4 { fail codec_err("truncated Kafka i32") }
+    let v = std.bytes.load_u32_be(buf, r.pos).to_i32()
+    r.pos += 4
+    v
+}
+
+priv fn KafkaReader.read_i64(mut r: KafkaReader, buf: [u8]) -> i64 fails { CodecError } {
+    if r.remaining(buf) < 8 { fail codec_err("truncated Kafka i64") }
+    let v = std.bytes.load_u64_be(buf, r.pos).to_i64()
+    r.pos += 8
+    v
+}
+
+priv fn KafkaReader.read_uvarint(mut r: KafkaReader, buf: [u8]) -> u64 fails { CodecError } {
+    let val = 0u64
+    let shift = 0u64
+    loop {
+        if shift >= 64 { fail codec_err("Kafka varint overflow") }
+        let b = r.read_u8(buf)?
+        if shift == 63 && b > 1 { fail codec_err("Kafka varint overflow") }
+        val |= ((b & 0x7Fu8).to_u64()) << shift
+        if (b & 0x80u8) == 0 { return val }
+        shift += 7
+    }
+}
+
+priv fn KafkaReader.read_uvarint32(mut r: KafkaReader, buf: [u8]) -> u64 fails { CodecError } {
+    let val = 0u64
+    let shift = 0u64
+    loop {
+        if shift >= 35 { fail codec_err("Kafka uvarint32 overflow") }
+        let b = r.read_u8(buf)?
+        if shift == 28 && b > 0x0Fu8 { fail codec_err("Kafka uvarint32 overflow") }
+        val |= ((b & 0x7Fu8).to_u64()) << shift
+        if (b & 0x80u8) == 0 { return val }
+        shift += 7
+    }
+}
+
+priv fn KafkaReader.skip_tagged_fields(mut r: KafkaReader, buf: [u8]) fails { CodecError } {
+    let count = r.read_uvarint32(buf)?
+    if count > MAX_KAFKA_TAG_FIELDS { fail codec_err("too many Kafka tagged fields") }
+    for _ in 0..count {
+        let _tag = r.read_uvarint32(buf)?
+        let size = r.read_uvarint32(buf)?
+        if size > r.remaining(buf) { fail codec_err("truncated Kafka tagged field") }
+        r.pos += size
+    }
+}
+
+priv fn KafkaReader.read_string(mut r: KafkaReader, buf: [u8]) -> str fails { CodecError } {
+    let n = r.read_i16(buf)?
+    if n < 0 { fail codec_err("unexpected null Kafka string") }
+    let len = n.to_u64()
+    if len > MAX_KAFKA_STRING_LEN || len > r.remaining(buf) { fail codec_err("invalid Kafka string length") }
+    let s = std.text.from_utf8_slice(buf[r.pos..r.pos + len]) catch { _ => fail codec_err("invalid UTF-8 in Kafka string") }
+    r.pos += len
+    s
+}
+
+priv fn KafkaReader.read_nullable_string(mut r: KafkaReader, buf: [u8]) -> Option<str> fails { CodecError } {
+    let n = r.read_i16(buf)?
+    if n < 0 { return .None }
+    let len = n.to_u64()
+    if len > MAX_KAFKA_STRING_LEN || len > r.remaining(buf) { fail codec_err("invalid Kafka nullable string length") }
+    let s = std.text.from_utf8_slice(buf[r.pos..r.pos + len]) catch { _ => fail codec_err("invalid UTF-8 in Kafka string") }
+    r.pos += len
+    .Some(s)
+}
+
+priv fn KafkaReader.read_bytes(mut r: KafkaReader, buf: [u8]) -> Vec<u8> fails { CodecError } {
+    let n = r.read_i32(buf)?
+    if n < 0 { fail codec_err("unexpected null Kafka bytes") }
+    let len = n.to_u64()
+    if len > MAX_KAFKA_BYTES_LEN || len > r.remaining(buf) { fail codec_err("invalid Kafka bytes length") }
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len { out.push(buf[r.pos + i]) }
+    r.pos += len
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding helpers (zigzag varints, length-prefixed framing)
+// ---------------------------------------------------------------------------
+
+pub fn push_uvarint(mut out: std.bytes.Bytes, v: u64) {
+    let cur = v
+    while cur >= 0x80u64 {
+        out.push_byte(((cur & 0x7Fu64) | 0x80u64).to_u8())
+        cur >>= 7
+    }
+    out.push_byte(cur.to_u8())
+}
+
+pub fn push_varint_i64(mut out: std.bytes.Bytes, v: i64) {
+    let zz = ((v << 1) ^ (v >> 63)).to_u64()
+    push_uvarint(mut out, zz)
+}
+
+priv fn push_kafka_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn push_kafka_compact_string(mut out: std.bytes.Bytes, s: str) {
+    push_uvarint(mut out, s.len() + 1)
+    out.push_str(s)
+}
+
+priv fn finalize_kafka_frame(mut frame: std.bytes.Bytes) {
+    let body_len = (frame.len() - 4).to_u32()
+    let hdr = frame.slice_mut(0, 4)
+    hdr[0] = ((body_len >> 24) & 0xFF).to_u8()
+    hdr[1] = ((body_len >> 16) & 0xFF).to_u8()
+    hdr[2] = ((body_len >> 8) & 0xFF).to_u8()
+    hdr[3] = (body_len & 0xFF).to_u8()
+}
+
+priv fn begin_kafka_request(api_key: i16, api_version: i16, corr_id: i32, client_id: str, flexible_header: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64 + client_id.len())
+    out.push_u32_be(0) // length placeholder
+    out.push_u16_be(api_key.to_u16())
+    out.push_u16_be(api_version.to_u16())
+    out.push_u32_be(corr_id.to_u32())
+    push_kafka_string(mut out, client_id)
+    if flexible_header { out.push_byte(0) } // empty TAG_BUFFER
+    out
+}
+
+/// Validates a 4-byte Kafka response length prefix and returns the payload size.
+pub fn parse_kafka_frame_len(header: [u8]) -> u64 fails { CodecError } {
+    if header.len < 4 { fail codec_err("short Kafka frame header") }
+    let raw = std.bytes.load_u32_be(header, 0).to_i32()
+    if raw <= 0 || raw.to_u64() > MAX_KAFKA_FRAME_BYTES {
+        fail codec_err("Kafka frame size $raw out of bounds")
+    }
+    raw.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// ApiVersions (API key 18, v0..v3)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct KafkaApiRange {
+    pub api_key: i16
+    pub min_version: i16
+    pub max_version: i16
+}
+
+@derive(Eq, Show)
+pub struct KafkaApiVersions {
+    pub error_code: i16
+    pub apis: Vec<KafkaApiRange>
+}
+
+pub fn KafkaApiVersions.find(v: KafkaApiVersions, api_key: i16) -> Option<KafkaApiRange> {
+    for a in v.apis {
+        if a.api_key == api_key { return .Some(a) }
+    }
+    .None
+}
+
+pub fn encode_kafka_api_versions(version: i16, corr_id: i32, client_id: str) -> std.bytes.Bytes {
+    let flex = version >= 3
+    let out = begin_kafka_request(KAFKA_API_API_VERSIONS, version, corr_id, client_id, flex)
+    if flex {
+        push_kafka_compact_string(mut out, "bloodmta")
+        push_kafka_compact_string(mut out, "0.1.0")
+        out.push_byte(0) // body TAG_BUFFER
+    }
+    finalize_kafka_frame(mut out)
+    out
+}
+
+pub fn decode_kafka_api_versions(version: i16, payload: [u8], expected_corr_id: i32) -> KafkaApiVersions fails { CodecError } {
+    let r = KafkaReader {}
+    let corr = r.read_i32(payload)?
+    if corr != expected_corr_id { fail codec_err("Kafka ApiVersions correlation_id mismatch") }
+    let error_code = r.read_i16(payload)?
+    if error_code != KAFKA_ERR_NONE {
+        return KafkaApiVersions { error_code, apis: [] }
+    }
+    let apis = Vec.new<KafkaApiRange>()
+    if version >= 3 {
+        let raw_cnt = r.read_uvarint32(payload)?
+        if raw_cnt == 0 { fail codec_err("null compact array in ApiVersions") }
+        let count = raw_cnt - 1
+        if count > MAX_KAFKA_ARRAY_LEN { fail codec_err("too many Kafka API keys") }
+        for _ in 0..count {
+            let api_key = r.read_i16(payload)?
+            let min_version = r.read_i16(payload)?
+            let max_version = r.read_i16(payload)?
+            r.skip_tagged_fields(payload)?
+            apis.push(KafkaApiRange { api_key, min_version, max_version })
+        }
+        let _throttle = r.read_i32(payload)?
+        r.skip_tagged_fields(payload)?
+    } else {
+        let raw_cnt = r.read_i32(payload)?
+        if raw_cnt < 0 || raw_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid ApiVersions array length") }
+        for _ in 0..raw_cnt.to_u64() {
+            let api_key = r.read_i16(payload)?
+            let min_version = r.read_i16(payload)?
+            let max_version = r.read_i16(payload)?
+            apis.push(KafkaApiRange { api_key, min_version, max_version })
+        }
+        if version >= 1 && r.remaining(payload) >= 4 {
+            let _throttle = r.read_i32(payload)?
+        }
+    }
+    KafkaApiVersions { error_code, apis }
+}
+
+// ---------------------------------------------------------------------------
+// SASL Handshake (key 17 v1) & SaslAuthenticate (key 36 v0/v1)
+// ---------------------------------------------------------------------------
+
+pub fn encode_kafka_sasl_handshake(corr_id: i32, client_id: str, mechanism: str) -> std.bytes.Bytes {
+    let out = begin_kafka_request(KAFKA_API_SASL_HANDSHAKE, 1, corr_id, client_id, false)
+    push_kafka_string(mut out, mechanism)
+    finalize_kafka_frame(mut out)
+    out
+}
+
+pub fn decode_kafka_sasl_handshake(payload: [u8], expected_corr_id: i32) -> (i16, Vec<str>) fails { CodecError } {
+    let r = KafkaReader {}
+    let corr = r.read_i32(payload)?
+    if corr != expected_corr_id { fail codec_err("Kafka SaslHandshake correlation_id mismatch") }
+    let error_code = r.read_i16(payload)?
+    let cnt = r.read_i32(payload)?
+    if cnt < 0 || cnt.to_u64() > 64 { fail codec_err("invalid SaslHandshake mechanisms count") }
+    let mechs = Vec.with_capacity<str>(cnt.to_u64())
+    for _ in 0..cnt.to_u64() {
+        mechs.push(r.read_string(payload)?)
+    }
+    (error_code, mechs)
+}
+
+pub fn encode_kafka_sasl_authenticate(version: i16, corr_id: i32, client_id: str, auth_bytes: [u8]) -> std.bytes.Bytes {
+    let out = begin_kafka_request(KAFKA_API_SASL_AUTHENTICATE, version, corr_id, client_id, false)
+    out.push_u32_be(auth_bytes.len.to_u32())
+    out.push_bytes(auth_bytes)
+    finalize_kafka_frame(mut out)
+    out
+}
+
+@derive(Eq, Show)
+pub struct KafkaSaslAuthResp {
+    pub error_code: i16
+    pub error_message: str
+    pub auth_bytes: Vec<u8>
+}
+
+pub fn decode_kafka_sasl_authenticate(version: i16, payload: [u8], expected_corr_id: i32) -> KafkaSaslAuthResp fails { CodecError } {
+    let r = KafkaReader {}
+    let corr = r.read_i32(payload)?
+    if corr != expected_corr_id { fail codec_err("Kafka SaslAuthenticate correlation_id mismatch") }
+    let error_code = r.read_i16(payload)?
+    let error_message = r.read_nullable_string(payload)? ?? ""
+    let auth_bytes = r.read_bytes(payload)?
+    if version >= 1 && r.remaining(payload) >= 8 {
+        let _lifetime = r.read_i64(payload)?
+    }
+    KafkaSaslAuthResp { error_code, error_message, auth_bytes }
+}
+
+/// Encodes RFC 4616 SASL PLAIN initial response: `\x00<username>\x00<password>`.
+pub fn encode_sasl_plain(username: str, password: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2 + username.len() + password.len)
+    out.push_byte(0)
+    out.push_str(username)
+    out.push_byte(0)
+    out.push_bytes(password)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SCRAM-SHA-256 (RFC 5802 / RFC 7677)
+// ---------------------------------------------------------------------------
+
+priv const SCRAM_MIN_ITERATIONS: u64 = 4096
+priv const SCRAM_MAX_ITERATIONS: u64 = 1_000_000
+
+priv fn scram_escape_user(user: str) -> str {
+    user.replace("=", "=3D").replace(",", "=2C")
+}
+
+/// PBKDF2-HMAC-SHA256 deriving one 32-byte key (DKLen = 32, 1 block).
+pub fn pbkdf2_hmac_sha256_32(password: [u8], salt: [u8], iterations: u64) -> [u8; 32] {
+    let salt_block = std.bytes.Bytes.with_capacity(salt.len + 4)
+    salt_block.push_bytes(salt)
+    salt_block.push_u32_be(1)
+    let u = std.crypto.hmac_sha256(password, salt_block.view_of())
+    let out = u
+    for _ in 1..iterations {
+        u = std.crypto.hmac_sha256(password, u)
+        for j in 0..32u64 {
+            out[j] ^= u[j]
+        }
+    }
+    std.mem.volatile_zero(mut u)
+    out
+}
+
+pub struct ScramClient {
+    priv client_nonce: str
+    priv client_first_bare: str
+    priv expected_server_sig: [u8; 32] = [0u8; 32]
+    priv has_expected: bool = false
+}
+
+/// Starts a SCRAM-SHA-256 client exchange using caller-supplied random bytes for the nonce.
+pub fn ScramClient.start(username: str, nonce_random: [u8]) -> (ScramClient, std.bytes.Bytes) {
+    let client_nonce = std.enc.base64_str(nonce_random, .Standard)
+    let bare = "n=${scram_escape_user(username)},r=$client_nonce"
+    let msg = std.bytes.Bytes.with_capacity(3 + bare.len())
+    msg.push_str("n,,")
+    msg.push_str(bare)
+    (ScramClient { client_nonce, client_first_bare: bare }, move msg)
+}
+
+/// Processes the broker's `server-first-message` and produces `client-final-message`.
+pub fn ScramClient.step(mut sc: ScramClient, server_first_bytes: [u8], password: [u8]) -> std.bytes.Bytes fails { CodecError } {
+    if server_first_bytes.is_empty() || server_first_bytes.len > 4096 {
+        fail codec_err("invalid SCRAM server-first length")
+    }
+    let server_first = std.text.from_utf8_slice(server_first_bytes) catch {
+        _ => fail codec_err("invalid UTF-8 in SCRAM server-first")
+    }
+    let full_nonce = ""
+    let salt_b64 = ""
+    let iter_str = ""
+    for part in server_first.split(",") {
+        if part.starts_with("m=") { fail codec_err("unsupported SCRAM mandatory extension") }
+        if (try part.strip_prefix("r=")) is .Ok(v) { full_nonce = v }
+        else if (try part.strip_prefix("s=")) is .Ok(v) { salt_b64 = v }
+        else if (try part.strip_prefix("i=")) is .Ok(v) { iter_str = v }
+    }
+    if full_nonce.is_empty() || salt_b64.is_empty() || iter_str.is_empty() {
+        fail codec_err("missing required SCRAM server-first attributes")
+    }
+    if !full_nonce.starts_with(sc.client_nonce) || full_nonce.len() <= sc.client_nonce.len() {
+        fail codec_err("SCRAM server nonce does not extend client nonce")
+    }
+    let iters = std.num.parse_u64(iter_str) catch { _ => fail codec_err("invalid SCRAM iteration count") }
+    if iters < SCRAM_MIN_ITERATIONS || iters > SCRAM_MAX_ITERATIONS {
+        fail codec_err("SCRAM iteration count $iters outside safe bounds ($SCRAM_MIN_ITERATIONS..$SCRAM_MAX_ITERATIONS)")
+    }
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(salt_b64), .Standard) catch { _ => fail codec_err("invalid base64 salt in SCRAM") }
+    if salt.is_empty() || salt.len() > 256 { fail codec_err("invalid SCRAM salt length") }
+
+    let salted = pbkdf2_hmac_sha256_32(password, salt.view_of(), iters)
+    let client_key = std.crypto.hmac_sha256(salted, b"Client Key")
+    let stored_key = std.crypto.sha256(client_key)
+    let server_key = std.crypto.hmac_sha256(salted, b"Server Key")
+
+    let final_no_proof = "c=biws,r=$full_nonce"
+    let auth_msg = std.bytes.Bytes.with_capacity(sc.client_first_bare.len() + server_first.len() + final_no_proof.len() + 2)
+    auth_msg.push_str(sc.client_first_bare)
+    auth_msg.push_byte(',')
+    auth_msg.push_str(server_first)
+    auth_msg.push_byte(',')
+    auth_msg.push_str(final_no_proof)
+
+    let client_sig = std.crypto.hmac_sha256(stored_key, auth_msg.view_of())
+    let proof = [0u8; 32]
+    for i in 0..32u64 { proof[i] = client_key[i] ^ client_sig[i] }
+    sc.expected_server_sig = std.crypto.hmac_sha256(server_key, auth_msg.view_of())
+    sc.has_expected = true
+
+    // Zeroize intermediate key material.
+    std.mem.volatile_zero(mut salted)
+    std.mem.volatile_zero(mut client_key)
+    std.mem.volatile_zero(mut stored_key)
+    std.mem.volatile_zero(mut server_key)
+    std.mem.volatile_zero(mut client_sig)
+
+    let proof_b64 = std.enc.base64_str(proof, .Standard)
+    std.mem.volatile_zero(mut proof)
+
+    let out = std.bytes.Bytes.with_capacity(final_no_proof.len() + 3 + proof_b64.len())
+    out.push_str(final_no_proof)
+    out.push_str(",p=")
+    out.push_str(proof_b64)
+    out
+}
+
+/// Verifies the broker's `server-final-message` (`v=<base64>`) in constant time.
+pub fn ScramClient.verify_server_final(sc: ScramClient, server_final_bytes: [u8]) fails { CodecError } {
+    if !sc.has_expected { fail codec_err("SCRAM state error: step not called") }
+    if server_final_bytes.is_empty() || server_final_bytes.len > 1024 {
+        fail codec_err("invalid SCRAM server-final length")
+    }
+    let text = std.text.from_utf8_slice(server_final_bytes) catch {
+        _ => fail codec_err("invalid UTF-8 in SCRAM server-final")
+    }
+    let sig_b64 = ""
+    for part in text.split(",") {
+        if (try part.strip_prefix("e=")) is .Ok(e) {
+            fail codec_err("SCRAM server error: $e")
+        }
+        if (try part.strip_prefix("v=")) is .Ok(v) { sig_b64 = v }
+    }
+    if sig_b64.is_empty() { fail codec_err("missing server signature in SCRAM server-final") }
+    let provided = std.enc.base64_decode_vec(std.bytes.of_str(sig_b64), .Standard) catch { _ => fail codec_err("invalid base64 in SCRAM server-final") }
+    if provided.len() != 32 { fail codec_err("unexpected SCRAM server signature length") }
+    let fixed = [0u8; 32]
+    for i in 0..32u64 { fixed[i] = provided[i] }
+    if !std.crypto.ct_eq_fixed(sc.expected_server_sig, fixed) {
+        fail codec_err("SCRAM server signature verification failed")
+    }
+}
+
+pub fn ScramClient.wipe(mut sc: ScramClient) {
+    std.mem.volatile_zero(mut sc.expected_server_sig)
+    sc.has_expected = false
+}
+
+// ---------------------------------------------------------------------------
+// Metadata (API key 3, v1)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct KafkaBrokerInfo {
+    pub node_id: i32
+    pub host: str
+    pub port: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct KafkaPartitionInfo {
+    pub index: i32
+    pub leader_id: i32
+    pub error_code: i16
+}
+
+@derive(Eq, Show)
+pub struct KafkaTopicMetadata {
+    pub brokers: Vec<KafkaBrokerInfo>
+    pub topic: str
+    pub error_code: i16
+    pub partitions: Vec<KafkaPartitionInfo>
+}
+
+pub fn encode_kafka_metadata(corr_id: i32, client_id: str, topic: str) -> std.bytes.Bytes {
+    let out = begin_kafka_request(KAFKA_API_METADATA, 1, corr_id, client_id, false)
+    out.push_u32_be(1) // 1 topic
+    push_kafka_string(mut out, topic)
+    finalize_kafka_frame(mut out)
+    out
+}
+
+pub fn decode_kafka_metadata(payload: [u8], expected_corr_id: i32, expected_topic: str) -> KafkaTopicMetadata fails { CodecError } {
+    let r = KafkaReader {}
+    let corr = r.read_i32(payload)?
+    if corr != expected_corr_id { fail codec_err("Kafka Metadata correlation_id mismatch") }
+    let broker_cnt = r.read_i32(payload)?
+    if broker_cnt < 0 || broker_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Kafka broker count") }
+    let brokers = Vec.with_capacity<KafkaBrokerInfo>(broker_cnt.to_u64())
+    for _ in 0..broker_cnt.to_u64() {
+        let node_id = r.read_i32(payload)?
+        let host = r.read_string(payload)?
+        let port_raw = r.read_i32(payload)?
+        let _rack = r.read_nullable_string(payload)?
+        if port_raw <= 0 || port_raw > 65_535 { fail codec_err("invalid Kafka broker port") }
+        brokers.push(KafkaBrokerInfo { node_id, host, port: port_raw.to_u16() })
+    }
+    let _controller_id = r.read_i32(payload)?
+    let topic_cnt = r.read_i32(payload)?
+    if topic_cnt < 0 || topic_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Kafka topic count") }
+    let found = false
+    let topic_err: i16 = 0
+    let partitions = Vec.new<KafkaPartitionInfo>()
+    for _ in 0..topic_cnt.to_u64() {
+        let t_err = r.read_i16(payload)?
+        let t_name = r.read_string(payload)?
+        let _is_internal = r.read_u8(payload)?
+        let part_cnt = r.read_i32(payload)?
+        if part_cnt < 0 || part_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Kafka partition count") }
+        for _ in 0..part_cnt.to_u64() {
+            let p_err = r.read_i16(payload)?
+            let p_idx = r.read_i32(payload)?
+            let leader = r.read_i32(payload)?
+            let rep_cnt = r.read_i32(payload)?
+            if rep_cnt < 0 || rep_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Kafka replica count") }
+            for _ in 0..rep_cnt.to_u64() { let _ = r.read_i32(payload)? }
+            let isr_cnt = r.read_i32(payload)?
+            if isr_cnt < 0 || isr_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Kafka ISR count") }
+            for _ in 0..isr_cnt.to_u64() { let _ = r.read_i32(payload)? }
+            if t_name == expected_topic {
+                if p_idx < 0 { fail codec_err("negative Kafka partition index") }
+                partitions.push(KafkaPartitionInfo { index: p_idx, leader_id: leader, error_code: p_err })
+            }
+        }
+        if t_name == expected_topic {
+            found = true
+            topic_err = t_err
+        }
+    }
+    if !found { fail codec_err("Kafka Metadata response missing topic \"$expected_topic\"") }
+    // Sort partitions deterministically ascending by partition index and reject duplicates.
+    let plen = partitions.len()
+    for i in 1..plen {
+        let cur = partitions[i]
+        let j = i
+        while j > 0 && partitions[j - 1].index > cur.index {
+            partitions[j] = partitions[j - 1]
+            j -= 1
+        }
+        partitions[j] = cur
+    }
+    for i in 1..plen {
+        if partitions[i].index == partitions[i - 1].index {
+            fail codec_err("duplicate Kafka partition index ${partitions[i].index.to_i64()}")
+        }
+    }
+    KafkaTopicMetadata { brokers, topic: expected_topic.clone(), error_code: topic_err, partitions }
+}
+
+// ---------------------------------------------------------------------------
+// Kafka Murmur2 32-bit partitioner & RecordBatch v2 + Produce v3/v7
+// ---------------------------------------------------------------------------
+
+/// Kafka-compatible 32-bit Murmur2 hash (matches `org.apache.kafka.common.utils.Utils.murmur2`).
+pub fn kafka_murmur2(data: [u8]) -> u32 {
+    let seed: u32 = 0x9747_B28Cu32
+    let m: u32 = 0x5BD1_E995u32
+    let len = data.len
+    let h: u32 = seed ^ len.to_u32()
+    let chunks = len / 4
+    for i in 0..chunks {
+        let off = i * 4
+        let k: u32 = data[off].to_u32() |
+            (data[off + 1].to_u32() << 8) |
+            (data[off + 2].to_u32() << 16) |
+            (data[off + 3].to_u32() << 24)
+        k = k.wrapping_mul(m)
+        k ^= k >> 24
+        k = k.wrapping_mul(m)
+        h = h.wrapping_mul(m)
+        h ^= k
+    }
+    let rem = chunks * 4
+    let left = len - rem
+    if left == 3 {
+        h ^= data[rem + 2].to_u32() << 16
+        h ^= data[rem + 1].to_u32() << 8
+        h ^= data[rem].to_u32()
+        h = h.wrapping_mul(m)
+    } else if left == 2 {
+        h ^= data[rem + 1].to_u32() << 8
+        h ^= data[rem].to_u32()
+        h = h.wrapping_mul(m)
+    } else if left == 1 {
+        h ^= data[rem].to_u32()
+        h = h.wrapping_mul(m)
+    }
+    h ^= h >> 13
+    h = h.wrapping_mul(m)
+    h ^= h >> 15
+    h
+}
+
+/// Computes the target Kafka partition index for `key` over `num_partitions` partitions.
+pub fn kafka_partition_for_key(key: [u8], num_partitions: u64, fallback_seq: u64) -> u64 {
+    if num_partitions <= 1 { return 0 }
+    if key.is_empty() { return fallback_seq % num_partitions }
+    ((kafka_murmur2(key) & 0x7FFF_FFFFu32).to_u64()) % num_partitions
+}
+
+pub struct KafkaRecord {
+    pub timestamp_ms: u64
+    pub key: Vec<u8>
+    pub value: std.bytes.Bytes
+}
+
+/// Encodes one Kafka RecordBatch v2 (magic=2, attributes=0, CRC32C).
+pub fn encode_kafka_record_batch_v2(records: [KafkaRecord]) -> std.bytes.Bytes {
+    let max_i64 = std.i64.MAX.to_u64()
+    let base_ts: i64 = if records.is_empty() { 0 } else { std.num.min(records[0].timestamp_ms, max_i64).to_i64() }
+    let max_ts = base_ts
+    let cap = 64u64
+    for rec in records {
+        let ts = std.num.min(rec.timestamp_ms, max_i64).to_i64()
+        if ts > max_ts { max_ts = ts }
+        cap += rec.key.len() + rec.value.len() + 24
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_u64_be(0)                                      // [0..8]   baseOffset
+    out.push_u32_be(0)                                      // [8..12]  batchLength placeholder
+    out.push_u32_be(0)                                      // [12..16] partitionLeaderEpoch
+    out.push_byte(2)                                        // [16]     magic = 2
+    out.push_u32_be(0)                                      // [17..21] crc32c placeholder
+    out.push_u16_be(0)                                      // [21..23] attributes (uncompressed)
+    let last_delta: i32 = if records.is_empty() { 0 } else { (records.len - 1).to_i32() }
+    out.push_u32_be(last_delta.to_u32())                    // [23..27] lastOffsetDelta
+    out.push_u64_be(base_ts.to_u64())                       // [27..35] baseTimestamp
+    out.push_u64_be(max_ts.to_u64())                        // [35..43] maxTimestamp
+    out.push_u64_be((-1i64).to_u64())                       // [43..51] producerId = -1
+    out.push_u16_be((-1i16).to_u16())                       // [51..53] producerEpoch = -1
+    out.push_u32_be((-1i32).to_u32())                       // [53..57] baseSequence = -1
+    out.push_u32_be(records.len.to_u32())                   // [57..61] recordsCount
+
+    let body = std.bytes.Bytes.with_capacity(512)
+    for i in 0..records.len {
+        let rec = records[i]
+        body.clear()
+        body.push_byte(0)                                   // attributes
+        let ts_delta = std.num.min(rec.timestamp_ms, max_i64).to_i64() - base_ts
+        push_varint_i64(mut body, ts_delta)                 // timestampDelta
+        push_varint_i64(mut body, i.to_i64())               // offsetDelta
+        if rec.key.is_empty() {
+            push_varint_i64(mut body, -1)                   // null key
+        } else {
+            push_varint_i64(mut body, rec.key.len().to_i64())
+            body.push_bytes(rec.key.view_of())
+        }
+        push_varint_i64(mut body, rec.value.len().to_i64())
+        body.push_bytes(rec.value.view_of())
+        push_varint_i64(mut body, 0)                        // headersCount = 0
+        push_varint_i64(mut out, body.len().to_i64())
+        out.push_bytes(body.view_of())
+    }
+
+    // Patch batchLength (bytes after baseOffset + batchLength = total - 12).
+    let batch_len = (out.len() - 12).to_u32()
+    let crc = std.hash.crc32c(out.view_of()[21..out.len()])
+    let bl = out.slice_mut(8, 12)
+    bl[0] = ((batch_len >> 24) & 0xFF).to_u8()
+    bl[1] = ((batch_len >> 16) & 0xFF).to_u8()
+    bl[2] = ((batch_len >> 8) & 0xFF).to_u8()
+    bl[3] = (batch_len & 0xFF).to_u8()
+    let cs = out.slice_mut(17, 21)
+    cs[0] = ((crc >> 24) & 0xFF).to_u8()
+    cs[1] = ((crc >> 16) & 0xFF).to_u8()
+    cs[2] = ((crc >> 8) & 0xFF).to_u8()
+    cs[3] = (crc & 0xFF).to_u8()
+    out
+}
+
+pub struct KafkaPartitionBatch {
+    pub partition: i32
+    pub batch_bytes: std.bytes.Bytes
+}
+
+/// Encodes a Kafka `Produce` v3 or v7 request for one topic across one or more partitions.
+pub fn encode_kafka_produce(
+    version: i16,
+    corr_id: i32,
+    client_id: str,
+    acks: i16,
+    timeout_ms: i32,
+    topic: str,
+    partitions: [KafkaPartitionBatch],
+) -> std.bytes.Bytes {
+    let out = begin_kafka_request(KAFKA_API_PRODUCE, version, corr_id, client_id, false)
+    out.push_u16_be((-1i16).to_u16()) // transactional_id = null
+    out.push_u16_be(acks.to_u16())
+    out.push_u32_be(timeout_ms.to_u32())
+    out.push_u32_be(1) // 1 topic
+    push_kafka_string(mut out, topic)
+    out.push_u32_be(partitions.len.to_u32())
+    for p in partitions {
+        out.push_u32_be(p.partition.to_u32())
+        out.push_u32_be(p.batch_bytes.len().to_u32())
+        out.push_bytes(p.batch_bytes.view_of())
+    }
+    finalize_kafka_frame(mut out)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct KafkaProducePartitionResult {
+    pub partition: i32
+    pub error_code: i16
+    pub base_offset: i64
+}
+
+@derive(Eq, Show)
+pub struct KafkaProduceResponse {
+    pub topic: str
+    pub partitions: Vec<KafkaProducePartitionResult>
+    pub throttle_time_ms: i32
+}
+
+pub fn decode_kafka_produce(version: i16, payload: [u8], expected_corr_id: i32, expected_topic: str) -> KafkaProduceResponse fails { CodecError } {
+    let r = KafkaReader {}
+    let corr = r.read_i32(payload)?
+    if corr != expected_corr_id { fail codec_err("Kafka Produce correlation_id mismatch") }
+    let topic_cnt = r.read_i32(payload)?
+    if topic_cnt < 0 || topic_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Produce topic count") }
+    let results = Vec.new<KafkaProducePartitionResult>()
+    let found = false
+    for _ in 0..topic_cnt.to_u64() {
+        let name = r.read_string(payload)?
+        let p_cnt = r.read_i32(payload)?
+        if p_cnt < 0 || p_cnt.to_u64() > MAX_KAFKA_ARRAY_LEN { fail codec_err("invalid Produce partition count") }
+        for _ in 0..p_cnt.to_u64() {
+            let partition = r.read_i32(payload)?
+            let error_code = r.read_i16(payload)?
+            let base_offset = r.read_i64(payload)?
+            let _log_append_time = r.read_i64(payload)?
+            if version >= 5 {
+                let _log_start_offset = r.read_i64(payload)?
+            }
+            if name == expected_topic {
+                results.push(KafkaProducePartitionResult { partition, error_code, base_offset })
+            }
+        }
+        if name == expected_topic { found = true }
+    }
+    let throttle_time_ms = if r.remaining(payload) >= 4 { r.read_i32(payload)? } else { 0i32 }
+    if !found { fail codec_err("Kafka Produce response missing topic \"$expected_topic\"") }
+    KafkaProduceResponse { topic: expected_topic.clone(), partitions: results, throttle_time_ms }
+}

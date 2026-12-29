@@ -1,0 +1,514 @@
+/// Per-tenant scheduling budget, weighted fairness, shedding, and selective withdrawal tests.
+namespace queue
+
+test "tenant max_ready caps active ready list and promotes overflow FIFO on take" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [("acme", TenantBudget { max_ready: 2 })])
+        let q = s.queue_for_tenant("acme@example.org", "acme")
+        let site = s.bind(q, "mx.example.org", Limits { max_connections: 4 }, std.u32.MAX)
+        for tok in 1u32..6 { s.add(q, tok, NOW) }
+        // Only 2 ready, 3 waiting in overflow; total still 5.
+        assert s.tenant_ready("acme") == 2
+        assert s.queue_counts(q) == (3, 2)
+        assert s.counts() == (3, 2)
+        // Taking messages promotes overflow in exact FIFO order without losing any.
+        let got = Vec.new<u32>()
+        for _ in 0..5 {
+            match s.take(site, NOW_MS) {
+                .Message { token, queue } => {
+                    got.push(token)
+                    s.release_tenant(queue)
+                }
+                _ => assert false
+            }
+        }
+        assert got == [1, 2, 3, 4, 5]
+        assert s.counts() == (0, 0) && s.tenant_ready("acme") == 0
+    }
+}
+
+test "noisy tenant max_connections never starves another tenant on a shared site" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [
+            ("noisy", TenantBudget { max_connections: 1 }),
+            ("quiet", TenantBudget { max_connections: 2 }),
+        ])
+        let q_noisy = s.queue_for_tenant("noisy@example.org", "noisy")
+        let q_quiet = s.queue_for_tenant("quiet@example.org", "quiet")
+        let site = s.bind(q_noisy, "shared-mx", Limits { max_connections: 5 }, std.u32.MAX)
+        assert s.bind(q_quiet, "shared-mx", Limits { max_connections: 5 }, std.u32.MAX) == site
+        for tok in 10u32..20 { s.add(q_noisy, tok, NOW) }
+        // Noisy tenant can open only 1 connection despite 10 ready messages and site limit 5.
+        assert s.connect(NOW_MS) == .Some(site)
+        assert s.connect(NOW_MS) is .None
+        s.connected(site)
+        assert s.take(site, NOW_MS) == .Message { token: 10, queue: q_noisy }
+        assert s.tenant_in_flight("noisy") == 1
+        // Still blocked at max_connections=1 for noisy.
+        assert s.connect(NOW_MS) is .None
+        assert s.take(site, NOW_MS) is .Empty
+        // Quiet tenant arrives on the SAME site and immediately gets connections and service!
+        s.add(q_quiet, 100, NOW)
+        s.add(q_quiet, 101, NOW)
+        assert s.connect(NOW_MS) == .Some(site)
+        assert s.connect(NOW_MS) == .Some(site)
+        assert s.connect(NOW_MS) is .None
+        s.connected(site)
+        s.connected(site)
+        assert s.take(site, NOW_MS) == .Message { token: 100, queue: q_quiet }
+        assert s.take(site, NOW_MS) == .Message { token: 101, queue: q_quiet }
+        assert s.tenant_in_flight("quiet") == 2
+        // Releasing noisy wakes the site immediately for noisy's next message.
+        s.release_tenant(q_noisy)
+        assert s.tenant_in_flight("noisy") == 0
+        assert s.connect(NOW_MS) == .Some(site)
+        s.connected(site)
+        assert s.take(site, NOW_MS) == .Message { token: 11, queue: q_noisy }
+    }
+}
+
+test "per-tenant message_rate skips throttled tenant so peers proceed on shared site" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [
+            ("slow", TenantBudget { message_rate: Rate { count: 1, per_ms: 1000 } }),
+            ("fast", TenantBudget {}),
+        ])
+        let q_slow = s.queue_for_tenant("slow@example.org", "slow")
+        let q_fast = s.queue_for_tenant("fast@example.org", "fast")
+        let site = s.bind(q_slow, "shared-mx", Limits { max_connections: 4 }, std.u32.MAX)
+        assert s.bind(q_fast, "shared-mx", Limits { max_connections: 4 }, std.u32.MAX) == site
+        s.add(q_slow, 1, NOW)
+        s.add(q_slow, 2, NOW)
+        s.add(q_fast, 20, NOW)
+        s.add(q_fast, 21, NOW)
+        // First take serves slow (1 token), then slow is throttled until NOW_MS+1000, so fast runs!
+        assert s.take(site, NOW_MS) == .Message { token: 1, queue: q_slow }
+        s.release_tenant(q_slow)
+        assert s.take(site, NOW_MS) == .Message { token: 20, queue: q_fast }
+        s.release_tenant(q_fast)
+        assert s.take(site, NOW_MS) == .Message { token: 21, queue: q_fast }
+        s.release_tenant(q_fast)
+        // Only slow remains and is rate-limited until NOW_MS + 1000.
+        assert s.take(site, NOW_MS) == .Wait { until_ms: NOW_MS + 1000 }
+        assert s.take(site, NOW_MS + 1000) == .Message { token: 2, queue: q_slow }
+    }
+}
+
+test "weighted tenant scheduling prevents multi-campaign starvation" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [
+            ("spammy", TenantBudget { weight: 1 }),
+            ("vip", TenantBudget { weight: 3 }),
+        ])
+        // spammy creates 5 separate campaigns on the same site; vip has 1 queue.
+        let site: u32 = 0
+        for c in 0u32..5 {
+            let q = s.queue_for_tenant("camp$c:spammy@example.org", "spammy")
+            site = s.bind(q, "shared-mx", Limits { max_connections: 4 }, std.u32.MAX)
+            for k in 0u32..4 { s.add(q, 100 + c * 10 + k, NOW) }
+        }
+        let q_vip = s.queue_for_tenant("vip@example.org", "vip")
+        assert s.bind(q_vip, "shared-mx", Limits { max_connections: 4 }, std.u32.MAX) == site
+        for k in 0u32..12 { s.add(q_vip, 1000 + k, NOW) }
+        // In 8 takes (2 rounds of 1+3), vip must get 6 and spammy must get 2.
+        let spammy_got = 0u64
+        let vip_got = 0u64
+        for _ in 0..8 {
+            match s.take(site, NOW_MS) {
+                .Message { token, queue } => {
+                    if token >= 1000 { vip_got += 1 } else { spammy_got += 1 }
+                    s.release_tenant(queue)
+                }
+                _ => assert false
+            }
+        }
+        assert spammy_got == 2 && vip_got == 6
+    }
+}
+
+test "soft memory shedding demotes ready items to overflow and restores cleanly" {
+    provide { std.sys.Random.Fixed } {
+        let s = one_site(["a@example.org"], Limits {})?
+        for tok in 1u32..11 { s.add(0, tok, NOW) }
+        assert s.counts() == (0, 10)
+        s.set_shed_ready_cap(3)
+        assert s.counts() == (7, 3)
+        s.set_shed_ready_cap(0)
+        assert s.counts() == (0, 10)
+        let got = Vec.new<u32>()
+        for _ in 0..10 { got.push(token_of(s.take(1, NOW_MS))) }
+        // FIFO order must be preserved across tail demotion and re-promotion!
+        assert got == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert s.counts() == (0, 0)
+    }
+}
+
+test "withdraw_matching selectively removes tokens across ready, overflow, and retry wheel" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 2 }, [])
+        let q = s.queue_for_tenant("acme@example.org", "acme")
+        let _ = s.bind(q, "mx", Limits {}, std.u32.MAX)
+        // 1, 2 ready; 3, 4 overflow; 5, 6 delayed in retry wheel.
+        s.add(q, 1, NOW)
+        s.add(q, 2, NOW)
+        s.add(q, 3, NOW)
+        s.add(q, 4, NOW)
+        s.add(q, 5, NOW + 30)
+        s.add(q, 6, NOW + 60)
+        let removed = s.withdraw_matching([true], 100) { tok => tok % 2 == 0 }
+        assert removed.len() == 3
+        let rtoks = Vec.new<u32>()
+        for item in removed { rtoks.push(item.token) }
+        assert rtoks.contains(2) && rtoks.contains(4) && rtoks.contains(6)
+        // Odd tokens (1, 3, 5) remain untouched; 3 was promoted to ready when 2 left.
+        assert s.queue_counts(q) == (1, 2)
+        let rest = s.withdraw([true], 100)
+        assert rest.len() == 3
+        let ktoks = Vec.new<u32>()
+        for item in rest { ktoks.push(item.token) }
+        assert ktoks.contains(1) && ktoks.contains(3) && ktoks.contains(5)
+    }
+}
+
+test "release_tenant unparks shared site when peer tenant is rate-limited" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [
+            ("rate_limited", TenantBudget { message_rate: Rate { count: 1, per_ms: 60_000 } }),
+            ("conn_limited", TenantBudget { max_connections: 1 }),
+        ])
+        let qa = s.queue_for_tenant("a@example.org", "rate_limited")
+        let qb = s.queue_for_tenant("b@example.org", "conn_limited")
+        let site = s.bind(qa, "mx.shared", Limits { max_connections: 4 }, std.u32.MAX)
+        let _ = s.bind(qb, "mx.shared", Limits { max_connections: 4 }, std.u32.MAX)
+        s.add(qa, 1, NOW)
+        s.add(qa, 2, NOW)
+        s.add(qb, 10, NOW)
+        s.add(qb, 11, NOW)
+
+        // Open 2 connections and take 1 from A (exhausting A's 1/60s rate) and 1 from B (exhausting B's max_connections=1).
+        assert s.connect(NOW_MS) == .Some(site)
+        s.connected(site)
+        let _ = s.take(site, NOW_MS)
+        assert s.connect(NOW_MS) == .Some(site)
+        s.connected(site)
+        let _ = s.take(site, NOW_MS)
+
+        // Next dial attempt sees A rate-limited and B connection-blocked -> parks site until A's rate window.
+        assert s.connect(NOW_MS) == .None
+        assert s.parked.len() == 1
+
+        // When B finishes delivery milliseconds later, release_tenant MUST unpark site immediately!
+        s.release_tenant(qb)
+        assert s.connect(NOW_MS + 5) == .Some(site)
+    }
+}
+
+test "check_take honors per-tenant budgets and matches take selection" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [
+            ("capped", TenantBudget { max_connections: 1 }),
+            ("free", TenantBudget { max_connections: 4 }),
+        ])
+        let qa = s.queue_for_tenant("a@example.org", "capped")
+        let qb = s.queue_for_tenant("b@example.org", "free")
+        let site = s.bind(qa, "mx.shared", Limits { max_connections: 4 }, std.u32.MAX)
+        let _ = s.bind(qb, "mx.shared", Limits { max_connections: 4 }, std.u32.MAX)
+        s.add(qa, 1, NOW)
+        s.add(qa, 2, NOW)
+        s.add(qb, 10, NOW)
+
+        // First check_take picks qa; take pops qa (putting capped at max_connections=1).
+        assert s.check_take(site, NOW_MS) == .Ready { queue: qa }
+        let _ = s.take(site, NOW_MS)
+        // Second check_take MUST skip capped qa and return qb, matching take!
+        assert s.check_take(site, NOW_MS) == .Ready { queue: qb }
+        assert token_of(s.take(site, NOW_MS)) == 10
+    }
+}
+
+test "repeated withdraw cycles do not duplicate over_queues entries" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 1 }, [])
+        let q = s.queue_for_tenant("acme@example.org", "acme")
+        let _ = s.bind(q, "mx", Limits {}, std.u32.MAX)
+        for round in 0..5u32 {
+            s.add(q, round * 10 + 1, NOW)
+            s.add(q, round * 10 + 2, NOW)
+            let _ = s.withdraw_matching([true], 10) { tok => tok == round * 10 + 2 }
+        }
+        let tid = s.queues[q.to_u64()].tenant.to_u64()
+        // Tokens 11, 21, 31, 41 remain in overflow with exactly 1 entry (no duplicates).
+        assert s.tenants[tid].over_queues.len() == 1
+        assert s.queues[q.to_u64()].over_listed
+        // Withdrawing all remaining items cleanly unlinks over_queues and clears over_listed.
+        let _ = s.withdraw([true], 20)
+        assert s.tenants[tid].over_queues.is_empty()
+        assert !s.queues[q.to_u64()].over_listed
+    }
+}
+
+test "suspending one queue under max_ready unblocks unsuspended sibling queues of the same tenant" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 2 }, [])
+        let q_promo = s.queue_for_tenant("promo:acme@a.test", "acme")
+        let q_tx = s.queue_for_tenant("tx:acme@b.test", "acme")
+        let site_a = s.bind(q_promo, "mx.a", Limits { max_connections: 4 }, std.u32.MAX)
+        let site_b = s.bind(q_tx, "mx.b", Limits { max_connections: 4 }, std.u32.MAX)
+
+        // Fill max_ready=2 with promo messages; tx messages land in overflow.
+        s.add(q_promo, 1, NOW)
+        s.add(q_promo, 2, NOW)
+        s.add(q_tx, 10, NOW)
+        s.add(q_tx, 11, NOW)
+        assert s.tenant_ready("acme") == 2
+        assert s.queue_counts(q_tx) == (2, 0)
+
+        // Suspending q_promo excludes its paused items from active tenant_ready and immediately promotes q_tx!
+        s.hold(q_promo, true)
+        assert s.tenant_ready("acme") == 2
+        assert s.queue_counts(q_tx) == (0, 2)
+        assert s.connect(NOW_MS) == .Some(site_b)
+        s.connected(site_b)
+        assert token_of(s.take(site_b, NOW_MS)) == 10
+        assert s.tenant_ready("acme") == 1
+
+        // Resuming q_promo when 1 active slot remains keeps total active ready <= max_ready=2 (demoting excess to overflow).
+        s.hold(q_promo, false)
+        assert s.tenant_ready("acme") == 2
+        assert s.queue_counts(q_promo) == (1, 1)
+        // Drain remaining item on site_b, then connect to site_a and deliver q_promo's first item!
+        assert token_of(s.take(site_b, NOW_MS)) == 11
+        let next_site = s.connect(NOW_MS)
+        if next_site == .Some(site_b) { next_site = s.connect(NOW_MS) }
+        assert next_site == .Some(site_a)
+        s.connected(site_a)
+        assert token_of(s.take(site_a, NOW_MS)) == 1
+        assert token_of(s.take(site_a, NOW_MS)) == 2
+        assert s.tenant_ready("acme") == 0
+    }
+}
+
+test "partial tenant in_flight across two sites wakes blocked peer site on release_tenant" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_connections: 2 }, [])
+        let q1 = s.queue_for_tenant("acme@s1.test", "acme")
+        let q2 = s.queue_for_tenant("acme@s2.test", "acme")
+        let s1 = s.bind(q1, "mx.1", Limits { max_connections: 4 }, std.u32.MAX)
+        let s2 = s.bind(q2, "mx.2", Limits { max_connections: 4 }, std.u32.MAX)
+        s.add(q1, 1, NOW)
+        s.add(q2, 2, NOW)
+        s.add(q2, 3, NOW)
+
+        // 1 in-flight on s1 (in_flight=1 < cap=2), 1 starting on s2 (headroom=1 <= starting=1 -> Blocked).
+        assert s.connect(NOW_MS) == .Some(s1)
+        s.connected(s1)
+        let _ = s.take(s1, NOW_MS)
+        assert s.connect(NOW_MS) == .Some(s2)
+        assert s.connect(NOW_MS) == .None
+
+        // Releasing s1's delivery frees a tenant connection slot and MUST wake s2 immediately!
+        s.release_tenant(q1)
+        assert s.connect(NOW_MS) == .Some(s2)
+    }
+}
+
+test "check_take_skipping and take_queue skip a Redis-throttled tenant with remaining weight" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget {}, [
+            ("alpha", TenantBudget { weight: 1 }),
+            ("beta", TenantBudget { weight: 2 }),
+        ])
+        let qa = s.queue_for_tenant("alpha@example.org", "alpha")
+        let qb = s.queue_for_tenant("beta@example.org", "beta")
+        let site = s.bind(qa, "mx.shared", Limits { max_connections: 4 }, std.u32.MAX)
+        let _ = s.bind(qb, "mx.shared", Limits { max_connections: 4 }, std.u32.MAX)
+        s.add(qa, 1, NOW)
+        s.add(qa, 2, NOW)
+        s.add(qb, 10, NOW)
+
+        // Consume alpha's turn (turn_used == weight == 1), leaving beta with turn_used=0 < weight=2.
+        assert token_of(s.take(site, NOW_MS)) == 1
+        // Normal check_take picks qb (beta has remaining weight).
+        assert s.check_take_skipping(site, NOW_MS, []) == .Ready { queue: qb }
+        // Skipping Redis-throttled qb MUST return qa, and take_queue pops qa cleanly!
+        assert s.check_take_skipping(site, NOW_MS, [qb]) == .Ready { queue: qa }
+        assert token_of(s.take_queue(site, .Some(qa), NOW_MS)) == 2
+    }
+}
+
+test "expired route TTL with overflow promotion during take and drain_site never underflows site ready" {
+    provide { std.sys.Random.Fixed } {
+        // Case 1: take() pops when bound_until has expired and overflow promotes into the same queue.
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 2 }, [])
+        let q = s.queue_for_tenant("acme@example.org", "acme")
+        let site = s.bind(q, "mx.exp", Limits { max_connections: 4 }, NOW + 10)
+        s.add(q, 1, NOW)
+        s.add(q, 2, NOW)
+        s.add(q, 3, NOW) // lands in overflow
+        assert s.queue_counts(q) == (1, 2)
+        // Advance past bound_until so s.wheel.now >= q.bound_until.
+        s.advance(NOW + 20)
+        assert token_of(s.take(site, (NOW.to_u64() + 20) * 1000)) == 1
+        // Queue moved cleanly to site 0 for re-resolution with remaining 2 ready items and 0 leaked on old site!
+        assert s.bound_site(q) == 0
+        assert s.sites[site.to_u64()].ready == 0
+        assert s.sites[0].ready == 2
+        assert s.unresolved() == .Some(q)
+
+        // Case 2: drain_site() when bound_until has expired and overflow promotes mid-drain.
+        let s2 = Scheduler.new(NOW)?
+        s2.configure_tenants(TenantBudget { max_ready: 2 }, [])
+        let q2 = s2.queue_for_tenant("acme@example.org", "acme")
+        let site2 = s2.bind(q2, "mx.exp2", Limits { max_connections: 4 }, NOW + 10)
+        s2.add(q2, 10, NOW)
+        s2.add(q2, 11, NOW)
+        s2.add(q2, 12, NOW) // overflow
+        s2.advance(NOW + 20)
+        let drained = s2.drain_site(site2)
+        assert drained.len() == 3
+        assert s2.sites[site2.to_u64()].ready == 0
+        assert s2.sites[0].ready == 0
+    }
+}
+
+test "scheduler recycles drained dynamic tenant slots past MAX_SCHED_TENANTS and rebinds reused queues" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 2 }, [])
+        // Fill dynamic tenant slots up to MAX_SCHED_TENANTS with idle drained tenants.
+        for idx in 1..MAX_SCHED_TENANTS {
+            let name = "dyn-$idx"
+            s.tenants.push(TenantState { name: name.clone(), budget: s.default_tenant })
+            s.tenant_ids.insert(name, idx.to_u32())
+        }
+        assert s.tenants.len() == MAX_SCHED_TENANTS
+        // New dynamic tenant recycles an idle slot (non-zero tid, NOT falling back to 0) and tracks metrics!
+        let q_new = s.queue_for_tenant("fresh@example.org", "fresh")
+        let tid_new = s.queues[q_new.to_u64()].tenant
+        assert tid_new != 0 && s.tenants.len() == MAX_SCHED_TENANTS
+        let _ = s.bind(q_new, "mx.fresh", Limits {}, std.u32.MAX)
+        s.add(q_new, 1, NOW)
+        assert s.tenant_ready("fresh") == 1
+        // Drain fresh, recycle its slot for another tenant, then reuse q_new -> rebinds cleanly to fresh!
+        assert token_of(s.take(1, NOW_MS)) == 1
+        s.release_tenant(q_new)
+        assert s.tenant_ready("fresh") == 0
+        assert s.tenants[tid_new.to_u64()].queued == 0
+    }
+}
+
+test "overflow pause/withdraw unlinks over_queues and rebinding a queue never strands overflow" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 1 }, [])
+        // Fill all MAX_SCHED_TENANTS-1 dynamic slots with active (queued=1) tenants so "late" falls back to tid 0.
+        for idx in 1..MAX_SCHED_TENANTS {
+            let name = "busy-$idx"
+            s.tenants.push(TenantState { name: name.clone(), is_named: false, gen: 1, budget: s.default_tenant, queued: 1 })
+            s.tenant_ids.insert(name, idx.to_u32())
+        }
+        let q = s.queue_for_tenant("late@example.org", "late")
+        assert s.queues[q.to_u64()].tenant == 0
+        let site = s.bind(q, "mx.late", Limits { max_connections: 4 }, std.u32.MAX)
+        s.add(q, 1, NOW)
+        s.add(q, 2, NOW) // overflow on tid 0 -> q is in tenants[0].over_queues
+        assert s.queues[q.to_u64()].over_listed
+        // Pause and withdraw all messages on q: over_queues on tid 0 MUST be unlinked immediately!
+        s.hold(q, true)
+        let gone = s.withdraw([true], 10)
+        assert gone.len() == 2
+        assert !s.queues[q.to_u64()].over_listed
+        assert s.tenants[0].over_queues.is_empty()
+        s.hold(q, false)
+
+        // Free one dynamic slot, then re-enter queue_for_tenant("late"): q rebinds to a dedicated dynamic slot!
+        s.tenants[1].queued = 0
+        let q_again = s.queue_for_tenant("late@example.org", "late")
+        assert q_again == q
+        let new_tid = s.queues[q.to_u64()].tenant
+        assert new_tid == 1 && s.queues[q.to_u64()].tenant_gen == 2
+
+        // Enqueue 2 items on q (1 ready, 1 overflow): overflow MUST register in tenants[new_tid].over_queues and promote!
+        s.add(q, 10, NOW)
+        s.add(q, 11, NOW)
+        assert s.queue_counts(q) == (1, 1)
+        assert token_of(s.take(site, NOW_MS)) == 10
+        // Token 11 was promoted immediately when token 10 was taken (NOT stranded on tid 0!).
+        assert s.queue_counts(q) == (0, 1)
+        assert token_of(s.take(site, NOW_MS)) == 11
+    }
+}
+
+test "re-adding into a drained queue after dynamic slot recycle never contaminates new owner or strands overflow" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_ready: 1 }, [])
+        // Fill slots 1..MAX_SCHED_TENANTS-1 with active dynamic tenants; slot 1 holds tenant "old".
+        let q_old = s.queue_for_tenant("old@example.org", "old")
+        let site = s.bind(q_old, "mx.recycle", Limits { max_connections: 4 }, std.u32.MAX)
+        assert s.queues[q_old.to_u64()].tenant == 1 && s.queues[q_old.to_u64()].tenant_gen == 1
+        for idx in 2..MAX_SCHED_TENANTS {
+            let name = "busy-$idx"
+            s.tenants.push(TenantState { name: name.clone(), is_named: false, gen: 1, budget: s.default_tenant, queued: 1 })
+            s.tenant_ids.insert(name, idx.to_u32())
+        }
+        // Slot 1 ("old") is drained -> recycled to "new_owner" (gen = 2).
+        let q_new = s.queue_for_tenant("new@example.org", "new_owner")
+        assert s.queues[q_new.to_u64()].tenant == 1 && s.tenants[1].gen == 2
+
+        // Even a direct Scheduler.add into q_old (without ensure_queue_tenant) safely detaches to slot 0
+        // instead of charging "new_owner" or stranding overflow!
+        s.add(q_old, 100, NOW)
+        s.add(q_old, 101, NOW)
+        assert s.queues[q_old.to_u64()].tenant == 0 && s.queues[q_old.to_u64()].tenant_gen == s.tenants[0].gen
+        assert s.tenants[1].queued == 0
+        assert token_of(s.take(site, NOW_MS)) == 100
+        assert token_of(s.take(site, NOW_MS)) == 101
+    }
+}
+
+test "ensure_queue_tenant does not rebind while a delivery is in-flight so tenants[0].in_flight never leaks" {
+    provide { std.sys.Random.Fixed } {
+        let s = Scheduler.new(NOW)?
+        s.configure_tenants(TenantBudget { max_connections: 1 }, [])
+        for idx in 1..MAX_SCHED_TENANTS {
+            let name = "busy-$idx"
+            s.tenants.push(TenantState { name: name.clone(), is_named: false, gen: 1, budget: s.default_tenant, queued: 1 })
+            s.tenant_ids.insert(name, idx.to_u32())
+        }
+        // "late" falls back to slot 0 while all dynamic slots are busy.
+        let q = s.queue_for_tenant("late@example.org", "late")
+        let site = s.bind(q, "mx.late", Limits { max_connections: 4 }, std.u32.MAX)
+        assert s.queues[q.to_u64()].tenant == 0
+        s.add(q, 1, NOW)
+        // Pop M1: tenants[0].in_flight == 1 and q.in_flight == 1 while q has ready/overflow/delayed == 0.
+        assert token_of(s.take(site, NOW_MS)) == 1
+        assert s.tenants[0].in_flight == 1 && s.queues[q.to_u64()].in_flight == 1
+
+        // Free slot 1 while M1 is STILL in-flight, then call queue_for_tenant / ensure_queue_tenant for "late":
+        // MUST NOT rebind q while q.in_flight > 0!
+        s.tenants[1].queued = 0
+        assert s.queue_for_tenant("late@example.org", "late") == q
+        assert s.queues[q.to_u64()].tenant == 0
+
+        // When M1 finishes, release_tenant decrements tenants[0].in_flight cleanly to 0!
+        s.release_tenant(q)
+        assert s.tenants[0].in_flight == 0 && s.queues[q.to_u64()].in_flight == 0
+
+        // Now that q.in_flight == 0, next arrival cleanly rebinds q to dynamic slot 1!
+        assert s.queue_for_tenant("late@example.org", "late") == q
+        assert s.queues[q.to_u64()].tenant == 1 && s.queues[q.to_u64()].tenant_gen == 2
+    }
+}

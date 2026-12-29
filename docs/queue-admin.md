@@ -27,9 +27,10 @@ Every `kumod` HTTP endpoint from KumoMTA 2026.12.14 compared with BloodMTA:
 | `POST /api/admin/suspend-ready-q/v1` | Implemented | Accepts `name` (`source->site@smtp_client`), `reason`, `duration`, `expires`. Returns `{"id":"<uuid>"}`. |
 | `GET /api/admin/suspend-ready-q/v1` | Implemented | Returns array of active ready-queue suspensions (`id`, `name`, `reason`, `duration`, `expires`). |
 | `DELETE /api/admin/suspend-ready-q/v1` | Implemented | Accepts `{"id":"<uuid>"}`. Returns `200 {}` or `404`. |
-| `POST /api/admin/bounce/v1` | Implemented | Accepts `campaign`, `tenant`, `domain`, `routing_domain`, `queue_names` (1–64; all three unused `campaign`/`tenant`/`domain` fields may be `null` together when `queue_names` is set), `reason`, `duration`, `expires`, `suppress_logging`. Rejects empty, partial-`null`, or broad all-queue selectors. Returns `{"id":"<uuid>","bounced":{},"total_bounced":0}`. |
-| `GET /api/admin/bounce/v1` | Implemented | Returns array of active bounce rules (`id`, `duration`, `expires`, `reason`, selector fields including `routing_domain`, `total_bounced`, `bounced`). |
+| `POST /api/admin/bounce/v1` | Implemented | Accepts `campaign`, `tenant`, `domain`, `routing_domain`, `recipient`, `recipients` (1–64 distinct mailboxes), `queue_names` (1–64; all three unused `campaign`/`tenant`/`domain` fields may be `null` together when `queue_names` is set), `reason`, `duration`, `expires`, `suppress_logging`. Recipient-scoped bounce rules spare other recipients in the same queue. Rejects empty, partial-`null`, or broad all-queue selectors. Returns `{"id":"<uuid>","bounced":{},"total_bounced":0}`. |
+| `GET /api/admin/bounce/v1` | Implemented | Returns array of active bounce rules (`id`, `duration`, `expires`, `reason`, selector fields including `routing_domain` and `recipient`/`recipients`, `total_bounced`, `bounced`). |
 | `DELETE /api/admin/bounce/v1` | Implemented | Accepts `{"id":"<uuid>"}`. Returns `200 {}` or `404`. |
+| `POST /api/admin/cancel/v1` | Implemented | Immediately and durably cancels up to 1,024 already-queued messages matching `recipient` or `recipients` (1–64 distinct mailboxes), optionally scoped by `tenant`, `campaign`, `domain`, or `routing_domain` (or exact `queue_names`), with `reason` and `suppress_logging`. Syncs finish records before `200 OK` and leaves other recipients in the same queue untouched. Returns `{"cancelled":N,"ids":[...],"by_queue":{...},"truncated":false}`. |
 | `POST /api/admin/rebind/v1` | Implemented | Accepts `campaign`, `tenant`, `domain`, `routing_domain`, `reason`, `always_flush`, `suppress_logging`, `trigger_rebind_event` (`false` only; `true` rejected with `400 unsupported_field`), and `data` keys `campaign`, `tenant`, `egress_pool`, `routing_domain`. Unknown `data` keys are rejected. Returns `{"rebound":<n>}`. |
 | `GET /api/admin/inspect-message/v1` | Implemented | Accepts `id` (decimal BloodMTA spool ID) and `want_body=false` (`want_body=true` rejected with `400 unsupported_field`). Returns `id` and `message` (`sender`, `recipient`, `num_attempts`, `due`, `meta`). |
 | `GET /api/admin/inspect-sched-q/v1` | Implemented | Accepts `queue_name`, `limit` (0–100, default 20), `want_body=false`. Returns `queue_name`, `now`, `last_changed`, `num_scheduled`, `delayed_metric`, `held`, `queue_config`, `messages`. |
@@ -42,11 +43,11 @@ Every `kumod` HTTP endpoint from KumoMTA 2026.12.14 compared with BloodMTA:
 | `POST /api/admin/bump-config-epoch` | Not implemented | Configuration is static and loaded at startup. |
 | `POST /api/admin/set_diagnostic_log_filter/v1` | Not implemented | Diagnostics are fixed at startup. |
 | `POST /api/admin/spool-compact/v1` | Not implemented | Compaction runs automatically in the spool loop. |
-| `GET /api/admin/memory/stats` | Not implemented | Use Prometheus buffer gauges on `GET /metrics`. |
+| `GET /api/admin/memory/stats` | Implemented | Returns live global memory accounting snapshot (`state`, `rss_bytes`, `heap_bytes`, `tracked_bytes`, `inbound_bytes`, `outbound_bytes`, `tls_bytes`, `queue_index_bytes`, `recent_cache_bytes`, configured limits, `soft_evictions`, `hard_rejections`). See [tenant-budgets-memory.md](tenant-budgets-memory.md). |
 | `GET /api/admin/task-dump` | Not implemented | Not applicable to BloodMTA’s event-loop runtime. |
-| `POST /api/admin/xfer/v1` | Out of scope | Moving queued mail between servers is out of scope. |
-| `POST /api/admin/xfer/cancel/v1` | Out of scope | Moving queued mail between servers is out of scope. |
-| `POST /api/xfer/inject/v1` | Out of scope | Moving queued mail between servers is out of scope. |
+| `POST /api/admin/xfer/v1` | Implemented | Initiates crash-safe queue transfer or node drain (`drain_all`, `stop_intake`, or filtered by `campaign`, `tenant`, `domain`, `routing_domain`, `queue_names`). `GET` lists transfer jobs with live progress. See [multi-node.md](multi-node.md). |
+| `POST /api/admin/xfer/cancel/v1` | Implemented | Cancels an active transfer job by `{"id":"<uuid>"}` (also supported via `DELETE /api/admin/xfer/v1`). Unconfirmed messages stay durable on source. See [multi-node.md](multi-node.md). |
+| `POST /api/xfer/inject/v1` | Implemented | Authenticated peer transfer endpoint (`cluster.xfer_token_sha256`, `BLODXFR1` binary or JSON with `body_base64`) on `cluster.xfer_listen` (HTTPS) or loopback `api.port`. Commits (`fsync`) before `200 OK` and deduplicates by `xfer_id`. See [multi-node.md](multi-node.md). |
 | `POST /api/inject/v1` | Implemented (opt-in) | Raw Static MIME injection with journal receipt replay when `api.kumo_static = true` and `api.journal_receipts = true`; see [kumo-native.md](kumo-native.md) and [kumo-static.md](kumo-static.md). |
 
 Unsupported or unknown fields on every implemented endpoint fail closed with
@@ -459,8 +460,7 @@ label rebinds and pool/routing-domain rebinds.
 
 Remaining differences from full KumoMTA: no Lua rebind hooks, no arbitrary
 message metadata keys beyond `campaign`/`tenant`/`egress_pool`/`routing_domain`,
-no cross-node queue transfers (`xfer`), no automatic shaping controls, no
-active connection termination (`abort-ready-q-conn`), no `/metrics.json`
+no active connection termination (`abort-ready-q-conn`), no `/metrics.json`
 and no multi-worker queue controls. A crash can lose stdout events; use
 [retained journals](event-atomicity.md) to recover committed delivery
 decisions and keep a separate audit trail of admin actions.
