@@ -697,11 +697,13 @@ static int blua_bounded_str_slice_aux(lua_State *L, int is_byte) {
             arg_cost += (uint64_t)(alen / 64);
         }
     }
-    size_t slice = is_byte ? 1 : len;
-    int have_i = 1;
+    size_t slice = 0;
+    int have_i = 0;
     lua_Integer pi = 1;
     if (nargs >= 2 && !lua_isnoneornil(L, 2)) {
         pi = lua_tointegerx(L, 2, &have_i);
+    } else if (is_byte) {
+        have_i = 1;
     }
     if (have_i) {
         int have_j = 1;
@@ -752,15 +754,18 @@ static int blua_safe_str_format(lua_State *L) {
             i++;
             continue;
         }
-        /* Match Lua 5.4 getformat()'s exact character class "-+#0 123456789." */
+        /* Match Lua 5.4 getformat()'s exact character class "-+#0 123456789." and len < 22 bound. */
         size_t mod_start = i;
         while (i < flen && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' ||
                             fmt[i] == '.' || isdigit((unsigned char)fmt[i]))) i++;
-        if (i - mod_start >= 22) {
-            /* Exceeds MAX_FORMAT - 10; Lua's getformat will error immediately without converting args. */
+        if (i - mod_start >= 21 || i >= flen) {
+            /* Exceeds MAX_FORMAT - 10 (including spec byte); Lua's getformat will error immediately. */
             break;
         }
-        char spec = (i < flen) ? fmt[i++] : '\0';
+        char spec = fmt[i++];
+        if (strchr("cdiouxXaAfeEgGpqs", (unsigned char)spec) == NULL) {
+            break;
+        }
         arg++;
         if (arg <= nargs) {
             int t = lua_type(L, arg);
@@ -805,6 +810,19 @@ static int blua_safe_str_format(lua_State *L) {
     return 1;
 }
 
+/* Parse optional Lua 5.4 pack integer limit [1, 16] (MAXINTSIZE). Returns 1 if valid (or omitted), 0 if invalid. */
+static int pack_parse_limit(const char *fmt, size_t flen, size_t *pi) {
+    size_t i = *pi;
+    if (i >= flen || !isdigit((unsigned char)fmt[i])) return 1;
+    size_t val = 0;
+    while (i < flen && isdigit((unsigned char)fmt[i])) {
+        size_t d = (size_t)(fmt[i++] - '0');
+        if (val <= 16) val = val * 10 + d;
+    }
+    *pi = i;
+    return (val >= 1 && val <= 16) ? 1 : 0;
+}
+
 /* Bounded string.pack wrapper: accounts for c<N> / x fixed-width padding before str_pack writes bytes,
  * matching str_pack's NUL-terminated format parsing without poisoning VMs on syntax/arg errors. */
 static int blua_safe_str_pack(lua_State *L) {
@@ -815,21 +833,25 @@ static int blua_safe_str_pack(lua_State *L) {
 
     size_t est_out = 0;
     int req_args = 0;
-    int valid_prefix = 1;
     blua_vm *vm = get_vm(L);
     for (size_t i = 0; i < flen && fmt[i] != '\0'; ) {
         char c = fmt[i++];
+        int ok = 1;
         switch (c) {
             case ' ': case '<': case '>': case '=':
                 break;
             case '!':
-                while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+                ok = pack_parse_limit(fmt, flen, &i);
                 break;
             case 'X':
-                if (i < flen && fmt[i] != '\0') {
+                if (i >= flen || fmt[i] == '\0') {
+                    ok = 0;
+                } else {
                     char opt = fmt[i++];
                     if (opt == 'i' || opt == 'I' || opt == 's') {
-                        while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+                        ok = pack_parse_limit(fmt, flen, &i);
+                    } else if (strchr("bBhHlLjJTfdnx", (unsigned char)opt) == NULL) {
+                        ok = 0;
                     }
                 }
                 break;
@@ -842,12 +864,13 @@ static int blua_safe_str_pack(lua_State *L) {
                 while (i < flen && isdigit((unsigned char)fmt[i])) {
                     has_digits = 1;
                     size_t d = (size_t)(fmt[i++] - '0');
-                    if (n > (SIZE_MAX - d) / 10) { n = SIZE_MAX; break; }
-                    n = n * 10 + d;
+                    if (n > (SIZE_MAX - d) / 10) n = SIZE_MAX;
+                    else n = n * 10 + d;
                 }
                 req_args++;
-                if (!has_digits || req_args > nargs - 1) {
-                    valid_prefix = 0;
+                int at = (req_args <= nargs - 1) ? lua_type(L, req_args + 1) : LUA_TNONE;
+                if (!has_digits || (at != LUA_TSTRING && at != LUA_TNUMBER)) {
+                    ok = 0;
                 } else if (n > SIZE_MAX - est_out) {
                     est_out = SIZE_MAX;
                 } else {
@@ -856,22 +879,22 @@ static int blua_safe_str_pack(lua_State *L) {
                 break;
             }
             case 'i': case 'I': case 's':
-                while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+                ok = pack_parse_limit(fmt, flen, &i);
                 req_args++;
-                if (req_args > nargs - 1) valid_prefix = 0;
+                if (req_args > nargs - 1) ok = 0;
                 break;
             case 'b': case 'B': case 'h': case 'H': case 'l': case 'L':
             case 'j': case 'J': case 'T': case 'f': case 'd': case 'n': case 'z':
                 req_args++;
-                if (req_args > nargs - 1) valid_prefix = 0;
+                if (req_args > nargs - 1) ok = 0;
                 break;
             default:
-                valid_prefix = 0;
+                ok = 0;
                 break;
         }
-        if (!valid_prefix) break;
+        if (!ok) break;
     }
-    uint64_t cost = (uint64_t)(est_out / 64);
+    uint64_t cost = 0;
     for (int i = 2; i <= nargs; ++i) {
         cost += 1;
         if (lua_type(L, i) == LUA_TSTRING) {
@@ -885,9 +908,10 @@ static int blua_safe_str_pack(lua_State *L) {
         }
     }
     charge_and_check_budget(L, cost);
-    if (valid_prefix && vm && vm->enforcing_mem && est_out > vm->mem_limit) {
+    if (vm && vm->enforcing_mem && est_out > vm->mem_limit) {
         return luaL_error(L, "pack output exceeds lua memory limit");
     }
+    charge_and_check_budget(L, (uint64_t)(est_out / 64));
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     lua_call(L, nargs, 1);
