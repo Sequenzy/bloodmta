@@ -98,7 +98,7 @@ reviewed on `main`. Nothing else counts as done.
 ## M3: KumoMTA parity
 
 - [x] [Compiled policy hooks](docs/policy-hooks.md) in Blood (external consumer build, durable metadata, async slow hooks, runtime per-site settings)
-- [ ] Lua policy scripting
+- [x] [Optional Lua policy scripting](docs/lua-scripting.md) (vendored Lua 5.4.7 `pkg/lua` layer over `pkg/policy`, KumoMTA-compatible `kumo.on(...)` hooks & helpers, per-call instruction/timeout/memory sandbox, live reload with rollback, and zero overhead when disabled)
 - [x] [Automatic shaping from provider responses](docs/traffic-shaping.md) (KumoMTA-compatible TOML rules, linear-time regex triggers, automatic slowdown/suspension and TTL recovery, live reload, admin inspection and metrics)
 - [x] [Shared throttles (Redis), moving queues between nodes](docs/multi-node.md) (pooled non-blocking Redis client with local lease batching, `fail_local`/`strict_hold` degraded modes, `pkg/policy`/`pkg/shaping` composition, and crash-safe HTTPS queue transfer & node drain)
 - [ ] [MTA-STS, TLS-RPT daily export and DANE with a validating resolver](docs/transport-security.md) (implemented on the feature branch, pending main review)

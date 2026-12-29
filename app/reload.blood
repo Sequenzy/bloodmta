@@ -56,6 +56,9 @@ pub struct RestartBaseline {
     pub max_outbound: u64 = 0
     pub max_outbound_bytes: u64 = 0
     pub has_shaping: bool = false
+    pub has_lua: bool = false
+    pub lua_async_inbound: bool = false
+    pub lua_allow_unsafe_stdlib: bool = false
     pub has_inbound_auth: bool = false
     pub psl_path: str = ""
     pub psl_icann_only: bool = false
@@ -299,6 +302,7 @@ priv fn make_restart_baseline(
     max_outbound: u64,
     max_outbound_bytes: u64,
     has_shaping: bool,
+    lua_cfg: Option<lua.Config>,
     has_inbound_auth: bool,
     psl_path: str,
     psl_icann_only: bool,
@@ -381,6 +385,9 @@ priv fn make_restart_baseline(
         max_outbound,
         max_outbound_bytes,
         has_shaping,
+        has_lua: lua_cfg is .Some(_),
+        lua_async_inbound: match lua_cfg { .Some(lc) => lc.async_inbound, .None => false },
+        lua_allow_unsafe_stdlib: match lua_cfg { .Some(lc) => lc.allow_unsafe_stdlib, .None => false },
         has_inbound_auth,
         psl_path: psl_path.clone(),
         psl_icann_only,
@@ -434,6 +441,15 @@ pub fn check_restart_only(base: RestartBaseline, next: RestartBaseline) -> Optio
     if base.max_outbound_bytes != next.max_outbound_bytes { return .Some(("max_outbound_bytes", "restart required to change max_outbound_bytes")) }
     if base.has_shaping != next.has_shaping {
         return .Some(("shaping_files", if next.has_shaping { "restart required to enable shaping_files" } else { "restart required to disable shaping_files" }))
+    }
+    if base.has_lua != next.has_lua {
+        return .Some(("lua", if next.has_lua { "restart required to enable [lua] policy scripting" } else { "restart required to disable [lua] policy scripting" }))
+    }
+    if base.lua_async_inbound != next.lua_async_inbound {
+        return .Some(("lua.async_inbound", "restart required to change lua.async_inbound"))
+    }
+    if base.lua_allow_unsafe_stdlib != next.lua_allow_unsafe_stdlib {
+        return .Some(("lua.allow_unsafe_stdlib", "restart required to change lua.allow_unsafe_stdlib"))
     }
     if !base.has_inbound_auth && next.has_inbound_auth {
         return .Some(("inbound_auth", "restart required to enable inbound_auth"))
@@ -531,7 +547,7 @@ pub fn check_restart_only(base: RestartBaseline, next: RestartBaseline) -> Optio
     .None
 }
 
-priv fn extract_patches(move settings: Settings) -> (server.ReloadServerPatch, mta.ReloadPatch, Vec<ossl.NamedKey>, Vec<str>) {
+priv fn extract_patches(move settings: Settings) -> (server.ReloadServerPatch, mta.ReloadPatch, Vec<ossl.NamedKey>, Vec<str>, Option<lua.Config>) {
     let api_patch: Option<server.ReloadApiPatch> = match settings.server.api {
         .Some(a) => .Some(server.ReloadApiPatch {
             login: a.login,
@@ -576,7 +592,7 @@ priv fn extract_patches(move settings: Settings) -> (server.ReloadServerPatch, m
         signing_policy: settings.server.signing_policy,
         deferred_signing_policy: settings.server.deferred_signing_policy,
     }
-    (move sp, move ep, move settings.keys, move settings.shaping_files)
+    (move sp, move ep, move settings.keys, move settings.shaping_files, settings.lua)
 }
 
 priv fn classify_config_error(why: str, is_vault: bool) -> (str, str) {
@@ -585,6 +601,7 @@ priv fn classify_config_error(why: str, is_vault: bool) -> (str, str) {
     if why.contains("dkim") || why.contains("DKIM") || why.contains("key file") { return ("config_invalid", "dkim") }
     if why.contains("source") || why.contains("pool") { return ("config_invalid", "pool") }
     if why.contains("shaping_files") { return ("shaping_reload_failed", "shaping_files") }
+    if why.contains("lua") || why.contains("policy_script") { return ("lua_reload_failed", "lua") }
     ("config_invalid", "config")
 }
 
@@ -659,6 +676,7 @@ priv linear struct StagedHostReload {
     priv server_patch: server.ReloadServerPatch
     priv engine_patch: mta.ReloadPatch
     priv shaping_files: Vec<str>
+    priv lua_cfg: Option<lua.Config>
     priv keys: ossl.StagedKeys
 }
 
@@ -720,27 +738,28 @@ priv fn load_and_stage(
         fail server.ReloadError { code: "restart_required", field: fld, detail }
     }
     wipe_restart_only_secrets(mut next)
-    let (sp, ep, keys, shaping_files) = extract_patches(move next)
+    let (sp, ep, keys, shaping_files, lua_cfg) = extract_patches(move next)
     defer wipe_named_keys(mut keys)
     errdefer wipe_sources_secrets(mut sp.sources)
     let staged_keys = ring.prepare(keys) catch {
         e => fail server.ReloadError { code: "dkim_key", field: "dkim", detail: "cannot load DKIM/ARC private key ($e)" }
     }
-    StagedHostReload { server_patch: move sp, engine_patch: move ep, shaping_files, keys: move staged_keys }
+    StagedHostReload { server_patch: move sp, engine_patch: move ep, shaping_files, lua_cfg, keys: move staged_keys }
 }
 
 /// Runs a complete 2-phase atomic host reload (TOML config, `dkim_files`, Vault secret
-/// resolution, DKIM key permissions & PEM loading, restart-only checks, traffic shaping,
-/// and `policy.Policy.on_reload`) on the main event loop thread with strict rollback on any error.
+/// resolution, DKIM key permissions & PEM loading, restart-only checks, Lua policy script,
+/// traffic shaping, and `policy.Policy.on_reload`) on the main event loop thread with strict rollback on any error.
 priv fn run_host_reload(
     mut s: server.Server,
     config_path: str,
     baseline: RestartBaseline,
     ring: ossl.KeyRing,
     vault_rt: VaultRuntime,
+    lua_handle: Option<lua.Handle>,
     stop: std.sync.Atomic<bool>,
     trigger: policy.ReloadTrigger,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secure.Tls, ossl.Native, ossl.NativeTls, server.Journal, policy.Policy } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secure.Tls, ossl.Native, ossl.NativeTls, lua.Native, server.Journal, policy.Policy } {
     let staged = load_and_stage(config_path, baseline, ring, vault_rt, stop) catch {
         err => {
             say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
@@ -748,11 +767,27 @@ priv fn run_host_reload(
             return
         }
     }
-    let StagedHostReload { server_patch: sp, engine_patch: ep, shaping_files, keys: staged_keys } = move staged
+    let StagedHostReload { server_patch: sp, engine_patch: ep, shaping_files, lua_cfg, keys: staged_keys } = move staged
+    let lua_staged = false
+    if lua_handle is .Some(lh) && lua_cfg is .Some(lcfg) {
+        lh.stage_reload(lcfg) catch {
+            lua.Error { why } => {
+                staged_keys.abort()
+                wipe_sources_secrets(mut sp.sources)
+                let err = server.ReloadError { code: "lua_reload_failed", field: "lua", detail: why }
+                say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
+                s.abort_host_reload(trigger, err)
+                return
+            }
+        }
+        lua_staged = true
+    }
     let srv_staged = match s.prepare_reload_commit(trigger, config_path, sp, ep, shaping_files) {
         .Ok(st) => move st
         .Err(err) => {
             staged_keys.abort()
+            wipe_sources_secrets(mut sp.sources)
+            if lua_staged && lua_handle is .Some(lh) { lh.abort_staged_reload() }
             say("configuration reload failed (${err.code} on ${err.field}, keeping previous config): ${err.detail}")
             s.abort_host_reload(trigger, err)
             return
@@ -761,6 +796,7 @@ priv fn run_host_reload(
     let min_pinned = s.min_pinned_dkim_generation()
     let _ = ring.commit_pinned(move staged_keys, min_pinned)
     stamp_dkim_generation(mut sp.signing, ring.generation())
+    if lua_staged && lua_handle is .Some(lh) { lh.commit_staged_reload() }
     let res = s.commit_host_reload(trigger, move sp, move ep, move srv_staged)
     say("reloaded configuration (epoch ${res.epoch}, ${res.dkim_identities} DKIM identities, ${res.sources} sources, ${res.pools} pools)")
 }

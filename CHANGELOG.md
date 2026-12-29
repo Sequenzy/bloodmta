@@ -28,7 +28,22 @@ First experimental preview. Use only with local test mail.
     with zero double-firing), `[cluster.redis]`, `[tenant_headers]` / `[[tenant]]`,
     `[memory]`, and two-phase live reload via both `POST /api/admin/reload/v1`
     and `SIGHUP`, while failing closed on documented single-coordinator boundaries
-    (`api.event_journal_bytes`, single-loop journal optimizations, and cluster `xfer`).
+    (`api.event_journal_bytes`, single-loop journal optimizations, `[lua]`/`policy_script`,
+    and cluster `xfer`).
+- Add opt-in [sandboxed Lua 5.4 policy scripting](docs/lua-scripting.md)
+  (`pkg/lua`, vendoring standard MIT-licensed Lua 5.4.7 with zero external
+  system dependencies) as a composable `pkg/policy` layer enabled via `[lua]`
+  or `policy_script` with zero overhead when disabled (`policy.Default` fast
+  path). Exposes KumoMTA-compatible `kumo.on(...)` hooks
+  (`smtp_server_get_dynamic_parameters`, `smtp_server_rcpt_to`,
+  `smtp_server_message_received`, `http_message_generated`, `get_queue_config`,
+  `get_egress_source`, `get_egress_path_config` including runtime `ehlo_domain`,
+  `dkim_sign`, `should_enqueue_log_record` with log enrichment and suppression,
+  and `on_reload`), helpers (`kumo.reject`, `kumo.log_*`, `kumo.json_encode` /
+  `json_decode`, `kumo.time`, `kumo.make_*`), per-call instruction/timeout
+  limits and custom bounded allocator, safe default stdlib, `async_inbound`
+  worker offloading, and 2-phase atomic reload (`POST /api/admin/reload/v1` and
+  `SIGHUP`) with strict rollback on syntax, runtime, or policy errors.
 - Add native [external log sinks](docs/external-log-sinks.md) (`[[log_sink]]`
   in `pkg/logsink` and `pkg/server`) for **Kafka**, **AMQP 0-9-1**, and
   **NATS / JetStream** with zero overhead when unconfigured: pure-Blood Kafka
