@@ -217,7 +217,3 @@ See [examples/custom-policy](../examples/custom-policy/README.md) for a minimal
 standalone package that depends on BloodMTA's packages by Git URL and commit
 SHA and compiles its own binary. Run `python3 tests/external_policy.py` to
 verify the full external-consumer build and all seven hooks on loopback.
-
-Operators who prefer runtime scripting over compiled Blood policy packages can
-enable the optional embedded Lua 5.4 layer (`[lua]` / `policy_script`) built
-directly on `pkg/policy`; see [Optional Lua Policy Scripting](lua-scripting.md).

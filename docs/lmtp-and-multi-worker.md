@@ -133,7 +133,6 @@ Setting `workers = 2..8` runs `N` independent mail event loops inside one proces
 | `[tenant_headers]`, `[tenant_defaults]`, `[[tenant]]`, `[memory]` | Supported | Supported | Partitioned tenant budgets + shared process memory pool |
 | Retained `api.event_journal_bytes` (`v8`–`v11`/`v15`–`v16`) | Supported | Single-worker only | Rejected at config check; use `[[webhook]]` or `[[log_sink]]` for multi-worker event streaming |
 | Single-loop HTTP journal optimizations (`reserved_journal`, `group_receipts`, `async_submissions`, `delivery_cpus`) | Supported | Single-worker only | Rejected at config check; designed specifically for single-loop NVMe pipelining |
-| Lua 5.4 policy scripting (`[lua]` / `policy_script`) | Supported | Single-worker only | Rejected at config check; single-VM policy scripting runs in `workers = 1` mode |
 | Cluster queue transfer (`cluster.xfer_listen`, `allowed_peers`, `xfer_token*`) | Supported | Single-worker only | Rejected at config check (`[cluster.redis]` shared throttles are supported in multi-worker mode) |
 
 ---
