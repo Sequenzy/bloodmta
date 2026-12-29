@@ -14,6 +14,17 @@ First experimental preview. Use only with local test mail.
   `socks5_proxy_source_address`, RFC 1929 auth from env/file with secret
   wiping, remote DNS (`ATYP=0x03`), verified STARTTLS/MTA-STS/DANE over
   pooled tunnels, and Prometheus metrics.
+- Add bounded [email templates, per-recipient substitutions, and deferred body
+  generation](docs/templates.md) (`pkg/template`, `caps: []`, opt-in
+  `api.templates = true`). Supports a safe MiniJinja core subset (variables,
+  dotted/bracket access, defaults, conditionals, loops, safe filters, HTML
+  auto-escaping, strict step/loop/depth/AST/output limits, and strict CRLF
+  header-injection rejection), structured MIME building with attachments,
+  atomic multi-recipient personalization on `/v1/submissions`, `/v1/validate`,
+  and `/api/inject/v1` while keeping raw-body submissions on their existing
+  zero-overhead fast path, and crash-safe `BLODTPL1` deferred generation with
+  shared-suffix spool deduplication and delivery-time `on_message`, tracking
+  header, and DKIM signing.
 - Accept bounded recipient metadata on native Static injection. Expose metadata,
   opt-in MIME bytes and verified inbound authentication to compiled policies.
 - Allow HTTP submission bodies up to 40 MiB with shared inbound reservations.
