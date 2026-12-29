@@ -4,6 +4,16 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add opt-in [inbound HAProxy PROXY protocol (v1/v2) and outbound SOCKS5
+  egress (RFC 1928/1929)](docs/proxy-protocol-socks5.md): per-listener
+  `[[proxy_protocol]]` and `[api.proxy_protocol]` with fail-closed IPv4/IPv6
+  `trusted_proxies` CIDRs, bounded header timeouts/sizes, TLV handling,
+  STARTTLS compatibility, and client/proxy metadata propagation into
+  `relay_from`, SPF, `Received:`, policy hooks, live traces, and events; plus
+  per-source `socks5_proxy_server` (`socks5://`/`socks5h://`), optional
+  `socks5_proxy_source_address`, RFC 1929 auth from env/file with secret
+  wiping, remote DNS (`ATYP=0x03`), verified STARTTLS/MTA-STS/DANE over
+  pooled tunnels, and Prometheus metrics.
 - Add bounded [email templates, per-recipient substitutions, and deferred body
   generation](docs/templates.md) (`pkg/template`, `caps: []`, opt-in
   `api.templates = true`). Supports a safe MiniJinja core subset (variables,

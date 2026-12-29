@@ -212,6 +212,15 @@ listener with `[[inbound_auth]]` sections (`mode = "off"`, `"check"`, or
 Public Suffix List setup and license notes, `Authentication-Results` handling
 and event log fields.
 
+## Inbound PROXY protocol and outbound SOCKS5 egress
+
+Per-listener HAProxy PROXY protocol v1/v2 (`[[proxy_protocol]]` for SMTP
+listeners and `[api.proxy_protocol]` for the local HTTP API) and per-source
+outbound SOCKS5 egress (`socks5_proxy_server` and related keys on `[[source]]`)
+are off by default with zero runtime overhead when unconfigured. See
+[PROXY protocol and SOCKS5 egress](proxy-protocol-socks5.md) for trust-boundary
+rules, authentication options, STARTTLS compatibility, and Prometheus metrics.
+
 ## Bounce classification, VERP, and report processing
 
 Bounce classification (`[bounce_classifier]`), VERP return-path rewriting and
