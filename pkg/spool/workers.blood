@@ -110,28 +110,47 @@ priv fn worker_version(root: str) -> str needs { std.sys.Fs } fails { std.sys.Io
     if std.sys.Fs.exists(std.path.join(root, "v3"))? { "v3" } else { "v4" }
 }
 
-priv fn open_worker_lock(dir: str) -> (std.os.Fd, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn open_worker_lock(dir: str) -> (std.os.Fd, bool, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     private_dir(dir, false)?
     let root = std.path.join(dir, "LOCK")
     let version = worker_version(root)?
-    layout_marker(root, version, false)?
+    let deferred_marked = layout_marker_with_deferred(root, version, false)?
     let fd = std.sys.Fs.open(std.path.join(root, version), .ReadWriteNoFollow)?
     errdefer std.sys.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-    (move fd, version == "v4")
+    (move fd, version == "v4", deferred_marked)
+}
+
+priv fn open_worker_journal_lock(dir: str, options: Options) -> (std.os.Fd, bool, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(dir, false)?
+    let root = std.path.join(dir, "LOCK")
+    let (version, _, receipt_expirable) = journal_version(root, options)?
+    let deferred_marked = layout_marker_with_deferred(root, version, false)?
+    let fd = std.sys.Fs.open(std.path.join(root, version), .ReadWriteNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    (move fd, receipt_expirable, deferred_marked)
+}
+
+priv fn is_worker_shared_dir(name: str) -> bool {
+    name == "suppression" || name == "webhooks" || name == "log-sinks" || name == "reports" || name == "dmarc-reports"
 }
 
 priv fn check_worker_root(dir: str, marker: str, workers: u64, pending: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = layout_entries(dir)?
-    if !pending && entries.len() != workers + 1 { fail std.sys.io(.Invalid, dir) }
+    let matched_workers = 0u64
+    let saw_marker = false
     for item in entries {
-        if item.name == marker { continue }
+        if item.name == marker { saw_marker = true; continue }
         let known = for i in 0..workers { if item.name == "worker-$i" { break true } } else { false }
-        if !known { fail std.sys.io(.Invalid, dir) }
+        if known { matched_workers += 1; continue }
+        if !pending && item.kind == .Dir && is_worker_shared_dir(item.name) { continue }
+        fail std.sys.io(.Invalid, dir)
     }
+    if !pending && (!saw_marker || matched_workers != workers) { fail std.sys.io(.Invalid, dir) }
 }
 
-priv fn worker_layout(dir: str, workers: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn worker_layout_version(dir: str, workers: u64, force_version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let installing = "worker-init-$workers"
     let staged = std.path.join(dir, installing)
     let published = std.path.join(dir, "LOCK")
@@ -144,14 +163,15 @@ priv fn worker_layout(dir: str, workers: u64) needs { std.sys.Fs } fails { std.s
     } else { layout_marker(published, "workers-$workers", false)? }
     // Marker zero is installed first and fixes the version for every
     // sibling, including when resuming an interrupted v3 installation.
-    let version = worker_version(std.path.join(dir, "worker-0/LOCK"))?
+    let version = if !force_version.is_empty() { force_version.clone() }
+        else { worker_version(std.path.join(dir, "worker-0/LOCK"))? }
     for i in 0..workers {
         let worker = std.path.join(dir, "worker-$i")
         private_dir(worker, pending)?
         let guard = directory_guard(worker)?
         defer std.sys.close_quiet(move guard)
         if pending && layout_entries(worker)?.any({ entry => entry.name != "LOCK" }) { fail std.sys.io(.Invalid, worker) }
-        layout_marker(std.path.join(worker, "LOCK"), version, pending)?
+        let _ = layout_marker_with_deferred(std.path.join(worker, "LOCK"), version, pending)?
         if pending { sync_dir(worker)? }
     }
     if pending {
@@ -190,13 +210,28 @@ priv fn prepare_worker_root(dir: str) needs { std.sys.Fs } fails { std.sys.IoErr
 /// Exclusively own a worker root until all workers have stopped. Close the
 /// returned descriptor on shutdown. A completed layout must stay intact.
 pub fn lock_workers(dir: str, workers: u64) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    lock_workers_with_version(dir, workers, "")?
+}
+
+/// Like [[lock_workers]], preparing journaled worker subspools (`v5`/`v6`/`v12`/`v13`)
+/// for multi-worker `api.journal_receipts` configurations.
+pub fn lock_workers_journal(dir: str, workers: u64, sign_on_delivery: bool, receipt_expirable: bool) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let ver = if receipt_expirable {
+        if sign_on_delivery { "v13" } else { "v12" }
+    } else {
+        if sign_on_delivery { "v6" } else { "v5" }
+    }
+    lock_workers_with_version(dir, workers, ver)?
+}
+
+priv fn lock_workers_with_version(dir: str, workers: u64, force_version: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
     if workers < 2 || workers > 8 { fail .BadOption }
     try {
         prepare_worker_root(dir)?
         if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
         let guard = directory_guard(dir)?
         errdefer std.sys.close_quiet(move guard)
-        worker_layout(dir, workers)?
+        worker_layout_version(dir, workers, force_version)?
         move guard
     } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail .Locked

@@ -57,9 +57,11 @@ before swapping any active state:
   `bloodmta_config_reload_epoch`, `bloodmta_config_reloads_total`,
   `bloodmta_config_reload_errors_total`, and
   `bloodmta_config_last_reload_timestamp_seconds` on `/metrics` and `/v1/metrics`.
-- **Multi-worker mode (`workers = 2..8`):** `SIGHUP` validates and stages keys
-  once on the dispatcher, commits the shared atomic-refcounted key ring, updates
-  shared login quotas, and broadcasts the validated snapshot to every worker.
+- **Multi-worker mode (`workers = 2..8`):** Both `SIGHUP` and
+  `POST /api/admin/reload/v1` run a two-phase coordinator barrier across all
+  workers: staging keys, `shaping_files`, and read-only pool migrations before
+  atomically committing the shared key ring, shaping rules, login quotas, live
+  API credentials, and partitioned per-worker limits together.
 
 ### Hot-reloadable vs restart-only settings
 
@@ -70,7 +72,7 @@ before swapping any active state:
 | **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]`, `[suppression]` |
 | **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver`, `[[arc]]` (including key files), `[dmarc_reporting]` |
 | **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
-| **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[[log_sink]]`, `[api]` spool/journal/receipt/async flags |
+| **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `protocol`, `lmtp_max_recipients`, `[[lmtp_delivery]]`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[[log_sink]]`, `[api]` spool/journal/receipt/async flags |
 
 ## External secrets (HashiCorp Vault)
 
@@ -87,7 +89,7 @@ Omitting `[vault]` incurs zero runtime overhead. See
 
 ## Automatic traffic shaping
 
-Set `shaping_files` at the top level (single-worker mode) to load one or more
+Set `shaping_files` at the top level to load one or more
 KumoMTA-compatible TOML shaping files in merge order:
 
 ```toml
@@ -102,10 +104,11 @@ with `GET /api/admin/shaping/v1`. See [Automatic Traffic Shaping](traffic-shapin
 
 ## Multi-node coordination (Redis throttles and queue transfer)
 
-Configure `[cluster]`, `[cluster.redis]`, and `[[cluster.throttle]]` (single-worker
-mode) to share message and connection rate limits across nodes via Redis with local
-lease batching and to move or drain queued mail between nodes with durable
-confirm-before-retire handoff.
+Configure `[cluster]`, `[cluster.redis]`, and `[[cluster.throttle]]`
+to share message and connection rate limits across nodes via Redis with local
+lease batching (supported in both single-worker and multi-worker modes), and
+in single-worker mode (`workers = 1`) configure `xfer_listen`/`allowed_peers`
+to move or drain queued mail between nodes with durable confirm-before-retire handoff.
 
 ```toml
 [cluster]
@@ -239,7 +242,7 @@ rules, authentication options, STARTTLS compatibility, and Prometheus metrics.
 
 ## Header-selected tenants, per-tenant budgets, and global memory limits
 
-Single-worker mode (`workers = 1`) supports opt-in header-selected tenant and
+BloodMTA supports opt-in header-selected tenant and
 campaign routing (`[tenant_headers]`), per-tenant spool/ready/connection/rate
 budgets (`[tenant_defaults]` and `[[tenant]]`), and global memory soft/hard
 pressure limits (`[memory]`). All three are off by default with zero runtime
@@ -318,7 +321,7 @@ its socket stays charged until it returns. If the next message cannot fit,
 the server leaves it on the queue without spending a rate token.
 
 The minimum byte budget is one reservation, 2,359,296 bytes in the example.
-Omit a limit to disable it. Explicit zero and multiple workers are rejected.
+Omit a limit to disable it. Explicit zero is rejected; in multi-worker mode (`workers > 1`), outbound limits are divided across workers (`max_outbound >= workers` and at least one delivery buffer per worker).
 If a recovered message no longer fits after lowering `max_message`, restore
 the previous configuration to drain the queue. The process also uses memory
 for TLS, network buffers, the message cache, DKIM scratch space, bounces,
@@ -469,13 +472,34 @@ A temporary shortage gets SMTP 452 with a delay, or HTTP 429 with `Retry-After`.
 A submission larger than the full bucket needs smaller batches. SMTP returns 452 4.5.3
 and HTTP returns 422. Use a distinct key per new HTTP batch.
 
-## One relay process with several workers
+## Outbound LMTP delivery (RFC 2033)
 
-For a high-volume relay to one IPv4 smart host, set `workers` at the top level
-of a **new** configuration. The default is one. This example uses a loopback sink.
+Route specific domains to an RFC 2033 LMTP server (such as Dovecot or Cyrus
+IMAP) with `[[lmtp_delivery]]`, or set `protocol = "lmtp"` / an LMTP URI
+(`lmtp://`, `lmtps://`, `lmtp+unix://`, `lmtps+unix://`) on `smart_host`:
 
 ```toml
-hostname = "mx.test"
+[[lmtp_delivery]]
+domains = ["mailboxes.example.org"]
+target = "lmtp+unix:///var/run/dovecot/lmtp"
+max_recipients = 100
+connections = 16
+```
+
+BloodMTA speaks `LHLO`, batches accepted recipients sharing the same body and
+envelope sender (up to `max_recipients`), and retires each recipient
+independently according to its post-DATA / post-BDAT status reply (`250`
+delivered, `4xx` deferred, `5xx` bounced). Standard SMTP routes incur zero
+overhead. See [LMTP delivery and multi-worker parity](lmtp-and-multi-worker.md).
+
+## One process with several workers (`workers = 2..8`)
+
+Set `workers = 2..8` at the top level of a **new** configuration to scale
+across multiple independent event loops and spool shards (`worker-0`..`worker-(N-1)`).
+The default is `1`.
+
+```toml
+hostname = "mx.example.org"
 listen = ["127.0.0.1:2525"]
 relay_from = ["127.0.0.1"]
 smart_host = "127.0.0.1"
@@ -487,26 +511,25 @@ workers = 4
 connections = 50
 ```
 
-With 2–8 workers, one process accepts connections across all SMTP listeners.
-The dispatcher looks for a worker with space, counting sockets still in transit.
-Each worker owns its sessions, queue and TLS contexts. Workers divide the incoming
-connection and buffer limits and the outgoing connection limit per source and site.
-For example, 50 outgoing slots split into 13, 13, 12 and 12. A busy worker cannot
-borrow another worker’s unused outgoing slots. The optional first-delivery cache uses up to 128 MiB of payload
-memory across the process in addition to the incoming buffer budget. Use the
-journal's `worker` and `id` together to identify a queued recipient.
+With 2–8 workers, one dispatcher accepts connections across all SMTP listeners
+and preserves listener identity for `[[proxy_protocol]]`, `[[inbound_auth]]`,
+`[[report_receiver]]`, and `[[arc]]`. Each worker owns its sessions, scheduler,
+spool shard, and TLS contexts, while dividing inbound/outbound connection and
+buffer limits, provider/tenant budgets, and rate limits cleanly (finite rates
+never collapse to zero).
 
-While one batch syncs to disk, a worker can prepare the next batch. Each message
-waits for its own successful sync before SMTP acceptance and delivery. For a
-plaintext smart host offering PIPELINING, a busy worker can send the next envelope
-with the preceding DATA terminator. It waits for the replies before sending the
-next body. Workers keep idle connections open for up to 50 ms between bursts.
-
-Workers support IP-based relay, STARTTLS, SMTP AUTH, DKIM signing and weighted
-source IP pools. A login’s recipient allowance is shared across workers and
-listeners. As with one worker, AUTH requires a server certificate and TLS.
-Use one worker for direct MX routing, HTTP submission, provider overrides or
-outgoing message and connection rate limits.
+Multi-worker mode supports direct MX routing (with MTA-STS/DANE/TLS-RPT),
+outbound LMTP and HTTP delivery, the coordinator HTTP & admin API (`[api]` with
+deterministic `Idempotency-Key` sharding, Kumo Static, templates,
+`journal_receipts`, aggregated `/metrics` & `/v1/health`, and admin control
+fan-out), `shaping_files`, `[[webhook]]`, `[[log_sink]]`, `[suppression]`,
+`[dmarc_reporting]`, `[[report_receiver]]`, `[cluster.redis]`, `[tenant_headers]`,
+`[[tenant]]`, `[memory]`, and live reload via both `POST /api/admin/reload/v1`
+and `SIGHUP`. Retained `api.event_journal_bytes`, single-loop HTTP journal
+optimizations (`reserved_journal`, `group_receipts`, `async_submissions`,
+`delivery_cpus`), and cluster `xfer` endpoints remain single-worker (`workers = 1`)
+and fail closed at config validation. See
+[LMTP delivery and multi-worker parity](lmtp-and-multi-worker.md).
 
 Start with an empty spool. Keep the same worker count and back up the entire root,
 including `LOCK` and every `worker-N` directory. A missing queue or a different count

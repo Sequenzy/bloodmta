@@ -4,6 +4,31 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add [outbound LMTP delivery (RFC 2033) and full multi-worker feature parity](docs/lmtp-and-multi-worker.md):
+  - **Outbound LMTP (RFC 2033):** `[[lmtp_delivery]]` per-domain routes and global
+    `protocol = "lmtp"` / URI `smart_host` (`lmtp://`, `lmtps://`, `lmtp+unix://`,
+    `lmtps+unix://`) with strict `LHLO` greeting (no `HELO` fallback), TCP/STARTTLS,
+    implicit TLS, and non-blocking `AF_UNIX` sockets; multi-recipient batching on
+    `DATA`/`BDAT LAST` with exact RFC 2033 per-recipient final reply handling
+    (mixed `250`/`4xx`/`5xx`, partial reads, pipelining, and mid-reply disconnect
+    recovery without losing or duplicating recipients); `pkg/policy` and
+    `pkg/shaping` integration; bounce classification, durable spooling, and
+    opt-in `blodmta_lmtp_*` / `service="lmtp_client"` Prometheus metrics with
+    zero overhead on standard SMTP.
+  - **Full multi-worker parity (`workers = 2..8`):** Lift single-worker
+    restrictions across direct MX delivery (+ MTA-STS/DANE/TLS-RPT), outbound
+    rate/connection/buffer limits and `[[provider]]` overrides (with non-zero
+    rate partitioning that never collapses finite rates to zero), coordinator
+    HTTP & admin API (`[api]` with deterministic `Idempotency-Key` shard routing,
+    Kumo Static, templates, `journal_receipts`, aggregated `/metrics` &
+    `/v1/health`, and parallel admin suspend/resume/bounce/rebind/cancel/inspect
+    fan-out), `shaping_files`, `[[inbound_auth]]`, `[[proxy_protocol]]`, `[[arc]]`,
+    `[dmarc_reporting]`, `[suppression]`, `[[report_receiver]]`, `[[http_delivery]]`,
+    `[[lmtp_delivery]]`, `[[webhook]]` and `[[log_sink]]` (single root WAL bus
+    with zero double-firing), `[cluster.redis]`, `[tenant_headers]` / `[[tenant]]`,
+    `[memory]`, and two-phase live reload via both `POST /api/admin/reload/v1`
+    and `SIGHUP`, while failing closed on documented single-coordinator boundaries
+    (`api.event_journal_bytes`, single-loop journal optimizations, and cluster `xfer`).
 - Add native [external log sinks](docs/external-log-sinks.md) (`[[log_sink]]`
   in `pkg/logsink` and `pkg/server`) for **Kafka**, **AMQP 0-9-1**, and
   **NATS / JetStream** with zero overhead when unconfigured: pure-Blood Kafka

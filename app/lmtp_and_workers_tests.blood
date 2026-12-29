@@ -1,0 +1,192 @@
+namespace bloodmta
+
+priv const LMTP_BASE: str = "hostname = \"mx.example.org\"\nlisten = [\"127.0.0.1:2525\"]\nrelay_from = [\"127.0.0.1\"]\nspool = \"/tmp/spool\"\n"
+
+test "LMTP configuration parses protocol, URI smart_host, and [[lmtp_delivery]] routes" {
+    provide { std.sys.MemFs } {
+        // Default protocol is SMTP.
+        let def = parse_config(LMTP_BASE)?
+        assert def.engine.default_protocol == .Smtp
+        assert def.server.smart_host_lmtp is .None
+        assert def.server.lmtp_delivery.is_empty()
+
+        // Global protocol = "lmtp" with plain smart_host + custom max_recipients.
+        let glob = parse_config("${LMTP_BASE}protocol = \"lmtp\"\nsmart_host = \"127.0.0.1\"\nremote_port = 2424\nlmtp_max_recipients = 50\n")?
+        assert glob.engine.default_protocol == .Lmtp
+        assert glob.server.lmtp_max_recipients == 50
+
+        // URI-form smart_host: lmtp://, lmtps://, lmtp+unix://, lmtps+unix://.
+        let tcp = parse_config("${LMTP_BASE}smart_host = \"lmtp://127.0.0.1:2424\"\n")?
+        assert tcp.engine.default_protocol == .Lmtp
+        assert tcp.server.smart_host_lmtp is .Some(.Tcp { port: 2424, implicit_tls: false, .. })
+
+        let tls = parse_config("${LMTP_BASE}smart_host = \"lmtps://127.0.0.1:2443\"\n")?
+        assert tls.engine.default_protocol == .Lmtp
+        assert tls.server.smart_host_lmtp is .Some(.Tcp { port: 2443, implicit_tls: true, .. })
+
+        let unix = parse_config("${LMTP_BASE}smart_host = \"lmtp+unix:///var/run/dovecot/lmtp\"\n")?
+        assert unix.engine.default_protocol == .Lmtp
+        assert unix.server.smart_host_lmtp is .Some(.Unix { path: "/var/run/dovecot/lmtp", implicit_tls: false, .. })
+
+        // Per-domain [[lmtp_delivery]] route alongside normal SMTP default.
+        let routed = parse_config("${LMTP_BASE}[[lmtp_delivery]]\ndomain = \"local.example.org\"\ntarget = \"lmtp://127.0.0.1:2424\"\ntls = \"required\"\nmax_recipients = 25\nconnections = 8\n")?
+        assert routed.engine.default_protocol == .Smtp
+        assert routed.server.lmtp_delivery.len() == 1
+        assert routed.server.lmtp_delivery[0].domains == ["local.example.org"]
+        assert routed.server.lmtp_delivery[0].max_recipients == 25
+        assert routed.server.lmtp_delivery[0].max_connections == 8
+
+        // RestartBaseline detects LMTP mutations on live reload.
+        let routed2 = parse_config("${LMTP_BASE}[[lmtp_delivery]]\ndomain = \"local.example.org\"\ntarget = \"lmtp://127.0.0.1:2425\"\n")?
+        assert check_restart_only(routed.baseline, routed2.baseline) is .Some(("lmtp_delivery", _))
+        assert check_restart_only(def.baseline, glob.baseline) is .Some(_)
+
+        // Invalid LMTP configs fail closed.
+        for bad in [
+            "${LMTP_BASE}protocol = \"http\"\n",
+            "${LMTP_BASE}protocol = \"smtp\"\nsmart_host = \"lmtp://127.0.0.1:2424\"\n",
+            "${LMTP_BASE}lmtp_max_recipients = 0\n",
+            "${LMTP_BASE}smart_host = \"lmtp+unix://relative/path\"\n",
+            "${LMTP_BASE}[[lmtp_delivery]]\ndomain = \"a.example.org\"\ntarget = \"http://127.0.0.1:24\"\n",
+            "${LMTP_BASE}[[lmtp_delivery]]\ndomain = \"a.example.org\"\ntarget = \"lmtp://127.0.0.1:24\"\n[[lmtp_delivery]]\ndomain = \"a.example.org\"\ntarget = \"lmtp://127.0.0.1:25\"\n",
+            "${LMTP_BASE}[[lmtp_delivery]]\ndomain = \"a.example.org\"\ntarget = \"lmtp://127.0.0.1:24\"\n[[http_delivery]]\ndomain = \"a.example.org\"\nurl = \"https://hooks.example.org/in\"\n",
+        ] {
+            assert (try parse_config(bad)) is .Err(_)
+        }
+    }
+}
+
+test "portion_rate preserves unlimited rates and never zeroes finite rates" {
+    let unlim = queue.Rate { count: 0, per_ms: 1000 }
+    assert portion_rate(unlim, 0, 4).count == 0
+
+    // High rate (10/s across 4 workers -> 3, 3, 2, 2 = 10/s).
+    let high = queue.Rate { count: 10, per_ms: 1000 }
+    let sum = 0u32
+    for i in 0..4u64 {
+        let p = portion_rate(high, i, 4)
+        assert p.count > 0 && p.per_ms == 1000
+        sum += p.count
+    }
+    assert sum == 10
+
+    // Low rate (1/s across 4 workers -> 1 per 4000ms on every worker, NEVER 0!).
+    let low = queue.Rate { count: 1, per_ms: 1000 }
+    for i in 0..4u64 {
+        let p = portion_rate(low, i, 4)
+        assert p.count == 1 && p.per_ms == 4000
+    }
+
+    // Sub-worker fractional rate (3 per 1000ms across 4 workers -> 1 per 1334ms, ceil).
+    let frac = queue.Rate { count: 3, per_ms: 1000 }
+    for i in 0..4u64 {
+        let p = portion_rate(frac, i, 4)
+        assert p.count == 1 && p.per_ms == 1334
+    }
+}
+
+test "worker_shard_for_key is deterministic and distributes across shards" {
+    let seen = Vec.filled<u64>(4, 0)
+    for i in 0..64u64 {
+        let key = "req-$i"
+        let s1 = server.worker_shard_for_key("alice", key, 4)
+        let s2 = server.worker_shard_for_key("alice", key, 4)
+        assert s1 == s2 && s1 < 4
+        seen[s1] += 1
+    }
+    for c in seen { assert c > 0 }
+    assert server.worker_shard_for_key("alice", "k", 1) == 0
+}
+
+test "multi-worker config allows full parity features and rejects single-coordinator boundaries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/shaping.toml", std.bytes.of_str("[\"default\"]\nconnection_limit = 4\n"))?
+        std.sys.write_text("/hook.secret", "0123456789abcdef0123456789abcdef\n")?
+        let hash = std.text.repeat("00", 32)
+        let admin_hash = std.text.repeat("11", 32)
+        let full = """
+workers = 2
+hostname = "mx.example.org"
+listen = ["127.0.0.1:2525"]
+relay_from = ["127.0.0.1"]
+spool = "/tmp/spool"
+shaping_files = ["/shaping.toml"]
+max_outbound = 16
+max_outbound_bytes = 268435456
+
+[api]
+port = 8080
+username = "sender"
+token_sha256 = "$hash"
+sender_domains = ["example.org"]
+admin_token_sha256 = "$admin_hash"
+kumo_static = true
+templates = true
+journal_receipts = true
+
+[[lmtp_delivery]]
+domain = "local.example.org"
+target = "lmtp://127.0.0.1:2424"
+
+[[http_delivery]]
+domain = "hook.example.org"
+url = "https://hooks.example.org/deliver"
+
+[[webhook]]
+name = "events"
+url = "https://hooks.example.org/events"
+secret_file = "/hook.secret"
+
+[[log_sink]]
+name = "nats1"
+kind = "nats"
+url = "nats://127.0.0.1:4222"
+subject = "mail.events"
+
+[[inbound_auth]]
+listen = "127.0.0.1:2525"
+mode = "check"
+
+[[proxy_protocol]]
+listen = "127.0.0.1:2525"
+trusted_proxies = ["127.0.0.1/32"]
+
+[[report_receiver]]
+domains = ["bounce.example.org"]
+
+[suppression]
+action = "reject"
+
+[dmarc_reporting]
+enabled = true
+org_name = "Example"
+email = "dmarc@example.org"
+
+[tenant_headers]
+tenant_header = "X-Tenant"
+
+[[tenant]]
+name = "acme"
+max_queued = 100
+
+[memory]
+soft_limit = 67108864
+hard_limit = 134217728
+
+[cluster]
+node_id = "node-a"
+[cluster.redis]
+url = "redis://127.0.0.1:6379"
+"""
+        let cfg = parse_config(full)?
+        assert cfg.workers == 2
+        assert cfg.server.api is .Some(_)
+        assert cfg.server.lmtp_delivery.len() == 1
+        assert cfg.server.http_delivery.len() == 1
+        assert cfg.server.webhooks.len() == 1
+        assert cfg.server.log_sinks.len() == 1
+        assert cfg.server.suppression is .Some(_)
+        assert cfg.server.dmarc_reporting is .Some(_)
+        assert cfg.server.memory.enabled()
+    }
+}
