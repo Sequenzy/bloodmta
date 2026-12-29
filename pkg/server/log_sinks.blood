@@ -275,8 +275,36 @@ priv fn sync_initial_log_sink_acks(mut s: Server) needs { std.sys.Fs } fails { S
 
 /// Forwards monotonic log sink acknowledgments (`sink.<name>`) into `event-ack-v1` so
 /// retained-journal cleanup never reclaims events still needed by any configured sink.
+/// Also registers brand-new streams as soon as the first retained segment exists, before
+/// `tidy()` or `trim()` can reclaim any segment.
 priv fn sync_log_sink_acks(mut s: Server) needs { std.sys.Fs } {
     if !s.engine.reclaimable_events() || s.log_sinks is .None { return }
+    let need_register = if s.log_sinks is .Some(ls) { ls.journal_mode && !ls.stream_registered } else { false }
+    if need_register {
+        let (stream, _) = s.engine.event_marks()
+        if !stream.is_empty() {
+            let initial_cursor = s.engine.event_floor().first_retained_cursor
+            let sink_names = if s.log_sinks is .Some(ls) { ls.sinks.clone() } else { [] }
+            let all_ok = true
+            for name in sink_names {
+                let consumer = logsink.consumer_name(name)
+                let res = try s.engine.record_event_ack(stream.clone(), consumer, initial_cursor, 0)
+                if res is .Err(why) {
+                    match why {
+                        .NotSupported | .Regression => {}
+                        _ => all_ok = false
+                    }
+                }
+            }
+            if all_ok {
+                if std.mem.replace(mut s.log_sinks, .None) is .Some(ls) {
+                    ls.stream_registered = true
+                    let prev = std.mem.replace(mut s.log_sinks, .Some(move ls))
+                    match move prev { .Some(old) => release_log_sink_state(move old), .None => {} }
+                }
+            }
+        }
+    }
     let drained = s.drain_log_sink_acks()
     if drained.is_empty() { return }
     let latest = Vec.new<webhook.ConsumerAckEvent>()
@@ -761,10 +789,22 @@ priv fn sink_send(mut conn: SinkConn, data: [u8], deadline_ns: u64, stop: std.sy
 }
 
 /// Fills `conn.plain` with at least one more decrypted byte (returns `false` on clean EOF).
+/// Always drains any application bytes already buffered inside OpenSSL's rbio (e.g. TLS 1.3
+/// data pipelined alongside `Finished`) before blocking on the underlying socket.
 priv fn sink_fill(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
     if conn.plain_pos < conn.plain.len() { return true }
     conn.plain.clear()
     conn.plain_pos = 0
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        let more = secure.Tls.open(id, b"", mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+        if !conn.wire.is_empty() {
+            let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+            conn.wire.clear()
+        }
+        if !conn.plain.is_empty() { return true }
+        if !more { return false }
+    }
     loop {
         if std.sys.Clock.now() >= deadline_ns || stop.load(.Acquire) { fail net_err("broker read timed out") }
         conn.raw.clear()
@@ -782,6 +822,50 @@ priv fn sink_fill(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bo
         } else {
             conn.plain.push_bytes(conn.raw.view_of())
             return true
+        }
+    }
+}
+
+/// Non-blocking peek/read on an idle broker connection:
+/// - `.None`: no bytes currently ready (connection still open)
+/// - `.Some(0)`: clean EOF / TLS close_notify
+/// - `.Some(n)`: `n` decrypted bytes now available in `conn.plain`
+priv fn sink_try_fill_nonblocking(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.Atomic<bool>) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    if conn.plain_pos < conn.plain.len() { return .Some(conn.plain.len() - conn.plain_pos) }
+    conn.plain.clear()
+    conn.plain_pos = 0
+    if conn.tls is .Some(id) {
+        conn.wire.clear()
+        let more = secure.Tls.open(id, b"", mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+        if !conn.wire.is_empty() {
+            let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+            conn.wire.clear()
+        }
+        if !conn.plain.is_empty() { return .Some(conn.plain.len()) }
+        if !more { return .Some(0) }
+    }
+    conn.raw.clear()
+    match try std.sys.Net.recv_upto(conn.fd, mut conn.raw, 16_384) {
+        .Ok(0) => .Some(0)
+        .Ok(_) => {
+            if conn.tls is .Some(id) {
+                conn.wire.clear()
+                let more = secure.Tls.open(id, conn.raw.view_of(), mut conn.plain, mut conn.wire) catch { e => fail net_err("TLS read failed: ${e.why}") }
+                if !conn.wire.is_empty() {
+                    let _ = try write_all_polled(conn.fd, conn.wire.view_of(), deadline_ns, stop)
+                    conn.wire.clear()
+                }
+                if !conn.plain.is_empty() { return .Some(conn.plain.len()) }
+                if !more { return .Some(0) }
+                .None
+            } else {
+                conn.plain.push_bytes(conn.raw.view_of())
+                .Some(conn.plain.len())
+            }
+        }
+        .Err(e) => {
+            if is_retry(e.kind) { .None }
+            else { fail net_err("read failed: ${e.kind.message()}") }
         }
     }
 }
@@ -824,24 +908,45 @@ priv fn sink_sni_host(cfg: logsink.SinkConfig, broker: logsink.BrokerAddr) -> st
 }
 
 // ---------------------------------------------------------------------------
-// Kafka Producer Session
+// Kafka Producer Session (multi-broker partition leader routing)
 // ---------------------------------------------------------------------------
 
-priv linear struct KafkaSession {
+priv linear struct KafkaBrokerConn {
+    priv node_id: i32
+    priv host: str
+    priv port: u16
     priv conn: SinkConn
     priv corr_id: i32
     priv produce_version: i16
-    priv sasl_auth_version: i16
-    priv partitions: Vec<logsink.KafkaPartitionInfo>
-    priv brokers: Vec<logsink.KafkaBrokerInfo>
-    priv connected_host: str
-    priv connected_port: u16
+}
+
+priv fn close_kafka_broker_conn(move bc: KafkaBrokerConn) needs { std.sys.Net, secure.Tls } {
+    let KafkaBrokerConn { conn, .. } = move bc
+    close_sink_conn(move conn)
+}
+
+priv linear struct KafkaCluster {
+    priv meta: Option<logsink.KafkaTopicMetadata>
+    priv conns: Vec<KafkaBrokerConn>
     priv rr_seq: u64
 }
 
-priv fn close_kafka_session(move ks: KafkaSession) needs { std.sys.Net, secure.Tls } {
-    let KafkaSession { conn, .. } = move ks
-    close_sink_conn(move conn)
+priv fn new_kafka_cluster() -> KafkaCluster {
+    KafkaCluster {
+        meta: .None,
+        conns: Vec.new_linear<KafkaBrokerConn>(),
+        rr_seq: 0,
+    }
+}
+
+priv fn close_kafka_cluster(move kc: KafkaCluster) needs { std.sys.Net, secure.Tls } {
+    let KafkaCluster { conns, .. } = move kc
+    for bc in move conns { close_kafka_broker_conn(move bc) }
+}
+
+priv fn next_corr_id(mut id: i32) -> i32 {
+    if id >= std.i32.MAX - 1 { id = 1 } else { id += 1 }
+    id
 }
 
 priv fn kafka_rpc(mut conn: SinkConn, req: [u8], deadline_ns: u64, stop: std.sync.Atomic<bool>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
@@ -854,15 +959,16 @@ priv fn kafka_rpc(mut conn: SinkConn, req: [u8], deadline_ns: u64, stop: std.syn
     payload
 }
 
-priv fn connect_kafka_broker(
+priv fn kafka_handshake_broker(
     cfg: logsink.SinkConfig,
+    node_id: i32,
     broker: logsink.BrokerAddr,
     mut cache: dns.Cache,
     resolver: dns.ResolverConfig,
     now_s: u32,
     deadline_ns: u64,
     stop: std.sync.Atomic<bool>,
-) -> KafkaSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+) -> KafkaBrokerConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
     let addrs = resolve_broker(mut cache, resolver, broker, now_s, deadline_ns, cfg.timeout_ms)?
     let conn = dial_sink_tcp(addrs.view_of(), deadline_ns, stop)?
     let init_res = try {
@@ -871,51 +977,55 @@ priv fn connect_kafka_broker(
         }
         let corr = 1i32
         // 1. ApiVersions v3, falling back to v0 on UNSUPPORTED_VERSION (35).
-        let av_ver = 3i16
         let av_req = logsink.encode_kafka_api_versions(3, corr, cfg.client_id)
         let av_payload = kafka_rpc(mut conn, av_req.view_of(), deadline_ns, stop)?
         let av = logsink.decode_kafka_api_versions(3, av_payload.view_of(), corr) catch { e => fail net_err(e.why) }
         if av.error_code == logsink.KAFKA_ERR_UNSUPPORTED_VERSION {
-            corr += 1
-            av_ver = 0i16
-            let req0 = logsink.encode_kafka_api_versions(0, corr, cfg.client_id)
+            let c0 = next_corr_id(mut corr)
+            let req0 = logsink.encode_kafka_api_versions(0, c0, cfg.client_id)
             let p0 = kafka_rpc(mut conn, req0.view_of(), deadline_ns, stop)?
-            av = logsink.decode_kafka_api_versions(0, p0.view_of(), corr) catch { e => fail net_err(e.why) }
+            av = logsink.decode_kafka_api_versions(0, p0.view_of(), c0) catch { e => fail net_err(e.why) }
         }
-        let _ = av_ver
         if av.error_code != logsink.KAFKA_ERR_NONE {
             fail net_err("Kafka ApiVersions failed with error ${av.error_code.to_i64()}")
         }
+        // Negotiate highest Produce version in 3..=7 (all share the RecordBatch v2 Produce wire format).
         let produce_version: i16 = match av.find(logsink.KAFKA_API_PRODUCE) {
-            .Some(r) => if r.min_version <= 7 && r.max_version >= 7 { 7 }
-                else if r.min_version <= 3 && r.max_version >= 3 { 3 }
-                else { fail net_err("Kafka broker does not support Produce v3 or v7") }
+            .Some(r) => {
+                let hi = std.num.min(r.max_version, 7i16)
+                if r.min_version <= hi && hi >= 3i16 { hi }
+                else { fail net_err("Kafka broker does not support Produce v3..v7") }
+            }
             .None => 3
         }
         let sasl_auth_version: i16 = match av.find(logsink.KAFKA_API_SASL_AUTHENTICATE) {
-            .Some(r) => if r.min_version <= 1 && r.max_version >= 1 { 1 } else { 0 }
+            .Some(r) => {
+                let hi = std.num.min(r.max_version, 1i16)
+                if r.min_version <= hi && hi >= 0i16 { hi }
+                else { fail net_err("Kafka broker does not support SaslAuthenticate v0..v1") }
+            }
             .None => 1
         }
 
         // 2. Optional SASL authentication (PLAIN or SCRAM-SHA-256).
         if cfg.sasl_mechanism != .None {
-            corr += 1
-            let hs_req = logsink.encode_kafka_sasl_handshake(corr, cfg.client_id, cfg.sasl_mechanism.kafka_name())
+            let chs = next_corr_id(mut corr)
+            let hs_req = logsink.encode_kafka_sasl_handshake(chs, cfg.client_id, cfg.sasl_mechanism.kafka_name())
             let hs_payload = kafka_rpc(mut conn, hs_req.view_of(), deadline_ns, stop)?
-            let (hs_err, _mechs) = logsink.decode_kafka_sasl_handshake(hs_payload.view_of(), corr) catch { e => fail net_err(e.why) }
+            let (hs_err, _mechs) = logsink.decode_kafka_sasl_handshake(hs_payload.view_of(), chs) catch { e => fail net_err(e.why) }
             if hs_err != logsink.KAFKA_ERR_NONE {
                 fail net_err("Kafka SaslHandshake failed with error ${hs_err.to_i64()}")
             }
             match cfg.sasl_mechanism {
                 .Plain => {
-                    corr += 1
+                    let ca = next_corr_id(mut corr)
                     let plain = logsink.encode_sasl_plain(cfg.username, cfg.password.view_of())
-                    let auth_req = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, corr, cfg.client_id, plain.view_of())
+                    let auth_req = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, ca, cfg.client_id, plain.view_of())
                     let pr = plain.slice_mut(0, plain.len()); std.mem.volatile_zero(mut pr)
                     let auth_res = try kafka_rpc(mut conn, auth_req.view_of(), deadline_ns, stop)
                     let ar = auth_req.slice_mut(0, auth_req.len()); std.mem.volatile_zero(mut ar)
                     let auth_payload = auth_res?
-                    let resp = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, auth_payload.view_of(), corr) catch { e => fail net_err(e.why) }
+                    let resp = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, auth_payload.view_of(), ca) catch { e => fail net_err(e.why) }
                     if resp.error_code != logsink.KAFKA_ERR_NONE {
                         fail net_err("Kafka SASL PLAIN authentication failed (code ${resp.error_code.to_i64()})")
                     }
@@ -924,21 +1034,21 @@ priv fn connect_kafka_broker(
                     let nonce_rand = std.sys.Random.bytes(24) catch { _ => fail net_err("RNG failed for SCRAM nonce") }
                     let (scram, cfirst) = logsink.ScramClient.start(cfg.username, nonce_rand.view_of())
                     defer scram.wipe()
-                    corr += 1
-                    let r1 = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, corr, cfg.client_id, cfirst.view_of())
+                    let c1 = next_corr_id(mut corr)
+                    let r1 = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, c1, cfg.client_id, cfirst.view_of())
                     let p1 = kafka_rpc(mut conn, r1.view_of(), deadline_ns, stop)?
-                    let resp1 = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, p1.view_of(), corr) catch { e => fail net_err(e.why) }
+                    let resp1 = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, p1.view_of(), c1) catch { e => fail net_err(e.why) }
                     if resp1.error_code != logsink.KAFKA_ERR_NONE {
                         fail net_err("Kafka SCRAM step 1 failed (code ${resp1.error_code.to_i64()})")
                     }
                     let cfinal = scram.step(resp1.auth_bytes.view_of(), cfg.password.view_of()) catch { e => fail net_err(e.why) }
-                    corr += 1
-                    let r2 = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, corr, cfg.client_id, cfinal.view_of())
+                    let c2 = next_corr_id(mut corr)
+                    let r2 = logsink.encode_kafka_sasl_authenticate(sasl_auth_version, c2, cfg.client_id, cfinal.view_of())
                     let cf_raw = cfinal.slice_mut(0, cfinal.len()); std.mem.volatile_zero(mut cf_raw)
                     let res2 = try kafka_rpc(mut conn, r2.view_of(), deadline_ns, stop)
                     let r2_raw = r2.slice_mut(0, r2.len()); std.mem.volatile_zero(mut r2_raw)
                     let p2 = res2?
-                    let resp2 = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, p2.view_of(), corr) catch { e => fail net_err(e.why) }
+                    let resp2 = logsink.decode_kafka_sasl_authenticate(sasl_auth_version, p2.view_of(), c2) catch { e => fail net_err(e.why) }
                     if resp2.error_code != logsink.KAFKA_ERR_NONE {
                         fail net_err("Kafka SCRAM authentication failed (code ${resp2.error_code.to_i64()})")
                     }
@@ -947,31 +1057,16 @@ priv fn connect_kafka_broker(
                 .None => {}
             }
         }
-
-        // 3. Metadata v1 for target topic.
-        corr += 1
-        let m_req = logsink.encode_kafka_metadata(corr, cfg.client_id, cfg.topic)
-        let m_payload = kafka_rpc(mut conn, m_req.view_of(), deadline_ns, stop)?
-        let meta = logsink.decode_kafka_metadata(m_payload.view_of(), corr, cfg.topic) catch { e => fail net_err(e.why) }
-        if meta.error_code != logsink.KAFKA_ERR_NONE {
-            fail net_err("Kafka Metadata for topic \"${cfg.topic}\" returned error ${meta.error_code.to_i64()}")
-        }
-        if meta.partitions.is_empty() {
-            fail net_err("Kafka topic \"${cfg.topic}\" has no available partitions")
-        }
-        (corr, produce_version, sasl_auth_version, meta.partitions, meta.brokers)
+        (corr, produce_version)
     }
-    match move init_res {
-        .Ok((corr_id, produce_version, sasl_auth_version, partitions, brokers)) => KafkaSession {
+    match init_res {
+        .Ok((corr_id, produce_version)) => KafkaBrokerConn {
+            node_id,
+            host: broker.host.clone(),
+            port: broker.port,
             conn: move conn,
             corr_id,
             produce_version,
-            sasl_auth_version,
-            partitions,
-            brokers,
-            connected_host: broker.host.clone(),
-            connected_port: broker.port,
-            rr_seq: 0,
         }
         .Err(e) => {
             close_sink_conn(move conn)
@@ -980,25 +1075,133 @@ priv fn connect_kafka_broker(
     }
 }
 
-priv fn connect_kafka_any(
+priv fn kafka_fetch_metadata(
+    mut bc: KafkaBrokerConn,
     cfg: logsink.SinkConfig,
-    start_idx: u64,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) -> logsink.KafkaTopicMetadata needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let cm = next_corr_id(mut bc.corr_id)
+    let m_req = logsink.encode_kafka_metadata(cm, cfg.client_id, cfg.topic)
+    let m_payload = kafka_rpc(mut bc.conn, m_req.view_of(), deadline_ns, stop)?
+    let meta = logsink.decode_kafka_metadata(m_payload.view_of(), cm, cfg.topic) catch { e => fail net_err(e.why) }
+    if meta.error_code != logsink.KAFKA_ERR_NONE {
+        fail net_err("Kafka Metadata for topic \"${cfg.topic}\" returned error ${meta.error_code.to_i64()}")
+    }
+    if meta.partitions.is_empty() {
+        fail net_err("Kafka topic \"${cfg.topic}\" has no available partitions")
+    }
+    for br in meta.brokers {
+        let host_fmt = if br.host.contains(":") { "[${br.host}]:${br.port.to_u64()}" } else { "${br.host}:${br.port.to_u64()}" }
+        let _ = logsink.parse_broker_addr(host_fmt, br.port) catch { e => fail net_err("Kafka advertised invalid broker: ${e.why}") }
+    }
+    for p in meta.partitions {
+        if p.error_code != logsink.KAFKA_ERR_NONE || p.leader_id < 0 {
+            fail net_err("Kafka partition ${p.index.to_i64()} has unavailable leader (err=${p.error_code.to_i64()}, leader=${p.leader_id.to_i64()})")
+        }
+    }
+    meta
+}
+
+priv fn kafka_find_broker_addr(meta: logsink.KafkaTopicMetadata, node_id: i32) -> Option<logsink.BrokerAddr> {
+    for br in meta.brokers {
+        if br.node_id == node_id {
+            let host_fmt = if br.host.contains(":") { "[${br.host}]:${br.port.to_u64()}" } else { "${br.host}:${br.port.to_u64()}" }
+            if (try logsink.parse_broker_addr(host_fmt, br.port)) is .Ok(addr) {
+                return .Some(addr)
+            }
+        }
+    }
+    .None
+}
+
+priv fn kafka_ensure_metadata(
+    mut kc: KafkaCluster,
+    cfg: logsink.SinkConfig,
+    broker_rr: u64,
     mut cache: dns.Cache,
     resolver: dns.ResolverConfig,
     now_s: u32,
     deadline_ns: u64,
     stop: std.sync.Atomic<bool>,
-) -> KafkaSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    if kc.meta is .Some(_) { return }
     let last_err = "no Kafka brokers configured"
     let n = cfg.brokers.len()
     for step in 0..n {
-        let b = cfg.brokers[(start_idx + step) % n]
-        match try connect_kafka_broker(cfg, b, mut cache, resolver, now_s, deadline_ns, stop) {
-            .Ok(ks) => return move ks
+        let b = cfg.brokers[(broker_rr + step) % n]
+        let bc_res = try kafka_handshake_broker(cfg, -1, b, mut cache, resolver, now_s, deadline_ns, stop)
+        match move bc_res {
+            .Ok(bc) => {
+                match try kafka_fetch_metadata(mut bc, cfg, deadline_ns, stop) {
+                    .Ok(meta) => {
+                        // Adopt this bootstrap connection into the leader pool if its host:port matches an advertised broker.
+                        let matched_id = -1i32
+                        for adv in meta.brokers {
+                            if dns.to_lower(adv.host) == b.host && adv.port == b.port {
+                                matched_id = adv.node_id
+                                break
+                            }
+                        }
+                        if matched_id >= 0 {
+                            bc.node_id = matched_id
+                            kafka_replace_conn(mut kc, move bc)
+                        } else {
+                            close_kafka_broker_conn(move bc)
+                        }
+                        kc.meta = .Some(move meta)
+                        return
+                    }
+                    .Err(e) => {
+                        close_kafka_broker_conn(move bc)
+                        last_err = e.why
+                    }
+                }
+            }
             .Err(e) => last_err = e.why
         }
     }
     fail net_err(last_err)
+}
+
+priv fn kafka_take_conn(mut kc: KafkaCluster, node_id: i32, host: str, port: u16) -> Option<KafkaBrokerConn> needs { std.sys.Net, secure.Tls } {
+    let old_list = std.mem.replace(mut kc.conns, Vec.new_linear<KafkaBrokerConn>())
+    let found: Option<KafkaBrokerConn> = .None
+    for bc in move old_list {
+        if found is .None && bc.node_id == node_id && bc.host == host && bc.port == port {
+            match std.mem.replace(mut found, .Some(move bc)) {
+                .Some(old) => close_kafka_broker_conn(move old)
+                .None => {}
+            }
+        } else {
+            kc.conns.push_linear(move bc)
+        }
+    }
+    move found
+}
+
+priv fn kafka_replace_conn(mut kc: KafkaCluster, move fresh: KafkaBrokerConn) needs { std.sys.Net, secure.Tls } {
+    let old_list = std.mem.replace(mut kc.conns, Vec.new_linear<KafkaBrokerConn>())
+    let target_id = fresh.node_id
+    for bc in move old_list {
+        if bc.node_id == target_id {
+            close_kafka_broker_conn(move bc)
+        } else {
+            kc.conns.push_linear(move bc)
+        }
+    }
+    kc.conns.push_linear(move fresh)
+}
+
+priv fn kafka_drop_conn(mut kc: KafkaCluster, node_id: i32) needs { std.sys.Net, secure.Tls } {
+    let old_list = std.mem.replace(mut kc.conns, Vec.new_linear<KafkaBrokerConn>())
+    for bc in move old_list {
+        if bc.node_id == node_id {
+            close_kafka_broker_conn(move bc)
+        } else {
+            kc.conns.push_linear(move bc)
+        }
+    }
 }
 
 priv struct RawEventItem {
@@ -1006,22 +1209,65 @@ priv struct RawEventItem {
     priv fields: logsink.EventFields
 }
 
-priv fn kafka_produce_batch(
-    mut ks: KafkaSession,
+priv fn kafka_produce_to_leader(
+    mut bc: KafkaBrokerConn,
     cfg: logsink.SinkConfig,
-    items: [RawEventItem],
+    p_batches: [logsink.KafkaPartitionBatch],
     deadline_ns: u64,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
-    let part_count = ks.partitions.len()
-    if part_count == 0 { fail net_err("Kafka topic has no partitions") }
+    if p_batches.is_empty() { return }
+    let cp = next_corr_id(mut bc.corr_id)
+    let timeout_i32 = std.num.min(cfg.timeout_ms, 60_000).to_i32()
+    let req = logsink.encode_kafka_produce(
+        bc.produce_version, cp, cfg.client_id, cfg.acks.wire_value(),
+        timeout_i32, cfg.topic, p_batches,
+    )
+    let resp_payload = kafka_rpc(mut bc.conn, req.view_of(), deadline_ns, stop)?
+    let resp = logsink.decode_kafka_produce(bc.produce_version, resp_payload.view_of(), cp, cfg.topic) catch {
+        e => fail net_err(e.why)
+    }
+    // Verify exact partition ID coverage and zero error_code on every sent partition.
+    let acked = Set.new<i32>()
+    for pr in resp.partitions {
+        if pr.error_code != logsink.KAFKA_ERR_NONE {
+            fail net_err("Kafka Produce partition ${pr.partition.to_i64()} returned error ${pr.error_code.to_i64()}")
+        }
+        let _ = acked.insert(pr.partition)
+    }
+    for pb in p_batches {
+        if !acked.contains(pb.partition) {
+            fail net_err("Kafka Produce response missing acknowledgment for partition ${pb.partition.to_i64()}")
+        }
+    }
+}
+
+priv fn deliver_kafka_once(
+    mut kc: KafkaCluster,
+    cfg: logsink.SinkConfig,
+    items: [RawEventItem],
+    broker_rr: u64,
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    now_s: u32,
+    deadline_ns: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
+    if items.is_empty() { return }
+    kafka_ensure_metadata(mut kc, cfg, broker_rr, mut cache, resolver, now_s, deadline_ns, stop)?
+    let .Some(meta) = kc.meta else { fail net_err("Kafka metadata unavailable") }
+    let part_count = meta.partitions.len()
+    if part_count == 0 {
+        kc.meta = .None
+        fail net_err("Kafka topic has no partitions")
+    }
     let grouped = Vec.with_capacity<Vec<logsink.KafkaRecord>>(part_count)
     for _ in 0..part_count { grouped.push(Vec.new<logsink.KafkaRecord>()) }
     for item in items {
         let key_str = logsink.extract_partition_key(cfg.partition_key, item.fields)
         let key_bytes = if key_str.is_empty() { Vec.new<u8>() } else { std.bytes.of_str(key_str) }
-        let slot = logsink.kafka_partition_for_key(key_bytes.view_of(), part_count, ks.rr_seq)
-        ks.rr_seq += 1
+        let slot = logsink.kafka_partition_for_key(key_bytes.view_of(), part_count, kc.rr_seq)
+        kc.rr_seq += 1
         let payload = std.bytes.Bytes.with_capacity(item.json.len())
         payload.push_bytes(item.json.view_of())
         grouped[slot].push(logsink.KafkaRecord {
@@ -1030,30 +1276,61 @@ priv fn kafka_produce_batch(
             value: move payload,
         })
     }
-    let p_batches = Vec.new<logsink.KafkaPartitionBatch>()
+
+    // Collect distinct leader_ids that have records in this batch.
+    let leaders = Vec.new<i32>()
     for slot in 0..part_count {
         if grouped[slot].is_empty() { continue }
-        let p_id = ks.partitions[slot].index
-        let rb = logsink.encode_kafka_record_batch_v2(grouped[slot].view_of())
-        p_batches.push(logsink.KafkaPartitionBatch { partition: p_id, batch_bytes: move rb })
+        let lid = meta.partitions[slot].leader_id
+        if !leaders.contains(lid) { leaders.push(lid) }
     }
-    if p_batches.is_empty() { return }
-    ks.corr_id += 1
-    let timeout_i32 = std.num.min(cfg.timeout_ms, 60_000).to_i32()
-    let req = logsink.encode_kafka_produce(
-        ks.produce_version, ks.corr_id, cfg.client_id, cfg.acks.wire_value(),
-        timeout_i32, cfg.topic, p_batches.view_of(),
-    )
-    let resp_payload = kafka_rpc(mut ks.conn, req.view_of(), deadline_ns, stop)?
-    let resp = logsink.decode_kafka_produce(ks.produce_version, resp_payload.view_of(), ks.corr_id, cfg.topic) catch {
-        e => fail net_err(e.why)
-    }
-    if resp.partitions.len() < p_batches.len() {
-        fail net_err("Kafka Produce response missing partition acknowledgments")
-    }
-    for pr in resp.partitions {
-        if pr.error_code != logsink.KAFKA_ERR_NONE {
-            fail net_err("Kafka Produce partition ${pr.partition.to_i64()} returned error ${pr.error_code.to_i64()}")
+
+    // Produce each leader's subset of partitions directly to that leader broker.
+    for lid in leaders {
+        let .Some(leader_addr) = kafka_find_broker_addr(meta, lid) else {
+            kc.meta = .None
+            fail net_err("Kafka Metadata missing broker address for leader ${lid.to_i64()}")
+        }
+        let leader_batches = Vec.new<logsink.KafkaPartitionBatch>()
+        for slot in 0..part_count {
+            if grouped[slot].is_empty() || meta.partitions[slot].leader_id != lid { continue }
+            let rb = logsink.encode_kafka_record_batch_v2(grouped[slot].view_of())
+            leader_batches.push(logsink.KafkaPartitionBatch {
+                partition: meta.partitions[slot].index,
+                batch_bytes: move rb,
+            })
+        }
+        // Try existing leader connection first; reconnect once on stale socket, refreshing metadata on broker error.
+        let sent = false
+        if kafka_take_conn(mut kc, lid, leader_addr.host, leader_addr.port) is .Some(existing) {
+            match try kafka_produce_to_leader(mut existing, cfg, leader_batches.view_of(), deadline_ns, stop) {
+                .Ok(_) => {
+                    kafka_replace_conn(mut kc, move existing)
+                    sent = true
+                }
+                .Err(_) => {
+                    close_kafka_broker_conn(move existing)
+                    if stop.load(.Acquire) { kc.meta = .None; fail net_err("shutting down") }
+                    if std.sys.Clock.now() >= deadline_ns { kc.meta = .None; fail net_err("timed out") }
+                }
+            }
+        }
+        if !sent {
+            let fresh = kafka_handshake_broker(cfg, lid, leader_addr, mut cache, resolver, now_s, deadline_ns, stop) catch {
+                e => {
+                    kafka_drop_conn(mut kc, lid)
+                    kc.meta = .None
+                    fail e
+                }
+            }
+            match try kafka_produce_to_leader(mut fresh, cfg, leader_batches.view_of(), deadline_ns, stop) {
+                .Ok(_) => kafka_replace_conn(mut kc, move fresh)
+                .Err(e) => {
+                    close_kafka_broker_conn(move fresh)
+                    kc.meta = .None
+                    fail e
+                }
+            }
         }
     }
 }
@@ -1114,6 +1391,73 @@ priv fn amqp_expect_method(mut conn: SinkConn, deadline_ns: u64, stop: std.sync.
     }
 }
 
+/// Drains a full AMQP content header + content body sequence (handling interleaved heartbeats).
+priv fn amqp_drain_content(mut conn: SinkConn, channel: u16, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let body_size = 0u64
+    loop {
+        let f = amqp_read_frame(mut conn, deadline_ns, stop)?
+        if f.kind == logsink.AMQP_FRAME_HEARTBEAT {
+            let hb = logsink.encode_amqp_heartbeat()
+            sink_send(mut conn, hb.view_of(), deadline_ns, stop)?
+            continue
+        }
+        if f.kind == logsink.AMQP_FRAME_HEADER && f.channel == channel {
+            body_size = logsink.parse_amqp_header_body_size(f.payload.view_of()) catch { e => fail net_err(e.why) }
+            break
+        }
+        fail net_err("expected AMQP Content Header frame")
+    }
+    let drained = 0u64
+    while drained < body_size {
+        let f = amqp_read_frame(mut conn, deadline_ns, stop)?
+        if f.kind == logsink.AMQP_FRAME_HEARTBEAT {
+            let hb = logsink.encode_amqp_heartbeat()
+            sink_send(mut conn, hb.view_of(), deadline_ns, stop)?
+            continue
+        }
+        if f.kind == logsink.AMQP_FRAME_BODY && f.channel == channel {
+            drained += f.payload.len()
+        } else {
+            fail net_err("unexpected AMQP frame while draining content body")
+        }
+    }
+}
+
+/// Non-blockingly drains pending AMQP broker frames (heartbeats, Connection.Close, Channel.Close).
+/// Fails if the broker closed the connection/channel or sent EOF.
+priv fn amqp_poll_incoming(mut amqp: AmqpSession, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    loop {
+        match sink_try_fill_nonblocking(mut amqp.conn, deadline_ns, stop)? {
+            .None => return
+            .Some(0) => fail net_err("AMQP broker closed connection")
+            .Some(_) => {
+                let frame = amqp_read_frame(mut amqp.conn, deadline_ns, stop)?
+                amqp.last_io_ns = std.sys.Clock.now()
+                if frame.kind == logsink.AMQP_FRAME_HEARTBEAT {
+                    let hb = logsink.encode_amqp_heartbeat()
+                    sink_send(mut amqp.conn, hb.view_of(), deadline_ns, stop)?
+                } else if frame.kind == logsink.AMQP_FRAME_METHOD {
+                    let method = logsink.decode_amqp_method(frame.payload.view_of()) catch { e => fail net_err(e.why) }
+                    if method is .ConnectionClose { reply_code, reply_text } {
+                        let ok = logsink.encode_amqp_conn_close_ok()
+                        let _ = try sink_send(mut amqp.conn, ok.view_of(), deadline_ns, stop)
+                        fail net_err("AMQP Connection.Close ${reply_code.to_u64()}: $reply_text")
+                    }
+                    if method is .ChannelClose { reply_code, reply_text } {
+                        let ok = logsink.encode_amqp_chan_close_ok(frame.channel)
+                        let _ = try sink_send(mut amqp.conn, ok.view_of(), deadline_ns, stop)
+                        fail net_err("AMQP Channel.Close ${reply_code.to_u64()}: $reply_text")
+                    }
+                    if method is .BasicReturn { reply_code, reply_text } {
+                        let _ = try amqp_drain_content(mut amqp.conn, frame.channel, deadline_ns, stop)
+                        fail net_err("AMQP Basic.Return ${reply_code.to_u64()}: $reply_text")
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn connect_amqp(
     cfg: logsink.SinkConfig,
     mut cache: dns.Cache,
@@ -1132,9 +1476,11 @@ priv fn connect_amqp(
         }
         // 1. Send protocol header AMQP 0-9-1
         sink_send(mut conn, logsink.AMQP_PROTOCOL_HEADER, deadline_ns, stop)?
-        // 2. Receive Connection.Start, send Start-Ok (PLAIN)
+        // 2. Receive Connection.Start, verify 0-9 + PLAIN support, send Start-Ok
         let (ch0, m0) = amqp_expect_method(mut conn, deadline_ns, stop)?
-        if ch0 != 0 || !(m0 is .ConnectionStart { .. }) { fail net_err("expected AMQP Connection.Start") }
+        let .ConnectionStart { major, minor, mechanisms } = m0 else { fail net_err("expected AMQP Connection.Start") }
+        if ch0 != 0 || major != 0 || minor != 9 { fail net_err("unsupported AMQP protocol version ${major.to_u64()}.${minor.to_u64()}") }
+        if !logsink.amqp_has_mechanism(mechanisms, "PLAIN") { fail net_err("AMQP broker does not advertise PLAIN mechanism") }
         let user = if cfg.username.is_empty() { "guest" } else { cfg.username }
         let pw: [u8] = if cfg.password.is_empty() && cfg.username.is_empty() { b"guest" } else { cfg.password.view_of() }
         let start_ok = logsink.encode_amqp_start_ok(user, pw)
@@ -1145,7 +1491,9 @@ priv fn connect_amqp(
         let (ch1, m1) = amqp_expect_method(mut conn, deadline_ns, stop)?
         let .ConnectionTune { channel_max, frame_max, heartbeat } = m1 else { fail net_err("expected AMQP Connection.Tune") }
         if ch1 != 0 { fail net_err("Connection.Tune on non-zero channel") }
-        let (neg_ch, neg_fm, neg_hb) = logsink.negotiate_amqp_tune(channel_max, frame_max, heartbeat, cfg.heartbeat_s)
+        let (neg_ch, neg_fm, neg_hb) = logsink.negotiate_amqp_tune(channel_max, frame_max, heartbeat, cfg.heartbeat_s) catch {
+            e => fail net_err(e.why)
+        }
         let tune_ok = logsink.encode_amqp_tune_ok(neg_ch, neg_fm, neg_hb)
         sink_send(mut conn, tune_ok.view_of(), deadline_ns, stop)?
         let open = logsink.encode_amqp_open(cfg.vhost)
@@ -1189,6 +1537,8 @@ priv fn amqp_publish_batch(
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
     if items.is_empty() { return }
+    // Drain any async Close / Heartbeat frames before writing.
+    amqp_poll_incoming(mut amqp, deadline_ns, stop)?
     let first_tag = amqp.next_tag
     let wire = std.bytes.Bytes.with_capacity(items.len * 384)
     for item in items {
@@ -1213,13 +1563,15 @@ priv fn amqp_publish_batch(
                     fail net_err("AMQP broker nacked delivery tag $delivery_tag")
                 }
                 .BasicReturn { reply_code, reply_text } => {
-                    // Drain returned message's header + body frames and treat as failure.
-                    let _ = amqp_read_frame(mut amqp.conn, deadline_ns, stop)?
+                    let _ = try amqp_drain_content(mut amqp.conn, 1, deadline_ns, stop)
                     fail net_err("AMQP Basic.Return ${reply_code.to_u64()}: $reply_text")
                 }
                 _ => {}
             }
         }
+    } else {
+        // Non-confirm mode: check immediately for async Channel.Close / Connection.Close.
+        amqp_poll_incoming(mut amqp, deadline_ns, stop)?
     }
     amqp.last_io_ns = std.sys.Clock.now()
 }
@@ -1291,6 +1643,11 @@ priv fn connect_nats(
             if !info.tls_required && !info.tls_available {
                 fail net_err("NATS server does not advertise TLS support")
             }
+            // Reject any pre-TLS pipelined plaintext bytes (STARTTLS injection defense).
+            if parser.has_buffered() || conn.plain_pos < conn.plain.len() {
+                fail net_err("NATS server sent unexpected plaintext bytes before TLS upgrade")
+            }
+            parser.clear()
             upgrade_sink_tls(mut conn, sink_sni_host(cfg, broker), deadline_ns, stop)?
         } else if !cfg.tls && info.tls_required {
             fail net_err("NATS server requires TLS (set tls = true or use tls:// URL)")
@@ -1356,7 +1713,12 @@ priv fn nats_publish_batch(
     // JetStream mode: publish each event with a unique reply inbox and wait for every PubAck.
     let expected = Set.new<str>()
     for item in items {
-        if ns.info.max_payload > 0 && item.json.len() > ns.info.max_payload {
+        let total_size = if ns.info.headers {
+            logsink.nats_hpub_header_len(item.fields.event_id) + item.json.len()
+        } else {
+            item.json.len()
+        }
+        if ns.info.max_payload > 0 && total_size > ns.info.max_payload {
             fail net_err("event payload exceeds NATS max_payload")
         }
         ns.js_seq += 1
@@ -1382,6 +1744,38 @@ priv fn nats_publish_batch(
             .Ping => sink_send(mut ns.conn, b"PONG\r\n", deadline_ns, stop)?
             .Pong | .Ok | .Info { .. } => {}
             .Err { message } => fail net_err("NATS JetStream error: $message")
+        }
+    }
+}
+
+/// Non-blockingly drains pending NATS server frames (answering server `PING` with `PONG`
+/// and detecting disconnects or `-ERR` while idle).
+priv fn nats_poll_idle(mut ns: NatsSession, deadline_ns: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secure.Tls } fails { NetProblem } {
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        match sink_try_fill_nonblocking(mut ns.conn, deadline_ns, stop)? {
+            .None => return
+            .Some(0) => fail net_err("NATS server closed idle connection")
+            .Some(_) => {
+                tmp.clear()
+                let avail = ns.conn.plain.len() - ns.conn.plain_pos
+                if avail > 0 {
+                    tmp.push_bytes(ns.conn.plain.view_of()[ns.conn.plain_pos..ns.conn.plain.len()])
+                    ns.conn.plain.clear()
+                    ns.conn.plain_pos = 0
+                    ns.parser.feed(tmp.view_of()) catch { e => fail net_err(e.why) }
+                }
+                loop {
+                    match ns.parser.next() catch { e => fail net_err(e.why) } {
+                        .NeedMore => break
+                        .Frame { frame } => match move frame {
+                            .Ping => sink_send(mut ns.conn, b"PONG\r\n", deadline_ns, stop)?
+                            .Err { message } => fail net_err("NATS server error: $message")
+                            .Pong | .Ok | .Info { .. } | .Msg { .. } => {}
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1458,17 +1852,29 @@ priv fn sink_metrics_failure(hub: LogSinkHub, idx: u64, is_retry: bool) {
     })
 }
 
+priv fn zero_vec(mut v: Vec<u8>) {
+    if !v.is_empty() {
+        let raw = v.view_of_mut()
+        std.mem.volatile_zero(mut raw)
+        v.clear()
+    }
+}
+
 /// Runs one external log sink worker task (Kafka, AMQP 0-9-1, or NATS) until `stop` is set.
 /// Must be provided its own task-local `secure.Tls` layer (`ossl.ClientTls`).
 pub fn run_log_sink(
     hub: LogSinkHub,
-    config: logsink.SinkConfig,
+    move config: logsink.SinkConfig,
     idx: u64,
     resolver: dns.ResolverConfig,
     flush: std.sync.Atomic<bool>,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport, std.sys.Stdio } {
-    let cfg = config
+    let cfg = move config
+    defer {
+        zero_vec(mut cfg.password)
+        zero_vec(mut cfg.token)
+    }
     let pos: logsink.ConsumerPosition = match try logsink.load_consumer_position(hub.spool_dir, cfg.name) {
         .Ok(.Some(existing)) => existing
         _ => logsink.ConsumerPosition {
@@ -1481,8 +1887,8 @@ pub fn run_log_sink(
     let projector = webhook.JournalProjector.new(hub.sources, hub.smart_host_name, hub.smart_host_addr)
     let rng = std.hash.mix64(std.sys.Clock.now() ^ (idx + 17).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 
-    let kafka_sess: Option<KafkaSession> = .None
-    defer { match move kafka_sess { .Some(k) => close_kafka_session(move k), .None => {} } }
+    let kafka_cluster = new_kafka_cluster()
+    defer close_kafka_cluster(move kafka_cluster)
     let amqp_sess: Option<AmqpSession> = .None
     defer { match move amqp_sess { .Some(a) => close_amqp_session(move a), .None => {} } }
     let nats_sess: Option<NatsSession> = .None
@@ -1509,7 +1915,7 @@ pub fn run_log_sink(
             let now_s = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
             let deadline_ns = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
             let send_res: Result<(), NetProblem> = match cfg.kind {
-                .Kafka => try deliver_kafka_once(mut kafka_sess, cfg, batch.items.view_of(), broker_rr, mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
+                .Kafka => try deliver_kafka_once(mut kafka_cluster, cfg, batch.items.view_of(), broker_rr, mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
                 .Amqp => try deliver_amqp_once(mut amqp_sess, cfg, batch.items.view_of(), mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
                 .Nats => try deliver_nats_once(mut nats_sess, cfg, batch.items.view_of(), mut cache, resolver, now_s.to_u32(), deadline_ns, stop)
             }
@@ -1551,21 +1957,20 @@ pub fn run_log_sink(
             continue
         }
 
-        // Maintain idle AMQP heartbeat if connected.
+        // Maintain idle broker sessions: drain incoming AMQP/NATS heartbeats/PINGs and detect closes promptly.
         if cfg.kind == .Amqp {
             if std.mem.replace(mut amqp_sess, .None) is .Some(a) {
-                let keep_a = true
-                if a.heartbeat_s > 0 {
+                let now_ns = std.sys.Clock.now()
+                let dl = now_ns + 2_000_000_000
+                let keep_a = (try amqp_poll_incoming(mut a, dl, stop)) is .Ok(_)
+                if keep_a && a.heartbeat_s > 0 {
                     let half_ns = (a.heartbeat_s.to_u64() * 1_000_000_000) / 2
-                    let now_ns = std.sys.Clock.now()
                     if now_ns >= a.last_io_ns + half_ns {
                         let hb = logsink.encode_amqp_heartbeat()
-                        let dl = now_ns + 2_000_000_000
                         if (try sink_send(mut a.conn, hb.view_of(), dl, stop)) is .Ok(_) {
                             a.last_io_ns = now_ns
                         } else {
                             keep_a = false
-                            sink_metrics_connected(hub, idx, false)
                         }
                     }
                 }
@@ -1573,7 +1978,19 @@ pub fn run_log_sink(
                     let prev = std.mem.replace(mut amqp_sess, .Some(move a))
                     match move prev { .Some(old) => close_amqp_session(move old), .None => {} }
                 } else {
+                    sink_metrics_connected(hub, idx, false)
                     close_amqp_session(move a)
+                }
+            }
+        } else if cfg.kind == .Nats {
+            if std.mem.replace(mut nats_sess, .None) is .Some(n) {
+                let dl = std.sys.Clock.now() + 2_000_000_000
+                if (try nats_poll_idle(mut n, dl, stop)) is .Ok(_) {
+                    let prev = std.mem.replace(mut nats_sess, .Some(move n))
+                    match move prev { .Some(old) => close_nats_session(move old), .None => {} }
+                } else {
+                    sink_metrics_connected(hub, idx, false)
+                    close_nats_session(move n)
                 }
             }
         }
@@ -1774,44 +2191,6 @@ pub fn run_log_sink(
         batch_deadline_ns = 0
     }
     sink_metrics_connected(hub, idx, false)
-}
-
-priv fn deliver_kafka_once(
-    mut sess: Option<KafkaSession>,
-    cfg: logsink.SinkConfig,
-    items: [RawEventItem],
-    broker_rr: u64,
-    mut cache: dns.Cache,
-    resolver: dns.ResolverConfig,
-    now_s: u32,
-    deadline_ns: u64,
-    stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secure.Tls, dns.Transport } fails { NetProblem } {
-    if std.mem.replace(mut sess, .None) is .Some(existing) {
-        match try kafka_produce_batch(mut existing, cfg, items, deadline_ns, stop) {
-            .Ok(_) => {
-                let prev = std.mem.replace(mut sess, .Some(move existing))
-                match move prev { .Some(old) => close_kafka_session(move old), .None => {} }
-                return
-            }
-            .Err(_) => {
-                close_kafka_session(move existing)
-                if stop.load(.Acquire) { fail net_err("shutting down") }
-                if std.sys.Clock.now() >= deadline_ns { fail net_err("timed out") }
-            }
-        }
-    }
-    let fresh = connect_kafka_any(cfg, broker_rr, mut cache, resolver, now_s, deadline_ns, stop)?
-    match try kafka_produce_batch(mut fresh, cfg, items, deadline_ns, stop) {
-        .Ok(_) => {
-            let prev = std.mem.replace(mut sess, .Some(move fresh))
-            match move prev { .Some(old) => close_kafka_session(move old), .None => {} }
-        }
-        .Err(e) => {
-            close_kafka_session(move fresh)
-            fail e
-        }
-    }
 }
 
 priv fn deliver_amqp_once(

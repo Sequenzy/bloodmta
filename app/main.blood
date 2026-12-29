@@ -76,18 +76,25 @@ priv fn run_log_sink_worker(inbox: std.sync.Channel<LogSinkWork>, resolver: dns.
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, ossl.NativeTls } {
     let .Ok(LogSinkWork { hub, cfg, idx }) = try inbox.recv() else { return }
     defer hub.release()
-    defer {
-        vault.wipe_vec(mut cfg.password)
-        vault.wipe_vec(mut cfg.token)
-    }
+    let sink_name = cfg.name.clone()
     let ca_pem = cfg.ca_pem.clone()
+    let cfg_opt: Option<logsink.SinkConfig> = .Some(move cfg)
+    defer {
+        let rem = std.mem.replace(mut cfg_opt, .None)
+        if move rem is .Some(c) {
+            vault.wipe_vec(mut c.password)
+            vault.wipe_vec(mut c.token)
+        }
+    }
     let result = try {
         provide { SocketTransport(stop), ossl.ClientTls(move ca_pem) } {
-            server.run_log_sink(hub, cfg, idx, resolver, flush, stop)
+            if std.mem.replace(mut cfg_opt, .None) is .Some(owned) {
+                server.run_log_sink(hub, move owned, idx, resolver, flush, stop)
+            }
         }
     }
     if result is .Err(e) {
-        say("log_sink \"${cfg.name}\" TLS context failed: ${e.why}")
+        say("log_sink \"$sink_name\" TLS context failed: ${e.why}")
     }
 }
 
@@ -225,7 +232,7 @@ priv fn serve_with_background(move s: server.Server, reserved: u64, listen: str,
     watcher: std.sys.SignalWatcher, move hubs: Vec<server.WebhookHub>, move mon: Option<server.WebhookMonitor>,
     webhook_cfgs: Vec<webhook.EndpointConfig>,
     move sink_hubs: Vec<server.LogSinkHub>, move sink_mon: Option<server.LogSinkMonitor>,
-    log_sink_cfgs: Vec<logsink.SinkConfig>,
+    move log_sink_cfgs: Vec<logsink.SinkConfig>,
     move redis_hub: Option<server.RedisHub>, redis_cfg: Option<cluster.RedisConfig>,
     move xfer_hub: Option<server.XferHub>, xfer_ca: Option<Vec<u8>>,
     resolver_cfg: dns.ResolverConfig, auth_on: bool, auth_w: u64, psl: mailauth.Psl, stop: std.sync.Atomic<bool>,
@@ -248,17 +255,22 @@ priv fn serve_with_background(move s: server.Server, reserved: u64, listen: str,
     let ls_count = sink_hubs.len()
     let ls_inbox = std.sync.Channel.new<LogSinkWork>(std.num.max(ls_count, 1))
     let ls_idx = 0u64
+    let sink_cfgs_mut = move log_sink_cfgs
+    defer wipe_log_sinks_secrets(mut sink_cfgs_mut)
     for shub in move sink_hubs {
-        let sc = log_sink_cfgs[ls_idx].clone()
+        let sc = sink_cfgs_mut[ls_idx].clone()
         match ls_inbox.try_send(LogSinkWork { hub: move shub, cfg: sc, idx: ls_idx }) {
             .Ok(_) => {}
             .Err(.Full { item }) | .Err(.Closed { item }) => {
-                let LogSinkWork { hub: dropped, .. } = move item
+                let LogSinkWork { hub: dropped, cfg: dropped_cfg, .. } = move item
+                vault.wipe_vec(mut dropped_cfg.password)
+                vault.wipe_vec(mut dropped_cfg.token)
                 dropped.release()
             }
         }
         ls_idx += 1
     }
+    wipe_log_sinks_secrets(mut sink_cfgs_mut)
     let has_redis = redis_hub is .Some(_) && redis_cfg is .Some(_)
     let redis_inbox = std.sync.Channel.new<RedisWork>(1)
     if move redis_hub is .Some(rh) {
@@ -336,7 +348,9 @@ priv fn serve_with_background(move s: server.Server, reserved: u64, listen: str,
         dropped.release()
     }
     std.sync.Channel.close_drain(move ls_inbox) { move item =>
-        let LogSinkWork { hub: dropped, .. } = move item
+        let LogSinkWork { hub: dropped, cfg: dropped_cfg, .. } = move item
+        vault.wipe_vec(mut dropped_cfg.password)
+        vault.wipe_vec(mut dropped_cfg.token)
         dropped.release()
     }
     std.sync.Channel.close_drain(move redis_inbox) { move item =>
@@ -361,6 +375,8 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
     }
     let webhook_cfgs = settings.server.webhooks.clone()
     let log_sink_cfgs = settings.server.log_sinks.clone()
+    defer wipe_log_sinks_secrets(mut log_sink_cfgs)
+    wipe_log_sinks_secrets(mut settings.server.log_sinks)
     let cl_w = cluster_worker_count(settings.server.cluster)
     let redis_cfg: Option<cluster.RedisConfig> = if settings.server.cluster is .Some(c) { c.redis.clone() } else { .None }
     let xfer_ca: Option<Vec<u8>> = if settings.server.cluster is .Some(c) { c.xfer_ca_pem.clone() } else { .None }
@@ -400,7 +416,8 @@ priv fn serve(move settings: Settings, watcher: std.sys.SignalWatcher, stop: std
     let redis_hub = s.take_redis_hub()
     let xfer_hub = s.take_xfer_hub()
     if !hubs.is_empty() || !sink_hubs.is_empty() || redis_hub is .Some(_) || xfer_hub is .Some(_) {
-        return serve_with_background(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, move sink_hubs, move sink_mon, log_sink_cfgs, move redis_hub, redis_cfg, move xfer_hub, xfer_ca, resolver_cfg, auth_on, auth_w, psl, stop, config_path, baseline, ring, vault_rt)
+        let passed_sinks = std.mem.replace(mut log_sink_cfgs, Vec.new<logsink.SinkConfig>())
+        return serve_with_background(move s, reserved, listen, report.messages, watcher, move hubs, move mon, webhook_cfgs, move sink_hubs, move sink_mon, move passed_sinks, move redis_hub, redis_cfg, move xfer_hub, xfer_ca, resolver_cfg, auth_on, auth_w, psl, stop, config_path, baseline, ring, vault_rt)
     }
     for hub in move hubs { hub.release() }
     match move mon { .Some(m) => m.release(), .None => {} }
@@ -496,6 +513,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
     let only_check = args[0] == "check"
     let config_path = args[1].clone()
     let baseline = settings.baseline.clone()
+    let log_sinks_guard = std.mem.replace(mut settings.server.log_sinks, Vec.new<logsink.SinkConfig>())
+    defer wipe_log_sinks_secrets(mut log_sinks_guard)
     let keys = std.mem.replace(mut settings.keys, Vec.new<ossl.NamedKey>())
     defer wipe_named_keys(mut keys)
     let identity = std.mem.replace(mut settings.identity, .None)
@@ -512,7 +531,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
             wipe_named_keys(mut keys)
             stamp_dkim_generation(mut settings.server.signing, ring.generation())
             provide { ossl.LiveRsaSigner(ring) } {
-                let wh_len = settings.server.webhooks.len() + settings.server.log_sinks.len() + settings.server.delivery_workers()
+                let wh_len = settings.server.webhooks.len() + log_sinks_guard.len() + settings.server.delivery_workers()
                 let cl_len = cluster_worker_count(settings.server.cluster)
                 let direct_mx = host is .None
                 let auth_on = settings.server.has_inbound_auth()
@@ -561,7 +580,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                         }
                     }
                 }
-                for sc in settings.server.log_sinks {
+                for sc in log_sinks_guard {
                     if sc.ca_pem is .Some(ca) {
                         ossl.validate_ca_bundle(ca) catch {
                             secure.Failed { why } => {
@@ -614,6 +633,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                     }
                     defer sh.release()
                     let serve_id = std.mem.replace(mut identity, .None)
+                    settings.server.log_sinks = std.mem.replace(mut log_sinks_guard, Vec.new<logsink.SinkConfig>())
                     provide { ossl.Tls(move serve_id), shaping.Layer(sh) } {
                         match host {
                             .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop, .Some(sh.share()), config_path, baseline, ring, vault_rt) }
@@ -622,6 +642,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
                     }
                 } else {
                     let serve_id = std.mem.replace(mut identity, .None)
+                    settings.server.log_sinks = std.mem.replace(mut log_sinks_guard, Vec.new<logsink.SinkConfig>())
                     provide { ossl.Tls(move serve_id) } {
                         match host {
                             .Some(address) => provide { SmartHost(address, relay_name) } { serve(move settings, watcher, stop, .None, config_path, baseline, ring, vault_rt) }
