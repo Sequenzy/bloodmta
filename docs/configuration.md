@@ -69,7 +69,7 @@ before swapping any active state:
 | **Egress & routing** | `[[source]]` (`ipv4`, `ipv6`, `ehlo`, `socks5_proxy_*` including `socks5_proxy_password_vault`), `[[pool]]` (names, weights, `sender_domains`, `default`), `[limits]`, `[[provider]]`, `default_providers`, `[retry]`, `outbound_tls` | `smart_host`, `smart_host_name`, `remote_port`, `[dns]` |
 | **Access & suppression** | `relay_from`, `[[auth]]` (when `[tls]` was enabled at startup), `smtp_suppressed_recipients`, `api.sender_domains`, `api.token_sha256`, `api.message_rate`, `api.suppressed_recipients`, rotating `api.admin_token_sha256` (when enabled at startup) | `api.port`, `api.username`, enabling/disabling `[api]` or `api.admin_token_sha256`, `[tls]`, `[suppression]` |
 | **Inbound auth & reports** | `[[inbound_auth]]` per-listener `mode`/`authserv_id`/limits (when enabled at startup), `[[report_receiver]]` domains/addresses/settings (when enabled at startup), `[bounce_classifier]`, `[verp]`, `[tracking_header]` | Enabling `inbound_auth` from off, changing `public_suffix_list`/`psl_icann_only`, enabling/disabling `report_receiver`, `[[arc]]` (including key files), `[dmarc_reporting]` |
-| **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files` |
+| **Shaping & policy** | `shaping_files` content and file list (when enabled at startup), `[lua]` script content/path/limits/`message_body`/`on_error` (when enabled at startup), compiled `policy.Policy.on_reload` hook | Enabling/disabling `shaping_files`, enabling/disabling `[lua]`/`policy_script`, `lua.async_inbound`, `lua.allow_unsafe_stdlib` |
 | **Server topology & spool** | — | `hostname`, `listen`, `spool`, `workers`, `max_message`, `max_inbound`, `max_inbound_bytes`, `max_outbound`, `max_outbound_bytes`, `[[webhook]]`, `[[log_sink]]`, `[api]` spool/journal/receipt/async flags |
 
 ## External secrets (HashiCorp Vault)
@@ -99,6 +99,27 @@ before startup. Omit `shaping_files` (or set `[]`) to stay on the zero-overhead
 `policy.Default` fast path. Reload files at runtime with `SIGHUP` or
 `POST /api/admin/shaping/reload/v1` and inspect active slowdowns or suspensions
 with `GET /api/admin/shaping/v1`. See [Automatic Traffic Shaping](traffic-shaping.md).
+
+## Optional Lua policy scripting
+
+Enable KumoMTA-compatible Lua 5.4 policy hooks in single-worker mode with
+`policy_script` or a `[lua]` section:
+
+```toml
+[lua]
+script = "/etc/bloodmta/policy.lua"
+max_instructions = 1000000
+max_memory_bytes = 16777216
+timeout_ms = 250
+pool_size = 4
+async_inbound = true
+```
+
+Omit `[lua]` and `policy_script` to stay on the zero-overhead `policy.Default`
+fast path (no Lua VMs created). Live reload (`POST /api/admin/reload/v1` or
+`SIGHUP`) compiles and validates the updated script in a fresh candidate VM and
+rolls back cleanly on any syntax, runtime, sandbox, or `on_reload` error. See
+[Optional Lua Policy Scripting](lua-scripting.md).
 
 ## Multi-node coordination (Redis throttles and queue transfer)
 
