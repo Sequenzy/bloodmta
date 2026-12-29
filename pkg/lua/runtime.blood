@@ -61,6 +61,8 @@ priv struct VmSlot {
 
 priv struct RcptCarry {
     priv client_ip: str
+    priv client_port: u16
+    priv auth_user: str
     priv sender: str
     priv recipient: str
     priv at_ms: u64
@@ -541,6 +543,7 @@ priv fn parse_duration_seconds(v: std.json.Value) -> Option<u32> {
     if s.ends_with("ms") {
         let d = s[0..s.len() - 2]
         let n = std.num.parse_u64(d) ?? 0
+        if n == 0 { return .None }
         let sec = std.num.max(n / 1000, 1)
         return if sec <= 2_592_000 { .Some(sec.to_u32()) } else { .None }
     } else if s.ends_with("s") {
@@ -647,7 +650,9 @@ priv fn stash_rcpt_carry(h: Handle, carry: RcptCarry, now_ms: u64) {
         let kept = Vec.with_capacity<RcptCarry>(st.rcpt_stash.len() + 1)
         for item in move std.mem.take(mut st.rcpt_stash) {
             if now_ms.saturating_sub(item.at_ms) <= RCPT_STASH_TTL_MS {
-                if !(item.client_ip == carry.client_ip && item.sender == carry.sender && item.recipient == carry.recipient) {
+                if !(item.client_ip == carry.client_ip && item.client_port == carry.client_port &&
+                    item.auth_user == carry.auth_user && item.sender == carry.sender &&
+                    item.recipient == carry.recipient) {
                     kept.push(item)
                 }
             }
@@ -662,14 +667,29 @@ priv fn stash_rcpt_carry(h: Handle, carry: RcptCarry, now_ms: u64) {
     })
 }
 
-priv fn take_rcpt_carries(h: Handle, client_ip: str, sender: str, recipients: [str], now_ms: u64) -> Vec<RcptCarry> {
+priv fn prune_rcpt_stash(h: Handle, now_ms: u64) {
+    if h.stash_count.with({ a => a.load(.Acquire) }) == 0 { return }
+    std.sync.Shared.with_mutex(h.state, { mut st =>
+        let kept = Vec.with_capacity<RcptCarry>(st.rcpt_stash.len())
+        for item in move std.mem.take(mut st.rcpt_stash) {
+            if now_ms.saturating_sub(item.at_ms) <= RCPT_STASH_TTL_MS { kept.push(item) }
+        }
+        let new_len = kept.len()
+        st.rcpt_stash = move kept
+        h.stash_count.with({ a => a.store(new_len, .Release) })
+    })
+}
+
+priv fn take_rcpt_carries(h: Handle, client_ip: str, client_port: u16, auth_user: str, sender: str, recipients: [str], now_ms: u64) -> Vec<RcptCarry> {
     if h.stash_count.with({ a => a.load(.Acquire) }) == 0 { return [] }
     std.sync.Shared.with_mutex(h.state, { mut st =>
         let matched = Vec.new<RcptCarry>()
         let kept = Vec.with_capacity<RcptCarry>(st.rcpt_stash.len())
         for item in move std.mem.take(mut st.rcpt_stash) {
             if now_ms.saturating_sub(item.at_ms) > RCPT_STASH_TTL_MS { continue }
-            let hit = item.client_ip == client_ip && item.sender == sender && recipients.any({ r => r == item.recipient })
+            let hit = item.client_ip == client_ip && item.client_port == client_port &&
+                item.auth_user == auth_user && item.sender == sender &&
+                recipients.any({ r => r == item.recipient })
             if hit { matched.push(item) } else { kept.push(item) }
         }
         let new_len = kept.len()
@@ -679,8 +699,8 @@ priv fn take_rcpt_carries(h: Handle, client_ip: str, sender: str, recipients: [s
     })
 }
 
-priv fn wall_ms() -> u64 needs { std.sys.Clock } {
-    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+priv fn mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
 }
 
 // ---------------- Hook Evaluators ----------------
@@ -712,25 +732,34 @@ pub fn Handle.eval_rcpt(h: Handle, ctx: policy.RcptContext) -> policy.RcptDecisi
         if fail_open { return .Accept }
         return .Reject { code: 451, enhanced: "4.7.1", text: "Temporary policy script error" }
     }
-    if (try std.json.Value.parse_bytes(reply.body.view_of())) is .Ok(v) {
-        if v.get_view("accept") is .Some(av) && av.as_bool() == .Some(false) {
-            let (code, enhanced, text) = parse_reject_json(reply.body.view_of(), 550)
-            return .Reject { code, enhanced, text }
+    let now = mono_ms()
+    prune_rcpt_stash(h, now)
+    let v = std.json.Value.parse_bytes(reply.body.view_of()) catch {
+        _ => {
+            record_call_error(h, "invalid JSON returned by lua rcpt hook")
+            if fail_open { return .Accept }
+            return .Reject { code: 451, enhanced: "4.7.1", text: "Temporary policy script error" }
         }
-        let carry_meta = parse_meta_map_bytes(reply.body.view_of(), "meta")
-        let carry_pool = if v.get_view("pool") is .Some(pv) { pv.as_str() ?? "" } else { "" }
-        let carry_route = if v.get_view("routing_domain") is .Some(rv) { rv.as_str() ?? "" } else { "" }
-        if !carry_meta.is_empty() || !carry_pool.is_empty() || !carry_route.is_empty() {
-            stash_rcpt_carry(h, RcptCarry {
-                client_ip: ctx.client_ip.clone(),
-                sender: ctx.sender.clone(),
-                recipient: ctx.recipient.clone(),
-                at_ms: wall_ms(),
-                meta: carry_meta,
-                pool: carry_pool,
-                routing_domain: carry_route,
-            }, wall_ms())
-        }
+    }
+    if v.get_view("accept") is .Some(av) && av.as_bool() == .Some(false) {
+        let (code, enhanced, text) = parse_reject_json(reply.body.view_of(), 550)
+        return .Reject { code, enhanced, text }
+    }
+    let carry_meta = parse_meta_map_bytes(reply.body.view_of(), "meta")
+    let carry_pool = if v.get_view("pool") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+    let carry_route = if v.get_view("routing_domain") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+    if !carry_meta.is_empty() || !carry_pool.is_empty() || !carry_route.is_empty() {
+        stash_rcpt_carry(h, RcptCarry {
+            client_ip: ctx.client_ip.clone(),
+            client_port: ctx.client_port,
+            auth_user: ctx.auth_user.clone(),
+            sender: ctx.sender.clone(),
+            recipient: ctx.recipient.clone(),
+            at_ms: now,
+            meta: carry_meta,
+            pool: carry_pool,
+            routing_domain: carry_route,
+        }, now)
     }
     .Accept
 }
@@ -757,9 +786,13 @@ priv fn push_meta_json(mut w: std.json.Writer, meta: [mail.Meta]) {
 }
 
 pub fn Handle.eval_message(h: Handle, ctx: policy.MessageContext) -> policy.MessageDecision needs { Native, std.sys.Clock, std.sys.Stdio } {
+    let now = mono_ms()
     let carries = if ctx.channel == .Smtp {
-        take_rcpt_carries(h, ctx.client_ip, ctx.sender, ctx.recipients.view_of(), wall_ms())
-    } else { [] }
+        take_rcpt_carries(h, ctx.client_ip, ctx.client_port, ctx.auth_user, ctx.sender, ctx.recipients.view_of(), now)
+    } else {
+        prune_rcpt_stash(h, now)
+        []
+    }
 
     let merged_in_meta = ctx.meta.clone()
     let carried_meta = Vec.new<mail.Meta>()
@@ -808,6 +841,8 @@ pub fn Handle.eval_message(h: Handle, ctx: policy.MessageContext) -> policy.Mess
     w.field_u64("size", ctx.size)
     w.field_bool("eight_bit", ctx.eight_bit)
     w.field_bool("utf8", ctx.utf8)
+    if carried_pool is .Some(cp) { w.field_str("carried_pool", cp) }
+    if carried_route is .Some(cr) { w.field_str("carried_route", cr) }
     push_headers_json(mut w, ctx.headers.view_of())
     push_meta_json(mut w, merged_in_meta.view_of())
     if ctx.auth is .Some(a) {
@@ -848,39 +883,44 @@ pub fn Handle.eval_message(h: Handle, ctx: policy.MessageContext) -> policy.Mess
         meta: carried_meta,
         pool: carried_pool,
     }
-    if (try std.json.Value.parse_bytes(reply.body.view_of())) is .Ok(v) {
-        if v.get_view("accept") is .Some(av) && av.as_bool() == .Some(false) {
-            let (code, enhanced, text) = parse_reject_json(reply.body.view_of(), 554)
-            return .Reject { code, enhanced, text }
+    let v = std.json.Value.parse_bytes(reply.body.view_of()) catch {
+        _ => {
+            record_call_error(h, "invalid JSON returned by lua message hook")
+            if fail_open { return .Accept { mutation: mut_out } }
+            return .Reject { code: 451, enhanced: "4.7.1", text: "Temporary policy script error" }
         }
-        if v.get_view("routing_domain") is .Some(rv) && rv.as_str() is .Some(s) && !s.is_empty() {
-            mut_out.routing_domain = .Some(s)
-        }
-        if v.get_view("tenant") is .Some(tv) && tv.as_str() is .Some(s) {
-            mut_out.tenant = .Some(s)
-        }
-        if v.get_view("campaign") is .Some(cv) && cv.as_str() is .Some(s) {
-            mut_out.campaign = .Some(s)
-        }
-        if v.get_view("pool") is .Some(pv) && pv.as_str() is .Some(s) && !s.is_empty() {
-            mut_out.pool = .Some(s)
-        }
-        for m in parse_meta_map_bytes(reply.body.view_of(), "meta") {
-            mut_out.meta.push(m.clone())
-        }
-        if v.get_view("headers") is .Some(hv) && hv.is_array() {
-            for i in 0..hv.len() {
-                let .Some(item) = hv.at_view(i) else { continue }
-                let op = if item.get_view("op") is .Some(ov) { ov.as_str() ?? "add" } else { "add" }
-                let name = if item.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
-                let value = if item.get_view("value") is .Some(vv) { vv.as_str() ?? "" } else { "" }
-                if name.is_empty() { continue }
-                match op {
-                    "add" => mut_out.headers.push(.Add { name, value })
-                    "replace" => mut_out.headers.push(.Replace { name, value })
-                    "remove" => mut_out.headers.push(.Remove { name })
-                    _ => {}
-                }
+    }
+    if v.get_view("accept") is .Some(av) && av.as_bool() == .Some(false) {
+        let (code, enhanced, text) = parse_reject_json(reply.body.view_of(), 554)
+        return .Reject { code, enhanced, text }
+    }
+    if v.get_view("routing_domain") is .Some(rv) && rv.as_str() is .Some(s) && !s.is_empty() {
+        mut_out.routing_domain = .Some(s)
+    }
+    if v.get_view("tenant") is .Some(tv) && tv.as_str() is .Some(s) {
+        mut_out.tenant = .Some(s)
+    }
+    if v.get_view("campaign") is .Some(cv) && cv.as_str() is .Some(s) {
+        mut_out.campaign = .Some(s)
+    }
+    if v.get_view("pool") is .Some(pv) && pv.as_str() is .Some(s) && !s.is_empty() {
+        mut_out.pool = .Some(s)
+    }
+    for m in parse_meta_map_bytes(reply.body.view_of(), "meta") {
+        mut_out.meta.push(m.clone())
+    }
+    if v.get_view("headers") is .Some(hv) && hv.is_array() {
+        for i in 0..hv.len() {
+            let .Some(item) = hv.at_view(i) else { continue }
+            let op = if item.get_view("op") is .Some(ov) { ov.as_str() ?? "add" } else { "add" }
+            let name = if item.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            let value = if item.get_view("value") is .Some(vv) { vv.as_str() ?? "" } else { "" }
+            if name.is_empty() { continue }
+            match op {
+                "add" => mut_out.headers.push(.Add { name, value })
+                "replace" => mut_out.headers.push(.Replace { name, value })
+                "remove" => mut_out.headers.push(.Remove { name })
+                _ => {}
             }
         }
     }
@@ -1248,7 +1288,9 @@ pub fn Handle.eval_pending_reload(h: Handle, ctx: policy.ReloadContext) -> polic
         policy.ReloadDecision.Accept
     } else {
         let reply = invoke_vm(bundle.vm, CALL_RELOAD, payload.view_of(), [])
-        if reply.status == STATUS_NO_HANDLER {
+        if Native.lua_is_poisoned(bundle.vm) != 0 {
+            policy.ReloadDecision.Reject { why: "lua VM poisoned during on_reload" }
+        } else if reply.status == STATUS_NO_HANDLER {
             policy.ReloadDecision.Accept
         } else if reply.status == STATUS_REJECT {
             let (_, _, text) = parse_reject_json(reply.body.view_of(), 550)
@@ -1264,7 +1306,7 @@ pub fn Handle.eval_pending_reload(h: Handle, ctx: policy.ReloadContext) -> polic
                 policy.ReloadDecision.Accept
             }
         } else {
-            policy.ReloadDecision.Accept
+            policy.ReloadDecision.Reject { why: "invalid JSON returned by lua on_reload hook" }
         }
     }
     let replaced_vm: u64 = std.sync.Shared.with_mutex(h.state, { mut st =>

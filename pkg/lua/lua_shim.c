@@ -65,12 +65,17 @@ enum {
 /* Private lightuserdata registry keys (unique addresses, unforgeable from Lua). */
 static char g_key_vm;
 static char g_key_reject_sentinel;
+static char g_key_reject_code;
+static char g_key_reject_msg;
 static char g_key_handlers;
 static char g_key_kumo;
 static char g_key_dispatch;
 static char g_key_orig_pcall;
 static char g_key_orig_xpcall;
 static char g_key_orig_require;
+static char g_key_orig_setmetatable;
+static char g_key_orig_coresume;
+static char g_key_orig_cowrap;
 
 typedef struct {
     char *data;
@@ -99,9 +104,10 @@ typedef struct {
     int poisoned;
     int enforcing_mem;
 
-    /* Reusable output and log buffers (owned outside Lua allocator) */
+    /* Reusable output, log, and json_encode buffers (owned outside Lua allocator) */
     blua_buf out_buf;
     blua_buf log_buf;
+    blua_buf json_buf;
 } blua_vm;
 
 static uint64_t monotonic_ns(void) {
@@ -190,6 +196,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
             return NULL;
         }
         vm->mem_used += nsize;
+        if (!vm->poisoned) vm->oom_hit = 0;
         return p;
     }
     /* Reallocation */
@@ -208,6 +215,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     if (nsize >= osize) vm->mem_used += (nsize - osize);
     else if (vm->mem_used >= (osize - nsize)) vm->mem_used -= (osize - nsize);
     else vm->mem_used = 0;
+    if (!vm->poisoned) vm->oom_hit = 0;
     return p;
 }
 
@@ -226,8 +234,12 @@ static void blua_step_hook(lua_State *L, lua_Debug *ar) {
     if (!vm) return;
     if (vm->limit_hit || vm->timeout_hit || vm->oom_hit) {
         lua_sethook(L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->oom_hit) {
+            vm->poisoned = 1;
+            luaL_error(L, "lua memory limit exceeded");
+        }
         if (vm->timeout_hit) luaL_error(L, "lua execution timeout exceeded");
-        if (vm->oom_hit) luaL_error(L, "lua memory limit exceeded");
         luaL_error(L, "lua instruction limit exceeded");
         return;
     }
@@ -235,12 +247,14 @@ static void blua_step_hook(lua_State *L, lua_Debug *ar) {
     if (vm->max_instructions > 0 && vm->instructions_used >= vm->max_instructions) {
         vm->limit_hit = 1;
         lua_sethook(L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
         luaL_error(L, "lua instruction limit exceeded");
         return;
     }
     if (vm->deadline_ns > 0 && monotonic_ns() >= vm->deadline_ns) {
         vm->timeout_hit = 1;
         lua_sethook(L, blua_step_hook, LUA_MASKCOUNT, 1);
+        if (vm->L && vm->L != L) lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, 1);
         luaL_error(L, "lua execution timeout exceeded");
         return;
     }
@@ -271,18 +285,46 @@ static void disarm_sandbox(blua_vm *vm) {
     vm->deadline_ns = 0;
 }
 
-/* Wrapped pcall/xpcall: never allow user scripts to swallow sandbox aborts. */
+static void close_lua_bounded(blua_vm *vm) {
+    if (!vm || !vm->L) return;
+    /* Bound any __gc finalizers during lua_close so a hostile script can never hang or OOM teardown. */
+    vm->instructions_used = 0;
+    vm->limit_hit = 0;
+    vm->timeout_hit = 0;
+    vm->enforcing_mem = 1;
+    uint64_t close_timeout = vm->timeout_ms > 0 ? vm->timeout_ms : 250;
+    vm->deadline_ns = monotonic_ns() + close_timeout * 1000000ULL;
+    uint64_t step = BLUA_HOOK_SLICE;
+    if (vm->max_instructions > 0 && vm->max_instructions < step) step = vm->max_instructions;
+    if (step == 0) step = 1;
+    vm->hook_step = step;
+    lua_sethook(vm->L, blua_step_hook, LUA_MASKCOUNT, (int)step);
+    lua_close(vm->L);
+    vm->L = NULL;
+}
+
+static void rethrow_if_aborted(lua_State *L) {
+    blua_vm *vm = get_vm(L);
+    if (!vm) return;
+    if (vm->oom_hit) {
+        vm->poisoned = 1;
+        luaL_error(L, "lua memory limit exceeded");
+    }
+    if (vm->timeout_hit) {
+        luaL_error(L, "lua execution timeout exceeded");
+    }
+    if (vm->limit_hit) {
+        luaL_error(L, "lua instruction limit exceeded");
+    }
+}
+
+/* Wrapped pcall/xpcall/coroutine.resume/coroutine.wrap: never swallow sandbox aborts. */
 static int blua_safe_pcall(lua_State *L) {
     int nargs = lua_gettop(L);
     lua_rawgetp(L, LUA_REGISTRYINDEX, &g_key_orig_pcall);
     lua_insert(L, 1);
     lua_call(L, nargs, LUA_MULTRET);
-    blua_vm *vm = get_vm(L);
-    if (vm && (vm->limit_hit || vm->timeout_hit || vm->oom_hit)) {
-        if (vm->timeout_hit) return luaL_error(L, "lua execution timeout exceeded");
-        if (vm->oom_hit) return luaL_error(L, "lua memory limit exceeded");
-        return luaL_error(L, "lua instruction limit exceeded");
-    }
+    rethrow_if_aborted(L);
     return lua_gettop(L);
 }
 
@@ -291,36 +333,126 @@ static int blua_safe_xpcall(lua_State *L) {
     lua_rawgetp(L, LUA_REGISTRYINDEX, &g_key_orig_xpcall);
     lua_insert(L, 1);
     lua_call(L, nargs, LUA_MULTRET);
+    rethrow_if_aborted(L);
+    return lua_gettop(L);
+}
+
+static int blua_safe_coresume(lua_State *L) {
     blua_vm *vm = get_vm(L);
-    if (vm && (vm->limit_hit || vm->timeout_hit || vm->oom_hit)) {
-        if (vm->timeout_hit) return luaL_error(L, "lua execution timeout exceeded");
-        if (vm->oom_hit) return luaL_error(L, "lua memory limit exceeded");
-        return luaL_error(L, "lua instruction limit exceeded");
+    if (vm && lua_isthread(L, 1)) {
+        lua_State *co = lua_tothread(L, 1);
+        if (co) {
+            int step = (vm->limit_hit || vm->timeout_hit || vm->oom_hit) ? 1 : (int)(vm->hook_step ? vm->hook_step : 1);
+            lua_sethook(co, blua_step_hook, LUA_MASKCOUNT, step);
+        }
     }
+    int nargs = lua_gettop(L);
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &g_key_orig_coresume);
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    rethrow_if_aborted(L);
+    return lua_gettop(L);
+}
+
+static int blua_safe_cowrap_trampoline(lua_State *L) {
+    int nargs = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    rethrow_if_aborted(L);
+    return lua_gettop(L);
+}
+
+static int blua_safe_cowrap(lua_State *L) {
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &g_key_orig_cowrap);
+    lua_pushvalue(L, 1);
+    lua_call(L, 1, 1);
+    lua_pushcclosure(L, blua_safe_cowrap_trampoline, 1);
+    return 1;
+}
+
+/* In sandbox mode, forbid registering __gc finalizers on tables so scripts cannot run code during GC/close. */
+static int blua_safe_setmetatable(lua_State *L) {
+    if (lua_istable(L, 2)) {
+        lua_pushliteral(L, "__gc");
+        lua_rawget(L, 2);
+        int has_gc = !lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (has_gc) {
+            return luaL_error(L, "__gc finalizers are disabled in sandboxed Lua policy mode");
+        }
+    }
+    int nargs = lua_gettop(L);
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &g_key_orig_setmetatable);
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
     return lua_gettop(L);
 }
 
 /* ---------------- Strict JSON encoder & decoder ---------------- */
 
+/* Validates UTF-8 sequences and replaces invalid bytes with \uFFFD so emitted JSON is always valid UTF-8. */
 static int json_push_escaped(blua_buf *b, const char *s, size_t n) {
     static const char hex[] = "0123456789abcdef";
     if (!buf_push_char(b, '"')) return 0;
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0;
+    while (i < n) {
         unsigned char c = (unsigned char)s[i];
         switch (c) {
-            case '"':  if (!buf_push_bytes(b, "\\\"", 2)) return 0; break;
-            case '\\': if (!buf_push_bytes(b, "\\\\", 2)) return 0; break;
-            case '\b': if (!buf_push_bytes(b, "\\b", 2)) return 0; break;
-            case '\f': if (!buf_push_bytes(b, "\\f", 2)) return 0; break;
-            case '\n': if (!buf_push_bytes(b, "\\n", 2)) return 0; break;
-            case '\r': if (!buf_push_bytes(b, "\\r", 2)) return 0; break;
-            case '\t': if (!buf_push_bytes(b, "\\t", 2)) return 0; break;
+            case '"':  if (!buf_push_bytes(b, "\\\"", 2)) return 0; i++; break;
+            case '\\': if (!buf_push_bytes(b, "\\\\", 2)) return 0; i++; break;
+            case '\b': if (!buf_push_bytes(b, "\\b", 2)) return 0; i++; break;
+            case '\f': if (!buf_push_bytes(b, "\\f", 2)) return 0; i++; break;
+            case '\n': if (!buf_push_bytes(b, "\\n", 2)) return 0; i++; break;
+            case '\r': if (!buf_push_bytes(b, "\\r", 2)) return 0; i++; break;
+            case '\t': if (!buf_push_bytes(b, "\\t", 2)) return 0; i++; break;
             default:
                 if (c < 0x20) {
                     char esc[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0xF], hex[c & 0xF] };
                     if (!buf_push_bytes(b, esc, 6)) return 0;
-                } else {
+                    i++;
+                } else if (c < 0x80) {
                     if (!buf_push_char(b, (char)c)) return 0;
+                    i++;
+                } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+                    unsigned char c1 = (unsigned char)s[i + 1];
+                    if (c >= 0xC2 && (c1 & 0xC0) == 0x80) {
+                        if (!buf_push_bytes(b, s + i, 2)) return 0;
+                        i += 2;
+                    } else {
+                        if (!buf_push_bytes(b, "\\uFFFD", 6)) return 0;
+                        i++;
+                    }
+                } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+                    unsigned char c1 = (unsigned char)s[i + 1];
+                    unsigned char c2 = (unsigned char)s[i + 2];
+                    int valid = (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 &&
+                                !(c == 0xE0 && c1 < 0xA0) &&
+                                !(c == 0xED && c1 >= 0xA0);
+                    if (valid) {
+                        if (!buf_push_bytes(b, s + i, 3)) return 0;
+                        i += 3;
+                    } else {
+                        if (!buf_push_bytes(b, "\\uFFFD", 6)) return 0;
+                        i++;
+                    }
+                } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+                    unsigned char c1 = (unsigned char)s[i + 1];
+                    unsigned char c2 = (unsigned char)s[i + 2];
+                    unsigned char c3 = (unsigned char)s[i + 3];
+                    int valid = c <= 0xF4 && (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 &&
+                                !(c == 0xF0 && c1 < 0x90) &&
+                                !(c == 0xF4 && c1 >= 0x90);
+                    if (valid) {
+                        if (!buf_push_bytes(b, s + i, 4)) return 0;
+                        i += 4;
+                    } else {
+                        if (!buf_push_bytes(b, "\\uFFFD", 6)) return 0;
+                        i++;
+                    }
+                } else {
+                    if (!buf_push_bytes(b, "\\uFFFD", 6)) return 0;
+                    i++;
                 }
                 break;
         }
@@ -503,6 +635,7 @@ static void push_utf8_cp(luaL_Buffer *lb, uint32_t cp) {
 static int jp_parse_string(lua_State *L, json_parser *p) {
     if (p->pos >= p->len || p->s[p->pos] != '"') { p->err = "expected '\"'"; return 0; }
     p->pos++;
+    int saved_top = lua_gettop(L);
     luaL_Buffer lb;
     luaL_buffinit(L, &lb);
     while (p->pos < p->len) {
@@ -512,6 +645,7 @@ static int jp_parse_string(lua_State *L, json_parser *p) {
             return 1;
         }
         if (c < 0x20) {
+            lua_settop(L, saved_top);
             p->err = "unescaped control character in string";
             return 0;
         }
@@ -519,7 +653,7 @@ static int jp_parse_string(lua_State *L, json_parser *p) {
             luaL_addchar(&lb, (char)c);
             continue;
         }
-        if (p->pos >= p->len) { p->err = "unterminated escape"; return 0; }
+        if (p->pos >= p->len) { lua_settop(L, saved_top); p->err = "unterminated escape"; return 0; }
         char e = p->s[p->pos++];
         switch (e) {
             case '"':  luaL_addchar(&lb, '"'); break;
@@ -532,24 +666,27 @@ static int jp_parse_string(lua_State *L, json_parser *p) {
             case 't':  luaL_addchar(&lb, '\t'); break;
             case 'u': {
                 uint32_t u1 = 0;
-                if (!jp_parse_hex4(p, &u1)) return 0;
+                if (!jp_parse_hex4(p, &u1)) { lua_settop(L, saved_top); return 0; }
                 if (u1 >= 0xD800 && u1 <= 0xDBFF) {
                     if (p->pos + 2 <= p->len && p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
                         p->pos += 2;
                         uint32_t u2 = 0;
-                        if (!jp_parse_hex4(p, &u2)) return 0;
+                        if (!jp_parse_hex4(p, &u2)) { lua_settop(L, saved_top); return 0; }
                         if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
                             uint32_t cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
                             push_utf8_cp(&lb, cp);
                         } else {
+                            lua_settop(L, saved_top);
                             p->err = "invalid low surrogate";
                             return 0;
                         }
                     } else {
+                        lua_settop(L, saved_top);
                         p->err = "unpaired high surrogate";
                         return 0;
                     }
                 } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+                    lua_settop(L, saved_top);
                     p->err = "unpaired low surrogate";
                     return 0;
                 } else {
@@ -558,10 +695,12 @@ static int jp_parse_string(lua_State *L, json_parser *p) {
                 break;
             }
             default:
+                lua_settop(L, saved_top);
                 p->err = "invalid escape sequence";
                 return 0;
         }
     }
+    lua_settop(L, saved_top);
     p->err = "unterminated string";
     return 0;
 }
@@ -763,13 +902,19 @@ static int kumo_on(lua_State *L) {
 
 static int kumo_reject(lua_State *L) {
     lua_Integer code = luaL_checkinteger(L, 1);
-    const char *msg = luaL_optstring(L, 2, "Rejected by policy");
+    size_t mlen = 0;
+    const char *msg = luaL_optlstring(L, 2, "Rejected by policy", &mlen);
     lua_newtable(L);
     lua_pushboolean(L, 1);
     lua_rawsetp(L, -2, &g_key_reject_sentinel);
     lua_pushinteger(L, code);
+    lua_rawsetp(L, -2, &g_key_reject_code);
+    lua_pushlstring(L, msg, mlen);
+    lua_rawsetp(L, -2, &g_key_reject_msg);
+    /* Mirror public fields for scripts inspecting via pcall, while C reads only private raw keys. */
+    lua_pushinteger(L, code);
     lua_setfield(L, -2, "code");
-    lua_pushstring(L, msg);
+    lua_pushlstring(L, msg, mlen);
     lua_setfield(L, -2, "message");
     return lua_error(L);
 }
@@ -801,17 +946,18 @@ static int kumo_log_error(lua_State *L) { append_lua_log(L, "ERROR", 1); return 
 static int kumo_json_encode(lua_State *L) {
     luaL_checkany(L, 1);
     blua_vm *vm = get_vm(L);
-    size_t cap = vm && vm->mem_limit < 4 * 1024 * 1024 ? vm->mem_limit : 4 * 1024 * 1024;
-    blua_buf b = { NULL, 0, 0, cap, 0 };
+    if (!vm) return luaL_error(L, "internal vm error");
+    /* Use VM-owned json_buf so a Lua OOM longjmp inside lua_pushlstring never leaks host heap. */
+    buf_reset(&vm->json_buf);
     const char *err = NULL;
-    int ok = json_encode_value(L, 1, &b, 0, &err);
+    int ok = json_encode_value(L, 1, &vm->json_buf, 0, &err);
     if (!ok) {
-        int ovf = b.overflow;
-        buf_free(&b);
+        int ovf = vm->json_buf.overflow;
+        buf_reset(&vm->json_buf);
         return luaL_error(L, "json_encode: %s", err ? err : (ovf ? "output size limit exceeded" : "failed"));
     }
-    lua_pushlstring(L, b.data ? b.data : "", b.len);
-    buf_free(&b);
+    lua_pushlstring(L, vm->json_buf.data ? vm->json_buf.data : "", vm->json_buf.len);
+    buf_reset(&vm->json_buf);
     return 1;
 }
 
@@ -900,7 +1046,7 @@ static const char BLUA_DISPATCH_LUA[] =
 "local string_lower, string_sub, string_find = string.lower, string.sub, string.find\n"
 "local table_insert = table.insert\n"
 "local kumo_json_decode = kumo.json_decode\n"
-"local addr_mt = { __tostring = function(self) return self.email end }\n"
+"local addr_mt = { __metatable = false, __tostring = function(self) return self.email end }\n"
 "local function make_addr(email)\n"
 "  email = tostring(email or '')\n"
 "  local at = string_find(email, '@', 1, true)\n"
@@ -958,6 +1104,15 @@ static const char BLUA_DISPATCH_LUA[] =
 "    for k, v in pairs(ctx.meta) do meta_view[tostring(k)] = tostring(v) end\n"
 "  end\n"
 "  local overrides = {}\n"
+"  if ctx.carried_pool and ctx.carried_pool ~= '' then\n"
+"    overrides.pool = tostring(ctx.carried_pool)\n"
+"    meta_view['pool'] = overrides.pool\n"
+"    meta_view['egress_pool'] = overrides.pool\n"
+"  end\n"
+"  if ctx.carried_route and ctx.carried_route ~= '' then\n"
+"    overrides.routing_domain = tostring(ctx.carried_route)\n"
+"    meta_view['routing_domain'] = overrides.routing_domain\n"
+"  end\n"
 "  local headers = type(ctx.headers) == 'table' and ctx.headers or {}\n"
 "  local sender_addr = make_addr(ctx.sender or '')\n"
 "  local rcpt_list = {}\n"
@@ -1055,6 +1210,8 @@ static const char BLUA_DISPATCH_LUA[] =
 "      overrides.campaign = sval\n"
 "    elseif key == 'egress_pool' or key == 'pool' then\n"
 "      overrides.pool = sval\n"
+"      meta_view['pool'] = sval\n"
+"      meta_view['egress_pool'] = sval\n"
 "    else\n"
 "      meta_out[key] = sval\n"
 "    end\n"
@@ -1078,11 +1235,26 @@ static const char BLUA_DISPATCH_LUA[] =
 "      if string_sub(raw, 1, 1) == '{' then\n"
 "        local ok, decoded = pcall(kumo_json_decode, raw)\n"
 "        if ok and type(decoded) == 'table' then\n"
-"          if decoded.routing_domain then overrides.routing_domain = tostring(decoded.routing_domain) end\n"
-"          if decoded.tenant then overrides.tenant = tostring(decoded.tenant) end\n"
-"          if decoded.campaign then overrides.campaign = tostring(decoded.campaign) end\n"
-"          if decoded.pool then overrides.pool = tostring(decoded.pool) end\n"
-"          if decoded.egress_pool then overrides.pool = tostring(decoded.egress_pool) end\n"
+"          if decoded.routing_domain then\n"
+"            overrides.routing_domain = tostring(decoded.routing_domain)\n"
+"            meta_view['routing_domain'] = overrides.routing_domain\n"
+"          end\n"
+"          if decoded.tenant then\n"
+"            overrides.tenant = tostring(decoded.tenant)\n"
+"            meta_view['tenant'] = overrides.tenant\n"
+"          end\n"
+"          if decoded.campaign then\n"
+"            overrides.campaign = tostring(decoded.campaign)\n"
+"            meta_view['campaign'] = overrides.campaign\n"
+"          end\n"
+"          if decoded.pool then\n"
+"            overrides.pool = tostring(decoded.pool)\n"
+"            meta_view['pool'] = overrides.pool; meta_view['egress_pool'] = overrides.pool\n"
+"          end\n"
+"          if decoded.egress_pool then\n"
+"            overrides.pool = tostring(decoded.egress_pool)\n"
+"            meta_view['pool'] = overrides.pool; meta_view['egress_pool'] = overrides.pool\n"
+"          end\n"
 "        end\n"
 "      end\n"
 "    end\n"
@@ -1275,6 +1447,12 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     lua_pushcfunction(L, blua_safe_xpcall);
     lua_setglobal(L, "xpcall");
 
+    /* Always block Lua table __gc finalizers (Lua 5.4 disables debug hooks inside GCTM). */
+    lua_getglobal(L, "setmetatable");
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &g_key_orig_setmetatable);
+    lua_pushcfunction(L, blua_safe_setmetatable);
+    lua_setglobal(L, "setmetatable");
+
     if (!allow_unsafe) {
         lua_pushnil(L); lua_setglobal(L, "dofile");
         lua_pushnil(L); lua_setglobal(L, "loadfile");
@@ -1286,7 +1464,17 @@ static void open_sandboxed_libs(lua_State *L, uint32_t allow_unsafe) {
     luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1); lua_pop(L, 1);
     luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1); lua_pop(L, 1);
     luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1); lua_pop(L, 1);
-    luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1); lua_pop(L, 1);
+    luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
+    /* Wrap coroutine.resume & coroutine.wrap so coroutines cannot swallow sandbox aborts. */
+    lua_getfield(L, -1, "resume");
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &g_key_orig_coresume);
+    lua_pushcfunction(L, blua_safe_coresume);
+    lua_setfield(L, -2, "resume");
+    lua_getfield(L, -1, "wrap");
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &g_key_orig_cowrap);
+    lua_pushcfunction(L, blua_safe_cowrap);
+    lua_setfield(L, -2, "wrap");
+    lua_pop(L, 1);
 
     if (allow_unsafe) {
         luaL_requiref(L, LUA_OSLIBNAME, luaopen_os, 1); lua_pop(L, 1);
@@ -1423,6 +1611,7 @@ int64_t blodmta_lua_new(
     vm->enforcing_mem = 1;
     vm->out_buf.max_cap = BLUA_OUT_MAX;
     vm->log_buf.max_cap = BLUA_LOG_CAP;
+    vm->json_buf.max_cap = vm->mem_limit < (4 * 1024 * 1024) ? vm->mem_limit : (4 * 1024 * 1024);
 
     lua_State *L = lua_newstate(blua_alloc, vm);
     if (!L) {
@@ -1437,12 +1626,13 @@ int64_t blodmta_lua_new(
     lua_pushlightuserdata(L, &bc);
     int brc = lua_pcall(L, 1, 0, 0);
     if (brc != LUA_OK || !bc.dispatch_ok) {
-        const char *msg = lua_tostring(L, -1);
+        const char *msg = (lua_type(L, -1) == LUA_TSTRING) ? lua_tostring(L, -1) : NULL;
         int64_t code = (brc == LUA_ERRMEM || vm->oom_hit) ? BLUA_ERR_MEMORY : BLUA_ERR_INTERNAL;
         copy_err_out(msg ? msg : "lua bootstrap failed", err_buf, err_cap, out_err_len);
-        lua_close(L);
+        close_lua_bounded(vm);
         buf_free(&vm->out_buf);
         buf_free(&vm->log_buf);
+        buf_free(&vm->json_buf);
         free(vm);
         return code;
     }
@@ -1462,19 +1652,20 @@ int64_t blodmta_lua_new(
     int lrc = luaL_loadbufferx(L, (const char *)(script ? script : (const uint8_t *)""), script_len, chunk_name, "t");
     if (lrc != LUA_OK) {
         disarm_sandbox(vm);
-        const char *msg = lua_tostring(L, -1);
+        const char *msg = (lua_type(L, -1) == LUA_TSTRING) ? lua_tostring(L, -1) : NULL;
         int64_t code = (lrc == LUA_ERRMEM || vm->oom_hit) ? BLUA_ERR_MEMORY : BLUA_ERR_SYNTAX;
         copy_err_out(msg ? msg : "lua syntax error", err_buf, err_cap, out_err_len);
-        lua_close(L);
+        close_lua_bounded(vm);
         buf_free(&vm->out_buf);
         buf_free(&vm->log_buf);
+        buf_free(&vm->json_buf);
         free(vm);
         return code;
     }
 
     int prc = lua_pcall(L, 0, 0, 0);
     disarm_sandbox(vm);
-    if (prc != LUA_OK) {
+    if (vm->timeout_hit || vm->limit_hit || vm->oom_hit || prc != LUA_OK) {
         const char *msg = NULL;
         int64_t code = BLUA_ERR_RUNTIME;
         if (vm->timeout_hit) {
@@ -1487,17 +1678,19 @@ int64_t blodmta_lua_new(
             code = BLUA_ERR_MEMORY;
             msg = "lua memory limit exceeded";
         } else if (is_reject_sentinel(L, -1)) {
-            lua_getfield(L, -1, "message");
-            msg = lua_tostring(L, -1);
+            lua_rawgetp(L, -1, &g_key_reject_msg);
+            msg = (lua_type(L, -1) == LUA_TSTRING) ? lua_tostring(L, -1) : NULL;
+            lua_pop(L, 1);
             if (!msg) msg = "kumo.reject called at top level";
         } else {
-            msg = lua_tostring(L, -1);
+            msg = (lua_type(L, -1) == LUA_TSTRING) ? lua_tostring(L, -1) : NULL;
             if (!msg) msg = "lua runtime error";
         }
         copy_err_out(msg, err_buf, err_cap, out_err_len);
-        lua_close(L);
+        close_lua_bounded(vm);
         buf_free(&vm->out_buf);
         buf_free(&vm->log_buf);
+        buf_free(&vm->json_buf);
         free(vm);
         return code;
     }
@@ -1510,13 +1703,10 @@ int64_t blodmta_lua_new(
 void blodmta_lua_free(uint64_t vm_handle) {
     blua_vm *vm = (blua_vm *)(uintptr_t)vm_handle;
     if (!vm) return;
-    if (vm->L) {
-        vm->enforcing_mem = 0;
-        lua_close(vm->L);
-        vm->L = NULL;
-    }
+    close_lua_bounded(vm);
     buf_free(&vm->out_buf);
     buf_free(&vm->log_buf);
+    buf_free(&vm->json_buf);
     free(vm);
 }
 
@@ -1634,10 +1824,7 @@ int64_t blodmta_lua_call(
     disarm_sandbox(vm);
 
     int64_t status = BLUA_OK;
-    if (vm->oom_hit) vm->poisoned = 1;
-    if (rc == LUA_OK) {
-        status = cc.handled ? BLUA_OK : BLUA_NO_HANDLER;
-    } else if (vm->timeout_hit) {
+    if (vm->timeout_hit) {
         status = BLUA_ERR_TIMEOUT;
         write_error_json(vm, "lua execution timeout exceeded");
     } else if (vm->limit_hit) {
@@ -1647,27 +1834,32 @@ int64_t blodmta_lua_call(
         status = BLUA_ERR_MEMORY;
         vm->poisoned = 1;
         write_error_json(vm, "lua memory limit exceeded");
+    } else if (rc == LUA_OK) {
+        status = cc.handled ? BLUA_OK : BLUA_NO_HANDLER;
     } else if (is_reject_sentinel(L, -1)) {
         status = BLUA_REJECT;
-        lua_getfield(L, -1, "code");
+        lua_rawgetp(L, -1, &g_key_reject_code);
         lua_Integer rcode = lua_isinteger(L, -1) ? lua_tointeger(L, -1) : 550;
         lua_pop(L, 1);
-        lua_getfield(L, -1, "message");
+        lua_rawgetp(L, -1, &g_key_reject_msg);
         size_t mlen = 0;
-        const char *rmsg = lua_tolstring(L, -1, &mlen);
+        const char *rmsg = (lua_type(L, -1) == LUA_TSTRING) ? lua_tolstring(L, -1, &mlen) : NULL;
         write_reject_json(vm, rcode, rmsg, mlen);
         lua_pop(L, 1);
     } else {
         status = BLUA_ERR_RUNTIME;
-        const char *emsg = lua_tostring(L, -1);
+        const char *emsg = (lua_type(L, -1) == LUA_TSTRING) ? lua_tostring(L, -1) : NULL;
         write_error_json(vm, emsg ? emsg : "lua runtime error");
     }
 
     lua_settop(L, 0);
-    if (status == BLUA_ERR_MEMORY || vm->mem_used > (vm->mem_limit * 3) / 4) {
-        vm->enforcing_mem = 0;
+    if (!vm->poisoned && vm->mem_used > (vm->mem_limit / 4) * 3) {
+        arm_sandbox(vm);
         lua_gc(L, LUA_GCCOLLECT, 0);
-        vm->enforcing_mem = 1;
+        disarm_sandbox(vm);
+        if (vm->oom_hit || vm->limit_hit || vm->timeout_hit) {
+            vm->poisoned = 1;
+        }
     }
 
     if (out_len) *out_len = (uint64_t)vm->out_buf.len;

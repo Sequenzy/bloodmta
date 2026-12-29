@@ -479,3 +479,68 @@ kumo.on('get_egress_source', function(pool) return 'src-custom' end)
         }
     }
 }
+
+test "non-utf8 reject text, duration validation, and rcpt_stash session isolation" {
+    let script = r#"
+kumo.on('smtp_server_rcpt_to', function(rcpt, conn_meta)
+  if rcpt == 'badutf8@example.net' then
+    return { reject = true, code = 550, text = 'bad\xfftext' }
+  end
+  conn_meta:set_meta('pool', 'pool-' .. tostring(conn_meta.client_port))
+end)
+
+kumo.on('smtp_server_message_received', function(msg)
+  msg:set_meta('seen_pool', msg:get_meta('pool') or 'none')
+end)
+
+kumo.on('get_queue_config', function()
+  return { retry_interval = 'bogusms', max_retry_interval = '0ms', max_age = '120s' }
+end)
+"#
+    provide { Native, std.sys.Host } {
+        let h = Handle.from_source(script, "edge.lua", Config {})?
+        defer h.release()
+
+        // Non-UTF-8 text in reject table must STILL reject (never bypass to Accept)
+        let d_bad = h.eval_rcpt(policy.RcptContext {
+            recipient: "badutf8@example.net", sender: "a@example.org", helo: "c",
+            client_ip: "127.0.0.1", client_port: 1001, protocol: "ESMTP",
+            authenticated: false, auth_user: "", tls: false, recipient_count: 0,
+        })
+        assert d_bad is .Reject { code: 550, .. }
+
+        // Two concurrent SMTP sessions from same IP with different client_ports do not collide
+        assert h.eval_rcpt(policy.RcptContext {
+            recipient: "u@example.net", sender: "a@example.org", helo: "c",
+            client_ip: "127.0.0.1", client_port: 2001, protocol: "ESMTP",
+            authenticated: false, auth_user: "u1", tls: false, recipient_count: 0,
+        }) == .Accept
+        assert h.eval_rcpt(policy.RcptContext {
+            recipient: "u@example.net", sender: "a@example.org", helo: "c",
+            client_ip: "127.0.0.1", client_port: 2002, protocol: "ESMTP",
+            authenticated: false, auth_user: "u2", tls: false, recipient_count: 0,
+        }) == .Accept
+
+        let d_m2 = h.eval_message(policy.MessageContext {
+            channel: .Smtp, sender: "a@example.org", recipients: ["u@example.net"],
+            helo: "c", client_ip: "127.0.0.1", client_port: 2002, protocol: "ESMTP",
+            authenticated: false, auth_user: "u2", tenant: "", campaign: "",
+            headers: [], size: 10, eight_bit: false, utf8: false,
+        })
+        match d_m2 {
+            .Accept { mutation } => {
+                assert mutation.pool == .Some("pool-2002")
+                assert mutation.meta.any({ m => m.key == "seen_pool" && m.value == "pool-2002" })
+            }
+            .Reject { .. } => assert false
+        }
+
+        // Malformed "bogusms" / "0ms" durations keep base values instead of becoming 1s
+        let base_retry = queue.RetryPolicy { first: 60, longest: 600, max_age: 3600 }
+        let qcfg = h.eval_queue_config(
+            policy.QueueContext { domain: "example.net", tenant: "", campaign: "", sender: "", pool: "" },
+            policy.QueueConfig { retry: base_retry },
+        )
+        assert qcfg.retry.first == 60 && qcfg.retry.longest == 600 && qcfg.retry.max_age == 120
+    }
+}
