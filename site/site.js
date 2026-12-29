@@ -24,23 +24,50 @@ let host = 'server';
 let mode = 'default';
 let metric = 'rate';
 
+function fmtMult(n) {
+  return n >= 10 ? Math.round(n) + '×' : n.toFixed(1) + '×';
+}
+
+function fmtValue(metricName, stats) {
+  if (metricName === 'rate') {
+    return Math.round(stats.rate).toLocaleString('en-US') + ' /s';
+  }
+  if (metricName === 'us') {
+    const ms = stats.us / 1000;
+    return ms.toFixed(ms >= 10 ? 1 : 2) + ' ms';
+  }
+  const mb = stats.peak;
+  return (mb >= 100 ? Math.round(mb).toLocaleString('en-US') : mb.toFixed(1)) + ' MB';
+}
+
+function badgeText(metricName, row, policy) {
+  const blood = row.blood;
+  const kumo = row[policy];
+  if (metricName === 'rate') {
+    const r = kumo.ratio || (blood.rate / kumo.rate);
+    return r >= 1.05 ? fmtMult(r) + ' faster' : r.toFixed(2) + '×';
+  }
+  if (metricName === 'us') {
+    const r = kumo.us / blood.us;
+    return r >= 1.05 ? fmtMult(r) + ' less CPU' : (1 / r).toFixed(2) + '× CPU';
+  }
+  const r = kumo.peak / blood.peak;
+  return r >= 1.05 ? fmtMult(r) + ' less RAM' : (1 / r).toFixed(2) + '× RAM';
+}
+
 function render(data) {
   const retained = host === 'server' && mode === 'http201';
   const policy = retained ? 'http201v9' : mode;
   const http = policy.startsWith('http');
   const rows = http ? data[host][policy] : data[host].rows;
   const unit = {
-    rate: http ? 'Confirmed messages per second' : 'Delivered messages per second',
-    cpu: 'Average CPU usage · share of ' + data[host].cpus + ' available CPUs',
-    us: 'CPU time per email in µs · lower is better',
-    peak: 'Peak resident memory in MiB · lower is better',
+    rate: (http ? 'Confirmed emails per second' : 'Delivered emails per second') + ' · higher is better',
+    us: 'CPU time per email (milliseconds) · lower is better',
+    peak: 'Peak memory (MB) · lower is better',
   }[metric];
-  const maximum = metric === 'cpu' ? 100
-    : Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
+  const maximum = Math.max(...rows.flatMap(row => [row.blood[metric], row[policy][metric]]));
   for (const button of hosts) button.setAttribute('aria-pressed', button.dataset.host === host);
-  for (const button of policies) {
-    button.setAttribute('aria-pressed', button.dataset.policy === mode);
-  }
+  for (const button of policies) button.setAttribute('aria-pressed', button.dataset.policy === mode);
   for (const button of metrics) button.setAttribute('aria-pressed', button.dataset.metric === metric);
   byId('conditions').textContent = data[host].conditions;
   byId('method').textContent = methods[policy];
@@ -64,47 +91,42 @@ function render(data) {
     ? reports.replace('/tree/', '/blob/') + '/' + host + '/' + report
     : reports + '/' + host;
   byId('unit').textContent = unit;
-  byId('notice').textContent = metric !== 'rate' ? 'Median of three trials per workload'
-    : 'Paired median vs KumoMTA · rounds reaching 2×';
-  byId('cpu-note').hidden = metric === 'peak';
+  byId('notice').textContent = 'Median of 3 alternating trials per workload';
+  byId('cpu-note').hidden = metric !== 'us';
   const chart = byId('chart');
   chart.replaceChildren();
   for (const row of rows) {
+    const group = document.createElement('div');
+    group.className = 'bench-group';
+
     const caption = document.createElement('div');
     caption.className = 'caption';
     const title = document.createElement('strong');
     title.textContent = row.label;
-    caption.append(title);
-    if (metric === 'rate') {
-      const ratio = document.createElement('span');
-      ratio.textContent = row[policy].ratio.toFixed(2) + '× · ' + row[policy].hits + '/3';
-      caption.append(ratio);
-    }
-    chart.append(caption);
-    for (const [name, stats] of [['BloodMTA', row.blood], ['KumoMTA', row[policy]]]) {
+    const badge = document.createElement('span');
+    badge.className = 'tag';
+    badge.textContent = badgeText(metric, row, policy);
+    caption.append(title, badge);
+    group.append(caption);
+
+    for (const [name, kind, stats] of [['BloodMTA', 'blood', row.blood], ['KumoMTA', 'kumo', row[policy]]]) {
       const bar = document.createElement('div');
-      bar.className = 'bar';
+      bar.className = 'bar ' + kind;
+      const label = document.createElement('span');
+      label.className = 'bar-name';
+      label.textContent = name;
       const track = document.createElement('div');
       track.className = 'track';
       const fill = document.createElement('i');
-      fill.style.width = 100 * stats[metric] / maximum + '%';
+      fill.style.width = Math.max(2, 100 * stats[metric] / maximum) + '%';
       track.append(fill);
-      const cpu = stats.cpu.toFixed(1) + '%';
-      const time = stats.us.toLocaleString('en-US', { minimumFractionDigits: 1 });
-      const value = metric === 'cpu' ? cpu : stats[metric].toLocaleString('en-US', {
-        minimumFractionDigits: metric === 'rate' ? 0 : 1,
-      });
-      bar.append(name, track, value);
-      if (metric !== 'peak') {
-        const usage = document.createElement('span');
-        usage.className = 'cpu';
-        const cores = stats.cores.toFixed(2) + ' cores';
-        usage.textContent = metric === 'us' ? cpu + ' CPU · ' + cores
-          : (metric === 'cpu' ? cores : cpu + ' CPU') + ' · ' + time + ' µs/msg';
-        bar.append(usage);
-      }
-      chart.append(bar);
+      const val = document.createElement('span');
+      val.className = 'bar-val';
+      val.textContent = fmtValue(metric, stats);
+      bar.append(label, track, val);
+      group.append(bar);
     }
+    chart.append(group);
   }
 }
 
