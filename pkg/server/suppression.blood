@@ -1,0 +1,940 @@
+/// Durable on-disk dynamic recipient suppression list with TTL expiry, bounded capacity,
+/// O(1) HashDoS-resistant lookup, automatic FBL complaint & hard-bounce population,
+/// and crash-safe persistence across SIGKILL.
+///
+/// Off by default (`Config.suppression is .None`): zero allocations, zero locks, and
+/// zero disk I/O on the default path.
+namespace server
+
+@derive(Copy, Eq, Show)
+pub enum SuppressionAction {
+    /// Reject at SMTP RCPT TO (550 5.7.1) and HTTP intake (403); suppress on delivery if added later.
+    Reject,
+    /// Accept at intake and immediately suppress with explicit `suppressed` JSONL/webhook event (never silent drop).
+    Drop,
+}
+
+pub fn SuppressionAction.label(a: SuppressionAction) -> str {
+    match a {
+        .Reject => "reject"
+        .Drop => "drop"
+    }
+}
+
+/// Configuration for `[suppression]`.
+@derive(Eq, Show)
+pub struct SuppressionConfig {
+    pub action: SuppressionAction = .Reject
+    /// Default TTL in seconds for newly added entries (`0` = no expiry / permanent).
+    pub default_ttl_seconds: u32 = 2_592_000
+    /// Maximum number of live entries retained (`1..=1_000_000`).
+    pub max_entries: u64 = 100_000
+    /// Automatically suppress recipients from verified FBL (`feedback` ARF) complaints.
+    pub auto_suppress_complaints: bool = true
+    /// Lowercased ARF feedback types triggering auto-suppression.
+    pub complaint_feedback_types: Vec<str> = ["abuse", "fraud", "opt-out"]
+    /// Require a verified AEAD tracking header (suppressing only its bound recipient) or a
+    /// DMARC-passing report from `trusted_complaint_domains` aligned with the recipient's domain.
+    pub require_verified_complaint: bool = true
+    /// Optional allowlist of FBL/DSN reporter domains (with passing DMARC) allowed to suppress
+    /// recipients within their own organizational domain without a verified tracking header.
+    pub trusted_complaint_domains: Vec<str> = []
+    /// Automatically suppress recipients on configured hard-bounce classifications.
+    pub auto_suppress_bounces: bool = false
+    /// Bounce classifier categories (case-insensitive) triggering auto-suppression.
+    pub bounce_categories: Vec<str> = ["InvalidRecipient", "BadDomain"]
+    /// Check the suppression store right before outbound delivery as well as at intake.
+    pub check_on_delivery: bool = true
+}
+
+pub fn Config.suppression_action(c: Config) -> SuppressionAction {
+    match c.suppression { .Some(cfg) => cfg.action, .None => .Reject }
+}
+
+pub fn Config.suppression_check_on_delivery(c: Config) -> bool {
+    match c.suppression { .Some(cfg) => cfg.check_on_delivery, .None => false }
+}
+
+priv struct DroppedRecipient {
+    priv sender: str
+    priv recipient: str
+    priv entry: SuppressionEntry
+}
+
+priv const MAX_SUPPRESSED_RECEIPTS: u64 = 10_000
+
+/// One active suppression entry.
+@derive(Eq, Show)
+pub struct SuppressionEntry {
+    pub recipient: str
+    pub reason: str
+    /// Origin: `"fbl_complaint"`, `"hard_bounce"`, or `"admin_api"`.
+    pub source: str
+    pub detail: str = ""
+    pub created_ms: u64
+    /// Unix timestamp in milliseconds when this entry expires, or `0` for no expiry.
+    pub expires_ms: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct SuppressionMetrics {
+    pub active_entries: u64 = 0
+    pub suppressed_smtp: u64 = 0
+    pub suppressed_http: u64 = 0
+    pub suppressed_delivery: u64 = 0
+    pub added_complaint: u64 = 0
+    pub added_bounce: u64 = 0
+    pub added_admin: u64 = 0
+    pub overflow_count: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SuppressionError {
+    Full,
+    InvalidRecipient,
+    Io { kind: std.sys.IoKind },
+}
+
+priv struct SuppressionInner {
+    priv config: SuppressionConfig
+    priv dir: str
+    priv log_path: str
+    priv entries: std.SecureMap<str, SuppressionEntry>
+    priv suppressed_receipts: std.SecureMap<str, str>
+    priv log_ops: u64 = 0
+    priv metrics: SuppressionMetrics = SuppressionMetrics {}
+}
+
+/// Thread-safe handle to the durable suppression store (shared across main loop and HTTP workers).
+pub linear struct SuppressionHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<SuppressionInner>>
+}
+
+pub fn SuppressionHandle.share(h: SuppressionHandle) -> SuppressionHandle {
+    SuppressionHandle { inner: h.inner.share() }
+}
+
+pub fn SuppressionHandle.release(move h: SuppressionHandle) {
+    let SuppressionHandle { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Opens `<spool>/suppression/log.jsonl`, recovers any torn tail from a prior crash,
+/// replays live entries into a HashDoS-resistant map, and returns a shareable handle.
+pub fn SuppressionHandle.open(spool_dir: str, cfg: SuppressionConfig, now_ms: u64) -> SuppressionHandle needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = std.path.join(spool_dir, "suppression")
+    let log_path = std.path.join(dir, "log.jsonl")
+    ensure_private_dir(dir)?
+
+    // Truncate any torn trailing line left by a crash before fsync completed.
+    let fd = std.sys.Fs.open(log_path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd)?
+    if len > 0 {
+        let last_byte = std.bytes.Bytes.with_capacity(1)
+        read_exact_at(fd, len - 1, 1, mut last_byte)?
+        if last_byte.len() == 1 && last_byte.view_of()[0] != '\n' {
+            let cut = 0u64
+            let cursor = len
+            let chunk = std.bytes.Bytes.with_capacity(65_536)
+            let found = false
+            while cursor > 0 && !found {
+                let probe = std.num.min(cursor, 65_536)
+                let base = cursor - probe
+                read_exact_at(fd, base, probe, mut chunk)?
+                let view = chunk.view_of()
+                let i = view.len
+                while i > 0 {
+                    i -= 1
+                    if view[i] == '\n' {
+                        cut = base + i + 1
+                        found = true
+                        break
+                    }
+                }
+                cursor = base
+            }
+            std.sys.Fs.truncate(fd, cut)?
+            std.sys.Fs.sync(fd, .Ordered)?
+            len = cut
+        }
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+
+    let entries = std.SecureMap.new<str, SuppressionEntry>()?
+    let suppressed_receipts = std.SecureMap.new<str, str>()?
+    let log_ops = 0u64
+    if len > 0 {
+        let raw = std.sys.Fs.read(log_path)?
+        let at = 0u64
+        while at < raw.len() {
+            let nl = std.bytes.find_byte(raw, at, raw.len(), '\n')
+            let line_slice = raw[at..nl]
+            at = if nl < raw.len() { nl + 1 } else { raw.len() }
+            if line_slice.len == 0 { continue }
+            let .Ok(line_str) = try std.text.from_utf8_slice(line_slice) else { continue }
+            replay_suppression_line(mut entries, mut suppressed_receipts, line_str, now_ms, cfg.max_entries)
+            log_ops += 1
+        }
+    }
+    let metrics = SuppressionMetrics { active_entries: entries.len() }
+    let state = SuppressionInner { config: cfg.clone(), dir, log_path, entries, suppressed_receipts, log_ops, metrics }
+    SuppressionHandle { inner: std.sync.Shared.new_mutex(move state) }
+}
+
+priv fn replay_suppression_line(
+    mut entries: std.SecureMap<str, SuppressionEntry>,
+    mut suppressed_receipts: std.SecureMap<str, str>,
+    line: str,
+    now_ms: u64,
+    max_entries: u64,
+) {
+    let p = std.json.Pull.with_surrogates(line, .Reject)
+    if (try p.peek_kind()) != .Ok(.Object) { return }
+    if (try p.enter_object()) is .Err(_) { return }
+    let op = ""
+    let recipient = ""
+    let reason = ""
+    let source = ""
+    let detail = ""
+    let rname = ""
+    let rhash = ""
+    let created_ms = 0u64
+    let expires_ms = 0u64
+    loop {
+        let .Ok(.Some(key)) = try p.next_field_key() else { break }
+        if std.json.key_eq(key, "op") { op = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "recipient") { recipient = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "reason") { reason = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "source") { source = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "detail") { detail = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "name") { rname = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "hash") { rhash = (try p.read_str()).ok() ?? "" }
+        else if std.json.key_eq(key, "created_ms") { created_ms = (try p.read_u64()).ok() ?? 0 }
+        else if std.json.key_eq(key, "expires_ms") { expires_ms = (try p.read_u64()).ok() ?? 0 }
+        else { let _ = try p.skip_value() }
+    }
+    if op == "receipt" {
+        if is_receipt_name(rname) && is_receipt_name(rhash) {
+            if suppressed_receipts.len() >= MAX_SUPPRESSED_RECEIPTS && !suppressed_receipts.contains(rname) {
+                if suppressed_receipts.keys_view().len > 0 {
+                    let old_k = suppressed_receipts.keys_view()[0].clone()
+                    let _ = suppressed_receipts.remove(old_k)
+                }
+            }
+            suppressed_receipts.insert(rname, rhash)
+        }
+        return
+    }
+    if recipient.is_empty() { return }
+    let .Ok(canon) = try canonical_mailbox(recipient, "recipient") else { return }
+    let norm = suppression_key(canon)
+    if norm.is_empty() { return }
+    if op == "remove" {
+        let _ = entries.remove(norm)
+    } else if op == "add" {
+        if expires_ms != 0 && now_ms >= expires_ms {
+            let _ = entries.remove(norm)
+            return
+        }
+        if entries.contains(norm) || entries.len() < max_entries {
+            entries.insert(norm.clone(), SuppressionEntry {
+                recipient: norm, reason, source, detail, created_ms, expires_ms,
+            })
+        }
+    }
+}
+
+priv fn append_suppression_line(log_path: str, line: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log_path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.size(fd)?
+    let res = try {
+        write_all_at(fd, before, line)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if res is .Err(why) {
+        let _ = try std.sys.Fs.truncate(fd, before)
+        let _ = try std.sys.Fs.sync(fd, .Ordered)
+        fail why
+    }
+}
+
+priv fn encode_add_line(e: SuppressionEntry) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"op\":\"add\"")
+    field(mut out, "recipient", e.recipient)
+    field(mut out, "reason", e.reason)
+    field(mut out, "source", e.source)
+    if !e.detail.is_empty() { field(mut out, "detail", e.detail) }
+    out.push_str(",\"created_ms\":")
+    out.push_u64(e.created_ms)
+    out.push_str(",\"expires_ms\":")
+    out.push_u64(e.expires_ms)
+    out.push_str("}\n")
+    out
+}
+
+priv fn encode_remove_line(recipient: str, now_ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"op\":\"remove\"")
+    field(mut out, "recipient", recipient)
+    out.push_str(",\"ms\":")
+    out.push_u64(now_ms)
+    out.push_str("}\n")
+    out
+}
+
+priv fn encode_receipt_line(name: str, hash: str, now_ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"op\":\"receipt\"")
+    field(mut out, "name", name)
+    field(mut out, "hash", hash)
+    out.push_str(",\"ms\":")
+    out.push_u64(now_ms)
+    out.push_str("}\n")
+    out
+}
+
+priv fn purge_expired_inner(mut st: SuppressionInner, now_ms: u64) {
+    let expired = Vec.new<str>()
+    for k in st.entries.keys_view() {
+        if (try st.entries.get(k)) is .Ok(e) && e.expires_ms != 0 && now_ms >= e.expires_ms {
+            expired.push(k.clone())
+        }
+    }
+    for k in expired { let _ = st.entries.remove(k) }
+    st.metrics.active_entries = st.entries.len()
+}
+
+priv fn maybe_compact_inner(mut st: SuppressionInner, now_ms: u64) needs { std.sys.Fs } {
+    let live_total = st.entries.len().saturating_add(st.suppressed_receipts.len())
+    let threshold = std.num.max(live_total.saturating_mul(2), 1000)
+    if st.log_ops <= threshold { return }
+    purge_expired_inner(mut st, now_ms)
+    let buf = std.bytes.Bytes.with_capacity(live_total.saturating_mul(160))
+    for k in st.entries.keys_view() {
+        if (try st.entries.get(k)) is .Ok(e) {
+            let line = encode_add_line(e)
+            buf.push_bytes(line.view_of())
+        }
+    }
+    for k in st.suppressed_receipts.keys_view() {
+        if (try st.suppressed_receipts.get(k)) is .Ok(h) {
+            let line = encode_receipt_line(k, h, now_ms)
+            buf.push_bytes(line.view_of())
+        }
+    }
+    let .Ok(file) = try std.sys.AtomicFile.create(st.log_path, 384) else { return }
+    if (try file.write_all(buf.view_of())) is .Err(_) { file.abort(); return }
+    if (try file.commit_durable(.Stable)) is .Ok(_) {
+        st.log_ops = st.entries.len().saturating_add(st.suppressed_receipts.len())
+    }
+}
+
+/// Checks whether an HTTP idempotency key (`name`) was previously finalized as all-suppressed.
+pub fn SuppressionHandle.check_receipt(h: SuppressionHandle, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        match try st.suppressed_receipts.get(name) {
+            .Ok(hash) => .Some(hash)
+            .Err(_) => .None
+        }
+    })
+}
+
+/// Durably records an all-suppressed HTTP idempotency receipt (`name` -> `hash`).
+pub fn SuppressionHandle.record_receipt(h: SuppressionHandle, name: str, hash: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    if !is_receipt_name(name) || !is_receipt_name(hash) { return false }
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        if (try st.suppressed_receipts.get(name)) is .Ok(existing) {
+            return existing == hash
+        }
+        let line = encode_receipt_line(name, hash, now_ms)
+        if (try append_suppression_line(st.log_path, line.view_of())) is .Err(_) { return false }
+        if st.suppressed_receipts.len() >= MAX_SUPPRESSED_RECEIPTS && st.suppressed_receipts.keys_view().len > 0 {
+            let old_k = st.suppressed_receipts.keys_view()[0].clone()
+            let _ = st.suppressed_receipts.remove(old_k)
+        }
+        st.suppressed_receipts.insert(name.clone(), hash.clone())
+        st.log_ops += 1
+        maybe_compact_inner(mut st, now_ms)
+        true
+    })
+}
+
+/// Fast O(1) lookup for a recipient. Lazily expires stale entries.
+pub fn SuppressionHandle.check(h: SuppressionHandle, email: str, now_ms: u64) -> Option<SuppressionEntry> {
+    let key = suppression_key(email)
+    if key.is_empty() { return .None }
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        match try st.entries.get(key) {
+            .Ok(entry) => {
+                if entry.expires_ms != 0 && now_ms >= entry.expires_ms {
+                    let _ = st.entries.remove(key)
+                    st.metrics.active_entries = st.entries.len()
+                    .None
+                } else {
+                    .Some(entry)
+                }
+            }
+            .Err(_) => .None
+        }
+    })
+}
+
+pub fn SuppressionHandle.config(h: SuppressionHandle) -> SuppressionConfig {
+    std.sync.Shared.with_mutex(h.inner, { mut st => st.config.clone() })
+}
+
+pub fn SuppressionHandle.metrics(h: SuppressionHandle, _now_ms: u64) -> SuppressionMetrics {
+    std.sync.Shared.with_mutex(h.inner, { mut st => st.metrics })
+}
+
+pub fn SuppressionHandle.record_hit(h: SuppressionHandle, stage: str) {
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        if stage == "smtp_intake" { st.metrics.suppressed_smtp = st.metrics.suppressed_smtp.saturating_add(1) }
+        else if stage == "http_intake" { st.metrics.suppressed_http = st.metrics.suppressed_http.saturating_add(1) }
+        else { st.metrics.suppressed_delivery = st.metrics.suppressed_delivery.saturating_add(1) }
+    })
+}
+
+/// Durably adds or updates a recipient in the suppression store (fsynced before returning).
+pub fn SuppressionHandle.add(
+    h: SuppressionHandle,
+    raw_email: str,
+    reason: str,
+    source: str,
+    detail: str,
+    ttl_seconds: Option<u32>,
+    now_ms: u64,
+) -> SuppressionEntry needs { std.sys.Fs } fails { SuppressionError } {
+    let email = canonical_mailbox(raw_email.clone(), "recipient") catch { _ => fail .InvalidRecipient }
+    let key = suppression_key(email)
+    if key.is_empty() { fail .InvalidRecipient }
+    let res: Result<SuppressionEntry, SuppressionError> = std.sync.Shared.with_mutex(h.inner, { mut st =>
+        let exists = st.entries.contains(key)
+        if !exists && st.entries.len() >= st.config.max_entries {
+            purge_expired_inner(mut st, now_ms)
+            if st.entries.len() >= st.config.max_entries {
+                st.metrics.overflow_count = st.metrics.overflow_count.saturating_add(1)
+                return Result.Err(SuppressionError.Full)
+            }
+        }
+        let ttl = ttl_seconds ?? st.config.default_ttl_seconds
+        let expires_ms = if ttl == 0 { 0u64 } else { now_ms.saturating_add(ttl.to_u64().saturating_mul(1000)) }
+        let entry = SuppressionEntry {
+            recipient: key.clone(),
+            reason: clean_suppression_text(reason, 256),
+            source: clean_suppression_text(source, 64),
+            detail: clean_suppression_text(detail, 256),
+            created_ms: now_ms,
+            expires_ms,
+        }
+        let line = encode_add_line(entry)
+        if (try append_suppression_line(st.log_path, line.view_of())) is .Err(std.sys.IoError { kind, .. }) {
+            return Result.Err(SuppressionError.Io { kind })
+        }
+        st.entries.insert(key, entry.clone())
+        st.log_ops += 1
+        st.metrics.active_entries = st.entries.len()
+        if source == "fbl_complaint" { st.metrics.added_complaint = st.metrics.added_complaint.saturating_add(1) }
+        else if source == "hard_bounce" { st.metrics.added_bounce = st.metrics.added_bounce.saturating_add(1) }
+        else { st.metrics.added_admin = st.metrics.added_admin.saturating_add(1) }
+        maybe_compact_inner(mut st, now_ms)
+        Result.Ok(entry)
+    })
+    res?
+}
+
+/// Durably removes a recipient from the suppression store (fsynced before returning).
+/// Returns `.Some(canonical_key)` if the recipient existed and was removed, or `.None` if absent.
+pub fn SuppressionHandle.remove(h: SuppressionHandle, raw_email: str, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { SuppressionError } {
+    let email = canonical_mailbox(raw_email.clone(), "recipient") catch { _ => fail .InvalidRecipient }
+    let key = suppression_key(email)
+    if key.is_empty() { fail .InvalidRecipient }
+    let res: Result<Option<str>, SuppressionError> = std.sync.Shared.with_mutex(h.inner, { mut st =>
+        purge_expired_inner(mut st, now_ms)
+        if !st.entries.contains(key) { return Result.Ok(.None) }
+        let line = encode_remove_line(key, now_ms)
+        if (try append_suppression_line(st.log_path, line.view_of())) is .Err(std.sys.IoError { kind, .. }) {
+            return Result.Err(SuppressionError.Io { kind })
+        }
+        let _ = st.entries.remove(key)
+        st.log_ops += 1
+        st.metrics.active_entries = st.entries.len()
+        maybe_compact_inner(mut st, now_ms)
+        Result.Ok(.Some(key))
+    })
+    res?
+}
+
+/// Lists active non-expired suppression entries, bounded by `limit`.
+pub fn SuppressionHandle.list(h: SuppressionHandle, limit: u64, now_ms: u64) -> (Vec<SuppressionEntry>, u64, u64) {
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        purge_expired_inner(mut st, now_ms)
+        let out = Vec.with_capacity<SuppressionEntry>(std.num.min(limit, st.entries.len()))
+        for k in st.entries.keys_view() {
+            if out.len() >= limit { break }
+            if (try st.entries.get(k)) is .Ok(e) { out.push(e) }
+        }
+        (out, st.entries.len(), st.config.max_entries)
+    })
+}
+
+priv fn clean_suppression_text(raw: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), max_len))
+    for c in std.bytes.of_str(raw) {
+        if out.len() >= max_len { break }
+        if c >= 32 && c < 127 { out.push_byte(c) }
+        else if c == '\t' { out.push_byte(' ') }
+    }
+    (out.into_str() ?? "").trim()
+}
+
+/// Emits an explicit `"event":"suppressed"` JSONL line (buffered for Journal flush) and
+/// mirrors it to configured webhooks. BloodMTA NEVER silently drops a suppressed message.
+priv fn emit_suppressed_event(
+    mut s: Server,
+    stage: str,
+    action: str,
+    sender: str,
+    recipient: str,
+    entry: SuppressionEntry,
+    now: u64,
+) {
+    if s.suppression is .Some(supp) { supp.record_hit(stage) }
+    if s.extra_events.len() < 4_194_304 {
+        s.extra_events.push_str("{\"ms\":")
+        s.extra_events.push_u64(now)
+        field(mut s.extra_events, "event", "suppressed")
+        field(mut s.extra_events, "stage", stage)
+        field(mut s.extra_events, "action", action)
+        field(mut s.extra_events, "to", recipient)
+        if !sender.is_empty() { field(mut s.extra_events, "from", sender) }
+        field(mut s.extra_events, "reason", entry.reason)
+        field(mut s.extra_events, "source", entry.source)
+        if s.config.worker > 0 {
+            s.extra_events.push_str(",\"worker\":")
+            s.extra_events.push_u64(s.config.worker - 1)
+        }
+        s.extra_events.push_str("}\n")
+    } else {
+        s.event_log_failed = true
+    }
+
+    if s.webhooks is .Some(_) && s.extra_webhook_events.len() < 4096 {
+        let domain = dns.to_lower(smtp.domain_of(recipient))
+        s.extra_webhook_events.push(webhook.Event {
+            kind: "suppressed",
+            timestamp_ms: now,
+            created_ms: now,
+            message_id: "0",
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            queue_name: domain.clone(),
+            domain,
+            reason: "suppressed ($stage/${entry.source}): ${entry.reason}",
+        })
+    }
+}
+
+priv fn emit_suppression_added_event(mut s: Server, entry: SuppressionEntry, now: u64) {
+    if s.extra_events.len() >= 4_194_304 { s.event_log_failed = true; return }
+    s.extra_events.push_str("{\"ms\":")
+    s.extra_events.push_u64(now)
+    field(mut s.extra_events, "event", "suppression_added")
+    field(mut s.extra_events, "recipient", entry.recipient)
+    field(mut s.extra_events, "reason", entry.reason)
+    field(mut s.extra_events, "source", entry.source)
+    if !entry.detail.is_empty() { field(mut s.extra_events, "detail", entry.detail) }
+    s.extra_events.push_str(",\"expires_ms\":")
+    s.extra_events.push_u64(entry.expires_ms)
+    s.extra_events.push_str("}\n")
+}
+
+priv fn flush_extra_events(mut s: Server) needs { Journal } {
+    if s.extra_events.is_empty() { return }
+    if (try Journal.write(s.extra_events.view_of())) is .Err(_) { s.event_log_failed = true }
+    empty(mut s.extra_events)
+}
+
+/// Checks whether an inbound auth result represents a DMARC-passing report from one of
+/// `trusted_complaint_domains`, returning the reporter's organizational domain if authorized.
+priv fn trusted_reporter_org(auth: Option<mailauth.MessageAuth>, trusted: Vec<str>) -> Option<str> {
+    if trusted.is_empty() { return .None }
+    let .Some(a) = auth else { return .None }
+    if a.dmarc.result != .Pass { return .None }
+    let from_dom = mailauth.normalize_domain(a.dmarc.from_domain)
+    let org_dom = if !a.dmarc.org_domain.is_empty() { mailauth.normalize_domain(a.dmarc.org_domain) } else { from_dom.clone() }
+    if org_dom.is_empty() { return .None }
+    for allowed in trusted {
+        let norm = mailauth.normalize_domain(allowed)
+        if norm.is_empty() { continue }
+        if from_dom == norm || org_dom == norm {
+            return .Some(org_dom)
+        }
+    }
+    .None
+}
+
+/// Returns true if `recipient`'s domain equals or is a subdomain of `reporter_org`.
+priv fn recipient_aligns_with_reporter(recipient: str, reporter_org: str) -> bool {
+    let dom = mailauth.normalize_domain(smtp.domain_of(recipient))
+    if dom.is_empty() || reporter_org.is_empty() { return false }
+    dom == reporter_org || dom.ends_with(".$reporter_org")
+}
+
+/// Automatically suppresses recipient(s) from an ARF complaint when enabled and authorized.
+///
+/// Security model (when `require_verified_complaint = true`, the default):
+/// 1. Verified AEAD tracking header (`t_status == .Verified`): suppresses ONLY `t_payload.recipient`
+///    (never unverified `Original-Rcpt-To` / `To:` headers).
+/// 2. Explicit `trusted_complaint_domains` allowlist with passing DMARC: suppresses ONLY
+///    recipients whose domain aligns with the reporter's organizational domain.
+/// Generic DKIM/DMARC pass from arbitrary third-party domains and unbound VERP tokens are NOT
+/// trusted to suppress arbitrary victims.
+priv fn maybe_auto_suppress_arf(
+    mut s: Server,
+    arf: reports.ArfReport,
+    _verp_dec: reports.VerpDecoded,
+    t_status: reports.TrackingStatus,
+    t_payload: Option<reports.TrackingPayload>,
+    auth: Option<mailauth.MessageAuth>,
+    sha256: str,
+    now: u64,
+) needs { std.sys.Fs } {
+    let .Some(supp) = s.suppression else { return }
+    let .Some(cfg) = s.config.suppression else { return }
+    if !cfg.auto_suppress_complaints { return }
+    let fb = dns.to_lower(arf.feedback_type)
+    if !cfg.complaint_feedback_types.any({ t => dns.to_lower(t) == fb }) { return }
+
+    let targets = Vec.new<str>()
+    if t_status == .Verified {
+        // Cryptographically bound recipient from our AEAD tracking header: suppress ONLY this address.
+        if t_payload is .Some(p) && !p.recipient.is_empty() {
+            targets.push(p.recipient.clone())
+        } else {
+            return
+        }
+    } else if !cfg.require_verified_complaint {
+        for r in arf.original_rcpt_to {
+            if !r.is_empty() && targets.len() < 8 { targets.push(r.clone()) }
+        }
+        if targets.is_empty() && !arf.returned.to.is_empty() {
+            let extracted = extract_single_mailbox(arf.returned.to)
+            if !extracted.is_empty() { targets.push(extracted) }
+        }
+    } else if trusted_reporter_org(auth, cfg.trusted_complaint_domains) is .Some(rep_org) {
+        for r in arf.original_rcpt_to {
+            if !r.is_empty() && targets.len() < 8 && recipient_aligns_with_reporter(r, rep_org) {
+                targets.push(r.clone())
+            }
+        }
+        if targets.is_empty() && !arf.returned.to.is_empty() {
+            let extracted = extract_single_mailbox(arf.returned.to)
+            if !extracted.is_empty() && recipient_aligns_with_reporter(extracted, rep_org) {
+                targets.push(extracted)
+            }
+        }
+    } else {
+        return
+    }
+    for addr in targets {
+        match try supp.add(addr, "arf:$fb", "fbl_complaint", sha256, .None, now) {
+            .Ok(entry) => emit_suppression_added_event(mut s, entry, now)
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Automatically suppresses recipients from a verified OOB DSN hard bounce when enabled.
+/// Follows the same anti-spoofing binding rules as `maybe_auto_suppress_arf`.
+priv fn maybe_auto_suppress_dsn(
+    mut s: Server,
+    dsn: reports.DsnReport,
+    _verp_dec: reports.VerpDecoded,
+    t_status: reports.TrackingStatus,
+    t_payload: Option<reports.TrackingPayload>,
+    auth: Option<mailauth.MessageAuth>,
+    sha256: str,
+    now: u64,
+) needs { std.sys.Fs } {
+    let .Some(supp) = s.suppression else { return }
+    let .Some(cfg) = s.config.suppression else { return }
+    if !cfg.auto_suppress_bounces { return }
+    let .Some(classifier) = s.config.classifier else { return }
+
+    let bound_key: Option<str> = .None
+    let reporter_org: Option<str> = .None
+    if t_status == .Verified {
+        let .Some(p) = t_payload else { return }
+        if p.recipient.is_empty() { return }
+        let .Ok(canon) = try canonical_mailbox(p.recipient.clone(), "recipient") else { return }
+        let k = suppression_key(canon)
+        if k.is_empty() { return }
+        bound_key = .Some(k)
+    } else if !cfg.require_verified_complaint {
+        // Explicit operator opt-out for private trusted relay networks.
+    } else if trusted_reporter_org(auth, cfg.trusted_complaint_domains) is .Some(org) {
+        reporter_org = .Some(org)
+    } else {
+        return
+    }
+
+    for rcpt in dsn.recipients {
+        if dns.to_lower(rcpt.action) != "failed" { continue }
+        let cat = classifier.classify(reports.extract_smtp_code(rcpt.diagnostic_code), rcpt.status, rcpt.diagnostic_code)
+        if cat.is_empty() { continue }
+        if !cfg.bounce_categories.any({ c => std.text.eq_ignore_ascii_case(c, cat) }) { continue }
+        if bound_key is .Some(want_k) {
+            let .Ok(rcpt_canon) = try canonical_mailbox(rcpt.final_recipient.clone(), "recipient") else { continue }
+            if suppression_key(rcpt_canon) != want_k { continue }
+        } else if reporter_org is .Some(org) {
+            if !recipient_aligns_with_reporter(rcpt.final_recipient, org) { continue }
+        }
+        match try supp.add(rcpt.final_recipient, "bounce:$cat", "hard_bounce", sha256, .None, now) {
+            .Ok(entry) => emit_suppression_added_event(mut s, entry, now)
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Automatically suppresses recipients from in-band SMTP 5xx hard bounces matching configured categories.
+priv fn maybe_auto_suppress_events(mut s: Server, events: [mta.Event], now: u64) needs { std.sys.Fs } {
+    let .Some(supp) = s.suppression else { return }
+    let .Some(cfg) = s.config.suppression else { return }
+    if !cfg.auto_suppress_bounces || cfg.bounce_categories.is_empty() { return }
+    for ev in events {
+        if ev is .Bounced { recipient, category, why, .. } {
+            if category.is_empty() { continue }
+            if !cfg.bounce_categories.any({ c => std.text.eq_ignore_ascii_case(c, category) }) { continue }
+            match try supp.add(recipient, "bounce:$category", "hard_bounce", why, .None, now) {
+                .Ok(entry) => emit_suppression_added_event(mut s, entry, now)
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+priv fn extract_single_mailbox(raw: str) -> str {
+    let s = raw.trim()
+    if (try s.find("<")) is .Ok(a) && (try s.find(">")) is .Ok(b) && b > a + 1 {
+        return s[a + 1..b].trim()
+    }
+    if s.contains("@") && !s.contains(" ") && !s.contains(",") { return s }
+    ""
+}
+
+// ============================================================================
+// Admin HTTP API: GET / POST / DELETE /api/admin/suppression/v1
+// ============================================================================
+
+priv fn push_suppression_entry(mut out: std.bytes.Bytes, e: SuppressionEntry) {
+    out.push_str("{\"recipient\":")
+    std.json.push_str(mut out, e.recipient)
+    field(mut out, "reason", e.reason)
+    field(mut out, "source", e.source)
+    if !e.detail.is_empty() { field(mut out, "detail", e.detail) }
+    out.push_str(",\"created_ms\":")
+    out.push_u64(e.created_ms)
+    field(mut out, "created", admin_stamp(e.created_ms))
+    out.push_str(",\"expires_ms\":")
+    out.push_u64(e.expires_ms)
+    if e.expires_ms > 0 {
+        field(mut out, "expires", admin_stamp(e.expires_ms))
+    } else {
+        out.push_str(",\"expires\":null")
+    }
+    out.push_byte('}')
+}
+
+/// Strictly parses `/api/admin/suppression/v1` query parameters once per request:
+/// rejects empty query, missing `=`, unknown keys, duplicate keys, mutually exclusive
+/// `recipient` + `limit`, `limit` when disallowed (`DELETE`), and invalid `limit` values.
+priv fn parse_suppression_query(path: str, allow_limit: bool) -> (Option<str>, Option<u64>) fails { Answer } {
+    let mark = path.find("?") ?? path.len()
+    if mark >= path.len() { return (.None, .None) }
+    let query = path[mark + 1..path.len()].clone()
+    if query.is_empty() { fail problem(400, "invalid_query", "request", false) }
+    let rcpt_opt: Option<str> = .None
+    let limit_opt: Option<u64> = .None
+    for part in query.split("&") {
+        let eq = part.find("=") ?? { fail problem(400, "invalid_query", "request", false) }
+        let k = part[0..eq].clone()
+        let v = part[eq + 1..part.len()].clone()
+        if k == "recipient" {
+            if rcpt_opt is .Some(_) { fail problem(400, "invalid_query", "recipient", false) }
+            let decoded = ""
+            if (try std.url.decode_component(v.replace("+", " "), mut decoded)) is .Err(_) {
+                fail problem(400, "invalid_query", "recipient", false)
+            }
+            if decoded.is_empty() { fail problem(400, "invalid_recipient", "recipient", false) }
+            rcpt_opt = .Some(decoded)
+        } else if k == "limit" {
+            if !allow_limit || limit_opt is .Some(_) { fail problem(400, "invalid_query", "limit", false) }
+            let decoded = ""
+            if (try std.url.decode_component(v.replace("+", " "), mut decoded)) is .Err(_) {
+                fail problem(400, "invalid_query", "limit", false)
+            }
+            let parsed_lim: Option<u64> = try std.num.parse_u64(decoded)
+            let .Some(n) = parsed_lim else { fail problem(400, "invalid_query", "limit", false) }
+            if n == 0 || n > 1000 { fail problem(400, "invalid_query", "limit", false) }
+            limit_opt = .Some(n)
+        } else {
+            fail problem(400, "invalid_query", "request", false)
+        }
+    }
+    if rcpt_opt is .Some(_) && limit_opt is .Some(_) {
+        fail problem(400, "invalid_query", "request", false)
+    }
+    (rcpt_opt, limit_opt)
+}
+
+priv fn admin_suppression(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { std.sys.Fs } {
+    if request.method == "GET" {
+        let (rcpt_opt, lim_opt) = parse_suppression_query(request.path, true) catch { ans => return ans }
+        if rcpt_opt is .Some(raw_rcpt) {
+            let email = canonical_mailbox(raw_rcpt, "recipient") catch {
+                _ => return problem(400, "invalid_recipient", "recipient", false)
+            }
+            let .Some(supp) = s.suppression else {
+                return Answer { status: 200, body: "{\"enabled\":false,\"suppressed\":false,\"entry\":null}" }
+            }
+            let out = std.bytes.Bytes.with_capacity(256)
+            match supp.check(email, at_ms) {
+                .Some(entry) => {
+                    out.push_str("{\"enabled\":true,\"suppressed\":true,\"entry\":")
+                    push_suppression_entry(mut out, entry)
+                    out.push_byte('}')
+                }
+                .None => out.push_str("{\"enabled\":true,\"suppressed\":false,\"entry\":null}")
+            }
+            return Answer { status: 200, body: out.into_str() ?? "{}" }
+        }
+        let .Some(supp) = s.suppression else {
+            return Answer { status: 200, body: "{\"enabled\":false,\"count\":0,\"max_entries\":0,\"entries\":[]}" }
+        }
+        let limit = lim_opt ?? 100u64
+        let (items, total, cap) = supp.list(limit, at_ms)
+        let out = std.bytes.Bytes.with_capacity(128 + items.len() * 192)
+        out.push_str("{\"enabled\":true,\"count\":$total,\"max_entries\":$cap,\"entries\":[")
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            push_suppression_entry(mut out, items[i])
+            if out.len() > HTTP_BODY_LIMIT { return problem(413, "result_too_large", "limit", false) }
+        }
+        out.push_str("]}")
+        return admin_reply(mut out)
+    }
+
+    if request.method == "POST" {
+        let mark = request.path.find("?") ?? request.path.len()
+        if mark < request.path.len() { return problem(400, "invalid_query", "request", false) }
+        let .Some(supp) = s.suppression else {
+            return problem(503, "suppression_disabled", "suppression", false)
+        }
+        let (recipient, reason, source, detail, ttl_opt) = parse_suppression_post(request.body) catch {
+            ans => return ans
+        }
+        let entry = supp.add(recipient, reason, source, detail, ttl_opt, at_ms) catch {
+            SuppressionError.InvalidRecipient => return problem(400, "invalid_recipient", "recipient", false)
+            SuppressionError.Full => return problem(503, "suppression_limit", "request", false)
+            SuppressionError.Io { .. } => return problem(503, "suppression_io_error", "request", true)
+        }
+        emit_suppression_added_event(mut s, entry, at_ms)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"suppressed\":true,\"entry\":")
+        push_suppression_entry(mut out, entry)
+        out.push_byte('}')
+        return Answer { status: 200, body: out.into_str() ?? "{}" }
+    }
+
+    if request.method == "DELETE" {
+        let (rcpt, _) = parse_suppression_query(request.path, false) catch { ans => return ans }
+        if rcpt is .Some(_) && !request.body.trim().is_empty() {
+            return problem(400, "invalid_query", "request", false)
+        }
+        let .Some(supp) = s.suppression else {
+            return problem(503, "suppression_disabled", "suppression", false)
+        }
+        let target = match rcpt {
+            .Some(r) => r
+            .None => parse_suppression_delete(request.body) catch { ans => return ans }
+        }
+        let removed = supp.remove(target, at_ms) catch {
+            SuppressionError.InvalidRecipient => return problem(400, "invalid_recipient", "recipient", false)
+            SuppressionError.Io { .. } => return problem(503, "suppression_io_error", "request", true)
+            SuppressionError.Full => return admin_error()
+        }
+        let .Some(canon_key) = removed else { return problem(404, "not_found", "recipient", false) }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"removed\":true")
+        field(mut out, "recipient", canon_key)
+        out.push_byte('}')
+        return Answer { status: 200, body: out.into_str() ?? "{}" }
+    }
+
+    problem(405, "method_not_allowed", "method", false)
+}
+
+priv fn parse_suppression_post(body: str) -> (str, str, str, str, Option<u32>) fails { Answer } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if (try p.peek_kind()) != .Ok(.Object) { fail problem(400, "invalid_json", "request", false) }
+    if (try p.enter_object()) is .Err(_) { fail problem(400, "invalid_json", "request", false) }
+    let recipient = ""
+    let reason = "manual"
+    let source = "admin_api"
+    let detail = ""
+    let ttl_opt: Option<u32> = .None
+    loop {
+        let .Ok(opt_key) = try p.next_field_key() else { fail problem(400, "invalid_json", "request", false) }
+        let .Some(key) = opt_key else { break }
+        if std.json.key_eq(key, "recipient") {
+            let .Ok(v) = try p.read_str() else { fail problem(400, "invalid_recipient", "recipient", false) }
+            recipient = v
+        } else if std.json.key_eq(key, "reason") {
+            let .Ok(v) = try p.read_str() else { fail problem(400, "invalid_reason", "reason", false) }
+            reason = v
+        } else if std.json.key_eq(key, "source") {
+            let .Ok(v) = try p.read_str() else { fail problem(400, "invalid_source", "source", false) }
+            if v != "admin_api" && v != "fbl_complaint" && v != "hard_bounce" {
+                fail problem(400, "invalid_source", "source", false)
+            }
+            source = v
+        } else if std.json.key_eq(key, "detail") {
+            let .Ok(v) = try p.read_str() else { fail problem(400, "invalid_detail", "detail", false) }
+            detail = v
+        } else if std.json.key_eq(key, "ttl_seconds") {
+            let .Ok(n) = try p.read_u64() else { fail problem(400, "invalid_ttl", "ttl_seconds", false) }
+            if n > 315_360_000 { fail problem(400, "invalid_ttl", "ttl_seconds", false) }
+            ttl_opt = .Some(n.to_u32())
+        } else {
+            fail problem(400, "unknown_field", "request", false)
+        }
+    }
+    if !p.at_end() { fail problem(400, "invalid_json", "request", false) }
+    if recipient.is_empty() { fail problem(400, "invalid_recipient", "recipient", false) }
+    (recipient, reason, source, detail, ttl_opt)
+}
+
+priv fn parse_suppression_delete(body: str) -> str fails { Answer } {
+    if body.is_empty() { fail problem(400, "invalid_recipient", "recipient", false) }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if (try p.peek_kind()) != .Ok(.Object) { fail problem(400, "invalid_json", "request", false) }
+    if (try p.enter_object()) is .Err(_) { fail problem(400, "invalid_json", "request", false) }
+    let recipient = ""
+    loop {
+        let .Ok(opt_key) = try p.next_field_key() else { fail problem(400, "invalid_json", "request", false) }
+        let .Some(key) = opt_key else { break }
+        if std.json.key_eq(key, "recipient") {
+            let .Ok(v) = try p.read_str() else { fail problem(400, "invalid_recipient", "recipient", false) }
+            recipient = v
+        } else {
+            fail problem(400, "unknown_field", "request", false)
+        }
+    }
+    if !p.at_end() || recipient.is_empty() { fail problem(400, "invalid_recipient", "recipient", false) }
+    recipient
+}

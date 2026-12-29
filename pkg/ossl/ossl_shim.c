@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     atomic_uint_fast64_t refs;
     EVP_PKEY *pkey;
+    int is_ed25519;
 #ifdef RSA_FAST
     fast_key *fast; /* NULL when OpenSSL does the signing */
 #endif
@@ -258,6 +259,65 @@ int64_t blodmta_rsa_verify(uint64_t key, const uint8_t *digest, size_t digest_le
 }
 
 #ifndef blodmta_rsa_load
+/* Loads an Ed25519 private key in PEM (PKCS#8) form inside a ref-counted `rsa_key` handle
+ * so it shares `blodmta_rsa_retain`, `blodmta_rsa_free`, and `KeyRing` tables uniformly.
+ * Returns 256 on success, < 0 on error. */
+int64_t blodmta_ed25519_load(const uint8_t *pem, size_t len, uint64_t *out) {
+    if (!out) { ERR_clear_error(); return BAD_KEY; }
+    *out = 0;
+    if (!pem || len == 0 || len > INT_MAX) { ERR_clear_error(); return BAD_KEY; }
+    BIO *bio = BIO_new_mem_buf(pem, (int)len);
+    if (!bio) { ERR_clear_error(); return FAILED; }
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL);
+    BIO_free(bio);
+    if (!key) { ERR_clear_error(); return BAD_KEY; }
+    if (!EVP_PKEY_is_a(key, "ED25519")) {
+        EVP_PKEY_free(key);
+        ERR_clear_error();
+        return NOT_RSA;
+    }
+    EVP_PKEY_CTX *check = EVP_PKEY_CTX_new(key, NULL);
+    int ok = check ? EVP_PKEY_check(check) : 0;
+    EVP_PKEY_CTX_free(check);
+    if (ok != 1) {
+        EVP_PKEY_free(key);
+        ERR_clear_error();
+        return BAD_KEY;
+    }
+    rsa_key *held = calloc(1, sizeof(*held));
+    if (!held) { EVP_PKEY_free(key); ERR_clear_error(); return FAILED; }
+    atomic_init(&held->refs, 1);
+    held->pkey = key;
+    held->is_ed25519 = 1;
+    *out = (uint64_t)(uintptr_t)held;
+    ERR_clear_error();
+    return 256;
+}
+
+void blodmta_ed25519_free(uint64_t key) {
+    blodmta_rsa_free(key);
+}
+
+/* Signs a 32-byte SHA-256 digest with Ed25519 (RFC 8463). Returns 64 on success. */
+int64_t blodmta_ed25519_sign(uint64_t key, const uint8_t *digest, size_t digest_len, uint8_t *out, size_t cap) {
+    rsa_key *held = (rsa_key *)(uintptr_t)key;
+    if (!held || !held->pkey || !held->is_ed25519 || !digest || digest_len != 32 || !out || cap < 64) {
+        ERR_clear_error();
+        return FAILED;
+    }
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    size_t sig_len = cap;
+    int64_t result = FAILED;
+    if (mctx && EVP_DigestSignInit(mctx, NULL, NULL, NULL, held->pkey) == 1
+            && EVP_DigestSign(mctx, out, &sig_len, digest, digest_len) == 1
+            && sig_len == 64) {
+        result = 64;
+    }
+    EVP_MD_CTX_free(mctx);
+    ERR_clear_error();
+    return result;
+}
+
 /* Lock-free reader-side key generation store. Each committed reload installs a
  * pre-allocated immutable reference-counted table via an infallible pointer swap
  * and retains at least RING_HISTORY recent generations PLUS any older generation
@@ -587,6 +647,33 @@ void blodmta_ring_warm(uint64_t ring_handle, const uint8_t *key_name, size_t key
     if (owned) table_release(t);
 }
 
+/* Pre-warms the calling thread's TLS cache and returns 0 for RSA, 1 for Ed25519, or RING_MISSING (-10). */
+int64_t blodmta_ring_algorithm(uint64_t ring_handle, const uint8_t *key_name, size_t key_len) {
+    rsa_ring *ring = (rsa_ring *)(uintptr_t)ring_handle;
+    if (!ring || !key_name || key_len == 0) return RING_MISSING;
+    size_t base_len = 0;
+    uint64_t want_epoch = 0;
+    parse_key_epoch(key_name, key_len, &base_len, &want_epoch);
+    if (want_epoch == 0) {
+        want_epoch = atomic_load_explicit(&ring->current_epoch, memory_order_acquire);
+    }
+    if (want_epoch == 0) return RING_MISSING;
+    int owned = 0;
+    rsa_table *t = ring_acquire_table(ring, want_epoch, &owned);
+    if (!t) return RING_MISSING;
+    uint64_t h = fnv1a_bytes(key_name, base_len);
+    int64_t res = RING_MISSING;
+    for (size_t i = 0; i < t->count; ++i) {
+        if (t->entries[i].hash == h && t->entries[i].name_len == base_len &&
+                memcmp(t->entries[i].name, key_name, base_len) == 0) {
+            res = t->entries[i].key->is_ed25519 ? 1 : 0;
+            break;
+        }
+    }
+    if (owned) table_release(t);
+    return res;
+}
+
 int64_t blodmta_ring_sign(
     uint64_t ring_handle,
     const uint8_t *key_name,
@@ -615,9 +702,14 @@ int64_t blodmta_ring_sign(
     for (size_t i = 0; i < t->count; ++i) {
         if (t->entries[i].hash == h && t->entries[i].name_len == base_len &&
                 memcmp(t->entries[i].name, key_name, base_len) == 0) {
-            size_t need = ((size_t)t->entries[i].bits + 7) / 8;
-            if (cap < need) { res = FAILED; break; }
-            res = blodmta_rsa_sign((uint64_t)(uintptr_t)t->entries[i].key, digest, digest_len, out, need);
+            if (t->entries[i].key->is_ed25519) {
+                if (cap < 64) { res = FAILED; break; }
+                res = blodmta_ed25519_sign((uint64_t)(uintptr_t)t->entries[i].key, digest, digest_len, out, 64);
+            } else {
+                size_t need = ((size_t)t->entries[i].bits + 7) / 8;
+                if (cap < need) { res = FAILED; break; }
+                res = blodmta_rsa_sign((uint64_t)(uintptr_t)t->entries[i].key, digest, digest_len, out, need);
+            }
             break;
         }
     }

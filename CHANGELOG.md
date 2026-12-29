@@ -4,6 +4,21 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add [RFC 8617 ARC verification and sealing, DMARC `rua`/`ruf` reporting, and
+  automated complaint/hard-bounce suppression](docs/arc-and-complaints.md) (off
+  by default with zero overhead when disabled): inbound ARC chain validation
+  (`i=1..50`, RSA-SHA256 & Ed25519) with `arc=pass|fail|none` in
+  `Authentication-Results`, events, and `policy.MessageContext.auth`; opt-in
+  `[[arc]]` outbound sealing (RSA & Ed25519) preserving existing DKIM
+  signatures; opt-in `arc_trusted_sealers` DMARC local-policy override; bounded
+  `[dmarc_reporting]` aggregate XML accumulation/export + `tools/dmarc_rpt.py`
+  with RFC 7489 section 7.1 external-domain `_report._dmarc.<target>` DNS
+  authorization and opt-in rate-limited header-redacted `ruf` AFRF reports;
+  durable crash-safe `[suppression]` store (`SIGKILL`-safe) with automated
+  verified-FBL and hard-bounce population, TTL expiry, O(1) intake and delivery
+  enforcement (`reject` or `drop` with explicit `suppressed` JSONL/webhook
+  events), Prometheus counters, and `/api/admin/suppression/v1` +
+  `/api/admin/dmarc-reports/v1` admin endpoints synced to `openapi.yaml`.
 - Add opt-in [inbound HAProxy PROXY protocol (v1/v2) and outbound SOCKS5
   egress (RFC 1928/1929)](docs/proxy-protocol-socks5.md): per-listener
   `[[proxy_protocol]]` and `[api.proxy_protocol]` with fail-closed IPv4/IPv6
