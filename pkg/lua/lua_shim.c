@@ -295,6 +295,7 @@ static void *blua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
         vm->oom_hit = 1;
         vm->poisoned = 1;
         vm->oom_pending = 0;
+        blua_arm_abort_hooks(vm, vm->active_L);
         return NULL;
     }
     size_t shrink = osize - nsize;
@@ -697,26 +698,35 @@ static int blua_bounded_str_slice_aux(lua_State *L, int is_byte) {
         }
     }
     size_t slice = is_byte ? 1 : len;
-    if (nargs >= 2 && lua_isinteger(L, 2)) {
-        lua_Integer pi = lua_tointeger(L, 2);
+    int have_i = 1;
+    lua_Integer pi = 1;
+    if (nargs >= 2 && !lua_isnoneornil(L, 2)) {
+        pi = lua_tointegerx(L, 2, &have_i);
+    }
+    if (have_i) {
+        int have_j = 1;
         lua_Integer pj;
-        if (nargs >= 3 && lua_isinteger(L, 3)) {
-            pj = lua_tointeger(L, 3);
+        if (nargs >= 3 && !lua_isnoneornil(L, 3)) {
+            pj = lua_tointegerx(L, 3, &have_j);
         } else {
             pj = is_byte ? pi : (lua_Integer)len;
         }
-        if (pi < 0) pi = (lua_Integer)len + pi + 1;
-        if (pi < 1) pi = 1;
-        if (pj < 0) pj = (lua_Integer)len + pj + 1;
-        if (pj > (lua_Integer)len) pj = (lua_Integer)len;
-        slice = (pj >= pi) ? (size_t)(pj - pi + 1) : 0;
+        if (have_j) {
+            if (pi < 0) pi = (lua_Integer)len + pi + 1;
+            if (pi < 1) pi = 1;
+            if (pj < 0) pj = (lua_Integer)len + pj + 1;
+            if (pj > (lua_Integer)len) pj = (lua_Integer)len;
+            slice = (pj >= pi) ? (size_t)(pj - pi + 1) : 0;
+        }
     }
     charge_and_check_budget(L, arg_cost + (is_byte ? (uint64_t)slice : (uint64_t)(slice / 64)));
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     lua_call(L, nargs, LUA_MULTRET);
-    charge_and_check_budget(L, 0);
-    return lua_gettop(L);
+    int nret = lua_gettop(L);
+    uint64_t extra = (is_byte && (size_t)nret > slice) ? (uint64_t)((size_t)nret - slice) : 0ULL;
+    charge_and_check_budget(L, extra);
+    return nret;
 }
 
 static int blua_bounded_str_sub(lua_State *L)  { return blua_bounded_str_slice_aux(L, 0); }
@@ -742,12 +752,13 @@ static int blua_safe_str_format(lua_State *L) {
             i++;
             continue;
         }
-        /* Skip flags, width, precision */
-        while (i < flen && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' || fmt[i] == '0')) i++;
-        while (i < flen && isdigit((unsigned char)fmt[i])) i++;
-        if (i < flen && fmt[i] == '.') {
-            i++;
-            while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+        /* Match Lua 5.4 getformat()'s exact character class "-+#0 123456789." */
+        size_t mod_start = i;
+        while (i < flen && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' ||
+                            fmt[i] == '.' || isdigit((unsigned char)fmt[i]))) i++;
+        if (i - mod_start >= 22) {
+            /* Exceeds MAX_FORMAT - 10; Lua's getformat will error immediately without converting args. */
+            break;
         }
         char spec = (i < flen) ? fmt[i++] : '\0';
         arg++;
@@ -794,36 +805,73 @@ static int blua_safe_str_format(lua_State *L) {
     return 1;
 }
 
-/* Bounded string.pack wrapper: accounts for c<N> / x fixed-width padding before str_pack writes bytes. */
+/* Bounded string.pack wrapper: accounts for c<N> / x fixed-width padding before str_pack writes bytes,
+ * matching str_pack's NUL-terminated format parsing without poisoning VMs on syntax/arg errors. */
 static int blua_safe_str_pack(lua_State *L) {
     int nargs = lua_gettop(L);
     size_t flen = 0;
     const char *fmt = luaL_checklstring(L, 1, &flen);
-    uint64_t cost = 32ULL + (uint64_t)(flen / 64);
+    charge_and_check_budget(L, 32ULL + (uint64_t)(flen / 64));
+
     size_t est_out = 0;
+    int req_args = 0;
+    int valid_prefix = 1;
     blua_vm *vm = get_vm(L);
-    for (size_t i = 0; i < flen; ) {
+    for (size_t i = 0; i < flen && fmt[i] != '\0'; ) {
         char c = fmt[i++];
-        if (c == 'c') {
-            size_t n = 0;
-            while (i < flen && isdigit((unsigned char)fmt[i])) {
-                size_t d = (size_t)(fmt[i++] - '0');
-                if (n > (SIZE_MAX - d) / 10) { n = SIZE_MAX; break; }
-                n = n * 10 + d;
+        switch (c) {
+            case ' ': case '<': case '>': case '=':
+                break;
+            case '!':
+                while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+                break;
+            case 'X':
+                if (i < flen && fmt[i] != '\0') {
+                    char opt = fmt[i++];
+                    if (opt == 'i' || opt == 'I' || opt == 's') {
+                        while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+                    }
+                }
+                break;
+            case 'x':
+                if (est_out < SIZE_MAX) est_out++;
+                break;
+            case 'c': {
+                size_t n = 0;
+                int has_digits = 0;
+                while (i < flen && isdigit((unsigned char)fmt[i])) {
+                    has_digits = 1;
+                    size_t d = (size_t)(fmt[i++] - '0');
+                    if (n > (SIZE_MAX - d) / 10) { n = SIZE_MAX; break; }
+                    n = n * 10 + d;
+                }
+                req_args++;
+                if (!has_digits || req_args > nargs - 1) {
+                    valid_prefix = 0;
+                } else if (n > SIZE_MAX - est_out) {
+                    est_out = SIZE_MAX;
+                } else {
+                    est_out += n;
+                }
+                break;
             }
-            if (n > SIZE_MAX - est_out) est_out = SIZE_MAX;
-            else est_out += n;
-            if (vm && vm->enforcing_mem && est_out > vm->mem_limit) {
-                vm->oom_hit = 1;
-                vm->poisoned = 1;
-                blua_arm_abort_hooks(vm, vm->active_L);
-                return luaL_error(L, "lua memory limit exceeded");
-            }
-        } else if (c == 'x') {
-            if (est_out < SIZE_MAX) est_out++;
+            case 'i': case 'I': case 's':
+                while (i < flen && isdigit((unsigned char)fmt[i])) i++;
+                req_args++;
+                if (req_args > nargs - 1) valid_prefix = 0;
+                break;
+            case 'b': case 'B': case 'h': case 'H': case 'l': case 'L':
+            case 'j': case 'J': case 'T': case 'f': case 'd': case 'n': case 'z':
+                req_args++;
+                if (req_args > nargs - 1) valid_prefix = 0;
+                break;
+            default:
+                valid_prefix = 0;
+                break;
         }
+        if (!valid_prefix) break;
     }
-    cost += (uint64_t)(est_out / 64);
+    uint64_t cost = (uint64_t)(est_out / 64);
     for (int i = 2; i <= nargs; ++i) {
         cost += 1;
         if (lua_type(L, i) == LUA_TSTRING) {
@@ -837,6 +885,9 @@ static int blua_safe_str_pack(lua_State *L) {
         }
     }
     charge_and_check_budget(L, cost);
+    if (valid_prefix && vm && vm->enforcing_mem && est_out > vm->mem_limit) {
+        return luaL_error(L, "pack output exceeds lua memory limit");
+    }
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     lua_call(L, nargs, 1);
@@ -920,6 +971,7 @@ static int blua_safe_str_rep(lua_State *L) {
     if (vm && vm->enforcing_mem && totallen > vm->mem_limit) {
         vm->oom_hit = 1;
         vm->poisoned = 1;
+        blua_arm_abort_hooks(vm, vm->active_L);
         return luaL_error(L, "lua memory limit exceeded");
     }
     charge_and_check_budget(L, (uint64_t)(totallen / 256));
