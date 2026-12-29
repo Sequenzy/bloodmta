@@ -143,3 +143,94 @@ test "DkimVerifier checks RFC 8463 RSA and Ed25519 keys and rejects weak or malf
         assert dkim.Verifier.verify_rsa_sha256(spki.view_of(), fake_digest, Vec.filled<u8>(128, 0)) == .BadKey
     }
 }
+
+test "KeyRing prepares, commits, aborts, and signs safely under concurrent live swaps" {
+    provide { Native, std.tasks.PoolTasks } {
+        let pem = std.bytes.of_str(TEST_KEY)
+        let ring = KeyRing.new([NamedKey { name: "k1", pem: pem.clone() }])?
+        defer ring.release()
+        assert ring.epoch() == 0 && ring.len() == 1
+
+        // Invalid key in prepare fails cleanly without mutating the active ring.
+        let bad = try ring.prepare([NamedKey { name: "k1", pem: b"not a pem" }])
+        match move bad {
+            .Ok(st) => { st.abort(); assert false }
+            .Err(e) => assert e == .BadKey
+        }
+        assert ring.epoch() == 0 && ring.len() == 1
+
+        // Aborted staged keys leave epoch and contents untouched.
+        let staged_abort = ring.prepare([
+            NamedKey { name: "k1", pem: pem.clone() },
+            NamedKey { name: "k2", pem: pem.clone() },
+        ])?
+        staged_abort.abort()
+        assert ring.epoch() == 0 && ring.len() == 1
+
+        // Commit adds k2 while retaining k1's existing native handle.
+        let staged_add = ring.prepare([
+            NamedKey { name: "k1", pem: pem.clone() },
+            NamedKey { name: "k2", pem: pem.clone() },
+        ])?
+        assert ring.commit(move staged_add) == 1
+        assert ring.epoch() == 1 && ring.len() == 2
+
+        // Concurrent parallel signing while simultaneously committing repeated live swaps.
+        let done = std.sync.Atomic.new(0u64)
+        let ok_count = std.sync.Atomic.new(0u64)
+        provide { LiveRsaSigner(ring) } {
+            scope {
+                let signers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for w in 0..4u64 {
+                    signers.push_linear(fork {
+                        match try RsaKey.from_private_pem(pem.clone()) {
+                            .Ok(v) => {
+                                defer v.close()
+                                for i in 0..30u64 {
+                                    let d = std.crypto.sha256(std.bytes.of_str("ring/$w/$i"))
+                                    let sig = dkim.Signer.sign("k1", d) catch { _ => [] }
+                                    assert sig.len() == 128 && (v.verify(d, sig) ?? false)
+                                    let _ = ok_count.fetch_add(1, .Relaxed)
+                                }
+                            }
+                            .Err(_) => { assert false }
+                        }
+                        let _ = done.fetch_add(1, .Release)
+                    })
+                }
+                let swaps = 0u64
+                while done.load(.Acquire) < 4 && swaps < 50 {
+                    let next_keys = Vec.new<NamedKey>()
+                    next_keys.push(NamedKey { name: "k1", pem: pem.clone() })
+                    if swaps % 2 != 0 {
+                        next_keys.push(NamedKey { name: "k2", pem: pem.clone() })
+                    }
+                    let s = ring.prepare(next_keys) catch { _ => { assert false; break } }
+                    let _ = ring.commit(move s)
+                    swaps += 1
+                }
+                std.Vec.drain_with(move signers) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert ok_count.load(.Acquire) == 120
+            // Missing key returns SignError.Key.
+            assert (try dkim.Signer.sign("removed", std.crypto.sha256(b"z"))) is .Err(.Key { .. })
+
+            // Generation-pinned signing: commit 80 additional generations (> RING_HISTORY = 64)
+            // removing k1 while min_pinned_gen pins `prev_gen`; an uncached pinned signing
+            // request targeting `prev_gen` MUST still succeed, and once unpinned it is reaped!
+            let prev_gen = ring.generation()
+            for _ in 0..80u64 {
+                let empty_staged = ring.prepare([])?
+                let _ = ring.commit_pinned(move empty_staged, prev_gen)
+            }
+            let d_pin = std.crypto.sha256(b"pinned-old-gen")
+            assert (try dkim.Signer.sign("k1", d_pin)) is .Err(.Key { .. })
+            let sig_pin = dkim.Signer.sign("k1\u{001f}$prev_gen", d_pin)?
+            assert sig_pin.len() == 128
+
+            // Unpin (advance min_pinned_gen past prev_gen) -> old table is reaped cleanly!
+            let final_staged = ring.prepare([])?
+            let _ = ring.commit_pinned(move final_staged, ring.generation())
+        }
+    }
+}

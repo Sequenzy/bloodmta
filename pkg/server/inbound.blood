@@ -43,10 +43,10 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
             s.serial = s.serial.wrapping_add(1)
             let link = new_link(raw, s.serial, now_ms() + pp.timeout_ms)
             let session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
-            let fresh = Inbound { link, session, ip: ip.clone(), may_relay: false, waiting: false }
+            let fresh = Inbound { link, session, ip: ip.clone(), may_relay: false, waiting: false, listener }
             if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
             set_proxy_slot(mut s, place, listener, ip, true)
-            if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
+            if s.config.has_inbound_auth() || s.auth_pool is .Some(_) { set_auth_slot(mut s, place, listener) }
             if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
             if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
                 close_inbound(mut s, place)
@@ -65,10 +65,10 @@ priv fn add_client_on(mut s: Server, raw: i32, listener: u64) needs { std.sys.Ne
         session.shut_down(mut link.out, if s.xfer_draining { "Node is draining" } else { "Too many connections" })
     }
     let may_relay = is_allowed(s.config.relay_from, ip)
-    let fresh = Inbound { link, session, ip, may_relay, waiting: false }
+    let fresh = Inbound { link, session, ip, may_relay, waiting: false, listener }
     if place == s.inbound.len() { s.inbound.push(fresh) } else { s.inbound[place] = fresh }
     if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, place) }
-    if s.config.has_inbound_auth() { set_auth_slot(mut s, place, listener) }
+    if s.config.has_inbound_auth() || s.auth_pool is .Some(_) { set_auth_slot(mut s, place, listener) }
     if !s.config.report_receivers.is_empty() { set_report_listener(mut s, place, listener) }
     if (try std.sys.Poll.register(mut s.poller, raw, token(INBOUND, place, s.serial), std.sys.Interest.of(.Readable))) is .Err(_) {
         close_inbound(mut s, place)
@@ -100,6 +100,7 @@ priv fn close_inbound(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, 
     s.inbound[i].session = smtp.Session.new(smtp.ServerConfig { hostname: "" }, false, mut std.bytes.Bytes.new())
     s.inbound[i].ip = ""
     s.inbound[i].waiting = false
+    s.inbound[i].tx_report = .None
     clear_inbound_policy(mut s.inbound[i])
     if !s.proxy_slots.is_empty() { clear_proxy_slot(mut s, i) }
     if !s.auth_slots.is_empty() { clear_auth_slot(mut s, i) }
@@ -258,20 +259,19 @@ priv fn pump_inbound(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.s
 }
 
 priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } {
-    if !s.config.report_receivers.is_empty() {
-        let listener = report_listener_of(s, i)
-        let rx = match_report_receiver(s.config.report_receivers, listener, to)
-        let existing = s.inbound[i].session.recipients()
-        if existing.len > 0 {
-            let prev_rx = match_report_receiver(s.config.report_receivers, listener, existing[0])
-            if rx != prev_rx {
+    let existing = s.inbound[i].session.recipients()
+    if existing.len == 0 {
+        s.inbound[i].tx_report = .None
+    }
+    let listener = report_listener_of(s, i)
+    match s.inbound[i].tx_report {
+        .Some(.Some(pinned_rx)) => {
+            if !report_receiver_matches(pinned_rx, listener, to) {
                 s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
                     code: 451, enhanced: "4.5.3", text: "Report recipients cannot be mixed with relay or different report receivers",
                 })
                 return
             }
-        }
-        if rx is .Some(_) {
             if existing.len >= MAX_REPORT_RCPTS {
                 s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
                     code: 452, enhanced: "4.5.3", text: "Too many report recipients",
@@ -281,6 +281,29 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
             s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
             return
         }
+        .Some(.None) => {
+            if !s.config.report_receivers.is_empty() && match_report_receiver(s.config.report_receivers, listener, to) is .Some(_) {
+                s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                    code: 451, enhanced: "4.5.3", text: "Report recipients cannot be mixed with relay or different report receivers",
+                })
+                return
+            }
+        }
+        .None => {
+            if !s.config.report_receivers.is_empty() {
+                if match_report_receiver(s.config.report_receivers, listener, to) is .Some(idx) {
+                    if existing.len >= MAX_REPORT_RCPTS {
+                        s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal {
+                            code: 452, enhanced: "4.5.3", text: "Too many report recipients",
+                        })
+                        return
+                    }
+                    s.inbound[i].tx_report = .Some(.Some(s.config.report_receivers[idx].clone()))
+                    s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+                    return
+                }
+            }
+        }
     }
     if !s.inbound[i].may_relay && !s.inbound[i].session.authenticated() {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Relaying denied" })
@@ -289,6 +312,7 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
     } else if s.config.smtp_suppressed_recipients is .Some(policy_list) && recipient_blocked(policy_list, to) {
         s.inbound[i].session.refuse(mut s.inbound[i].link.out, smtp.Refusal { code: 550, enhanced: "5.7.1", text: "Recipient suppressed" })
     } else if !policy.Policy.active().rcpt {
+        s.inbound[i].tx_report = .Some(.None)
         s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
     } else if s.async_policy {
         s.inbound[i].pending_rcpt = to.clone()
@@ -297,7 +321,10 @@ priv fn judge_recipient(mut s: Server, i: u64, to: str) needs { policy.Policy } 
     } else {
         let ctx = build_rcpt_context(s.inbound[i], to, inbound_client_port(s, i), inbound_proxy_ip(s, i))
         match policy.Policy.on_rcpt(ctx) {
-            .Accept => s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            .Accept => {
+                s.inbound[i].tx_report = .Some(.None)
+                s.inbound[i].session.accept(mut s.inbound[i].link.out, "")
+            }
             .Reject { code, enhanced, text } => s.inbound[i].session.refuse(mut s.inbound[i].link.out, policy_smtp_refusal(code, enhanced, text))
         }
     }
