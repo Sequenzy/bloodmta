@@ -1,7 +1,7 @@
 # Inspect queues and manage temporary holds
 
 [queue_cli.py](../tools/queue_cli.py) is a Python 3.11+ client for the
-[experimental queue API](queue-admin.md). It connects directly to
+[queue administration API](queue-admin.md). It connects directly to
 `127.0.0.1:8000`. Use `--port N` **before** the command for a different
 local port. It ignores proxy settings, follows no redirects and never
 retries a request. Run only on a trusted host and verify the listener
