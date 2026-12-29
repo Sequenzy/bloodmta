@@ -877,11 +877,16 @@ hard_limit = 536870912
             s, b = http_req(api_port, "POST", "/v1/submissions", p, dict(api_hdrs, **{"Idempotency-Key": f"mw-hold-{idx}"}))
             assert s in (200, 201, 202), (s, b)
 
-        # Inspect scheduled queue & ready-q-states across BOTH workers (merged count == 4!).
+        # Inspect scheduled queue, worker-qualified inspect-message, & ready-q-states across BOTH workers!
         st, body = http_req(api_port, "GET", "/api/admin/inspect-sched-q/v1?queue_name=sender@hold.example.net&want_body=false", headers=admin_hdrs)
         assert st == 200, (st, body)
         qinsp = json.loads(body)
         assert qinsp["num_scheduled"] == 4, f"expected merged num_scheduled=4 across workers, got {qinsp}"
+        assert qinsp["messages"], qinsp
+        first_mid = qinsp["messages"][0]["id"]
+        assert first_mid.startswith("w") and ":" in first_mid, first_mid
+        st, mbody = http_req(api_port, "GET", f"/api/admin/inspect-message/v1?id={first_mid}&want_body=false", headers=admin_hdrs)
+        assert st == 200, (st, mbody)
         st, body = http_req(api_port, "GET", "/api/admin/ready-q-states/v1", headers=admin_hdrs)
         assert st == 200 and "states_by_ready_queue" in json.loads(body), (st, body)
 
