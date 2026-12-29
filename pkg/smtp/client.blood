@@ -6,6 +6,12 @@
 namespace smtp
 
 @derive(Copy, Eq, Show)
+pub enum Protocol {
+    Smtp,
+    Lmtp,
+}
+
+@derive(Copy, Eq, Show)
 pub enum TlsMode {
     /// Never ask for TLS.
     Off,
@@ -29,6 +35,10 @@ pub enum ClientEvent {
     Delivered { reply: Reply },
     /// The server refused the message, or cannot take it. Later messages can still be sent.
     Refused { reply: Reply },
+    /// RFC 2033 LMTP: the server accepted recipient `index` of the current batch.
+    RecipientDelivered { index: u64, reply: Reply },
+    /// RFC 2033 LMTP: the server refused recipient `index` of the current batch.
+    RecipientRefused { index: u64, reply: Reply },
     /// The connection is of no more use: close it. A message without a `.Delivered` or
     /// `.Refused` must be tried again.
     Down { why: str },
@@ -63,7 +73,19 @@ pub struct Outgoing {
     pub utf8: bool = false
 }
 
+/// What to send in an RFC 2033 LMTP transaction (1 or more recipients sharing one body).
+pub struct LmtpOutgoing {
+    pub sender: str
+    pub recipients: Vec<str>
+    /// The size of the content in bytes.
+    pub size: u64
+    pub eight_bit: bool
+    /// An address or a header has characters beyond ASCII.
+    pub utf8: bool = false
+}
+
 pub struct Client {
+    priv protocol: Protocol = .Smtp
     priv helo: str
     priv tls: TlsMode
     priv encrypted: bool
@@ -96,17 +118,37 @@ pub struct Client {
     priv body_at: u64
     priv want_tls: bool
     priv down: str
+    /// RFC 2033 LMTP multi-recipient transaction state (empty/unused on SMTP connections).
+    priv lmtp_wire_indices: Vec<u64> = []
+    priv lmtp_wire_rcpts: Vec<str> = []
+    priv lmtp_rcpt_ack: u64 = 0
+    priv lmtp_accepted: Vec<u64> = []
+    priv lmtp_accept_pos: u64 = 0
+    priv lmtp_mail_refused: Option<Reply> = .None
+    priv lmtp_data_piped: bool = false
+    priv lmtp_pending: Vec<ClientEvent> = []
+    priv lmtp_pending_head: u64 = 0
 }
 
 /// `helo` is our own host name. Set `encrypted` when the connection used TLS from the start.
 pub fn Client.new(helo: str, tls: TlsMode, encrypted: bool) -> Client {
     Client {
+        protocol: .Smtp,
         helo: helo.clone(), tls, encrypted, stage: .Greeting, reader: ReplyReader.new(), input: std.bytes.Bytes.new(),
         used: 0, pipelining: false, chunking: false, eight_bit_mime: false, smtp_utf8: false, has_size: false, max_size: 0, offers_tls: false,
         tried_helo: false, asked_tls: false, message: Outgoing { sender: "", recipient: "", size: 0, eight_bit: false },
         piped: false, refusal: .None, want_body: false, body_at: 0, want_tls: false, down: "",
     }
 }
+
+/// Creates an RFC 2033 LMTP client (`LHLO`, per-recipient post-DATA/BDAT replies).
+pub fn Client.new_lmtp(helo: str, tls: TlsMode, encrypted: bool) -> Client {
+    let c = Client.new(helo, tls, encrypted)
+    c.protocol = .Lmtp
+    c
+}
+
+pub fn Client.is_lmtp(c: Client) -> bool { c.protocol == .Lmtp }
 
 pub fn Client.waiting_for(c: Client) -> Stage { if c.previous && c.stage != .Closed { .Accept } else { c.stage } }
 pub fn Client.is_encrypted(c: Client) -> bool { c.encrypted }
@@ -132,6 +174,16 @@ priv fn fail_connection(mut c: Client, why: str) {
 /// Handles input until something needs the caller. Commands are appended to `out`.
 pub fn Client.step(mut c: Client, mut out: std.bytes.Bytes) -> ClientEvent {
     loop {
+        if c.lmtp_pending_head < c.lmtp_pending.len() {
+            let idx = c.lmtp_pending_head
+            c.lmtp_pending_head += 1
+            let ev = std.mem.replace(mut c.lmtp_pending[idx], .NeedInput)
+            if c.lmtp_pending_head == c.lmtp_pending.len() {
+                c.lmtp_pending.clear()
+                c.lmtp_pending_head = 0
+            }
+            return move ev
+        }
         if c.stage == .Closed { return .Down { why: c.down.clone() } }
         if c.want_tls { return .StartTls }
         if c.want_body { return .SendBody }
@@ -140,7 +192,7 @@ pub fn Client.step(mut c: Client, mut out: std.bytes.Bytes) -> ClientEvent {
         }
         let used = c.used
         let got = c.reader.read(c.input.view_of(), mut used) catch {
-            BadReply.Malformed => { fail_connection(mut c, "The server's reply is not SMTP"); continue }
+            BadReply.Malformed => { fail_connection(mut c, if c.protocol == .Lmtp { "The server's reply is not LMTP" } else { "The server's reply is not SMTP" }); continue }
             BadReply.TooLong => { fail_connection(mut c, "The server's reply is too long"); continue }
         }
         c.used = used
@@ -156,15 +208,173 @@ pub fn Client.step(mut c: Client, mut out: std.bytes.Bytes) -> ClientEvent {
             fail_connection(mut c, "Unexpected DATA verdict")
             continue
         }
-        let event = handle_reply(mut c, reply, mut out)
+        let event = if c.protocol == .Lmtp { handle_lmtp_reply(mut c, reply, mut out) } else { handle_reply(mut c, reply, mut out) }
         // What we wait for now is the answer to something that was not sent yet. A server that
         // has already answered is out of step, and its next `250` could be taken for a delivery.
-        let queued = c.piped && (c.stage == .Rcpt || c.stage == .Data)
+        let queued = if c.protocol == .Lmtp {
+            (c.piped && (c.stage == .Rcpt || (c.lmtp_data_piped && c.stage == .Data))) ||
+            (c.stage == .Accept && !c.want_body && c.lmtp_accept_pos < c.lmtp_accepted.len())
+        } else {
+            c.piped && (c.stage == .Rcpt || c.stage == .Data)
+        }
         if c.stage != .Idle && c.stage != .Closed && !queued && c.used < c.input.len() {
             fail_connection(mut c, "The server answered before it was asked")
         }
         if event is .Some(e) { return e }
     }
+}
+
+priv fn clear_lmtp_tx(mut c: Client) {
+    c.lmtp_wire_indices.clear()
+    c.lmtp_wire_rcpts.clear()
+    c.lmtp_rcpt_ack = 0
+    c.lmtp_accepted.clear()
+    c.lmtp_accept_pos = 0
+    c.lmtp_mail_refused = .None
+    c.lmtp_data_piped = false
+}
+
+priv fn normalize_lmtp_refusal(r: Reply) -> Reply {
+    if r.code < 400 { Reply { code: 451, enhanced: "4.5.0", lines: ["Unexpected reply: ${r.summary()}"] } } else { r.clone() }
+}
+
+priv fn pop_lmtp_pending(mut c: Client) -> Option<ClientEvent> {
+    if c.lmtp_pending_head >= c.lmtp_pending.len() { return .None }
+    let idx = c.lmtp_pending_head
+    c.lmtp_pending_head += 1
+    let ev = std.mem.replace(mut c.lmtp_pending[idx], .NeedInput)
+    if c.lmtp_pending_head == c.lmtp_pending.len() {
+        c.lmtp_pending.clear()
+        c.lmtp_pending_head = 0
+    }
+    .Some(move ev)
+}
+
+priv fn handle_lmtp_reply(mut c: Client, r: Reply, mut out: std.bytes.Bytes) -> Option<ClientEvent> {
+    match c.stage {
+        .Greeting => if r.code == 220 { say_hello(mut c, mut out) } else { fail_connection(mut c, r.summary()) }
+        .Hello => handle_hello(mut c, r, mut out)
+        .StartTls => {
+            if r.code != 220 {
+                if c.tls == .Required { fail_connection(mut c, r.summary()) } else { c.stage = .Idle }
+            } else { c.want_tls = true }
+        }
+        .Mail => {
+            if r.code == 250 {
+                c.stage = .Rcpt
+                if !c.piped && !c.lmtp_wire_rcpts.is_empty() {
+                    out.push_str("RCPT TO:<")
+                    out.push_str(c.lmtp_wire_rcpts[0])
+                    out.push_str(">\r\n")
+                }
+                return .None
+            }
+            let refusal = normalize_lmtp_refusal(r)
+            for orig_idx in c.lmtp_wire_indices {
+                c.lmtp_pending.push(.RecipientRefused { index: orig_idx, reply: refusal.clone() })
+            }
+            if c.piped {
+                c.lmtp_mail_refused = .Some(refusal)
+                c.stage = .Rcpt
+            } else {
+                clear_lmtp_tx(mut c)
+                out.push_str("RSET\r\n")
+                c.stage = .Reset
+            }
+            return pop_lmtp_pending(mut c)
+        }
+        .Rcpt => {
+            let k = c.lmtp_rcpt_ack
+            if k >= c.lmtp_wire_indices.len() {
+                fail_connection(mut c, "Unexpected RCPT reply")
+                return .None
+            }
+            let orig_idx = c.lmtp_wire_indices[k]
+            c.lmtp_rcpt_ack += 1
+            let ev: Option<ClientEvent> = .None
+            if c.lmtp_mail_refused is .None {
+                if r.code == 250 || r.code == 251 || r.code == 252 {
+                    c.lmtp_accepted.push(orig_idx)
+                } else {
+                    ev = .Some(.RecipientRefused { index: orig_idx, reply: normalize_lmtp_refusal(r) })
+                }
+            }
+            if c.lmtp_rcpt_ack < c.lmtp_wire_rcpts.len() {
+                if !c.piped {
+                    out.push_str("RCPT TO:<")
+                    out.push_str(c.lmtp_wire_rcpts[c.lmtp_rcpt_ack])
+                    out.push_str(">\r\n")
+                }
+            } else if c.lmtp_mail_refused is .Some(_) || c.lmtp_accepted.is_empty() {
+                if c.lmtp_data_piped {
+                    c.stage = .Data
+                } else {
+                    clear_lmtp_tx(mut c)
+                    out.push_str("RSET\r\n")
+                    c.stage = .Reset
+                }
+            } else if c.lmtp_data_piped {
+                c.stage = .Data
+            } else if c.chunking {
+                c.stage = .Accept
+                c.want_body = true
+            } else {
+                push_data_command(mut c, mut out)
+            }
+            return move ev
+        }
+        .Data => {
+            if c.lmtp_mail_refused is .Some(_) || c.lmtp_accepted.is_empty() {
+                // RFC 2033 §4.2: server must refuse DATA when zero recipients succeeded.
+                if r.code == 354 {
+                    fail_connection(mut c, "LMTP server accepted DATA with no valid recipients")
+                    return .None
+                }
+                clear_lmtp_tx(mut c)
+                out.push_str("RSET\r\n")
+                c.stage = .Reset
+                return .None
+            }
+            if r.code == 354 {
+                c.stage = .Accept
+                c.want_body = true
+                return .None
+            }
+            let refusal = normalize_lmtp_refusal(r)
+            for orig_idx in c.lmtp_accepted {
+                c.lmtp_pending.push(.RecipientRefused { index: orig_idx, reply: refusal.clone() })
+            }
+            clear_lmtp_tx(mut c)
+            out.push_str("RSET\r\n")
+            c.stage = .Reset
+            return pop_lmtp_pending(mut c)
+        }
+        .Accept => {
+            if c.lmtp_accept_pos >= c.lmtp_accepted.len() {
+                fail_connection(mut c, "Unexpected LMTP DATA reply")
+                return .None
+            }
+            let orig_idx = c.lmtp_accepted[c.lmtp_accept_pos]
+            c.lmtp_accept_pos += 1
+            let ev: ClientEvent = if r.code == 250 {
+                .RecipientDelivered { index: orig_idx, reply: r.clone() }
+            } else if r.code >= 400 && r.code < 600 {
+                .RecipientRefused { index: orig_idx, reply: r.clone() }
+            } else {
+                fail_connection(mut c, "Unexpected LMTP DATA verdict: ${r.summary()}")
+                return .None
+            }
+            if c.lmtp_accept_pos == c.lmtp_accepted.len() {
+                clear_lmtp_tx(mut c)
+                c.stage = .Idle
+            }
+            return .Some(move ev)
+        }
+        .Reset => if r.code == 250 { c.stage = .Idle } else { fail_connection(mut c, r.summary()) }
+        .Quit => fail_connection(mut c, if r.code == 221 { "Closed by us" } else { r.summary() })
+        .Idle | .Closed => fail_connection(mut c, "Unexpected reply: ${r.summary()}")
+    }
+    .None
 }
 
 priv fn handle_reply(mut c: Client, r: Reply, mut out: std.bytes.Bytes) -> Option<ClientEvent> {
@@ -221,7 +431,7 @@ priv fn note_refusal(mut c: Client, r: Reply, wanted: u16) {
 }
 
 priv fn say_hello(mut c: Client, mut out: std.bytes.Bytes) {
-    out.push_str(if c.tried_helo { "HELO " } else { "EHLO " })
+    out.push_str(if c.protocol == .Lmtp { "LHLO " } else if c.tried_helo { "HELO " } else { "EHLO " })
     out.push_str(c.helo)
     out.push_str("\r\n")
     c.stage = .Hello
@@ -236,6 +446,8 @@ priv fn handle_hello(mut c: Client, r: Reply, mut out: std.bytes.Bytes) {
     c.max_size = 0
     c.offers_tls = false
     if r.code != 250 {
+        // RFC 2033: LMTP MUST NOT fall back from LHLO to HELO.
+        if c.protocol == .Lmtp { fail_connection(mut c, r.summary()); return }
         // Only "I don't know that command" means a server from before EHLO.
         let unknown = r.code == 500 || r.code == 501 || r.code == 502 || r.code == 504
         // Such a server cannot offer TLS, so without it there is nothing more to say.
@@ -316,6 +528,63 @@ pub fn Client.send(mut c: Client, move m: Outgoing, mut out: std.bytes.Bytes) {
         // RFC 3030 §2: BDAT and its content must wait for MAIL and RCPT to succeed.
         if !c.chunking { push_data_command(mut c, mut out) }
         c.stage = .Mail
+    }
+}
+
+/// Starts sending an RFC 2033 LMTP transaction with 1 or more recipients sharing one body.
+/// Call it only after `.Ready` on an LMTP client. Follow with [[Client.step]].
+pub fn Client.send_lmtp(mut c: Client, move m: LmtpOutgoing, mut out: std.bytes.Bytes) {
+    if c.stage != .Idle || c.protocol != .Lmtp || m.recipients.is_empty() { return }
+    clear_lmtp_tx(mut c)
+    c.lmtp_pending.clear()
+    c.lmtp_pending_head = 0
+    c.body_at = 0
+    c.refusal = .None
+    c.message = Outgoing { sender: m.sender.clone(), recipient: m.recipients[0].clone(), size: m.size, eight_bit: m.eight_bit, utf8: m.utf8 }
+    let global_refusal: Option<Reply> = if !(m.sender.is_empty() || can_send_to(c.message, m.sender)) {
+        .Some(Reply { code: 501, enhanced: "5.1.3", lines: ["Bad address"] })
+    } else if c.max_size > 0 && m.size > c.max_size {
+        .Some(Reply { code: 552, enhanced: "5.3.4", lines: ["Message is larger than the server's limit"] })
+    } else if m.utf8 && !c.smtp_utf8 {
+        .Some(Reply { code: 554, enhanced: "5.6.7", lines: ["The server does not take addresses and headers beyond ASCII"] })
+    } else if m.eight_bit && !c.eight_bit_mime {
+        .Some(Reply { code: 554, enhanced: "5.6.3", lines: ["The server does not take 8-bit messages"] })
+    } else { .None }
+    if global_refusal is .Some(reply) {
+        for idx in 0..m.recipients.len() {
+            c.lmtp_pending.push(.RecipientRefused { index: idx, reply: reply.clone() })
+        }
+        return
+    }
+    for idx in 0..m.recipients.len() {
+        let rcpt = m.recipients[idx]
+        if can_send_to(c.message, rcpt) {
+            c.lmtp_wire_indices.push(idx)
+            c.lmtp_wire_rcpts.push(rcpt.clone())
+        } else {
+            c.lmtp_pending.push(.RecipientRefused { index: idx, reply: Reply { code: 501, enhanced: "5.1.3", lines: ["Bad address"] } })
+        }
+    }
+    if c.lmtp_wire_rcpts.is_empty() { return }
+    out.push_str("MAIL FROM:<")
+    out.push_str(c.message.sender)
+    out.push_byte('>')
+    if c.has_size { out.push_str(" SIZE="); out.push_u64(c.message.size) }
+    if c.message.eight_bit { out.push_str(" BODY=8BITMIME") }
+    if c.message.utf8 { out.push_str(" SMTPUTF8") }
+    out.push_str("\r\n")
+    c.stage = .Mail
+    c.piped = c.pipelining
+    if c.piped {
+        for rcpt in c.lmtp_wire_rcpts {
+            out.push_str("RCPT TO:<")
+            out.push_str(rcpt)
+            out.push_str(">\r\n")
+        }
+        if !c.chunking {
+            out.push_str("DATA\r\n")
+            c.lmtp_data_piped = true
+        }
     }
 }
 

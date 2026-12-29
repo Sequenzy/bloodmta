@@ -108,6 +108,55 @@ pub fn Engine.route_http(mut e: Engine, queue: u32, index: u64, domain: str, con
     refresh_hold(mut e, queue)
 }
 
+/// Binds a scheduled queue to a configured RFC 2033 LMTP delivery route,
+/// applying Hook 5 (`site_config`) and traffic shaping identically to SMTP sites.
+pub fn Engine.route_lmtp(mut e: Engine, queue: u32, index: u64, site_name: str, limits: queue.Limits, per_connection: u32, tls: policy.TlsMode) needs { policy.Policy } {
+    let source = e.lanes[queue.to_u64()].source.clone()
+    let pool = e.lanes[queue.to_u64()].pool.clone()
+    let lane_domain = e.lanes[queue.to_u64()].domain.clone()
+    let base_site = policy.SiteConfig {
+        limits,
+        per_connection: std.num.max(per_connection, 1),
+        tls,
+        protocol: .Lmtp,
+    }
+    let active_site = policy.Policy.active().site
+    let effective = if active_site {
+        let cfg = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
+            source: source.clone(),
+            site: site_name.clone(),
+            provider: "",
+            ready_name: ready_label_parts(source, site_name, .Lmtp),
+            domain: lane_domain.clone(),
+            mx_hosts: [],
+        }, base_site))
+        cfg.protocol = .Lmtp
+        cfg
+    } else { base_site }
+    let key = "$source\nlmtp:$index\n$site_name"
+    let site = e.scheduler.bind(queue, key, effective.limits, std.u32.MAX)
+    let at = e.routes.put(site, Way {
+        lmtp_delivery: .Some(index),
+        protocol: .Lmtp,
+        route: dns.Route { site: site_name.clone(), hosts: [] },
+        orig_site: site_name.clone(),
+        source,
+        pool,
+        per_connection: effective.per_connection,
+        tls: effective.tls,
+        idle_timeout_ms: effective.idle_timeout_ms,
+        mx_rollup: true,
+        suspended: effective.suspended,
+        shared_limits: effective.shared_limits,
+        effective_limits: effective.limits,
+        domain: lane_domain,
+        base_site,
+    })
+    if at == e.route_sweep.keep.len() { e.route_sweep.keep.push(false) }
+    if at < e.route_sweep.sites { e.route_sweep.keep[at] = true }
+    if !e.admin.rules.is_empty() || effective.suspended || policy.Policy.active().queue { refresh_hold(mut e, queue) }
+}
+
 priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
     let limits = cfg.limits
     if limits.max_connections == 0 { limits.max_connections = 1 }
@@ -124,12 +173,14 @@ priv fn clamp_site_config(cfg: policy.SiteConfig) -> policy.SiteConfig {
         mx_rollup: cfg.mx_rollup,
         suspended: cfg.suspended,
         shared_limits: cfg.shared_limits,
+        protocol: cfg.protocol,
         ehlo_domain: ehlo,
     }
 }
 
-priv fn ready_label_parts(source: str, site: str) -> str {
-    if source.is_empty() { "unspecified->$site@smtp_client" } else { "$source->$site@smtp_client" }
+priv fn ready_label_parts(source: str, site: str, protocol: policy.DeliveryProtocol) -> str {
+    let suffix = if protocol == .Lmtp { "@lmtp_client" } else { "@smtp_client" }
+    if source.is_empty() { "unspecified->$site$suffix" } else { "$source->$site$suffix" }
 }
 
 priv fn route_mx_names(hosts: Vec<dns.Host>) -> Vec<str> {
@@ -157,11 +208,11 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
     }
     let active_site = policy.Policy.active().site
     let mx_hosts = if active_site { route_mx_names(route.hosts) } else { Vec.new<str>() }
-    let base_site = policy.SiteConfig { limits: base_limits, per_connection, tls: e.settings.outbound_tls }
+    let base_site = policy.SiteConfig { limits: base_limits, per_connection, tls: e.settings.outbound_tls, protocol: e.settings.default_protocol }
     let effective = if active_site {
         clamp_site_config(policy.Policy.site_config(policy.SiteContext {
             source: source.clone(), site: route.site.clone(), provider: provider_name.clone(),
-            ready_name: ready_label_parts(source, route.site),
+            ready_name: ready_label_parts(source, route.site, e.settings.default_protocol),
             domain: lane_domain.clone(), mx_hosts: mx_hosts.clone(),
         }, base_site))
     } else { base_site }
@@ -205,7 +256,7 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         if shared_domains && active_site {
             effective = clamp_site_config(policy.Policy.site_config(policy.SiteContext {
                 source: source.clone(), site: route.site.clone(), provider: provider_name.clone(),
-                ready_name: ready_label_parts(source, route.site),
+                ready_name: ready_label_parts(source, route.site, e.settings.default_protocol),
                 domain: "", mx_hosts: mx_hosts.clone(),
             }, base_site))
             let site_limits = if !provider_name.is_empty() && effective.limits == base_limits {
@@ -215,6 +266,7 @@ pub fn Engine.routed(mut e: Engine, queue: u32, route: dns.Route, now: u32) need
         }
     }
     let at = e.routes.put(site, Way {
+        protocol: effective.protocol,
         provider,
         provider_name: provider_name.clone(),
         route: move stored_route, orig_site: route.site.clone(), source, pool, per_connection: effective.per_connection,
@@ -259,6 +311,7 @@ pub fn Engine.refresh_site(mut e: Engine, site: u32) needs { policy.Policy } {
         w.shared_limits = cfg.shared_limits
         w.ehlo_domain = cfg.ehlo_domain.to_str()
         w.effective_limits = cfg.limits
+        if w.lmtp_delivery is .None { w.protocol = cfg.protocol }
     }
 }
 
@@ -390,7 +443,7 @@ pub fn Engine.connect(mut e: Engine, now_ms: u64) -> Option<(u32, Way)> {
     }
     let way = e.routes.lookup(site)?
     // A label-only entry cannot become ready without a new routed call.
-    assert way.http_delivery is .Some(_) || !way.route.hosts.is_empty()
+    assert way.http_delivery is .Some(_) || way.lmtp_delivery is .Some(_) || !way.route.hosts.is_empty()
     .Some((site, way))
 }
 
@@ -1008,6 +1061,38 @@ pub fn Engine.take_reusing(mut e: Engine, site: u32, now_ms: u64, move spare: st
     }
 }
 
+/// Takes another immediately-ready message for `site` iff it shares the exact same
+/// sender, flags, and wire body bytes as an in-progress LMTP transaction.
+/// If the next ready item does not match (or needs delivery-time signing), it is
+/// returned to the scheduler untouched and `.None` is returned.
+pub fn Engine.take_lmtp_matching(
+    mut e: Engine,
+    site: u32,
+    now_ms: u64,
+    sender: str,
+    body: [u8],
+    eight_bit: bool,
+    utf8: bool,
+) -> Option<Outbound> needs { spool.Hardware, std.sys.Fs, policy.Policy } {
+    match e.take(site, now_ms) {
+        .Send { message } => {
+            let m = message.message
+            let m_body = message.bytes.view_range(message.body_from, message.bytes.len())
+            if m.sender == sender && m.eight_bit == eight_bit && m.utf8 == utf8 &&
+                m.size == body.len && std.bytes.eq(m_body, body) {
+                return .Some(move message)
+            }
+            e.put_back(move message, (now_ms / 1000).to_u32())
+            .None
+        }
+        .Sign { job } => {
+            e.put_back(job.into_outbound(), (now_ms / 1000).to_u32())
+            .None
+        }
+        .Wait { .. } | .Empty => .None
+    }
+}
+
 /// The held message that `m` is about. Its place may have gone to another message if `m` is out
 /// of date, so the id is what counts.
 priv fn held_ref(e: Engine, m: Outbound) -> Option<spool.Ref> {
@@ -1116,10 +1201,18 @@ pub fn Engine.refused(mut e: Engine, move m: Outbound, server: str, reply: smtp.
 }
 
 pub fn Engine.refused_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, reply: smtp.Reply, now: u32) needs { policy.Policy } {
+    let raw = std.mem.replace(mut m.bytes, std.bytes.Bytes.new())
+    let from = m.body_from
+    m.body_from = 0
+    e.refused_from_body(move m, raw.view_range(from, raw.len()), server, peer_addr, reply, now)
+}
+
+/// Like [[Engine.refused_from]], taking a shared body slice (used by LMTP multi-recipient
+/// transactions to avoid retaining duplicate body copies per recipient).
+pub fn Engine.refused_from_body(mut e: Engine, move m: Outbound, content: [u8], server: str, peer_addr: str, reply: smtp.Reply, now: u32) needs { policy.Policy } {
     e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     let status = if !reply.enhanced.is_empty() { reply.enhanced.clone() } else if reply.is_temporary() { "4.0.0" } else { "5.0.0" }
-    let content = m.bytes.view_range(m.body_from, m.bytes.len())
     let text = reply_body_text(reply)
     if reply.is_temporary() {
         if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
@@ -1137,10 +1230,18 @@ pub fn Engine.interrupted(mut e: Engine, move m: Outbound, server: str, why: str
 }
 
 pub fn Engine.interrupted_from(mut e: Engine, move m: Outbound, server: str, peer_addr: str, why: str, now: u32) needs { policy.Policy } {
+    let raw = std.mem.replace(mut m.bytes, std.bytes.Bytes.new())
+    let from = m.body_from
+    m.body_from = 0
+    e.interrupted_from_body(move m, raw.view_range(from, raw.len()), server, peer_addr, why, now)
+}
+
+/// Like [[Engine.interrupted_from]], taking a shared body slice for LMTP batches.
+pub fn Engine.interrupted_from_body(mut e: Engine, move m: Outbound, content: [u8], server: str, peer_addr: str, why: str, now: u32) needs { policy.Policy } {
     e.scheduler.release_tenant(m.queue)
     let .Some(ref) = held_ref(e, m) else { return }
     if e.settings.queue_admin { e.admin.traffic.temporary = e.admin.traffic.temporary.saturating_add(1) }
-    retry_later(mut e, ref, m.queue, m.pool_gen, .Some(m.site), m.envelope, m.bytes.view_range(m.body_from, m.bytes.len()), server, peer_addr, 0, "4.4.2", why, why, now)
+    retry_later(mut e, ref, m.queue, m.pool_gen, .Some(m.site), m.envelope, content, server, peer_addr, 0, "4.4.2", why, why, now)
 }
 
 /// [[retry_later]] for a message that is still on disk. Most of these only wait for a server to
