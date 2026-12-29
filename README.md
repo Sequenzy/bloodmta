@@ -74,29 +74,41 @@ multi-worker parity.
 
 ## Benchmarks
 
-### Bare-metal same-server comparison (6C/12T x86-64)
+### Bare-metal same-server paired benchmark (6C/12T x86-64)
 
 Measured head-to-head on the same bare-metal Linux server (AMD Ryzen 5 5600X
-6C/12T, 31 GB RAM, NVMe RAID-1, Rocky Linux 9.9). Burst numbers cover 2,000 ×
-15.3 KB RSA-2048 DKIM-signed emails (`c = 16`, loopback sink); live numbers
-cover real outbound traffic across 367 DKIM domains:
+6C/12T, 31 GB RAM, NVMe RAID-1, Rocky Linux 9.9, all 12 hardware threads
+available to both servers) using [`bench/mta/compare.py`](bench/mta/compare.py)
+with a compiled loopback receiver (`bloodmta sink`), 3 alternating rounds per
+workload, and 20,000 unique messages per trial (200 inbound connections, 50
+outbound connections, 50 domains). BloodMTA always syncs every batch to disk
+(`fdatasync`) before returning `250 OK`; KumoMTA (`2026.12.14-73ab3827`) was
+tested in both its default async RocksDB mode and durable `set_force_sync(true)`
+mode.
 
-| Metric | KumoMTA | BloodMTA | Difference |
-|---|---:|---:|---:|
-| Inject throughput (msg/s) | 2,022 | **2,408** | +19% |
-| End-to-end delivery (msg/s) | 1,852 | **2,190** | +18% |
-| Burst inject latency p50 (ms) | 7.6 | **5.6** | −26% |
-| Live inject latency p95 / max (ms) | 45 / 1,779 | **5 / 5** | 9× lower p95 |
-| Burst peak RAM (MB) | 371.5 | **38.8** | 9.6× less |
-| Live steady RAM (MB) | 1,865 | **154** | 12× less |
-| Total CPU time (s) | 3.70 | **1.42** | 2.6× less |
-| CPU per email (ms) | 1.85 | **0.71** | 2.6× less |
-| Write syscalls (`syscw`) | 13,269 | **5,186** | 2.6× fewer |
-| Peak OS threads | 103 | **55** | 1.9× fewer |
+**Raw SHA-256-fingerprinted proof:** [`bench/mta/results/ryzen-5600x-paired.json`](bench/mta/results/ryzen-5600x-paired.json)
 
-KumoMTA ran with its default multi-threaded configuration (including TSA daemon
-for live steady RAM); BloodMTA ran with `workers = 4` and built-in port 25
-DSN/ARF report receivers with zero injection errors on live traffic.
+| Workload (20,000 unique msgs) | KumoMTA (default) | KumoMTA (durable sync) | **BloodMTA (durable)** | Speedup (default / sync) | Peak RAM (Blood vs Kumo) | CPU / msg (Blood vs Kumo) |
+|---|---:|---:|---:|---:|---:|---:|
+| **5 KB unsigned** | 13,481 /s | 8,296 /s | **38,278 /s** | **2.84× / 4.61×** | **29 MB** vs 442 / 503 MB | **46 µs** vs 606 / 502 µs |
+| **50 KB unsigned** | 9,273 /s | 2,730 /s | **21,281 /s** | **2.31× / 7.85×** | **54 MB** vs 770 / 1,408 MB | **142 µs** vs 914 / 723 µs |
+| **5 KB + RSA-2048 DKIM** | 7,171 /s | 6,244 /s | **11,308 /s** | **1.58× / 1.82×** | **30 MB** vs 718 / 773 MB | **833 µs** vs 1,297 / 1,242 µs |
+| **50 KB + RSA-2048 DKIM** | 5,756 /s | 2,498 /s | **9,666 /s** | **1.68× / 3.87×** | **52 MB** vs 1,352 / 1,565 MB | **908 µs** vs 1,551 / 1,502 µs |
+
+**Live production outbound on the same server (367 DKIM domains):** **154 MB**
+steady RAM vs **1,865 MB** KumoMTA + TSA (**12× less**), and **5 / 5 ms**
+p95/max HTTP injection latency vs **45 / 1,779 ms** (**9× lower p95**) with
+zero injection errors.
+
+Reproduce on any Linux host:
+
+```sh
+blood build bloodmta.main --release --opt 3 -o .blood/bloodmta
+python3 bench/mta/compare.py --bloodmta .blood/bloodmta --kumod /opt/kumomta/sbin/kumod \
+  --case 5000 --case 50000 --case 5000:dkim --case 50000:dkim \
+  --unique-bodies --messages 20000 --connections 200 --out 50 \
+  --rounds 3 --bloodmta-workers 6 --output .blood/comparison.json
+```
 
 ### Linux HTTP 201 with recoverable events
 
