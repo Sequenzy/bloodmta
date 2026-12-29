@@ -399,3 +399,7 @@ blood test
 See [Contributing](CONTRIBUTING.md) for the full suite, [Architecture](ARCHITECTURE.md)
 for recovery rules, [Features](FEATURES.md) for planned work and
 [Security](SECURITY.md) for private reporting.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
