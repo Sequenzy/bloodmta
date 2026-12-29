@@ -258,6 +258,7 @@ int64_t blodmta_rsa_verify(uint64_t key, const uint8_t *digest, size_t digest_le
     return result;
 }
 
+#ifndef blodmta_rsa_load
 /* Loads an Ed25519 private key in PEM (PKCS#8) form inside a ref-counted `rsa_key` handle
  * so it shares `blodmta_rsa_retain`, `blodmta_rsa_free`, and `KeyRing` tables uniformly.
  * Returns 256 on success, < 0 on error. */
@@ -317,7 +318,6 @@ int64_t blodmta_ed25519_sign(uint64_t key, const uint8_t *digest, size_t digest_
     return result;
 }
 
-#ifndef blodmta_rsa_load
 /* Lock-free reader-side key generation store. Each committed reload installs a
  * pre-allocated immutable reference-counted table via an infallible pointer swap
  * and retains at least RING_HISTORY recent generations PLUS any older generation
