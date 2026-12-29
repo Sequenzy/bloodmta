@@ -56,6 +56,14 @@
 #include "vendor/lua/lutf8lib.c"
 #include "vendor/lua/linit.c"
 
+/* Expose Lua 5.4's exact emergency-GC retry predicate for the bounded allocator in lua_shim.c. */
+int blodmta_lua_can_retry_gc(lua_State *L);
+int blodmta_lua_can_retry_gc(lua_State *L) {
+    if (!L) return 0;
+    global_State *g = G(L);
+    return (g != NULL && completestate(g) && !g->gcstopem) ? 1 : 0;
+}
+
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)
