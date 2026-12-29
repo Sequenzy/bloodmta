@@ -19,6 +19,18 @@
 
 #include "vendor/lua/lprefix.h"
 #include "vendor/lua/lua.h"
+#include "vendor/lua/lobject.h"
+
+/* Bound luaO_str2num scan length (normal numeric strings + padding are well under 328 bytes;
+ * Lua's own L_MAXLENNUM is 200) so multi-megabyte whitespace-padded strings cannot cause
+ * O(N) C-level scans in math.*, string arithmetic metamethods, or numeric for loops. */
+LUAI_FUNC size_t blodmta_raw_str2num(const char *s, TValue *o);
+size_t luaO_str2num(const char *s, TValue *o) {
+    size_t len = 0;
+    while (len < 328 && s[len] != '\0') len++;
+    if (len >= 328) return 0;
+    return blodmta_raw_str2num(s, o);
+}
 
 /* Core */
 #include "vendor/lua/lapi.c"
@@ -31,7 +43,9 @@
 #include "vendor/lua/lgc.c"
 #include "vendor/lua/llex.c"
 #include "vendor/lua/lmem.c"
+#define luaO_str2num blodmta_raw_str2num
 #include "vendor/lua/lobject.c"
+#undef luaO_str2num
 #include "vendor/lua/lopcodes.c"
 #include "vendor/lua/lparser.c"
 #include "vendor/lua/lstate.c"

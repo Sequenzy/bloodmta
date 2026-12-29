@@ -813,6 +813,59 @@ static void test_security_regressions(void) {
     rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
     assert(rc == -3 || rc == -4 || rc == -5);
     blodmta_lua_free(vm);
+
+    /* 22. Bounded luaO_str2num (math.tointeger, -s, numeric for) + benign string.byte(big, i) */
+    static const char s_str2num_and_byte[] =
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  assert(tonumber('   42  ') == 42)\n"
+        "  assert(math.tointeger('  -17 ') == -17)\n"
+        "  assert(-'12.5' == -12.5)\n"
+        "  local pad = string.rep(' ', 2000000) .. '.'\n"
+        "  for i = 1, 200 do assert(math.tointeger(pad) == nil) end\n"
+        "  local ok_neg = pcall(function() return -(string.rep(' ', 2000000) .. '1') end)\n"
+        "  assert(not ok_neg)\n"
+        "  local big = string.rep('A', 1000000)\n"
+        "  local sum = 0\n"
+        "  for i = 1, 50 do sum = sum + string.byte(big, i) end\n"
+        "  assert(sum == 50 * 65)\n"
+        "  return { accept = true }\n"
+        "end)\n";
+    assert(blodmta_lua_new((const uint8_t *)s_str2num_and_byte, sizeof(s_str2num_and_byte) - 1,
+                           (const uint8_t *)"s2n.lua", 7, 200000, 16 * 1024 * 1024, 250, 0,
+                           &vm, err, sizeof(err), &err_len) == 0);
+    rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+    assert(rc == 0);
+    blodmta_lua_free(vm);
+
+    /* 23. math.min strcoll DoS, string.format __tostring DoS, and string.pack c<N> padding DoS */
+    static const char *const r6_dos_cases[] = {
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local a = string.rep('a', 2000000) .. '1'\n"
+        "  local b = string.rep('a', 2000000) .. '2'\n"
+        "  local t = {}; for i = 1, 500 do t[i] = (i % 2 == 0) and a or b end\n"
+        "  math.min(table.unpack(t))\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  local big = string.rep('x', 2000000)\n"
+        "  local obj = setmetatable({}, { __tostring = function() return big end })\n"
+        "  local t = {}; for i = 1, 200 do t[i] = obj end\n"
+        "  string.format(string.rep('%.0s', 200), table.unpack(t))\n"
+        "  return { accept = true }\n"
+        "end)\n",
+        "kumo.on('smtp_server_rcpt_to', function()\n"
+        "  for i = 1, 500 do string.pack('c500000', '') end\n"
+        "  return { accept = true }\n"
+        "end)\n",
+    };
+    for (size_t idx = 0; idx < sizeof(r6_dos_cases) / sizeof(r6_dos_cases[0]); ++idx) {
+        assert(blodmta_lua_new((const uint8_t *)r6_dos_cases[idx], strlen(r6_dos_cases[idx]),
+                               (const uint8_t *)"r6.lua", 6, 200000, 16 * 1024 * 1024, 50, 0,
+                               &vm, err, sizeof(err), &err_len) == 0);
+        rc = blodmta_lua_call(vm, 1, (const uint8_t *)"{}", 2, NULL, 0, &olen, &llen);
+        assert(rc == -3 || rc == -4 || rc == -5);
+        blodmta_lua_free(vm);
+    }
 }
 
 int main(void) {
