@@ -4,11 +4,71 @@
 
 First experimental preview. Use only with local test mail.
 
+- Add opt-in [HashiCorp Vault secrets integration](docs/vault-secrets.md)
+  (`pkg/vault` pure protocol/cache + OpenSSL 3 HTTPS client): supports KV v1
+  and KV v2 secret reads, optional `X-Vault-Namespace`, token (`token_env` /
+  `token_file` with strict `0600`/`0640` checks) and lease-aware AppRole
+  authentication (`POST /v1/auth/<mount>/login` + `token/renew-self` + automatic
+  re-login), strict HTTPS with `ca_file` / SNI / SAN verification (loopback-only
+  `allow_insecure_http` opt-in), redirect refusal, bounded responses, volatile
+  zeroization and secret redaction across logs and `bloodmta check --json`,
+  TTL-bounded in-memory caching invalidated on live reload, and Vault secret
+  loading for DKIM keys (`[[dkim]]` / `dkim_files` with atomic live rotation
+  and Vault-outage rollback), TLS keys, webhook HMAC secrets and optional auth
+  headers, HTTP delivery bearer/HMAC secrets, SOCKS5 passwords, and cluster
+  Redis/transfer credentials, with zero overhead when unconfigured.
+- Add [RFC 8617 ARC verification and sealing, DMARC `rua`/`ruf` reporting, and
+  automated complaint/hard-bounce suppression](docs/arc-and-complaints.md) (off
+  by default with zero overhead when disabled): inbound ARC chain validation
+  (`i=1..50`, RSA-SHA256 & Ed25519) with `arc=pass|fail|none` in
+  `Authentication-Results`, events, and `policy.MessageContext.auth`; opt-in
+  `[[arc]]` outbound sealing (RSA & Ed25519) preserving existing DKIM
+  signatures; opt-in `arc_trusted_sealers` DMARC local-policy override; bounded
+  `[dmarc_reporting]` aggregate XML accumulation/export + `tools/dmarc_rpt.py`
+  with RFC 7489 section 7.1 external-domain `_report._dmarc.<target>` DNS
+  authorization and opt-in rate-limited header-redacted `ruf` AFRF reports;
+  durable crash-safe `[suppression]` store (`SIGKILL`-safe) with automated
+  verified-FBL and hard-bounce population, TTL expiry, O(1) intake and delivery
+  enforcement (`reject` or `drop` with explicit `suppressed` JSONL/webhook
+  events), Prometheus counters, and `/api/admin/suppression/v1` +
+  `/api/admin/dmarc-reports/v1` admin endpoints synced to `openapi.yaml`.
+- Add opt-in [inbound HAProxy PROXY protocol (v1/v2) and outbound SOCKS5
+  egress (RFC 1928/1929)](docs/proxy-protocol-socks5.md): per-listener
+  `[[proxy_protocol]]` and `[api.proxy_protocol]` with fail-closed IPv4/IPv6
+  `trusted_proxies` CIDRs, bounded header timeouts/sizes, TLV handling,
+  STARTTLS compatibility, and client/proxy metadata propagation into
+  `relay_from`, SPF, `Received:`, policy hooks, live traces, and events; plus
+  per-source `socks5_proxy_server` (`socks5://`/`socks5h://`), optional
+  `socks5_proxy_source_address`, RFC 1929 auth from env/file with secret
+  wiping, remote DNS (`ATYP=0x03`), verified STARTTLS/MTA-STS/DANE over
+  pooled tunnels, and Prometheus metrics.
+- Add bounded [email templates, per-recipient substitutions, and deferred body
+  generation](docs/templates.md) (`pkg/template`, `caps: []`, opt-in
+  `api.templates = true`). Supports a safe MiniJinja core subset (variables,
+  dotted/bracket access, defaults, conditionals, loops, safe filters, HTML
+  auto-escaping, strict step/loop/depth/AST/output limits, and strict CRLF
+  header-injection rejection), structured MIME building with attachments,
+  atomic multi-recipient personalization on `/v1/submissions`, `/v1/validate`,
+  and `/api/inject/v1` while keeping raw-body submissions on their existing
+  zero-overhead fast path, and crash-safe `BLODTPL1` deferred generation with
+  shared-suffix spool deduplication and delivery-time `on_message`, tracking
+  header, and DKIM signing.
+- Accept bounded recipient metadata on native Static injection. Expose metadata,
+  opt-in MIME bytes and verified inbound authentication to compiled policies.
+- Allow HTTP submission bodies up to 40 MiB with shared inbound reservations.
+- Deliver selected domains over HTTP(S) through the durable queue with
+  optional bearer and HMAC-SHA256 authentication. Policy
+  routing overrides and opt-in `api.suppress_dsn` use new optional envelope
+  flags. Drain those messages before downgrading. Existing envelopes remain readable.
+
 - Accept SMTP and authenticated loopback HTTP submissions. Validate requests
   and look up durable receipts by idempotency key.
 - Recover a disk-backed queue after restart, retry temporary failures and
   generate bounces. Deliver through MX records or a smart host.
 - Support STARTTLS, SMTP AUTH, DKIM, source pools and provider limits.
+- Add opt-in [MTA-STS and DANE](docs/transport-security.md) for direct MX
+  delivery, with a persistent policy cache, trusted loopback DNSSEC
+  validation, TLS session events and daily TLS-RPT export.
 - Add parallel SMTP relay workers and optional HTTP journal receipts with
   signing on delivery. [Pending HTTP responses](API.md#pending-responses)
   require explicit opt-in and client reconciliation.
@@ -120,6 +180,54 @@ First experimental preview. Use only with local test mail.
   TTL recovery, live reload via `POST /api/admin/shaping/reload/v1` and
   `SIGHUP`, active state inspection via `GET /api/admin/shaping/v1`, structured
   shaping journal events, and Prometheus shaping metrics.
+- Add [multi-node coordination](docs/multi-node.md) (`pkg/cluster`):
+  non-blocking pooled Redis shared rate limits (`[cluster.redis]`,
+  `[[cluster.throttle]]`) with `rediss://` TLS + `AUTH`, atomic Lua lease
+  batching, bounded `std.SecureMap` local caches, configurable `fail_local` and
+  `strict_hold` degraded modes surfaced in health checks and Prometheus metrics,
+  and automatic composition with `pkg/policy` and `pkg/shaping`; plus crash-safe
+  authenticated queue transfer and node drain (`POST`/`GET`/`DELETE
+  /api/admin/xfer/v1`, `POST /api/admin/xfer/cancel/v1`,
+  `POST /api/xfer/inject/v1`, `GET /api/admin/cluster/v1`) over optional HTTPS
+  `cluster.xfer_listen` with durable destination `fsync` before source removal
+  and preservation of durable metadata, `pool`, `attempts`, `due`, `received`,
+  `expires_at`, `routing_domain`, and `suppress_dsn`.
+- Add [deterministic network-failure simulation and parser fuzzing suites](docs/testing-proof.md):
+  - Loopback network-fault suite (`tests/network_faults.py`) plus deterministic
+    Blood simulations (`pkg/mta/net_fault_tests.blood`, `pkg/ossl/tls_tests.blood`,
+    `pkg/dns/resolver_tests.blood`) covering abrupt TCP resets mid-command /
+    mid-DATA / mid-BDAT / mid-HTTP / post-dot, slow byte-by-byte peers and
+    half-open stalls, partial TLS records and abrupt TLS close without
+    `close_notify`, DNS UDP timeouts / `TC=1` truncation / TCP fallback
+    failures / malformed wire replies, and temporary partitions with recovery,
+    verifying byte-exact delivery of every `250`/`201`/`200` message, zero
+    leaked partial spool records, and FD/RSS return to baseline.
+  - Curated seed corpora (`fuzz/corpus/`), Clang ASan/UBSan + libFuzzer C/FFI
+    harnesses (`fuzz/c/` for TLS, DKIM verification/PEM, and differential
+    SIMD-vs-scalar Base64 packing & CRC32C), Blood randomized mutation and
+    complexity-bound fuzz suites across every network-byte parser (`pkg/smtp`,
+    `pkg/mail`, `pkg/dns`, `pkg/server`, `pkg/webhook`, `pkg/reports`,
+    `pkg/mailauth`, `pkg/shaping`, `pkg/spool`), and a CI-runnable smoke runner
+    (`fuzz/run_smoke.py`).
+  - Fix three parser bugs found during fuzzing and auditing: guard
+    `parse_spf_record` against UTF-8 character-boundary traps on non-ASCII
+    inputs, reject `bm1.` VERP tokens containing stripped whitespace/control/UTF-8
+    bytes instead of verifying them, and bound consecutive HTTP `1xx` interim
+    responses in `webhook.ResponseParser`.
+- Add zero-downtime live configuration reload via
+  `POST /api/admin/reload/v1` and `SIGHUP`. Atomically validates and swaps
+  inline `[[dkim]]` and external `dkim_files` signing identities and RSA
+  keys (with permission checks and lock-free signing via refcounted key
+  handles), egress `[[source]]`/`[[pool]]` tables, `[limits]`, `[[provider]]`,
+  `[retry]`, `outbound_tls`, static recipient suppression lists,
+  `relay_from`, `[[auth]]`, `[api]` login/rate/token tables, per-listener
+  `[[inbound_auth]]` and `[[report_receiver]]`, `[bounce_classifier]`,
+  `[verp]`, `[tracking_header]`, `shaping_files`, and notifies compiled
+  `policy.Policy` layers via `on_reload`. Rolls back completely with HTTP
+  `422` on any parse, validation, permission, policy rejection, or
+  restart-only field change, emitting `config_reloaded` /
+  `config_reload_failed` JSONL events and Prometheus reload counters and
+  epoch gauges.
 
 A [signed outbox and inbox](docs/notifications.md)
 can exchange retained events over loopback after offline export.

@@ -19,7 +19,7 @@ pub fn outbound_reservation(max_message: u64) -> u64 {
 }
 
 priv fn can_dial(s: Server) -> bool {
-    let count = s.outbound.len() - s.free_outbound.len()
+    let count = s.outbound.len() - s.free_outbound.len() + s.delivering
     if count > 0xFF_FFFF || (s.config.max_outbound != 0 && count >= s.config.max_outbound) { return false }
     s.outbound_slot == 0 || s.config.max_outbound_bytes - s.outbound_bytes >= s.outbound_slot
 }
@@ -42,35 +42,60 @@ priv fn reserve_outbound(mut s: Server, i: u64) -> bool {
 
 /// Starts one connection to a site, at its best server.
 priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, std.sys.Clock, policy.Policy } {
-    let source = Source { name: way.source.clone(), ehlo: s.config.hostname.clone() }
-    let known = way.source.is_empty()
-    for x in s.config.sources { if x.name == way.source { source = x.clone(); known = true } }
+    let source_idx: Option<u64> = .None
+    for idx in 0..s.config.sources.len() {
+        if s.config.sources[idx].name == way.source { source_idx = .Some(idx); break }
+    }
+    let known = way.source.is_empty() || source_idx is .Some(_)
+    let ehlo = match source_idx {
+        .Some(idx) => s.config.sources[idx].ehlo.clone()
+        .None => s.config.hostname.clone()
+    }
+    let src_ipv4: Option<std.sys.Ipv4Addr> = match source_idx { .Some(idx) => s.config.sources[idx].ipv4, .None => .None }
+    let src_ipv6: Option<std.sys.Ipv6Addr> = match source_idx { .Some(idx) => s.config.sources[idx].ipv6, .None => .None }
+    let via_socks5 = source_idx is .Some(idx) && s.config.sources[idx].socks5 is .Some(_)
+    let allow_remote_dns = source_idx is .Some(idx) && s.config.sources[idx].socks5 is .Some(sc) && sc.resolve_remote && way.route.site != "smart-host"
     // The system picks our address.
-    let picks = known && source.ipv4 is .None && source.ipv6 is .None
+    let picks = known && (via_socks5 || (src_ipv4 is .None && src_ipv6 is .None))
     let targets = Vec.new<Target>()
-    for h in way.route.hosts {
+    for host_index in 0..way.route.hosts.len() {
+        let h = way.route.hosts[host_index]
+        if allow_remote_dns && !h.addresses.is_empty() && is_remote_dns_host(h.name) {
+            // Remote DNS resolution via SOCKS5 ATYP=0x03: send the MX hostname once per host.
+            let first_addr: std.sys.SocketAddr = match h.addresses[0] {
+                .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, s.config.remote_port)
+                .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, s.config.remote_port)
+            }
+            targets.push(Target { name: h.name.clone(), address: first_addr, from: .None, host_index })
+            continue
+        }
         for a in h.addresses {
             let address: std.sys.SocketAddr = match a {
                 .V4 { bits } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: bits }, s.config.remote_port)
                 .V6 { high, low } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: high, lo: low }, s.config.remote_port)
             }
-            let from: Option<std.sys.IpAddr> = if address.is_v4() {
-                if source.ipv4 is .Some(own) { .Some(.V4(own)) } else { .None }
-            } else if source.ipv6 is .Some(own) { .Some(.V6(own)) } else { .None }
-            if from is .Some(_) || picks { targets.push(Target { name: h.name.clone(), address, from }) }
+            let from: Option<std.sys.IpAddr> = if via_socks5 { .None } else if address.is_v4() {
+                if src_ipv4 is .Some(own) { .Some(.V4(own)) } else { .None }
+            } else if src_ipv6 is .Some(own) { .Some(.V6(own)) } else { .None }
+            if from is .Some(_) || picks { targets.push(Target { name: h.name.clone(), address, from, host_index }) }
         }
     }
-    let trouble = if !known { "there is no source ${source.name}" } else if targets.is_empty() && !picks { "source ${source.name} has no address of the kind that the server has" } else { "" }
+    let trouble = if !known { "there is no source ${way.source}" } else if targets.is_empty() && !picks { "source ${way.source} has no address of the kind that the server has" } else { "" }
     let place = s.free_outbound.pop() ?? s.outbound.len()
     let link = new_link(-1, 0, 0)
     link.live = false
     let started = now_ms()
     let fresh = Outbound {
-        link, client: smtp.Client.new("", .Off, false), ehlo: source.ehlo.clone(), site, targets, at: 0, dialing: false,
+        link, client: smtp.Client.new("", .Off, false), ehlo, site, targets, security: way.route.security.clone(), at: 0, dialing: false,
         ready: false, plain: false, tls: way.tls, flight: .None, carried: 0, most: way.per_connection,
         idle_timeout_ms: way.idle_timeout_ms, started_ms: started, phase_ms: started, resume_ms: 0, trouble,
     }
     if place == s.outbound.len() { s.outbound.push(fresh) } else { s.outbound[place] = fresh }
+    if source_idx is .Some(idx) && s.config.sources[idx].socks5 is .Some(socks_cfg) {
+        set_socks5_slot(mut s, place, move socks_cfg.clone(), allow_remote_dns)
+    } else if !s.socks5_slots.is_empty() {
+        clear_socks5_slot(mut s, place)
+    }
     if s.outbound_slot != 0 { charge_outbound(mut s, place, s.outbound_slot) }
     dial_next(mut s, place, started)
 }
@@ -78,19 +103,59 @@ priv fn dial_site(mut s: Server, site: u32, way: mta.Way) needs { spool.Hardware
 /// Tries the targets from `at` on until one starts to connect. When none is left, the site is
 /// down.
 priv fn dial_next(mut s: Server, i: u64, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
+    if s.outbound[i].draining {
+        s.engine.connect_cancelled(s.outbound[i].site)
+        free_outbound(mut s, i)
+        return
+    }
     while s.outbound[i].at < s.outbound[i].targets.len() {
-        let target = s.outbound[i].targets[s.outbound[i].at].address
-        let raw = start_dial(target, s.outbound[i].targets[s.outbound[i].at].from) catch {
-            peer.CannotDial { why } => { note_trouble(mut s, i, why); next_target(mut s, i); continue }
+        let at = s.outbound[i].at
+        let target = s.outbound[i].targets[at].address
+        if !s.outbound[i].security.is_empty() {
+            let p = s.outbound[i].security[s.outbound[i].targets[at].host_index]
+            if !p.blocked.is_empty() {
+                let result = p.failure.clone()
+                note_trouble(mut s, i, p.blocked.clone())
+                record_tls(mut s, i, result, now)
+                let host = s.outbound[i].targets[at].host_index
+                while s.outbound[i].at < s.outbound[i].targets.len() && s.outbound[i].targets[s.outbound[i].at].host_index == host {
+                    next_target(mut s, i)
+                }
+                continue
+            }
+        }
+        let use_socks = !s.socks5_slots.is_empty() && has_socks5_config(s, i)
+        let dial_addr = target
+        let dial_from = s.outbound[i].targets[s.outbound[i].at].from
+        let dial_timeout = DIAL_MS
+        if use_socks {
+            if s.socks5_slots[i].config is .Some(sc) {
+                dial_addr = sc.server
+                dial_from = sc.source_address
+                dial_timeout = sc.timeout_ms
+            }
+        }
+        let raw = start_dial(dial_addr, dial_from) catch {
+            peer.CannotDial { why } => {
+                if use_socks {
+                    s.socks5_failed += 1
+                    note_trouble(mut s, i, "SOCKS5 proxy: $why")
+                    s.outbound[i].at = s.outbound[i].targets.len()
+                    break
+                }
+                note_trouble(mut s, i, why)
+                next_target(mut s, i)
+                continue
+            }
         }
         s.serial = s.serial.wrapping_add(1)
-        s.outbound[i].link = new_link(raw, s.serial, now + DIAL_MS)
+        s.outbound[i].link = new_link(raw, s.serial, now + dial_timeout)
         s.outbound[i].link.writing = true
-        let mode: smtp.TlsMode = match s.outbound[i].tls {
+        let mode: smtp.TlsMode = if mandatory(s.outbound[i]) { .Required } else { match s.outbound[i].tls {
             .Off => .Off
             .Opportunistic => if s.outbound[i].plain { .Off } else { .Opportunistic }
             .Required | .Verified => .Required
-        }
+        } }
         s.outbound[i].client = smtp.Client.new(s.outbound[i].ehlo, mode, false)
         // Both cases become writable at once or later, and `connect_finish` tells how it went.
         s.outbound[i].dialing = true
@@ -121,14 +186,23 @@ priv fn free_outbound(mut s: Server, i: u64) {
     // even if this slot is reused in the meantime.
     if s.outbound[i].sealing { s.outbound[i].held_bytes = 0 }
     else if s.outbound_slot != 0 { charge_outbound(mut s, i, 0) }
+    if !s.socks5_slots.is_empty() { clear_socks5_slot(mut s, i) }
     s.outbound[i].targets = []
+    s.outbound[i].security = []
     s.outbound[i].client = smtp.Client.new("", .Off, false)
     s.free_outbound.push(i)
+}
+
+priv fn mandatory(c: Outbound) -> bool {
+    if c.security.is_empty() || c.at >= c.targets.len() { return false }
+    let p = c.security[c.targets[c.at].host_index]
+    p.require_tls || p.verify
 }
 
 /// Moves on to the next server, which gets its own chance to use TLS.
 priv fn next_target(mut s: Server, i: u64) {
     s.outbound[i].at += 1
+    s.outbound[i].reported = false
     s.outbound[i].plain = false
 }
 
@@ -148,14 +222,43 @@ priv fn peer_address(s: Server, i: u64) -> str {
     if c.at < c.targets.len() { format_sockaddr(c.targets[c.at].address) } else { "" }
 }
 
+/// Ends an outbound connection that failed during SOCKS5 dial or handshake,
+/// recording trouble against the valid target index (without mislabeling as MTA-STS/DANE)
+/// before either failing over to the next target or skipping remaining targets.
+priv fn fail_socks5_outbound(mut s: Server, i: u64, why: str, skip_rest: bool, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
+    if !s.outbound[i].link.live { return }
+    if s.trace_out > 0 { trace_outbound_event(mut s, i, "Closed", why, now) }
+    close_link(mut s.outbound[i].link, mut s.poller)
+    note_trouble(mut s, i, why)
+    if skip_rest {
+        s.outbound[i].at = s.outbound[i].targets.len()
+    } else {
+        next_target(mut s, i)
+    }
+    dial_next(mut s, i, now)
+}
+
 /// The connection is gone, or must go. What it carried is sorted out.
 priv fn lose_outbound(mut s: Server, i: u64, why: str, now: u64) needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls, peer.Peers, policy.Policy } {
     if !s.outbound[i].link.live { return }
     if s.trace_out > 0 { trace_outbound_event(mut s, i, "Closed", why, now) }
     close_link(mut s.outbound[i].link, mut s.poller)
     if !s.outbound[i].ready {
-        note_trouble(mut s, i, why)
-        let retry_plain = s.outbound[i].client.tls_failed() && s.outbound[i].tls == .Opportunistic && !s.outbound[i].plain
+        if s.outbound[i].draining {
+            s.engine.connect_cancelled(s.outbound[i].site)
+            free_outbound(mut s, i)
+            return
+        }
+        let strict = mandatory(s.outbound[i])
+        if !s.outbound[i].security.is_empty() && (s.outbound[i].client.tls_failed() || why.contains("TLS")) {
+            record_tls(mut s, i, tls_category(why), now)
+        }
+        if strict {
+            let c = s.outbound[i]
+            let name = if c.security[c.targets[c.at].host_index].verify { "MTA-STS" } else { "DANE" }
+            note_trouble(mut s, i, "$name: $why")
+        } else { note_trouble(mut s, i, why) }
+        let retry_plain = !strict && s.outbound[i].client.tls_failed() && s.outbound[i].tls == .Opportunistic && !s.outbound[i].plain
         if retry_plain { s.outbound[i].plain = true } else { next_target(mut s, i) }
         dial_next(mut s, i, now)
         return
@@ -186,10 +289,30 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
             std.sys.Net.connect_finish(f) catch { std.sys.IoError { kind, .. } => problem = "cannot connect: ${kind.message()}" }
             true
         }
-        if !problem.is_empty() { lose_outbound(mut s, i, problem, now); return }
+        if !problem.is_empty() {
+            if !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
+                s.socks5_failed += 1
+                fail_socks5_outbound(mut s, i, "SOCKS5 proxy: $problem", true, now)
+                return
+            }
+            lose_outbound(mut s, i, problem, now)
+            return
+        }
         s.outbound[i].dialing = false
+        if s.outbound[i].draining {
+            lose_outbound(mut s, i, "draining", now)
+            return
+        }
+        if !s.socks5_slots.is_empty() && has_socks5_config(s, i) {
+            let _ = begin_socks5_handshake(mut s, i, now)
+            return
+        }
         s.outbound[i].link.deadline_ms = now + REPLY_MS
         if s.trace_out > 0 { trace_outbound_event(mut s, i, "Connected", "", now) }
+    }
+    if !s.socks5_slots.is_empty() && is_socks5_handshaking(s, i) {
+        handle_outbound_socks5(mut s, i, ev, now)
+        return
     }
     if (ev.error || ev.hangup) && !ev.readable { lose_outbound(mut s, i, "connection lost", now); return }
     // If both directions are ready the reply arrived BEFORE this write. A premature 250
@@ -220,6 +343,13 @@ priv fn outbound_event(mut s: Server, i: u64, ev: std.sys.PollEvent) needs { spo
             return
         }
         .Secured => {
+            if !s.outbound[i].security.is_empty() && s.outbound[i].link.tls is .Some(id) {
+                let status = match try secure.Tls.verdict(id) {
+                    .Ok(_) => "success"
+                    .Err(e) => tls_category(e.why)
+                }
+                record_tls(mut s, i, status, now)
+            }
             let from = if s.trace_out > 0 { s.outbound[i].link.out.len() } else { 0 }
             s.outbound[i].client.tls_started(mut s.outbound[i].link.out)
             if s.trace_out > 0 {
@@ -298,7 +428,15 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
                 let name = server_name(s, i)
                 // A name that is not one cannot be asked for, and cannot be verified either.
                 let host = if dns.is_host_name(name) { name } else { "" }
-                if !secure_link(mut s.outbound[i].link, true, host, s.outbound[i].tls == .Verified) {
+                let c = s.outbound[i]
+                let verify = c.tls == .Verified
+                let policy: Option<dns.TransportPolicy> = .None
+                if !c.security.is_empty() {
+                    let p = c.security[c.targets[c.at].host_index]
+                    verify = verify || p.verify
+                    policy = .Some(p.clone())
+                }
+                if !start_secure(mut s.outbound[i].link, true, host, verify, policy) {
                     lose_outbound(mut s, i, s.outbound[i].link.problem.clone(), now)
                     return
                 }
@@ -307,7 +445,7 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
             .Ready => if !next_message(mut s, i, now, std.mem.replace(mut spare, std.bytes.Bytes.new())) { break }
             .SendBody => {
                 s.outbound[i].promoted = false
-                if s.config.worker != 0 && !s.stopping && !resuming && s.outbound[i].carried < s.outbound[i].most &&
+                if s.config.worker != 0 && !s.stopping && !s.outbound[i].draining && !resuming && s.outbound[i].carried < s.outbound[i].most &&
                     s.engine.backlogged(s.outbound[i].site, s.paused.len()) &&
                     is_flushed(s.outbound[i].link) && s.outbound[i].flight is .Some(here) &&
                     s.outbound[i].client.can_follow(here.bytes.view_range(here.body_from, here.bytes.len())) {
@@ -382,12 +520,17 @@ priv fn pump_outbound(mut s: Server, i: u64, now: u64) needs { spool.Hardware, s
 priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Bytes) -> bool needs { spool.Hardware, std.sys.Fs, std.sys.Net, std.sys.Poll, secure.Tls } {
     let site = s.outbound[i].site
     if !s.outbound[i].ready {
+        if !s.outbound[i].security.is_empty() && s.outbound[i].link.tls is .None {
+            record_tls(mut s, i, "starttls-not-supported", now)
+        }
         s.outbound[i].ready = true
+        if !s.socks5_slots.is_empty() { wipe_socks5_credentials(mut s, i) }
         s.outbound[i].phase_ms = now
         s.total_out_connections += 1
         s.engine.connected(site)
     }
-    let quit = s.stopping || s.outbound[i].carried >= s.outbound[i].most
+    let quit = s.stopping || s.outbound[i].draining || s.outbound[i].carried >= s.outbound[i].most ||
+        (!s.outbound[i].security.is_empty() && !s.engine.current_policy(site, s.outbound[i].security))
     // Even with a full signer queue, let an empty site reach its idle
     // deadline instead of rearming a one-millisecond signing wait forever.
     if !quit && s.sealing >= MAX_SEALS && s.engine.has_ready(site) {
@@ -404,34 +547,67 @@ priv fn next_message(mut s: Server, i: u64, now: u64, move spare: std.bytes.Byte
         return false
     }
     if !quit && reserve_outbound(mut s, i) {
-        match s.engine.take_reusing(site, now, move spare) {
-            .Send { message } => { send_envelope(mut s, i, move message, now); return true }
-            .Sign { job } => {
+        let check_supp = s.suppression is .Some(_) && s.config.suppression_check_on_delivery()
+        let suppressed_in_turn = 0u64
+        loop {
+            if suppressed_in_turn >= MAX_DELIVERY_SUPPRESS_BATCH {
                 s.outbound[i].idle_until_ms = 0
-                s.outbound[i].sealing = true
-                s.sealing += 1
-                s.seals.push(Seal { socket: Waiting { at: i, serial: s.outbound[i].link.serial }, job: move job })
+                s.outbound[i].resume_ms = now + 1
+                s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
                 return false
             }
-            .Wait { until_ms } => {
-                let max_hold = if s.outbound[i].idle_timeout_ms > 0 {
-                    std.num.min(HOLD_MS, s.outbound[i].idle_timeout_ms.to_u64())
-                } else { HOLD_MS }
-                if until_ms <= now + max_hold {
+            match s.engine.take_reusing(site, now, std.mem.replace(mut spare, std.bytes.Bytes.new())) {
+                .Send { message } => {
+                    if check_supp {
+                        if s.suppression is .Some(supp) && supp.check(message.message.recipient, now) is .Some(entry) {
+                            supp.record_hit("delivery")
+                            s.engine.suppress(move message, entry.reason, entry.source, seconds(now))
+                            suppressed_in_turn += 1
+                            continue
+                        }
+                    }
+                    send_envelope(mut s, i, move message, now)
+                    return true
+                }
+                .Sign { job } => {
+                    if check_supp {
+                        if s.suppression is .Some(supp) && supp.check(job.recipient(), now) is .Some(entry) {
+                            supp.record_hit("delivery")
+                            s.engine.suppress_unsigned(move job, entry.reason, entry.source, seconds(now))
+                            suppressed_in_turn += 1
+                            continue
+                        }
+                    }
                     s.outbound[i].idle_until_ms = 0
-                    s.outbound[i].resume_ms = until_ms
-                    s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
+                    s.outbound[i].sealing = true
+                    s.sealing += 1
+                    s.seals.push(Seal { socket: Waiting { at: i, serial: s.outbound[i].link.serial }, job: move job })
                     return false
                 }
-            }
-            .Empty => if s.config.worker != 0 || s.config.reuse_relay {
-                // In relay mode the next commit goes to this same smart
-                // host. Reuse an idle connection across short batch gaps.
-                if s.outbound[i].idle_until_ms == 0 { s.outbound[i].idle_until_ms = now + 50 }
-                if now < s.outbound[i].idle_until_ms {
-                    s.outbound[i].resume_ms = s.outbound[i].idle_until_ms
-                    s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
-                    return false
+                .Wait { until_ms } => {
+                    let max_hold = if s.outbound[i].idle_timeout_ms > 0 {
+                        std.num.min(HOLD_MS, s.outbound[i].idle_timeout_ms.to_u64())
+                    } else { HOLD_MS }
+                    if until_ms <= now + max_hold {
+                        s.outbound[i].idle_until_ms = 0
+                        s.outbound[i].resume_ms = until_ms
+                        s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
+                        return false
+                    }
+                    break
+                }
+                .Empty => {
+                    if s.config.worker != 0 || s.config.reuse_relay {
+                        // In relay mode the next commit goes to this same smart
+                        // host. Reuse an idle connection across short batch gaps.
+                        if s.outbound[i].idle_until_ms == 0 { s.outbound[i].idle_until_ms = now + 50 }
+                        if now < s.outbound[i].idle_until_ms {
+                            s.outbound[i].resume_ms = s.outbound[i].idle_until_ms
+                            s.paused.push(Waiting { at: i, serial: s.outbound[i].link.serial })
+                            return false
+                        }
+                    }
+                    break
                 }
             }
         }

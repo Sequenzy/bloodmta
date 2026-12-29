@@ -278,6 +278,54 @@ pub fn Scheduler.bind(mut s: Scheduler, queue: u32, site: str, limits: Limits, u
     id
 }
 
+/// Expires a queue's cached site binding so the next [[Scheduler.bind]] re-evaluates
+/// its site key, provider group membership, and limits immediately.
+pub fn Scheduler.expire_binding(mut s: Scheduler, queue: u32) {
+    if queue.to_u64() < s.queues.len() { s.queues[queue.to_u64()].bound_until = 0 }
+}
+
+/// DNS binding expiration timestamp (Unix seconds) for `queue`, or `0` if unbound.
+pub fn Scheduler.queue_bound_until(s: Scheduler, queue: u32) -> u32 {
+    if queue.to_u64() < s.queues.len() { s.queues[queue.to_u64()].bound_until } else { 0 }
+}
+
+/// Restores a queue's DNS binding expiration timestamp (Unix seconds) after a live rebind.
+pub fn Scheduler.set_bound_until(mut s: Scheduler, queue: u32, until: u32) {
+    if queue.to_u64() < s.queues.len() { s.queues[queue.to_u64()].bound_until = until }
+}
+
+/// Detaches a queue from its bound site back to site 0 (unresolved), preserving ready,
+/// delayed, paused/held, and in-flight resolving state so fresh resolution runs before
+/// any subsequent delivery.
+pub fn Scheduler.unbind(mut s: Scheduler, queue: u32) {
+    if queue.to_u64() >= s.queues.len() { return }
+    let q = s.queues[queue.to_u64()]
+    if q.site == 0 { return }
+    s.queues[queue.to_u64()].bound_until = 0
+    if q.place == .Resolving {
+        if !q.paused {
+            s.sites[q.site.to_u64()].ready -= q.ready
+            s.sites[0].ready += q.ready
+        }
+        s.queues[queue.to_u64()].site = 0
+        return
+    }
+    unlist(mut s, queue)
+    move_queue(mut s, queue, 0)
+}
+
+/// Site currently bound to `queue`, or `0` if unresolved.
+pub fn Scheduler.queue_site(s: Scheduler, queue: u32) -> u32 {
+    if queue.to_u64() < s.queues.len() { s.queues[queue.to_u64()].site } else { 0 }
+}
+
+/// Whether at least one queue is currently bound to `site`.
+pub fn Scheduler.site_has_queues(s: Scheduler, site: u32) -> bool {
+    if site == 0 || site.to_u64() >= s.sites.len() { return false }
+    for q in s.queues { if q.site == site { return true } }
+    false
+}
+
 /// Puts a site in a group, on top of its own limits. All sites of a group together stay within the
 /// group's limits: those of its first call count, and its backoff is not used. Call it right after
 /// [[Scheduler.bind]]. A site stays in its first group.
@@ -318,12 +366,14 @@ priv fn faster_rate(a: Rate, b: Rate) -> Rate {
 }
 
 /// Recomputes a provider group's effective limits from its configured baseline and
-/// all member sites so runtime overrides can raise limits and cleanly restore them.
+/// active member sites (sites with at least one bound queue) so detached or draining
+/// historical sites cannot preserve obsolete higher limits.
 priv fn reconcile_group(mut s: Scheduler, group: u32) {
     let base = s.groups[group.to_u64()].base
     let target = base
     for i in 1..s.sites.len() {
         if s.sites[i].group != group { continue }
+        if !s.site_has_queues(i.to_u32()) { continue }
         let m = s.sites[i].meter.limits
         if m.max_connections > target.max_connections { target.max_connections = m.max_connections }
         target.connect_rate = faster_rate(m.connect_rate, target.connect_rate)
@@ -356,6 +406,61 @@ pub fn Scheduler.update_site_limits(mut s: Scheduler, site: u32, limits: Limits)
     let group = s.sites[site.to_u64()].group
     if group != NIL { reconcile_group(mut s, group) }
     seek(mut s, site)
+}
+
+/// Updates the configured baseline limits for the provider group containing `site`
+/// during a live configuration reload, then reconciles effective group limits.
+pub fn Scheduler.update_group_base(mut s: Scheduler, site: u32, base: Limits) {
+    if site == 0 || site.to_u64() >= s.sites.len() { return }
+    let group = s.sites[site.to_u64()].group
+    if group == NIL { return }
+    s.groups[group.to_u64()].base = base
+    reconcile_group(mut s, group)
+}
+
+/// Updates the configured baseline limits for every group belonging to `provider_name`
+/// (independent of whether any queue currently has an active DNS binding) and reconciles
+/// effective group limits.
+pub fn Scheduler.update_provider_groups(mut s: Scheduler, provider_name: str, base: Limits) {
+    if provider_name.is_empty() { return }
+    let suffix = "\n$provider_name"
+    let matched = Vec.new<u32>()
+    for key in s.group_names.keys_view() {
+        if !key.contains("\nmx:\n") && key.ends_with(suffix) {
+            if s.group_names.get_cloned(key) is .Some(gid) { matched.push(gid) }
+        }
+    }
+    for gid in matched {
+        s.groups[gid.to_u64()].base = base
+        for i in 1..s.sites.len() {
+            if s.sites[i].group == gid && !s.site_has_queues(i.to_u32()) {
+                let own = Limits { connect_rate: Rate {}, message_rate: Rate {}, ..base }
+                set_limits(mut s, i.to_u32(), own)
+            }
+        }
+        reconcile_group(mut s, gid)
+    }
+}
+
+/// Updates the configured baseline limits for every MTA-STS/DANE shared MX group
+/// (`"$source\nmx:\n$site"`) during a live `[limits]` reload and reconciles effective
+/// group limits for both active and detached/draining member sites.
+pub fn Scheduler.update_mx_groups(mut s: Scheduler, base: Limits) {
+    let matched = Vec.new<u32>()
+    for key in s.group_names.keys_view() {
+        if key.contains("\nmx:\n") {
+            if s.group_names.get_cloned(key) is .Some(gid) { matched.push(gid) }
+        }
+    }
+    for gid in matched {
+        s.groups[gid.to_u64()].base = base
+        for i in 1..s.sites.len() {
+            if s.sites[i].group == gid && !s.site_has_queues(i.to_u32()) {
+                set_limits(mut s, i.to_u32(), base)
+            }
+        }
+        reconcile_group(mut s, gid)
+    }
 }
 
 /// Lets a parked site ask again as soon as its pause, if any, is over.
@@ -463,7 +568,12 @@ pub fn Scheduler.connect(mut s: Scheduler, now_ms: u64) -> Option<u32> {
 priv fn count_closed(mut s: Scheduler, site: u32) {
     s.sites[site.to_u64()].meter.open -= 1
     let group = s.sites[site.to_u64()].group
-    if group != NIL { s.groups[group.to_u64()].meter.open -= 1 }
+    if group != NIL {
+        s.groups[group.to_u64()].meter.open -= 1
+        if s.sites[site.to_u64()].meter.open == 0 && !s.site_has_queues(site) {
+            reconcile_group(mut s, group)
+        }
+    }
     // The others in the group were here first.
     call_next(mut s, group)
     seek(mut s, site)
@@ -477,6 +587,19 @@ pub fn Scheduler.connected(mut s: Scheduler, site: u32) {
     if s.sites[site.to_u64()].paused_until == 0 { return }
     s.sites[site.to_u64()].paused_until = 0
     unpark(mut s, site)
+}
+
+/// Releases a pending dial slot cancelled by live-reload draining without applying
+/// backoff or declaring the site unreachable.
+pub fn Scheduler.connect_cancelled(mut s: Scheduler, site: u32) {
+    s.sites[site.to_u64()].starting -= 1
+    return_visit(mut s.sites[site.to_u64()].meter)
+    let group = s.sites[site.to_u64()].group
+    if group != NIL && s.groups[group.to_u64()].meter.limits.message_rate.count > 0 {
+        return_visit(mut s.groups[group.to_u64()].meter)
+        unpark_group(mut s, group)
+    }
+    count_closed(mut s, site)
 }
 
 /// The connection could not be made, or was refused before any message. The site rests.
@@ -512,6 +635,40 @@ pub fn Scheduler.drain_site(mut s: Scheduler, site: u32) -> Vec<Dropped> {
 
 /// A connection that was up is closed.
 pub fn Scheduler.closed(mut s: Scheduler, site: u32) { count_closed(mut s, site) }
+
+/// Closes a connection to `site` and parks it until `until_ms` instead of pushing
+/// back onto `hungry` (used when an immediate `take` returned `.Wait`, e.g. HTTP delivery
+/// gated by a shared message-rate throttle).
+pub fn Scheduler.closed_and_park(mut s: Scheduler, site: u32, until_ms: u64) {
+    s.sites[site.to_u64()].meter.open -= 1
+    let group = s.sites[site.to_u64()].group
+    if group != NIL { s.groups[group.to_u64()].meter.open -= 1 }
+    call_next(mut s, group)
+    if site == 0 || !wants_connection(s.sites[site.to_u64()]) { return }
+    let target = std.num.max(s.sites[site.to_u64()].paused_until, until_ms)
+    if s.sites[site.to_u64()].seeking {
+        // Remove any duplicate entry from `hungry` so `connect` does not re-pop it immediately.
+        let n = s.hungry.len()
+        for _ in 0..n {
+            if s.hungry.pop_front() is .Some(id) && id != site {
+                s.hungry.push_back(id)
+            }
+        }
+        // If already parked, do not duplicate in the heap.
+        for i in 0..s.parked.len() {
+            if s.parked[i].site == site {
+                if target < s.parked[i].until {
+                    s.parked[i].until = target
+                    heap_raise(mut s.parked, i)
+                }
+                return
+            }
+        }
+    }
+    s.sites[site.to_u64()].seeking = true
+    s.parkings += 1
+    heap_push(mut s.parked, Parked { until: target, order: s.parkings, site })
+}
 
 /// The next message for a connection to `site`. Queues take turns, so one sender's backlog
 /// does not hold up another's mail.
@@ -589,6 +746,93 @@ priv fn heap_pop(mut h: Vec<Parked>) -> Parked {
         i = child
     }
     top
+}
+
+/// Pre-flight result before popping a message from `site` when an external shared throttle is active.
+@derive(Copy, Eq, Show)
+pub enum TakeReady {
+    Ready { queue: u32 },
+    Wait { until_ms: u64 },
+    Empty,
+}
+
+/// Checks whether `site` has a ready message and local message-rate capacity right now,
+/// without spending any local rate tokens or popping a queue item.
+pub fn Scheduler.check_take(s: Scheduler, site: u32, now_ms: u64) -> TakeReady {
+    let queue = s.sites[site.to_u64()].first
+    if queue == NIL { return .Empty }
+    let own = s.sites[site.to_u64()].meter
+    let group = s.sites[site.to_u64()].group
+    let until_ms = bucket_wait(own.messages, own.limits.message_rate, now_ms) ?? 0
+    if group != NIL {
+        let shared = s.groups[group.to_u64()].meter
+        until_ms = std.num.max(until_ms, bucket_wait(shared.messages, shared.limits.message_rate, now_ms) ?? 0)
+    }
+    if until_ms > now_ms { return .Wait { until_ms } }
+    .Ready { queue }
+}
+
+/// Rotates the head ready queue of `site` to the back of its turn list so another
+/// unthrottled queue on a rolled-up site can advance. Returns `true` if another
+/// distinct ready queue is now at the head.
+pub fn Scheduler.rotate_site_queue(mut s: Scheduler, site: u32) -> bool {
+    let first = s.sites[site.to_u64()].first
+    if first == NIL || s.queues[first.to_u64()].next == NIL { return false }
+    unlist(mut s, first)
+    list_queue(mut s, first)
+    true
+}
+
+/// Like [[Scheduler.connect]], checking an external non-blocking gate (for example a shared
+/// Redis connection-rate throttle) before spending a local connection slot or rate token.
+pub fn Scheduler.connect_gated(mut s: Scheduler, now_ms: u64, gate: |u32| -> Option<u64>) -> Option<u32> {
+    while s.parked.len() > 0 && s.parked[0].until <= now_ms {
+        let site = heap_pop(mut s.parked).site
+        s.hungry.push_back(site)
+    }
+    while s.hungry.pop_front() is .Some(site) {
+        let group = s.sites[site.to_u64()].group
+        s.sites[site.to_u64()].seeking = false
+        if !wants_connection(s.sites[site.to_u64()]) { call_next(mut s, group); continue }
+        let until = std.num.max(s.sites[site.to_u64()].paused_until, connect_time(s.sites[site.to_u64()].meter, now_ms))
+        if group != NIL && until <= now_ms {
+            let m = s.groups[group.to_u64()].meter
+            if m.open >= m.limits.max_connections {
+                s.sites[site.to_u64()].seeking = true
+                s.groups[group.to_u64()].blocked.push_back(site)
+                continue
+            }
+            until = connect_time(m, now_ms)
+        }
+        if until <= now_ms {
+            if gate(site) is .Some(shared_until) && shared_until > now_ms {
+                until = shared_until
+            } else {
+                count_connection(mut s.sites[site.to_u64()].meter, now_ms)
+                if group != NIL { count_connection(mut s.groups[group.to_u64()].meter, now_ms) }
+                s.sites[site.to_u64()].starting += 1
+                seek(mut s, site)
+                return .Some(site)
+            }
+        }
+        s.sites[site.to_u64()].seeking = true
+        s.parkings += 1
+        heap_push(mut s.parked, Parked { until, order: s.parkings, site })
+        call_next(mut s, group)
+    }
+    .None
+}
+
+/// Wakes parked sites whose pause has ended (for example when an async Redis lease arrives early).
+pub fn Scheduler.unpark_ready(mut s: Scheduler) {
+    for i in 0..s.parked.len() {
+        let site = s.parked[i].site
+        let until = s.sites[site.to_u64()].paused_until
+        if until < s.parked[i].until {
+            s.parked[i].until = until
+            heap_raise(mut s.parked, i)
+        }
+    }
 }
 
 /// Whether work would remain after filling available connection slots.

@@ -44,9 +44,9 @@ Every `kumod` HTTP endpoint from KumoMTA 2026.12.14 compared with BloodMTA:
 | `POST /api/admin/spool-compact/v1` | Not implemented | Compaction runs automatically in the spool loop. |
 | `GET /api/admin/memory/stats` | Not implemented | Use Prometheus buffer gauges on `GET /metrics`. |
 | `GET /api/admin/task-dump` | Not implemented | Not applicable to BloodMTA’s event-loop runtime. |
-| `POST /api/admin/xfer/v1` | Out of scope | Moving queued mail between servers is out of scope. |
-| `POST /api/admin/xfer/cancel/v1` | Out of scope | Moving queued mail between servers is out of scope. |
-| `POST /api/xfer/inject/v1` | Out of scope | Moving queued mail between servers is out of scope. |
+| `POST /api/admin/xfer/v1` | Implemented | Initiates crash-safe queue transfer or node drain (`drain_all`, `stop_intake`, or filtered by `campaign`, `tenant`, `domain`, `routing_domain`, `queue_names`). `GET` lists transfer jobs with live progress. See [multi-node.md](multi-node.md). |
+| `POST /api/admin/xfer/cancel/v1` | Implemented | Cancels an active transfer job by `{"id":"<uuid>"}` (also supported via `DELETE /api/admin/xfer/v1`). Unconfirmed messages stay durable on source. See [multi-node.md](multi-node.md). |
+| `POST /api/xfer/inject/v1` | Implemented | Authenticated peer transfer endpoint (`cluster.xfer_token_sha256`, `BLODXFR1` binary or JSON with `body_base64`) on `cluster.xfer_listen` (HTTPS) or loopback `api.port`. Commits (`fsync`) before `200 OK` and deduplicates by `xfer_id`. See [multi-node.md](multi-node.md). |
 | `POST /api/inject/v1` | Implemented (opt-in) | Raw Static MIME injection with journal receipt replay when `api.kumo_static = true` and `api.journal_receipts = true`; see [kumo-native.md](kumo-native.md) and [kumo-static.md](kumo-static.md). |
 
 Unsupported or unknown fields on every implemented endpoint fail closed with
@@ -459,8 +459,7 @@ label rebinds and pool/routing-domain rebinds.
 
 Remaining differences from full KumoMTA: no Lua rebind hooks, no arbitrary
 message metadata keys beyond `campaign`/`tenant`/`egress_pool`/`routing_domain`,
-no cross-node queue transfers (`xfer`), no automatic shaping controls, no
-active connection termination (`abort-ready-q-conn`), no `/metrics.json`
+no active connection termination (`abort-ready-q-conn`), no `/metrics.json`
 and no multi-worker queue controls. A crash can lose stdout events; use
 [retained journals](event-atomicity.md) to recover committed delivery
 decisions and keep a separate audit trail of admin actions.

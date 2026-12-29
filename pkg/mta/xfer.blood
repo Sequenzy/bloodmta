@@ -1,0 +1,312 @@
+/// Crash-safe queue transfer and node drain support in `pkg/mta`.
+///
+/// Core durability invariant:
+/// - Source withdraws a message from its in-memory `Scheduler` (preventing concurrent local
+///   delivery) while keeping it 100% live on disk in `Store`.
+/// - Destination stages the transferred message with its exact envelope metadata, pool,
+///   retry count (`attempts`), `due` timestamp, `received`, `expires_at`, and optional
+///   `routing_domain`, and commits (`fsync`) BEFORE returning confirmation.
+/// - Source calls [[Engine.finish_transferred]] ONLY after receiving durable confirmation.
+///   On error, timeout, cancellation, or crash, the message stays durable on source and is
+///   restored to the source scheduler via [[Engine.restore_transferred]].
+namespace mta
+
+/// A message withdrawn from the source scheduler and loaded for peer transfer.
+pub struct XferItem {
+    pub token: u32
+    pub queue: u32
+    pub id: u64
+    pub due: u32
+    pub attempts: u16
+    pub expires_at: u32
+    pub envelope: mail.Envelope
+    pub routing_domain: str
+    pub bytes: std.bytes.Bytes
+    pub body_from: u64
+    /// Set when the message is a v6 sign-on-delivery record that must be signed before transfer.
+    pub unsigned: Option<Unsigned>
+}
+
+/// Counts queued messages matching `sel` (or all queues when `drain_all` is true).
+pub fn Engine.matching_queued_count(e: Engine, sel: Selection, drain_all: bool) -> u64 {
+    if drain_all {
+        let (waiting, ready) = e.scheduler.counts()
+        return waiting + ready
+    }
+    if !e.settings.queue_admin { return 0 }
+    let total = 0u64
+    for i in 0..e.admin.names.len() {
+        if !matches(e.admin.names[i], sel) { continue }
+        let (delayed, ready) = e.scheduler.queue_counts(i.to_u32())
+        total += delayed + ready
+    }
+    total
+}
+
+/// Withdraws up to `limit` scheduled messages from matching queues without touching disk.
+/// Every returned token MUST either be finished after durable destination confirmation
+/// ([[Engine.finish_transferred]]) or returned to the scheduler ([[Engine.restore_transferred]]).
+pub fn Engine.withdraw_for_xfer(mut e: Engine, sel: Selection, drain_all: bool, limit: u64) -> Vec<queue.Scheduled> {
+    if limit == 0 || (e.settings.event_journal_bytes != 0 && e.pipeline_failed()) { return [] }
+    if drain_all { return e.scheduler.withdraw_all(limit) }
+    if !e.settings.queue_admin { return [] }
+    let mask = selection(e, sel)
+    e.scheduler.withdraw(mask, limit)
+}
+
+/// Outcome of loading a withdrawn message for peer transfer.
+pub enum XferLoad {
+    Loaded { item: XferItem },
+    Gone,
+    Unreadable,
+}
+
+/// Loads a withdrawn message from disk for peer transfer, applying effective admin label
+/// overrides and computing its exact expiry deadline.
+pub fn Engine.load_for_xfer(mut e: Engine, item: queue.Scheduled) -> XferLoad needs { spool.Hardware, std.sys.Fs, policy.Policy } {
+    let .Some(ref) = e.store.by_token(item.token) else { return .Gone }
+    let .Ok(info) = try e.store.info(ref) else { return .Gone }
+    let got = load(mut e, ref, std.bytes.Bytes.new()) catch {
+        Unreadable {} => {
+            if (try e.store.info(ref)) is .Ok(_) {
+                e.scheduler.add(item.queue, item.token, item.due)
+                return .Unreadable
+            }
+            return .Gone
+        }
+    }
+    let Loaded { envelope, bytes, body_from } = move got
+    if event_only(e, ref) { envelope.suppress_dsn = true }
+    let routing_domain = envelope.routing_domain.clone()
+    if e.admin.labels.len() > 0 && e.admin.labels.get_view(ref.id) is .Some(ov) {
+        envelope.campaign = ov.campaign.clone()
+        envelope.tenant = ov.tenant.clone()
+        if !ov.egress_pool.is_empty() { envelope.pool = ov.egress_pool.clone() }
+        if !ov.routing_domain.is_empty() {
+            routing_domain = ov.routing_domain.clone()
+            envelope.routing_domain = ov.routing_domain.clone()
+        }
+    }
+    if routing_domain.is_empty() && item.queue.to_u64() < e.lanes.len() {
+        routing_domain = e.lanes[item.queue.to_u64()].routing_domain.clone()
+    }
+    let expires_at = if envelope.expires_at > 0 {
+        envelope.expires_at
+    } else {
+        let retry = if policy.Policy.active().queue {
+            let domain = dns.to_lower(smtp.domain_of(envelope.recipient))
+            let cfg = policy.Policy.queue_config(policy.QueueContext {
+                domain, tenant: visible_tenant(envelope.tenant), campaign: envelope.campaign.clone(),
+                sender: envelope.sender.clone(), meta: envelope.meta.clone(), pool: envelope.pool.clone(),
+            }, policy.QueueConfig { retry: e.settings.retry, pool: envelope.pool.clone() })
+            cfg.retry
+        } else { e.settings.retry }
+        let exp = envelope.received.to_u64().saturating_add(retry.max_age.to_u64())
+        std.num.min(exp, std.u32.MAX.to_u64()).to_u32()
+    }
+    let unsigned: Option<Unsigned> = if envelope.signing is .Some(_) || envelope.deferred_trace_bytes > 0 {
+        let msg = smtp.Outgoing {
+            sender: envelope.sender.clone(),
+            recipient: envelope.recipient.clone(),
+            size: bytes.len() - body_from,
+            eight_bit: envelope.eight_bit,
+            utf8: envelope.utf8,
+        }
+        let ob = Outbound {
+            token: item.token, queue: item.queue, site: 0, id: ref.id,
+            message: msg, envelope: envelope.clone(), bytes: std.bytes.Bytes.new(), body_from,
+        }
+        // Transfer bytes ownership into Unsigned so sign() can materialize and install signatures cleanly.
+        ob.bytes = move bytes
+        bytes = std.bytes.Bytes.new()
+        .Some(Unsigned {
+            message: move ob,
+            delivery_buffer: e.settings.delivery_buffer,
+            max_stored: e.settings.max_stored,
+            max_message: e.settings.max_message,
+            hostname: e.settings.hostname.clone(),
+            deferred_signing_policy: e.settings.deferred_signing_policy.clone(),
+            tracking: e.settings.tracking.clone(),
+            worker_id: e.settings.worker_id,
+        })
+    } else { .None }
+    .Loaded { item: XferItem {
+        token: item.token,
+        queue: item.queue,
+        id: ref.id,
+        due: info.due,
+        attempts: info.attempts,
+        expires_at,
+        envelope,
+        routing_domain,
+        bytes: move bytes,
+        body_from,
+        unsigned: move unsigned,
+    } }
+}
+
+/// Returns an unconfirmed transferred message back to the source scheduler,
+/// recomputing its lane whenever a live pool reload has occurred so a failed
+/// transfer never re-enters a stale egress source even if another message reused the lane.
+pub fn Engine.restore_transferred(mut e: Engine, queue: u32, token: u32, id: u64, due: u32) needs { std.sys.Fs, policy.Policy } {
+    if e.store.by_token(token) is .Some(ref) && ref.id == id {
+        let target_q = queue
+        if e.pool_generation > 0 {
+            let bytes = std.bytes.Bytes.new()
+            if (try e.store.load_envelope(ref, mut bytes)) is .Ok(_) {
+                if (try mail.Envelope.decode(bytes.view_of())) is .Ok(env) {
+                    target_q = queue_for(mut e, env, ref.id)
+                }
+            }
+        }
+        e.scheduler.add(target_q, token, due)
+    }
+}
+
+/// Returns a withdrawn `queue.Scheduled` item back to the source scheduler before dispatch.
+pub fn Engine.restore_withdrawn(mut e: Engine, item: queue.Scheduled) needs { std.sys.Fs, policy.Policy } {
+    if e.store.by_token(item.token) is .Some(ref) {
+        let target_q = item.queue
+        if e.pool_generation > 0 {
+            let bytes = std.bytes.Bytes.new()
+            if (try e.store.load_envelope(ref, mut bytes)) is .Ok(_) {
+                if (try mail.Envelope.decode(bytes.view_of())) is .Ok(env) {
+                    target_q = queue_for(mut e, env, ref.id)
+                }
+            }
+        }
+        e.scheduler.add(target_q, item.token, item.due)
+    }
+}
+
+/// Retires a transferred message from the source spool AFTER durable destination confirmation.
+/// Commits (`fsync`) immediately so a subsequent crash does not replay the retired message.
+pub fn Engine.finish_transferred(
+    mut e: Engine,
+    queue: u32,
+    token: u32,
+    id: u64,
+    recipient: str,
+    meta: Vec<mail.Meta>,
+    target: str,
+    remote_id: str,
+    xfer_id: str,
+    reason: str,
+    now: u32,
+) -> bool needs { std.sys.Fs, spool.Hardware, policy.Policy } fails { spool.Error } {
+    let .Some(ref) = e.store.by_token(token) else { return false }
+    if ref.id != id { return false }
+    let event = Event.Transferred {
+        id,
+        recipient: recipient.clone(),
+        target: target.clone(),
+        remote_id: remote_id.clone(),
+        xfer_id: xfer_id.clone(),
+        reason: reason.clone(),
+        meta: meta.clone(),
+    }
+    // If the spool batch is full, commit first before staging the retirement verdict.
+    if e.settings.event_journal_bytes != 0 {
+        let staged = try stage_verdict(mut e, ref, event.clone(), now)
+        if staged is .Err(.BatchFull) {
+            if !e.store.syncing() { e.commit(now)? }
+            stage_verdict(mut e, ref, event.clone(), now)?
+        } else {
+            staged?
+        }
+    } else {
+        let finished = try e.store.finish(ref)
+        if finished is .Err(.BatchFull) {
+            if !e.store.syncing() { e.commit(now)? }
+            e.store.finish(ref)?
+        } else {
+            finished?
+        }
+    }
+    if e.settings.record_details {
+        let domain = dns.to_lower(smtp.domain_of(recipient))
+        let qname = if e.settings.queue_admin && queue.to_u64() < e.admin.names.len() {
+            e.admin.names[queue.to_u64()].name.clone()
+        } else { domain.clone() }
+        e.staged_detailed.push(DetailedEvent {
+            kind: "transferred",
+            id,
+            timestamp_ms: now.to_u64() * 1000,
+            recipient: recipient.clone(),
+            domain,
+            queue: qname,
+            server: target.clone(),
+            reason: reason.clone(),
+            meta: detailed_meta(meta.view_of()),
+        })
+    }
+    if !e.store.syncing() {
+        e.commit(now)?
+    }
+    // Only emit the live event and update caches AFTER commit succeeds.
+    if !e.recent.is_empty() { let _ = forget(mut e, ref) }
+    e.events.push(move event)
+    if e.settings.queue_admin { touch_queue(mut e, queue, now.to_u64() * 1000) }
+    true
+}
+
+/// Stages a transferred message received from a peer node on the destination spool,
+/// preserving durable `meta`, `pool`, `received`, `expires_at`, `due`, `attempts`, and
+/// optional `routing_domain` atomically in the spool record.
+/// Caller MUST call [[Engine.commit]] before acknowledging `200 OK`.
+pub fn Engine.accept_transferred(mut e: Engine, msg: cluster.XferMessage, now: u32) -> u64 needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Rejection } {
+    if e.settings.event_journal_bytes != 0 && (e.pipeline_failed() || !e.event_budget_available()) {
+        fail .Busy
+    }
+    let xm = msg.meta
+    if !xm.routing_domain.is_empty() && (!dns.is_host_name(xm.routing_domain) || xm.routing_domain != dns.to_lower(xm.routing_domain)) {
+        fail .BadEnvelope
+    }
+    let mail_meta = cluster.to_mail_meta(xm.meta.view_of()) catch { _ => fail Rejection.BadEnvelope }
+    let body = msg.body.view_of()
+    let (hops, _) = mail.count_and_end(body, "received")
+    if hops > mail.MAX_HOPS { fail .Loop }
+    let env = mail.Envelope {
+        sender: xm.sender.clone(),
+        recipient: xm.recipient.clone(),
+        received: xm.received,
+        eight_bit: xm.eight_bit,
+        utf8: xm.utf8,
+        suppress_dsn: xm.suppress_dsn,
+        tenant: xm.tenant.clone(),
+        campaign: xm.campaign.clone(),
+        pool: xm.pool.clone(),
+        meta: mail_meta.clone(),
+        expires_at: xm.expires_at,
+        routing_domain: xm.routing_domain.clone(),
+    }
+    let head = env.encode() catch { mail.BadEnvelope {} => fail Rejection.BadEnvelope }
+    if head.len() + body.len > e.settings.max_stored { fail .TooLarge }
+    let due = if xm.due > 0 { xm.due } else { now }
+    let ref = e.store.append_transferred(head.view_of(), body, due, xm.attempts) catch {
+        spool.Error.TooLarge => fail Rejection.TooLarge
+        _ => fail Rejection.Busy
+    }
+    let lane = lane_of(e.settings, env, ref.id)
+    lane.pool_gen = e.pool_generation
+    let detail: Option<DetailedEvent> = if e.settings.record_details {
+        .Some(detailed_for(e, "accepted", ref.id, env, now, "", "", xm.source_node, "", 0, "", "", "transferred", xm.attempts, due))
+    } else { .None }
+    e.arriving.push(Arrival {
+        ref,
+        queue: queue_name(env, lane),
+        lane,
+        due,
+        pool_gen: e.pool_generation,
+        sender: env.sender.clone(),
+        recipient: env.recipient.clone(),
+        raw_tenant: env.tenant.clone(),
+        raw_campaign: env.campaign.clone(),
+        env_pool: env.pool.clone(),
+        routing_domain: env.routing_domain.clone(),
+        meta: env.meta.clone(),
+        event: .Accepted { id: ref.id, sender: env.sender.clone(), recipient: env.recipient.clone(), meta: env.meta.clone() },
+        detail: move detail,
+    })
+    ref.id
+}
