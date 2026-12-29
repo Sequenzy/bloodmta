@@ -36,7 +36,8 @@ permanent_error_action = "quarantine"
 |---|---|---|
 | `name` | required | 1–55 ASCII `[A-Za-z0-9_-]`, unique across `[[webhook]]` sections (maps to journal consumer ID `webhook.<name>`). |
 | `url` | required | `https://` to any valid host (verified TLS 1.2+ with certificate and hostname/IP SAN verification). `http://` is rejected unless the host is strictly loopback (`127.0.0.1`, `[::1]`, or `localhost`). No credentials or fragments. |
-| `secret_env` / `secret_file` | one required | Exactly one must be set. Secret must be at least 32 bytes (e.g. `openssl rand -hex 32`). `secret_file` trims a single trailing LF or CRLF. |
+| `secret_env` / `secret_file` / `secret_vault` | one required | Exactly one must be set (`secret_vault` uses a [`vault:` reference](vault-secrets.md)). Secret must be at least 32 bytes (e.g. `openssl rand -hex 32`). `secret_file` trims a single trailing LF or CRLF. |
+| `auth_header_name` / `auth_header_env` / `auth_header_file` / `auth_header_vault` | optional | Optional authentication header sent on every webhook POST (`auth_header_name` defaults to `"Authorization"`; framing and `X-BloodMTA-*` header names are rejected). At most one value source may be set. |
 | `ca_file` | system store | Optional PEM CA bundle for this endpoint. When omitted, OpenSSL uses the system trust store (honoring `SSL_CERT_FILE` / `SSL_CERT_DIR`). |
 | `events` | all types | Optional allow-list of event types to send to this endpoint. |
 | `batch_size` | `100` | `1`–`1000` events per HTTP request. |

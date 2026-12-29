@@ -3,6 +3,9 @@
 namespace server
 
 priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
+    if request.path == "/api/xfer/inject/v1" {
+        return handle_xfer_inject(mut s, request, at_ms)
+    }
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
     if !request.authorized {
         return problem(401, "unauthorized", "authorization", false)
@@ -28,7 +31,8 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             let max_rcpt = recipient_limit(api.login.message_rate.count)
             let lookup = if api.journal_receipts { MAX_LOOKUP_KEYS } else { 0 }
             let kumo = if api.kumo_static && api.journal_receipts { ",\"kumo_static\":true" } else { "" }
-            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":$HTTP_BODY_LIMIT,\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo}" }
+            let tpls = if api.templates { ",\"templates\":true" } else { "" }
+            return Answer { status: 200, body: "{\"version\":\"v1\",\"max_request_bytes\":${api.max_request_bytes},\"max_message_bytes\":$limit,\"max_recipients\":$max_rcpt,\"max_receipt_lookup_keys\":$lookup,\"max_fanout_bytes\":$MAX_FANOUT_BYTES,\"idempotency_key_required\":true,\"content\":[\"raw\",\"text\"]$kumo$tpls}" }
         }
         if request.path == "/v1/health" { return health(s, api.max_receipts) }
         if request.path == "/v1/metrics" { return metrics_at(s, at_ms) }
@@ -39,45 +43,225 @@ priv fn route_api(mut s: Server, request: HttpRequest, at_ms: u64) -> Answer nee
             if api.journal_receipts {
                 let proof = journal_lookup(s, request, name)
                 if key != rest { return queue_for_receipt(s.engine, api.login.username, proof) }
-                return replay_receipt(proof, "") ?? problem(404, "not_found", "idempotency_key", false)
+                if replay_receipt(proof, "") is .Some(ans) { return ans }
+                if suppressed_receipt_answer(s, name, "", false, "") is .Some(ans) { return ans }
+                return problem(404, "not_found", "idempotency_key", false)
             }
             let path = std.path.join(s.receipts, name)
             if key != rest { return receipt_queue(s.engine, api.login.username, path, name) }
-            return replay(path, name, "") ?? problem(404, "not_found", "idempotency_key", false)
+            if replay(path, name, "") is .Some(ans) { return ans }
+            if suppressed_receipt_answer(s, name, "", false, "") is .Some(ans) { return ans }
+            return problem(404, "not_found", "idempotency_key", false)
         }
         return problem(404, "not_found", "path", false)
     }
+    if s.xfer_draining && request.path != "/v1/validate" {
+        return problem(503, "node_draining", "request", true)
+    }
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
+    let is_submit = (request.path == "/v1/submissions" && request.method == "POST") || kumo
+    if is_submit && !request.key.is_empty() && s.suppression is .Some(_) {
+        let name = receipt_name(api.login.username, request.key)
+        let hash = fingerprint(request.body)
+        if suppressed_receipt_answer(s, name, hash, kumo, request.body) is .Some(ans) { return ans }
+    }
     let intent = prepare_request(mut s, request, at_ms) catch { answer => return answer }
+    if s.suppression is .Some(_) {
+        intent = filter_http_intent_suppression(mut s, move intent, at_ms) catch { answer => return answer }
+    }
+    let dropped = std.mem.replace(mut intent.dropped_suppressions, Vec.new<DroppedRecipient>())
     if api.journal_receipts {
-        let ids = stage_journal(mut s, intent, seconds(at_ms)) catch { answer => return answer }
-        if asynchronous && intent.incoming.sign_on_delivery &&
+        let sign_on_deliv = intent.incoming.sign_on_delivery && intent.many.is_empty() && intent.deferred_recipients.is_empty()
+        let hash = intent.hash.clone()
+        let kumo_cnt = intent.kumo_success
+        let ids = stage_journal(mut s, move intent, seconds(at_ms)) catch { answer => return answer }
+        if asynchronous && sign_on_deliv &&
             s.pending_api.len() + 1 < api.async_group && s.engine.staged_bytes() < HTTP_BODY_LIMIT {
-            return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
+            let ans = buffer_submission(mut s, request.key, hash, at_ms, api.async_delay_ms)
+            if ans.status == 202 { emit_dropped_suppressions(mut s, dropped, at_ms) }
+            return ans
         }
         if !commit_journal(mut s, at_ms) { return unknown() }
-        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
-        return queued(201, ids, intent.hash)
+        emit_dropped_suppressions(mut s, dropped, at_ms)
+        if kumo_cnt is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, hash)
     }
     let saved = save_receipt(intent.path, intent.name, intent.hash, [])
     s.receipt_error = false
-    let staged = stage_submit(mut s, intent, saved, seconds(at_ms)) catch { answer => return answer }
+    let staged = stage_submit(mut s, move intent, saved, seconds(at_ms)) catch { answer => return answer }
     if !commit_api(mut s, at_ms) { return unknown() }
+    emit_dropped_suppressions(mut s, dropped, at_ms)
     let (answer, failed) = complete_receipt(staged)
     s.receipt_error = failed
     answer
 }
 
 priv fn prepare_request(mut s: Server, request: HttpRequest, at_ms: u64) -> Intent needs { std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } fails { Answer } {
+    if request.path == "/v1/validate" && s.suppression is .Some(supp) && s.config.suppression_action() == .Reject {
+        if s.config.api is .Some(api) {
+            if api.templates && has_template_fields(request.body) {
+                if (try parse_template_job(request.body, false, api.queue_labels)) is .Ok(job) {
+                    for r in job.recipients {
+                        if supp.check(r.email, at_ms) is .Some(_) {
+                            fail problem(403, "recipient_suppressed", "recipients", false)
+                        }
+                    }
+                }
+            } else if (try parse_labeled_submission(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels)) is .Ok(sub) {
+                for r in sub.recipients {
+                    if supp.check(r, at_ms) is .Some(_) {
+                        fail problem(403, "recipient_suppressed", "recipients", false)
+                    }
+                }
+            }
+        }
+    }
     s.rounds = s.rounds.wrapping_add(1)
     let now = seconds(at_ms)
     prepare_submit(s.config, s.receipts, s.receipt_count + s.pending_api.len(), s.quotas, request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, now), s.rounds, now, std.sys.Clock.now() / 1_000_000)?
 }
 
+priv enum PrecheckedHttp {
+    Single { message: Submission, kumo_success: Option<u64> },
+    TemplateEager { batch: EagerTemplateBatch },
+    Deferred,
+}
+
+priv fn emit_dropped_suppressions(mut s: Server, dropped: Vec<DroppedRecipient>, at_ms: u64) {
+    for item in dropped {
+        emit_suppressed_event(mut s, "http_intake", "drop", item.sender, item.recipient, item.entry, at_ms)
+    }
+}
+
+/// Checks if an HTTP idempotency key was previously finalized as all-suppressed.
+priv fn suppressed_receipt_answer(s: Server, name: str, hash: str, kumo: bool, body: str) -> Option<Answer> {
+    let .Some(supp) = s.suppression else { return .None }
+    let .Some(saved_hash) = supp.check_receipt(name) else { return .None }
+    if !hash.is_empty() && saved_hash != hash {
+        return .Some(problem(409, "idempotency_key_conflict", "idempotency_key", false))
+    }
+    if kumo {
+        let (_, success_cnt) = kumo_replay_counts(body) catch {
+            error => return .Some(problem(422, error.code, error.field, false))
+        }
+        return .Some(kumo_accepted(success_cnt))
+    }
+    .Some(Answer { status: 200, body: "{\"state\":\"suppressed\",\"request_sha256\":\"$saved_hash\",\"message_ids\":[]}" })
+}
+
+/// Applies the dynamic suppression store to a prepared HTTP `Intent` before spool staging.
+/// Covers ordinary submissions, eager template batches (`intent.many`), and deferred
+/// template batches (`intent.deferred_recipients`). Recomputes quota debits for kept
+/// recipients, persists all-suppressed idempotency receipts, and defers `drop` event
+/// emission until the spool commit succeeds.
+priv fn filter_http_intent_suppression(mut s: Server, move intent: Intent, at_ms: u64) -> Intent needs { std.sys.Fs, std.sys.Clock } fails { Answer } {
+    let .Some(supp) = s.suppression else { return move intent }
+    if suppressed_receipt_answer(s, intent.name, intent.hash, false, "") is .Some(ans) {
+        if intent.kumo_success is .Some(count) && ans.status == 200 { fail kumo_accepted(count) }
+        fail ans
+    }
+    let action = s.config.suppression_action()
+    let sender = intent.incoming.sender.clone()
+
+    if action == .Reject {
+        let blocked = false
+        if !intent.many.is_empty() {
+            for item in intent.many {
+                if supp.check(item.recipient, at_ms) is .Some(entry) {
+                    emit_suppressed_event(mut s, "http_intake", "reject", sender, item.recipient, entry, at_ms)
+                    blocked = true
+                }
+            }
+        } else if !intent.deferred_recipients.is_empty() {
+            for r in intent.deferred_recipients {
+                if supp.check(r.recipient, at_ms) is .Some(entry) {
+                    emit_suppressed_event(mut s, "http_intake", "reject", sender, r.recipient, entry, at_ms)
+                    blocked = true
+                }
+            }
+        } else {
+            for rcpt in intent.incoming.recipients {
+                if supp.check(rcpt, at_ms) is .Some(entry) {
+                    emit_suppressed_event(mut s, "http_intake", "reject", sender, rcpt, entry, at_ms)
+                    blocked = true
+                }
+            }
+        }
+        if blocked { fail problem(403, "recipient_suppressed", "recipients", false) }
+        return move intent
+    }
+
+    // action == .Drop: filter suppressed recipients, recompute quota debit, and defer event emission.
+    let dropped = Vec.new<DroppedRecipient>()
+    let kept_count = 0u64
+    if !intent.many.is_empty() {
+        let kept_many = Vec.with_capacity<mta.PreparedItem>(intent.many.len())
+        let orig_many = std.mem.replace(mut intent.many, Vec.new<mta.PreparedItem>())
+        for item in move orig_many {
+            match supp.check(item.recipient, at_ms) {
+                .Some(entry) => dropped.push(DroppedRecipient { sender: sender.clone(), recipient: item.recipient.clone(), entry })
+                .None => kept_many.push(move item)
+            }
+        }
+        kept_count = kept_many.len()
+        intent.many = move kept_many
+    } else if !intent.deferred_recipients.is_empty() {
+        let kept_def = Vec.with_capacity<mta.DeferredRecipient>(intent.deferred_recipients.len())
+        let orig_def = std.mem.replace(mut intent.deferred_recipients, Vec.new<mta.DeferredRecipient>())
+        for r in move orig_def {
+            match supp.check(r.recipient, at_ms) {
+                .Some(entry) => dropped.push(DroppedRecipient { sender: sender.clone(), recipient: r.recipient.clone(), entry })
+                .None => kept_def.push(move r)
+            }
+        }
+        kept_count = kept_def.len()
+        intent.deferred_recipients = move kept_def
+    } else {
+        let kept = Vec.with_capacity<str>(intent.incoming.recipients.len())
+        let kept_meta = Vec.with_capacity<Vec<mail.Meta>>(intent.incoming.recipient_meta.len())
+        let has_rmeta = intent.incoming.recipient_meta.len() == intent.incoming.recipients.len()
+        for i in 0..intent.incoming.recipients.len() {
+            let rcpt = intent.incoming.recipients[i]
+            match supp.check(rcpt, at_ms) {
+                .Some(entry) => dropped.push(DroppedRecipient { sender: sender.clone(), recipient: rcpt.clone(), entry })
+                .None => {
+                    kept.push(rcpt.clone())
+                    if has_rmeta { kept_meta.push(intent.incoming.recipient_meta[i].clone()) }
+                }
+            }
+        }
+        kept_count = kept.len()
+        intent.incoming.recipients = move kept
+        if has_rmeta { intent.incoming.recipient_meta = move kept_meta }
+    }
+
+    if kept_count == 0 {
+        if s.config.api is .Some(api) && api.journal_receipts && s.receipt_error { fail unknown() }
+        require_events(event_status(s))?
+        if !supp.record_receipt(intent.name, intent.hash, at_ms) {
+            fail problem(503, "suppression_io_error", "request", true)
+        }
+        emit_dropped_suppressions(mut s, dropped, at_ms)
+        if intent.kumo_success is .Some(count) { fail kumo_accepted(count) }
+        fail Answer { status: 200, body: "{\"state\":\"suppressed\",\"request_sha256\":\"${intent.hash}\",\"message_ids\":[]}" }
+    }
+
+    // Compute quota debit strictly on `kept_count` (dropped recipients never consume quota).
+    if s.config.api is .Some(api) {
+        let ticks = std.sys.Clock.now() / 1_000_000
+        intent.debit = check_quota(s.quotas, api.login.username, kept_count, ticks) catch {
+            over => fail quota_answer(over)
+        }
+    }
+    intent.dropped_suppressions = move dropped
+    move intent
+}
+
 /// Runs fast admission checks (replay, schema, suppression) before offloading
 /// Hook 2 (`on_message`) to a background worker when `async_inbound` is true.
-priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest) -> (Submission, Option<u64>) needs { std.sys.Fs } fails { Answer } {
+priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest, now_sec: u32) -> PrecheckedHttp needs { std.sys.Fs } fails { Answer } {
     let validate = request.path == "/v1/validate"
-    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
     if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
     if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
     let name = receipt_name(api.login.username, request.key)
@@ -88,43 +272,143 @@ priv fn precheck_http_for_policy(s: Server, api: ApiConfig, request: HttpRequest
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
         if prior is .Some(result) {
             if kumo && result.status == 200 && known is .Some(receipt) {
-                let saved = kumo_request(request.body) catch {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
-                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
-                fail kumo_accepted(kumo_success_count(saved))
+                let ok_cnt = if s.config.suppression_action() == .Drop { receipt.ids.len() <= rcpt_cnt } else { rcpt_cnt == receipt.ids.len() }
+                if !ok_cnt { fail unknown() }
+                fail kumo_accepted(success_cnt)
             }
             fail result
         }
+        if suppressed_receipt_answer(s, name, hash, kumo, request.body) is .Some(ans) { fail ans }
         require_events(event_status(s))?
-        if s.receipt_count + s.pending_api.len() >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+        if s.receipt_count + s.pending_api.len() >= api.max_receipts {
+            fail receipt_limit_answer(receipt_state(s, now_sec))
+        }
     }
     let kumo_success: Option<u64> = .None
-    let message = try {
-        if kumo {
-            let job = kumo_request(request.body)?
-            kumo_success = .Some(kumo_success_count(job))
-            kumo_message(move job, api.login.sender_domains.view_of(), s.config.max_message)?
-        } else {
-            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels)?
+    if kumo && api.templates && kumo_uses_templates(request.body) {
+        match prepare_eager_batch_for_policy(s.config, api, request, true, validate)? {
+            .Some(batch) => {
+                if validate && s.suppression is .Some(supp) && s.config.suppression_action() == .Reject {
+                    for item in batch.items {
+                        if supp.check(item.recipient, now_sec.to_u64() * 1000) is .Some(_) {
+                            fail problem(403, "recipient_suppressed", "recipients", false)
+                        }
+                    }
+                }
+                return .TemplateEager { batch: move batch }
+            }
+            .None => return .Deferred
         }
-    } catch {
-        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
     }
+    let message: Option<Submission> = .None
+    if kumo {
+        let job = kumo_request(request.body) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        kumo_success = .Some(kumo_success_count(job))
+        let msg = kumo_message(move job, api.login.sender_domains.view_of(), s.config.max_message) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
+    } else if fast_read_submission(request.body, api.login.sender_domains.view_of(), api.queue_labels) is .Some(fast) {
+        let ParsedFast { sender, recipients, content, tenant, campaign, signing_domain } = move fast
+        let (body, headers) = render(sender, move content, recipients.len(), s.config.max_message) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        message = .Some(Submission { sender, recipients, body, headers, tenant, campaign, signing_domain })
+    } else if api.templates && has_template_fields(request.body) {
+        match prepare_eager_batch_for_policy(s.config, api, request, false, validate)? {
+            .Some(batch) => {
+                if validate && s.suppression is .Some(supp) && s.config.suppression_action() == .Reject {
+                    for item in batch.items {
+                        if supp.check(item.recipient, now_sec.to_u64() * 1000) is .Some(_) {
+                            fail problem(403, "recipient_suppressed", "recipients", false)
+                        }
+                    }
+                }
+                return .TemplateEager { batch: move batch }
+            }
+            .None => return .Deferred
+        }
+    } else {
+        let msg = parse_legacy_pull(request.body, api.login.sender_domains.view_of(), s.config.max_message, api.queue_labels) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
+    }
+    let .Some(msg) = move message else { fail problem(422, "invalid_schema", "request", false) }
     if api.suppressed_recipients is .Some(supp) {
-        for recipient in message.recipients {
+        for recipient in msg.recipients {
             if recipient_blocked(supp, recipient) { fail problem(403, "recipient_suppressed", "recipients", false) }
         }
     }
-    if !api.expire_campaign.is_empty() && message.campaign == api.expire_campaign {
+    if validate && s.suppression is .Some(supp) && s.config.suppression_action() == .Reject {
+        for recipient in msg.recipients {
+            if supp.check(recipient, now_sec.to_u64() * 1000) is .Some(_) {
+                fail problem(403, "recipient_suppressed", "recipients", false)
+            }
+        }
+    }
+    if !api.expire_campaign.is_empty() && msg.campaign == api.expire_campaign {
         fail problem(422, "reserved_campaign", "queue_campaign", false)
     }
-    (move message, kumo_success)
+    .Single { message: move msg, kumo_success }
+}
+
+/// Completes an eager template HTTP submission after an async Hook 2 worker returns.
+priv fn finish_template_after_policy(mut s: Server, request: HttpRequest, move batch: EagerTemplateBatch, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
+    let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    if s.xfer_draining && request.path != "/v1/validate" {
+        return problem(503, "node_draining", "request", true)
+    }
+    if !s.pending_api.is_empty() { let _ = commit_journal(mut s, at_ms) }
+    s.rounds = s.rounds.wrapping_add(1)
+    let validate = request.path == "/v1/validate"
+    let name = receipt_name(api.login.username, request.key)
+    let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
+    let hash = if validate { "" } else { fingerprint(request.body) }
+    if !validate && !request.key.is_empty() && s.suppression is .Some(_) {
+        let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
+        if suppressed_receipt_answer(s, name, hash, kumo, request.body) is .Some(ans) { return ans }
+    }
+    let intent = finish_template_batch_intent(
+        s.config, s.receipt_count + s.pending_api.len(), s.quotas,
+        request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, seconds(at_ms)),
+        move name, move path, move hash, move batch,
+        s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
+    ) catch { answer => return answer }
+    if s.suppression is .Some(_) {
+        intent = filter_http_intent_suppression(mut s, move intent, at_ms) catch { answer => return answer }
+    }
+    let dropped = std.mem.replace(mut intent.dropped_suppressions, Vec.new<DroppedRecipient>())
+    if api.journal_receipts {
+        let hash_out = intent.hash.clone()
+        let kumo_cnt = intent.kumo_success
+        let ids = stage_journal(mut s, move intent, seconds(at_ms)) catch { answer => return answer }
+        if !commit_journal(mut s, at_ms) { return unknown() }
+        emit_dropped_suppressions(mut s, dropped, at_ms)
+        if kumo_cnt is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, hash_out)
+    }
+    let saved = save_receipt(intent.path, intent.name, intent.hash, [])
+    s.receipt_error = false
+    let staged = stage_submit(mut s, move intent, saved, seconds(at_ms)) catch { answer => return answer }
+    if !commit_api(mut s, at_ms) { return unknown() }
+    emit_dropped_suppressions(mut s, dropped, at_ms)
+    let (answer, failed) = complete_receipt(staged)
+    s.receipt_error = failed
+    answer
 }
 
 /// Completes an HTTP submission after an async Hook 2 (`on_message`) worker returns.
 priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, at_ms: u64) -> Answer needs { spool.Hardware, std.sys.Fs, dkim.Signer, std.sys.Clock, policy.Policy } {
     let .Some(api) = s.config.api else { return problem(404, "not_found", "path", false) }
+    if s.xfer_draining && request.path != "/v1/validate" {
+        return problem(503, "node_draining", "request", true)
+    }
     let asynchronous = api.async_submissions && request.prefer_async &&
         request.method == "POST" && request.path == "/v1/submissions"
     if !s.pending_api.is_empty() && (!asynchronous || s.pending_api.contains(request.key)) {
@@ -135,27 +419,41 @@ priv fn finish_http_after_policy(mut s: Server, request: HttpRequest, move messa
     let name = receipt_name(api.login.username, request.key)
     let path = if api.journal_receipts { "" } else { std.path.join(s.receipts, name) }
     let hash = if validate { "" } else { fingerprint(request.body) }
+    if !validate && !request.key.is_empty() && s.suppression is .Some(_) {
+        if suppressed_receipt_answer(s, name, hash, kumo_success is .Some(_), request.body) is .Some(ans) { return ans }
+    }
     let intent = finish_submit_intent(
         s.config, s.receipt_count + s.pending_api.len(), s.quotas,
-        request, journal_lookup(s, request, ""), event_status(s),
+        request, journal_lookup(s, request, ""), event_status(s), receipt_state(s, seconds(at_ms)),
         move name, move path, move hash, true,
         move message, kumo_success, meta, pool, tenant_override,
         s.rounds, seconds(at_ms), std.sys.Clock.now() / 1_000_000,
     ) catch { answer => return answer }
+    if s.suppression is .Some(_) {
+        intent = filter_http_intent_suppression(mut s, move intent, at_ms) catch { answer => return answer }
+    }
+    let dropped = std.mem.replace(mut intent.dropped_suppressions, Vec.new<DroppedRecipient>())
     if api.journal_receipts {
-        let ids = stage_journal(mut s, intent, seconds(at_ms)) catch { answer => return answer }
-        if asynchronous && intent.incoming.sign_on_delivery &&
+        let sign_on_deliv = intent.incoming.sign_on_delivery && intent.many.is_empty() && intent.deferred_recipients.is_empty()
+        let hash = intent.hash.clone()
+        let kumo_cnt = intent.kumo_success
+        let ids = stage_journal(mut s, move intent, seconds(at_ms)) catch { answer => return answer }
+        if asynchronous && sign_on_deliv &&
             s.pending_api.len() + 1 < api.async_group && s.engine.staged_bytes() < HTTP_BODY_LIMIT {
-            return buffer_submission(mut s, request.key, intent.hash, at_ms, api.async_delay_ms)
+            let ans = buffer_submission(mut s, request.key, hash, at_ms, api.async_delay_ms)
+            if ans.status == 202 { emit_dropped_suppressions(mut s, dropped, at_ms) }
+            return ans
         }
         if !commit_journal(mut s, at_ms) { return unknown() }
-        if intent.kumo_success is .Some(count) { return kumo_accepted(count) }
-        return queued(201, ids, intent.hash)
+        emit_dropped_suppressions(mut s, dropped, at_ms)
+        if kumo_cnt is .Some(count) { return kumo_accepted(count) }
+        return queued(201, ids, hash)
     }
     let saved = save_receipt(intent.path, intent.name, intent.hash, [])
     s.receipt_error = false
-    let staged = stage_submit(mut s, intent, saved, seconds(at_ms)) catch { answer => return answer }
+    let staged = stage_submit(mut s, move intent, saved, seconds(at_ms)) catch { answer => return answer }
     if !commit_api(mut s, at_ms) { return unknown() }
+    emit_dropped_suppressions(mut s, dropped, at_ms)
     let (answer, failed) = complete_receipt(staged)
     s.receipt_error = failed
     answer
@@ -199,10 +497,14 @@ priv fn lookup_receipts(s: Server, request: HttpRequest, username: str) -> Answe
         out.push_str("{\"key\":")
         std.json.push_str(mut out, key)
         out.push_str(",\"receipt\":")
-        let known = journal_lookup(s, request, receipt_name(username, key))
+        let rname = receipt_name(username, key)
+        let known = journal_lookup(s, request, rname)
         // An unknown outcome must never look like a missing key. Discard
         // the entire partial response and allow individual reads to resolve it.
         if replay_receipt(known, "") is .Some(answer) {
+            if answer.status != 200 { return answer }
+            out.push_str(answer.body)
+        } else if suppressed_receipt_answer(s, rname, "", false, "") is .Some(answer) {
             if answer.status != 200 { return answer }
             out.push_str(answer.body)
         } else { out.push_str("null") }
@@ -225,11 +527,30 @@ priv struct Intent {
     priv top: std.bytes.Bytes
     priv body: std.bytes.Bytes
     priv debit: Option<Debit>
+    priv many: Vec<mta.PreparedItem> = []
+    priv deferred_recipients: Vec<mta.DeferredRecipient> = []
+    priv deferred_shared: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv deferred_sign: bool = false
+    priv deferred_now: u32 = 0
+    priv staged_bytes_est: u64 = 0
+    priv dropped_suppressions: Vec<DroppedRecipient> = []
+}
+
+priv fn intent_recipient_count(intent: Intent) -> u64 {
+    if !intent.many.is_empty() { intent.many.len() }
+    else if !intent.deferred_recipients.is_empty() { intent.deferred_recipients.len() }
+    else { intent.incoming.recipients.len() }
+}
+
+priv fn intent_fanout_bytes(intent: Intent) -> u64 {
+    if intent.staged_bytes_est > 0 { intent.staged_bytes_est }
+    else { (intent.body.len() + intent.top.len()) * intent.incoming.recipients.len() }
 }
 
 priv struct PendingReceipt {
     priv file: ReceiptWrite
     priv answer: Answer
+    priv dropped: Vec<DroppedRecipient> = []
 }
 
 @derive(Copy, Eq)
@@ -270,13 +591,21 @@ priv fn receipt_state(s: Server, now: u32) -> ReceiptState {
     ReceiptState { expirable: true, retry_after: wait }
 }
 
+priv fn receipt_limit_answer(receipts: ReceiptState) -> Answer {
+    if receipts.expirable {
+        Answer { retry_after: receipts.retry_after, ..problem(503, "receipt_limit", "idempotency_key", true) }
+    } else {
+        problem(503, "receipt_limit", "idempotency_key", false)
+    }
+}
+
 /// An early answer (including replay and successful validation) never stages
 /// mail. Every new key must have its own durable intent before entering the log.
 priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, receipts: ReceiptState, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let validate = request.path == "/v1/validate"
-    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && api.kumo_static && api.journal_receipts
+    let kumo = request.path == "/api/inject/v1" && request.method == "POST" && kumo_enabled(api)
     if !validate && !kumo && request.path != "/v1/submissions" { fail problem(404, "not_found", "path", false) }
     if !validate && request.key.is_empty() { fail problem(400, "key_required", "idempotency_key", false) }
     let name = receipt_name(api.login.username, request.key)
@@ -289,37 +618,52 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
                 // The exact request digest has matched. Reproduce the original
                 // counters even if policy or limits have changed since commit.
                 // A native submission can have this key and digest without
-                // satisfying the Static schema. Its outcome is still known.
-                let saved = kumo_request(request.body) catch {
+                // satisfying the Kumo schema. Its outcome is still known.
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
-                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
-                fail kumo_accepted(kumo_success_count(saved))
+                let ok_cnt = if config.suppression_action() == .Drop { receipt.ids.len() <= rcpt_cnt } else { rcpt_cnt == receipt.ids.len() }
+                if !ok_cnt { fail unknown() }
+                fail kumo_accepted(success_cnt)
             }
             fail result
         }
         // Keep replays and conflicts authoritative, even after losing a log
         // record. Refuse fresh keys before writing an intent or charging quota.
         require_events(events)?
-        if counted >= api.max_receipts {
-            if receipts.expirable {
-                fail Answer { retry_after: receipts.retry_after, ..problem(503, "receipt_limit", "idempotency_key", true) }
-            }
-            fail problem(503, "receipt_limit", "idempotency_key", false)
-        }
+        if counted >= api.max_receipts { fail receipt_limit_answer(receipts) }
     }
     let kumo_success: Option<u64> = .None
-    let message = try {
-        if kumo {
-            let job = kumo_request(request.body)?
-            kumo_success = .Some(kumo_success_count(job))
-            kumo_message(move job, api.login.sender_domains.view_of(), limit)?
-        } else {
-            parse_labeled_submission(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels)?
+    let message: Option<Submission> = .None
+    if kumo {
+        if api.templates && kumo_uses_templates(request.body) {
+            return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, true, round, now, ticks)?
         }
-    } catch {
-        error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        let job = kumo_request(request.body) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        kumo_success = .Some(kumo_success_count(job))
+        let msg = kumo_message(move job, api.login.sender_domains.view_of(), limit) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
+    } else if fast_read_submission(request.body, api.login.sender_domains.view_of(), api.queue_labels) is .Some(fast) {
+        // Single-pass zero-overhead fast path for ordinary ASCII raw/simple-text submissions.
+        let ParsedFast { sender, recipients, content, tenant, campaign, signing_domain } = move fast
+        let (body, headers) = render(sender, move content, recipients.len(), limit) catch {
+            error => fail problem(422, error.code, error.field, false)
+        }
+        message = .Some(Submission { sender, recipients, body, headers, tenant, campaign, signing_domain })
+    } else if api.templates && has_template_fields(request.body) {
+        return prepare_template_intent(config, api, quotas, request, move name, move path, move hash, validate, false, round, now, ticks)?
+    } else {
+        // Preserve exact legacy behavior for ordinary Unicode / \u-escaped raw & simple-text submissions.
+        let msg = parse_legacy_pull(request.body, api.login.sender_domains.view_of(), limit, api.queue_labels) catch {
+            error => fail problem(if error.code == "sender_not_permitted" { 403 } else { 422 }, error.code, error.field, false)
+        }
+        message = .Some(move msg)
     }
+    let .Some(message) = move message else { fail problem(422, "invalid_schema", "request", false) }
     // A changed policy cannot revoke a receipt. A fresh batch is all or
     // nothing, before quota, signing, a durable intent or a provisional 202.
     if api.suppressed_recipients is .Some(supp) {
@@ -334,17 +678,18 @@ priv fn prepare_submit(config: Config, directory: str, counted: u64, quotas: Vec
     let pool = ""
     let tenant_override: Option<str> = .None
     if policy.Policy.active().message {
-        let decision = policy.Policy.on_message(build_http_message_context(api, message))
+        let ctx = build_http_message_context(api, message, request.client_ip, request.client_port, request.proxy_ip)
+        let decision = inspect_message(mut message.body, move ctx)
         let (updated, m, p, t) = apply_http_policy_decision(move message, move decision, limit)?
         message = move updated
         meta = move m
         pool = move p
         tenant_override = move t
     }
-    finish_submit_intent(config, counted, quotas, request, known, events, move name, move path, move hash, false, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
+    finish_submit_intent(config, counted, quotas, request, known, events, receipts, move name, move path, move hash, false, move message, kumo_success, meta, pool, tenant_override, round, now, ticks)?
 }
 
-priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, move name: str, move path: str, move hash: str, check_replay: bool, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
+priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, request: HttpRequest, known: Option<Receipt>, events: EventStatus, receipts: ReceiptState, move name: str, move path: str, move hash: str, check_replay: bool, move message: Submission, kumo_success: Option<u64>, meta: Vec<mail.Meta>, pool: str, tenant_override: Option<str>, round: u64, now: u32, ticks: u64) -> Intent needs { std.sys.Fs, dkim.Signer, policy.Policy } fails { Answer } {
     let .Some(api) = config.api else { fail problem(404, "not_found", "path", false) }
     let limit = config.max_message
     let bucket = api.login.message_rate.count
@@ -355,16 +700,17 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         let prior = if api.journal_receipts { replay_receipt(known, hash) } else { replay(path, name, hash) }
         if prior is .Some(result) {
             if kumo && result.status == 200 && known is .Some(receipt) {
-                let saved = kumo_request(request.body) catch {
+                let (rcpt_cnt, success_cnt) = kumo_replay_counts(request.body) catch {
                     error => fail problem(422, error.code, error.field, false)
                 }
-                if saved.recipients.len() != receipt.ids.len() { fail unknown() }
-                fail kumo_accepted(kumo_success_count(saved))
+                let ok_cnt = if config.suppression_action() == .Drop { receipt.ids.len() <= rcpt_cnt } else { rcpt_cnt == receipt.ids.len() }
+                if !ok_cnt { fail unknown() }
+                fail kumo_accepted(success_cnt)
             }
             fail result
         }
         require_events(events)?
-        if counted >= api.max_receipts { fail problem(503, "receipt_limit", "idempotency_key", false) }
+        if counted >= api.max_receipts { fail receipt_limit_answer(receipts) }
     }
     if !message.signing_domain.is_empty() {
         let domain = smtp.domain_of(message.sender)
@@ -388,7 +734,8 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
     let count = message.recipients.len()
     check_size(message.body.len(), count, limit) catch { error => fail problem(422, error.code, error.field, false) }
     if count > max_rcpt { fail quota_answer(.Split { max: bucket }) }
-    let debit: Option<Debit> = if validate { .None } else {
+    let defer_drop_quota = config.suppression is .Some(scfg) && scfg.action == .Drop
+    let debit: Option<Debit> = if validate || defer_drop_quota { .None } else {
         check_quota(quotas, api.login.username, count, ticks) catch { over => fail quota_answer(over) }
     }
     // Fix the identity and validate the headers before a deferred message
@@ -425,11 +772,16 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         }
         .None => if message.tenant.is_empty() { api.login.username.clone() } else { "${api.login.username}/${message.tenant}" }
     }
+    for row in mut message.recipient_meta {
+        for entry in meta { row.push(entry.clone()) }
+        row = mail.normalize_meta(row.view_of()) catch { _ => fail problem(422, "invalid_metadata", "recipients", false) }
+    }
+    let fields = if message.recipient_meta.len() == 1 { message.recipient_meta[0].clone() } else { meta.clone() }
     let single_rcpt = if count == 1 { message.recipients[0].clone() } else { "" }
     let tracking_id = ""
     let top = if later {
         if policy.Policy.active().dkim {
-            let chosen = choose_dkim_setups(config.signing, message.sender, message.recipients, tenant, message.campaign, meta, body)
+            let chosen = choose_dkim_setups(config.signing, message.sender, message.recipients, tenant, message.campaign, fields, message.recipient_meta, body)
             if !chosen.is_empty() {
                 dkim.check_selected_delivery_headers(body, chosen) catch { _ => fail problem(422, "invalid_headers", "content", false) }
             }
@@ -439,8 +791,8 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         std.bytes.Bytes.new()
     } else {
         let (prepared_top, tid) = prepare_with_dkim_policy_tracking(
-            config, "$round.api", message.sender, message.recipients, single_rcpt,
-            tenant, message.campaign, meta, body, now,
+            config, "$round.api", message.sender, message.recipients, message.recipient_meta, single_rcpt,
+            tenant, message.campaign, fields, body, now,
         ) catch {
             mta.Rejection.Busy => fail problem(503, "signing_unavailable", "content", true)
             _ => fail problem(422, "invalid_headers", "content", false)
@@ -454,14 +806,22 @@ priv fn finish_submit_intent(config: Config, counted: u64, quotas: Vec<Quota>, r
         binding: if api.journal_receipts { .Some(spool.Binding { name: name.clone(), hash: hash.clone() }) } else { .None },
         sender: move message.sender, recipients: move message.recipients, utf8: true,
         eight_bit, tracking_id,
-        helo: "localhost", client_ip: "127.0.0.1", protocol: "HTTP", tenant, campaign: move message.campaign,
-        pool: pool.clone(), meta: meta.clone(),
+        helo: "localhost",
+        client_ip: if request.client_ip.is_empty() { "127.0.0.1" } else { request.client_ip.clone() },
+        client_port: request.client_port,
+        proxy_ip: request.proxy_ip.clone(),
+        protocol: "HTTP", tenant, campaign: move message.campaign,
+        suppress_dsn: api.suppress_dsn && api.event_journal_bytes == 0,
+        pool: pool.clone(), meta: fields, recipient_meta: move message.recipient_meta, routing_domain: move message.routing_domain,
     }
     Intent { path, name, hash, incoming, top, body: move message.body, debit, kumo_success }
 }
 
-priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {
-    let path = intent.path
+priv fn stage_submit(mut s: Server, move intent: Intent, saved: SavedReceipt, now: u32) -> PendingReceipt needs { spool.Hardware, std.sys.Fs, policy.Policy } fails { Answer } {
+    let path = intent.path.clone()
+    let name = intent.name.clone()
+    let hash = intent.hash.clone()
+    let dropped = std.mem.replace(mut intent.dropped_suppressions, Vec.new<DroppedRecipient>())
     if saved != .Durable { s.receipt_error = true }
     if saved == .Unpublished { fail problem(503, "receipt_unavailable", "idempotency_key", true) }
     s.receipt_count += 1
@@ -469,7 +829,16 @@ priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u3
         if !undo_intent(mut s, path) { fail unknown() }
         fail problem(503, "receipt_unavailable", "idempotency_key", true)
     }
-    let ids = s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now) catch {
+    let ids = try {
+        if !intent.many.is_empty() {
+            s.engine.accept_many_with_ids(intent.incoming.binding, intent.incoming.sender, "localhost", intent.incoming.client_ip, "HTTP", move intent.many, now, intent.incoming.proxy_ip)?
+        } else if !intent.deferred_recipients.is_empty() {
+            let eff_now = if intent.deferred_now != 0 { intent.deferred_now } else { now }
+            s.engine.accept_deferred_with_ids(intent.incoming.binding, intent.incoming.sender, "localhost", intent.incoming.client_ip, "HTTP", intent.deferred_sign, move intent.deferred_recipients, intent.deferred_shared.view_of(), eff_now, intent.incoming.proxy_ip)?
+        } else {
+            s.engine.accept_with_ids(intent.incoming, intent.top.view_of(), intent.body.view_of(), now)?
+        }
+    } catch {
         why => {
             // Rejection staged nothing. Never undo after an ambiguous commit.
             if !undo_intent(mut s, path) { fail unknown() }
@@ -480,8 +849,8 @@ priv fn stage_submit(mut s: Server, intent: Intent, saved: SavedReceipt, now: u3
     }
     charge_quota(mut s.quotas, intent.debit)
     let slots = s.engine.arrival_slots(ids)
-    let file = ReceiptWrite { name: intent.name.clone(), path: path.clone(), data: encode_positions(intent.name, intent.hash, ids, slots) }
-    PendingReceipt { file, answer: queued(201, ids, intent.hash) }
+    let file = ReceiptWrite { name: name.clone(), path: path.clone(), data: encode_positions(name, hash, ids, slots) }
+    PendingReceipt { file, answer: queued(201, ids, hash), dropped }
 }
 
 priv fn commit_api(mut s: Server, at_ms: u64) -> bool needs { spool.Hardware, std.sys.Fs, policy.Policy } {
@@ -496,8 +865,21 @@ priv fn complete_receipt(staged: PendingReceipt) -> (Answer, bool) needs { std.s
 }
 
 priv fn health(s: Server, limit: u64) -> Answer {
-    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && event_status(s) == .Ready && s.receipt_count < limit
-    Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
+    let ready = !s.stopping && !s.damaged && !s.disk_error && !s.receipt_error && event_status(s) == .Ready &&
+        s.receipt_count < limit && !s.xfer_draining && !redis_strict_holding(s)
+    if s.config.cluster is .None {
+        return Answer { status: if ready { 200 } else { 503 }, body: "{\"live\":true,\"ready\":$ready}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"live\":true,\"ready\":$ready,\"draining\":${s.xfer_draining}")
+    if s.throttle is .Some(th) {
+        let conn = th.is_connected()
+        let deg = th.is_degraded()
+        let mode = th.degraded_mode().as_str()
+        out.push_str(",\"redis\":{\"connected\":$conn,\"degraded\":$deg,\"mode\":\"$mode\"}")
+    }
+    out.push_byte('}')
+    Answer { status: if ready { 200 } else { 503 }, body: out.to_str() ?? "{\"live\":true,\"ready\":false}" }
 }
 
 priv fn metrics(s: Server) -> Answer { metrics_at(s, 0) }
@@ -555,5 +937,49 @@ priv fn metrics_at(s: Server, now: u64) -> Answer {
     }
     append_webhook_metrics(mut out, s, now)
     append_shaping_metrics(mut out, s, now)
+    append_cluster_metrics(mut out, s)
+    append_proxy_metrics(mut out, s)
+    append_socks5_metrics(mut out, s)
+    append_auth_suppression_metrics(mut out, s, now)
+    append_reload_metrics(mut out, s)
     Answer { status: 200, media: "text/plain; version=0.0.4; charset=utf-8", body: out.to_str() ?? "" }
+}
+
+priv fn append_auth_suppression_metrics(mut out: std.bytes.Bytes, s: Server, now: u64) {
+    if s.config.has_inbound_auth() {
+        out.push_str("# TYPE blodmta_arc_verified_total counter\n")
+        out.push_str("blodmta_arc_verified_total{status=\"pass\"} ${s.arc_metrics.verified_pass}\n")
+        out.push_str("blodmta_arc_verified_total{status=\"fail\"} ${s.arc_metrics.verified_fail}\n")
+        out.push_str("blodmta_arc_verified_total{status=\"none\"} ${s.arc_metrics.verified_none}\n")
+        out.push_str("# TYPE blodmta_dmarc_arc_overrides_total counter\n")
+        out.push_str("blodmta_dmarc_arc_overrides_total ${s.arc_metrics.dmarc_overrides}\n")
+    }
+    if !s.config.arc.is_empty() {
+        out.push_str("# TYPE blodmta_arc_sealed_total counter\n")
+        out.push_str("blodmta_arc_sealed_total{cv=\"none\"} ${s.arc_metrics.sealed_none}\n")
+        out.push_str("blodmta_arc_sealed_total{cv=\"pass\"} ${s.arc_metrics.sealed_pass}\n")
+        out.push_str("blodmta_arc_sealed_total{cv=\"fail\"} ${s.arc_metrics.sealed_fail}\n")
+    }
+    if s.dmarc_rpt is .Some(st) {
+        out.push_str("# TYPE blodmta_dmarc_aggregate_buckets gauge\n")
+        out.push_str("blodmta_dmarc_aggregate_buckets ${st.buckets.len()}\n")
+        out.push_str("# TYPE blodmta_dmarc_reports_total counter\n")
+        out.push_str("blodmta_dmarc_reports_total{kind=\"aggregate\"} ${st.agg_exported}\n")
+        out.push_str("blodmta_dmarc_reports_total{kind=\"forensic\"} ${st.ruf_generated}\n")
+        out.push_str("# TYPE blodmta_dmarc_forensic_rate_limited_total counter\n")
+        out.push_str("blodmta_dmarc_forensic_rate_limited_total ${st.ruf_rate_limited}\n")
+    }
+    if s.suppression is .Some(supp) {
+        let m = supp.metrics(now)
+        out.push_str("# TYPE blodmta_suppression_entries gauge\n")
+        out.push_str("blodmta_suppression_entries ${m.active_entries}\n")
+        out.push_str("# TYPE blodmta_suppressed_total counter\n")
+        out.push_str("blodmta_suppressed_total{stage=\"smtp_intake\"} ${m.suppressed_smtp}\n")
+        out.push_str("blodmta_suppressed_total{stage=\"http_intake\"} ${m.suppressed_http}\n")
+        out.push_str("blodmta_suppressed_total{stage=\"delivery\"} ${m.suppressed_delivery}\n")
+        out.push_str("# TYPE blodmta_suppression_added_total counter\n")
+        out.push_str("blodmta_suppression_added_total{source=\"fbl_complaint\"} ${m.added_complaint}\n")
+        out.push_str("blodmta_suppression_added_total{source=\"hard_bounce\"} ${m.added_bounce}\n")
+        out.push_str("blodmta_suppression_added_total{source=\"admin_api\"} ${m.added_admin}\n")
+    }
 }

@@ -1,0 +1,617 @@
+/// Bounded local token-bucket and Redis lease-batching state machine for shared throttles.
+/// Zero network I/O on the mail loop hot path: local hits spend a leased token in memory
+/// and enqueue asynchronous Redis refills via a bounded channel.
+namespace cluster
+
+pub const MAX_THROTTLE_KEYS: u64 = 4096
+pub const MAX_PENDING_REFILLS: u64 = 512
+priv const NS_PER_MS: u64 = 1_000_000
+/// Short wait while an async Redis lease refill is in flight (server poller wakes early on reply).
+priv const REFILL_WAIT_MS: u64 = 25
+/// Hold interval in StrictHold mode when Redis is disconnected.
+priv const STRICT_HOLD_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum ThrottleKind {
+    Message,
+    Connect,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThrottleOutcome {
+    Allow,
+    Wait { until_ms: u64 },
+}
+
+/// Asynchronous lease refill request consumed by the background Redis worker.
+@derive(Eq, Show)
+pub struct LeaseRequest {
+    pub key: str
+    pub redis_key: str
+    pub rate: queue.Rate
+    pub burst: u32
+    pub batch: u32
+    pub ttl_ms: u32
+    pub enqueued_ms: u64
+}
+
+/// One resolved throttle constraint to enforce for a message or connection attempt.
+@derive(Eq, Show)
+pub struct ThrottleSpec {
+    pub key: str
+    pub rate: queue.Rate
+    pub batch: u32 = 0
+    pub ttl_ms: u32 = 0
+}
+
+/// Delivery context passed by `pkg/mta` to match configured and policy/shaping throttles.
+@derive(Eq, Show)
+pub struct ThrottleContext {
+    pub source: str = ""
+    pub site: str = ""
+    pub provider: str = ""
+    pub domain: str = ""
+    pub tenant: str = ""
+    pub campaign: str = ""
+    pub site_rate: queue.Rate = queue.Rate {}
+    pub share_site: bool = false
+    pub policy_key: str = ""
+    pub policy_rate: queue.Rate = queue.Rate {}
+}
+
+/// Prometheus and admin metrics snapshot for shared throttles and Redis health.
+@derive(Copy, Eq, Show)
+pub struct ThrottleMetrics {
+    pub redis_connected: bool = false
+    pub redis_degraded: bool = false
+    pub degraded_mode: DegradedMode = .FailLocal
+    pub pool_size: u64 = 0
+    pub pool_active: u64 = 0
+    pub active_keys: u64 = 0
+    pub pending_refills: u64 = 0
+    pub leases_granted_total: u64 = 0
+    pub tokens_leased_total: u64 = 0
+    pub local_hits_total: u64 = 0
+    pub throttled_total: u64 = 0
+    pub fallback_total: u64 = 0
+    pub strict_holds_total: u64 = 0
+    pub redis_requests_total: u64 = 0
+    pub redis_errors_total: u64 = 0
+    pub redis_reconnects_total: u64 = 0
+    pub evictions_total: u64 = 0
+    pub redis_latency_sum_ms: u64 = 0
+    pub redis_latency_count: u64 = 0
+    pub redis_latency_max_ms: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct KeySnapshot {
+    pub key: str
+    pub rate_count: u32
+    pub rate_per_ms: u32
+    pub local_tokens: u32
+    pub lease_expires_ms: u64
+    pub retry_after_ms: u64
+    pub in_flight: bool
+}
+
+@derive(Eq, Show)
+pub struct ThrottleSnapshot {
+    pub metrics: ThrottleMetrics
+    pub keys: Vec<KeySnapshot>
+}
+
+priv struct KeyState {
+    priv rate: queue.Rate
+    priv tokens: u32 = 0
+    priv lease_expires_ms: u64 = 0
+    priv retry_after_ms: u64 = 0
+    priv in_flight: bool = false
+    priv in_flight_since_ms: u64 = 0
+    priv last_used_ms: u64 = 0
+    /// Fallback local GCRA bucket used only when Redis is unreachable in `FailLocal` mode.
+    priv local_full_at_ns: u64 = 0
+}
+
+/// Computes burst capacity matching `pkg/queue` semantics so local and cluster rates align.
+pub fn burst_for_rate(r: queue.Rate) -> u32 {
+    if r.count == 0 { return 1 }
+    let count = r.count.to_u64()
+    let small = std.num.clamp(count / 10, 1, 10)
+    let per_ms = std.num.max(r.per_ms.to_u64(), 1)
+    let b = std.num.max(small, count / per_ms + 1)
+    std.num.clamp(b, 1, std.num.max(count, 1)).to_u32()
+}
+
+/// Adaptive local lease batch size: amortizes Redis RTT without hoarding the entire bucket.
+pub fn adaptive_batch(r: queue.Rate, configured: u32) -> u32 {
+    if configured > 0 { return std.num.clamp(configured, 1, MAX_LEASE_BATCH) }
+    if r.count == 0 { return 1 }
+    let burst = burst_for_rate(r)
+    let want = std.num.clamp(r.count.to_u64() / 10, 1, 64).to_u32()
+    std.num.min(want, std.num.max(burst, 1))
+}
+
+priv fn effective_ttl_ms(r: queue.Rate, configured: u32, default_ttl: u32) -> u32 {
+    let base = if configured > 0 { configured } else { default_ttl }
+    let bounded = std.num.clamp(base, MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS)
+    if r.per_ms > 0 {
+        // Keep local leases bounded so a crashed node's unused batch expires promptly.
+        let cap = std.num.max(1_000u32, std.num.min(r.per_ms, MAX_LEASE_TTL_MS))
+        std.num.min(bounded, cap)
+    } else { bounded }
+}
+
+priv fn local_spacing(r: queue.Rate) -> u64 {
+    let count = std.num.max(r.count.to_u64(), 1)
+    std.num.max((r.per_ms.to_u64() * NS_PER_MS + count - 1) / count, 1)
+}
+
+priv fn local_bucket_wait(full_at_ns: u64, r: queue.Rate, now_ms: u64) -> Option<u64> {
+    if r.count == 0 { return .None }
+    let now = now_ms.saturating_mul(NS_PER_MS)
+    let start = std.num.max(full_at_ns, now)
+    let burst = burst_for_rate(r).to_u64()
+    let slack = local_spacing(r).saturating_mul(burst.saturating_sub(1))
+    if start - now > slack { .Some((start - slack - 1) / NS_PER_MS + 1) } else { .None }
+}
+
+priv fn local_bucket_spend(mut full_at_ns: u64, r: queue.Rate, now_ms: u64) {
+    if r.count == 0 { return }
+    full_at_ns = std.num.max(full_at_ns, now_ms.saturating_mul(NS_PER_MS)).saturating_add(local_spacing(r))
+}
+
+priv struct Inner {
+    priv key_prefix: str
+    priv degraded_mode: DegradedMode
+    priv shared_site_limits: bool
+    priv default_batch: u32
+    priv default_ttl_ms: u32
+    priv timeout_ms: u64
+    priv pool_size: u64
+    priv rules: Vec<ThrottleRule>
+    priv keys: std.SecureMap<str, KeyState>
+    priv refill_queue: Vec<LeaseRequest>
+    priv connected: bool = false
+    priv degraded: bool = false
+    priv pool_active: u64 = 0
+    priv leases_granted_total: u64 = 0
+    priv tokens_leased_total: u64 = 0
+    priv local_hits_total: u64 = 0
+    priv throttled_total: u64 = 0
+    priv fallback_total: u64 = 0
+    priv strict_holds_total: u64 = 0
+    priv redis_requests_total: u64 = 0
+    priv redis_errors_total: u64 = 0
+    priv redis_reconnects_total: u64 = 0
+    priv evictions_total: u64 = 0
+    priv redis_latency_sum_ms: u64 = 0
+    priv redis_latency_count: u64 = 0
+    priv redis_latency_max_ms: u64 = 0
+}
+
+priv fn rule_matches(rule: ThrottleRule, ctx: ThrottleContext) -> bool {
+    if !rule.source.is_empty() && rule.source != ctx.source { return false }
+    if !rule.site.is_empty() && rule.site != ctx.site { return false }
+    if !rule.provider.is_empty() && rule.provider != ctx.provider { return false }
+    if !rule.domain.is_empty() && rule.domain != ctx.domain { return false }
+    if !rule.tenant.is_empty() && rule.tenant != ctx.tenant { return false }
+    if !rule.campaign.is_empty() && rule.campaign != ctx.campaign { return false }
+    true
+}
+
+priv fn scope_key_value(scope: ThrottleScope, ctx: ThrottleContext) -> Option<str> {
+    match scope {
+        .Global => .Some("all")
+        .Source => if ctx.source.is_empty() { .None } else { .Some(ctx.source.clone()) }
+        .Site => if ctx.site.is_empty() { .None } else { .Some(ctx.site.clone()) }
+        .Provider => if ctx.provider.is_empty() { .None } else { .Some(ctx.provider.clone()) }
+        .Domain => if ctx.domain.is_empty() { .None } else { .Some(ctx.domain.clone()) }
+        .Tenant => if ctx.tenant.is_empty() { .None } else { .Some(ctx.tenant.clone()) }
+        .Campaign => if ctx.campaign.is_empty() { .None } else { .Some(ctx.campaign.clone()) }
+        .SourceSite => if ctx.site.is_empty() { .None } else {
+            let src = if ctx.source.is_empty() { "unspecified" } else { ctx.source.clone() }
+            .Some("$src->${ctx.site}")
+        }
+        .TenantDomain => if ctx.tenant.is_empty() || ctx.domain.is_empty() { .None } else {
+            .Some("${ctx.tenant}@${ctx.domain}")
+        }
+    }
+}
+
+priv fn collect_specs(inner: Inner, kind: ThrottleKind, ctx: ThrottleContext) -> Vec<ThrottleSpec> {
+    let specs = Vec.new<ThrottleSpec>()
+    let ktag = match kind { .Message => "msg", .Connect => "conn" }
+    // 1. Automatic sharing of effective SiteConfig limits (including policy/shaping overrides).
+    if (inner.shared_site_limits || ctx.share_site) && ctx.site_rate.count > 0 && !ctx.site.is_empty() {
+        let src = if ctx.source.is_empty() { "unspecified" } else { ctx.source.clone() }
+        let target = if !ctx.provider.is_empty() { "provider:${ctx.provider}" } else { "site:${ctx.site}" }
+        specs.push(ThrottleSpec {
+            key: "$ktag:site:$src->$target",
+            rate: ctx.site_rate,
+            batch: inner.default_batch,
+            ttl_ms: inner.default_ttl_ms,
+        })
+    }
+    // 2. Compiled policy.QueueConfig shared throttle (message rate).
+    if kind == .Message && !ctx.policy_key.is_empty() && ctx.policy_rate.count > 0 {
+        specs.push(ThrottleSpec {
+            key: "msg:policy:${ctx.policy_key}",
+            rate: ctx.policy_rate,
+            batch: inner.default_batch,
+            ttl_ms: inner.default_ttl_ms,
+        })
+    }
+    // 3. Explicit [[cluster.throttle]] rules.
+    for rule in inner.rules {
+        let r = match kind { .Message => rule.message_rate, .Connect => rule.connect_rate }
+        if r.count == 0 { continue }
+        if !rule_matches(rule, ctx) { continue }
+        let .Some(sval) = scope_key_value(rule.scope, ctx) else { continue }
+        specs.push(ThrottleSpec {
+            key: "$ktag:rule:${rule.name}:${rule.scope.as_str()}:$sval",
+            rate: r,
+            batch: if rule.lease_batch > 0 { rule.lease_batch } else { inner.default_batch },
+            ttl_ms: if rule.lease_ttl_ms > 0 { rule.lease_ttl_ms } else { inner.default_ttl_ms },
+        })
+    }
+    specs
+}
+
+priv fn evict_oldest_key(mut inner: Inner) {
+    let oldest_key = ""
+    let oldest_ts = std.u64.MAX
+    for k in inner.keys.keys_view() {
+        if inner.keys.get_view(k) is .Some(st) {
+            if st.last_used_ms < oldest_ts {
+                oldest_ts = st.last_used_ms
+                oldest_key = k.clone()
+            }
+        }
+    }
+    if !oldest_key.is_empty() {
+        let _ = inner.keys.remove(oldest_key)
+        inner.evictions_total += 1
+    }
+}
+
+priv fn ensure_key(mut inner: Inner, spec: ThrottleSpec, now_ms: u64) {
+    if inner.keys.get_view(spec.key) is .Some(existing) {
+        let changed = existing.rate != spec.rate
+        let expired = existing.tokens > 0 && existing.lease_expires_ms > 0 && now_ms >= existing.lease_expires_ms
+        let stale_flight = existing.in_flight && now_ms >= existing.in_flight_since_ms.saturating_add(inner.timeout_ms.saturating_mul(2))
+        if changed || expired || stale_flight || existing.last_used_ms != now_ms {
+            let st = inner.keys.get_cloned(spec.key) ?? KeyState { rate: spec.rate }
+            st.last_used_ms = now_ms
+            if changed {
+                st.rate = spec.rate
+                // Clamp any previously leased tokens to the new rate's burst/batch.
+                let new_batch = adaptive_batch(spec.rate, spec.batch)
+                if st.tokens > new_batch { st.tokens = new_batch }
+                st.retry_after_ms = 0
+                st.local_full_at_ns = 0
+            }
+            if expired { st.tokens = 0 }
+            if stale_flight { st.in_flight = false }
+            inner.keys.insert(spec.key.clone(), st)
+        }
+        return
+    }
+    if inner.keys.len() >= MAX_THROTTLE_KEYS { evict_oldest_key(mut inner) }
+    inner.keys.insert(spec.key.clone(), KeyState { rate: spec.rate, last_used_ms: now_ms })
+}
+
+priv fn enqueue_refill(mut inner: Inner, spec: ThrottleSpec, now_ms: u64) -> bool {
+    let st = inner.keys.get_cloned(spec.key) ?? KeyState { rate: spec.rate, last_used_ms: now_ms }
+    if st.in_flight || inner.refill_queue.len() >= MAX_PENDING_REFILLS { return false }
+    let batch = adaptive_batch(spec.rate, spec.batch)
+    let burst = burst_for_rate(spec.rate)
+    let ttl = effective_ttl_ms(spec.rate, spec.ttl_ms, inner.default_ttl_ms)
+    st.in_flight = true
+    st.in_flight_since_ms = now_ms
+    inner.keys.insert(spec.key.clone(), st)
+    inner.refill_queue.push(LeaseRequest {
+        key: spec.key.clone(),
+        redis_key: "${inner.key_prefix}${spec.key}",
+        rate: spec.rate,
+        burst,
+        batch,
+        ttl_ms: ttl,
+        enqueued_ms: now_ms,
+    })
+    true
+}
+
+/// Shareable handle for shared throttles used by `pkg/mta`, `pkg/server`, and the Redis worker.
+pub struct ThrottleHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<Inner>>
+    priv degraded_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv connected_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv refill_pending: std.sync.Shared<std.sync.Atomic<bool>>
+    priv wake_ready: std.sync.Shared<std.sync.Atomic<bool>>
+    priv degraded_mode: DegradedMode
+}
+
+pub fn ThrottleHandle.new(cfg: RedisConfig) -> ThrottleHandle needs { std.sys.Random } fails { std.sys.IoError } {
+    let keys = std.SecureMap.new<str, KeyState>()?
+    let inner = Inner {
+        key_prefix: cfg.key_prefix.clone(),
+        degraded_mode: cfg.degraded_mode,
+        shared_site_limits: cfg.shared_site_limits,
+        default_batch: cfg.lease_batch,
+        default_ttl_ms: cfg.lease_ttl_ms,
+        timeout_ms: cfg.timeout_ms,
+        pool_size: cfg.pool_size,
+        rules: cfg.rules.clone(),
+        keys: move keys,
+        refill_queue: [],
+    }
+    ThrottleHandle {
+        state: std.sync.Shared.new_mutex(move inner),
+        degraded_flag: std.sync.Shared.new_atomic(false),
+        connected_flag: std.sync.Shared.new_atomic(false),
+        refill_pending: std.sync.Shared.new_atomic(false),
+        wake_ready: std.sync.Shared.new_atomic(false),
+        degraded_mode: cfg.degraded_mode,
+    }
+}
+
+pub fn ThrottleHandle.share(h: ThrottleHandle) -> ThrottleHandle {
+    ThrottleHandle {
+        state: h.state.share(),
+        degraded_flag: h.degraded_flag.share(),
+        connected_flag: h.connected_flag.share(),
+        refill_pending: h.refill_pending.share(),
+        wake_ready: h.wake_ready.share(),
+        degraded_mode: h.degraded_mode,
+    }
+}
+
+pub fn ThrottleHandle.release(move h: ThrottleHandle) {
+    let ThrottleHandle { state, degraded_flag, connected_flag, refill_pending, wake_ready, .. } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move degraded_flag)
+    std.sync.Shared.release_atomic(move connected_flag)
+    std.sync.Shared.release_atomic(move refill_pending)
+    std.sync.Shared.release_atomic(move wake_ready)
+}
+
+pub fn ThrottleHandle.degraded_mode(h: ThrottleHandle) -> DegradedMode { h.degraded_mode }
+pub fn ThrottleHandle.is_connected(h: ThrottleHandle) -> bool { h.connected_flag.with({ f => f.load(.Acquire) }) }
+pub fn ThrottleHandle.is_degraded(h: ThrottleHandle) -> bool { h.degraded_flag.with({ f => f.load(.Acquire) }) }
+pub fn ThrottleHandle.take_refill_signal(h: ThrottleHandle) -> bool { h.refill_pending.with({ f => f.swap(false, .AcqRel) }) }
+pub fn ThrottleHandle.take_wake_ready(h: ThrottleHandle) -> bool { h.wake_ready.with({ f => f.swap(false, .AcqRel) }) }
+
+/// True when `degraded_mode == StrictHold` and Redis is unreachable, degraded, or not yet connected.
+pub fn ThrottleHandle.is_strict_holding(h: ThrottleHandle) -> bool {
+    h.degraded_mode == .StrictHold && (h.is_degraded() || !h.is_connected())
+}
+
+/// Checks and consumes 1 token across all matching shared throttles atomically (zero network RTT).
+/// Returns `.Allow` if every constraint is satisfied, or `.Wait { until_ms }` without consuming any token.
+pub fn ThrottleHandle.acquire(h: ThrottleHandle, kind: ThrottleKind, ctx: ThrottleContext, now_ms: u64) -> ThrottleOutcome {
+    let (outcome, woke): (ThrottleOutcome, bool) = std.sync.Shared.with_mutex(h.state, { mut inner =>
+        let specs = collect_specs(inner, kind, ctx)
+        if specs.is_empty() { return (ThrottleOutcome.Allow, false) }
+        let any_woke = false
+        for spec in specs { ensure_key(mut inner, spec, now_ms) }
+        // Phase 1: verify all specs can grant a token right now before deducting any.
+        let wait_until = 0u64
+        let blocked_strict = false
+        for spec in specs {
+            let st = inner.keys.get_cloned(spec.key) ?? KeyState { rate: spec.rate }
+            if st.tokens > 0 && (st.lease_expires_ms == 0 || now_ms < st.lease_expires_ms) {
+                continue
+            }
+            // No local leased tokens available for this key.
+            if inner.degraded {
+                match inner.degraded_mode {
+                    .FailLocal => {
+                        if local_bucket_wait(st.local_full_at_ns, spec.rate, now_ms) is .Some(until) {
+                            wait_until = std.num.max(wait_until, until)
+                        }
+                    }
+                    .StrictHold => {
+                        blocked_strict = true
+                        wait_until = std.num.max(wait_until, now_ms.saturating_add(STRICT_HOLD_MS))
+                    }
+                }
+            } else {
+                // Redis healthy (or starting up): check retry_after or request an async lease batch.
+                if st.retry_after_ms > now_ms {
+                    wait_until = std.num.max(wait_until, st.retry_after_ms)
+                } else {
+                    if enqueue_refill(mut inner, spec, now_ms) { any_woke = true }
+                    wait_until = std.num.max(wait_until, now_ms.saturating_add(REFILL_WAIT_MS))
+                }
+            }
+        }
+        if wait_until > 0 {
+            if blocked_strict { inner.strict_holds_total += 1 }
+            inner.throttled_total += 1
+            return (ThrottleOutcome.Wait { until_ms: wait_until }, any_woke)
+        }
+        // Phase 2: every spec is satisfied — spend 1 token per spec and trigger async prefetch if low.
+        for spec in specs {
+            let st = inner.keys.get_cloned(spec.key) ?? KeyState { rate: spec.rate }
+            if st.tokens > 0 && (st.lease_expires_ms == 0 || now_ms < st.lease_expires_ms) {
+                st.tokens -= 1
+                inner.local_hits_total += 1
+                // Keep local fallback bucket synchronized to prevent bursts if Redis drops mid-flight.
+                local_bucket_spend(mut st.local_full_at_ns, spec.rate, now_ms)
+                let batch = adaptive_batch(spec.rate, spec.batch)
+                let low_water = batch / 4
+                let want_prefetch = !inner.degraded && st.tokens <= low_water && !st.in_flight && st.retry_after_ms <= now_ms
+                inner.keys.insert(spec.key.clone(), st)
+                if want_prefetch && enqueue_refill(mut inner, spec, now_ms) { any_woke = true }
+            } else {
+                // FailLocal degraded path.
+                local_bucket_spend(mut st.local_full_at_ns, spec.rate, now_ms)
+                inner.fallback_total += 1
+                inner.keys.insert(spec.key.clone(), st)
+            }
+        }
+        (ThrottleOutcome.Allow, any_woke)
+    })
+    if woke { h.refill_pending.with({ f => f.store(true, .Release) }) }
+    outcome
+}
+
+/// Drains queued async lease refill requests for the background Redis worker.
+pub fn ThrottleHandle.drain_refills(h: ThrottleHandle, max_items: u64) -> Vec<LeaseRequest> {
+    std.sync.Shared.with_mutex(h.state, { mut inner =>
+        if inner.refill_queue.is_empty() { return [] }
+        let take = std.num.min(max_items, inner.refill_queue.len())
+        if take == inner.refill_queue.len() {
+            return std.mem.replace(mut inner.refill_queue, Vec.new<LeaseRequest>())
+        }
+        let out = Vec.with_capacity<LeaseRequest>(take)
+        let rest = Vec.with_capacity<LeaseRequest>(inner.refill_queue.len() - take)
+        for i in 0..inner.refill_queue.len() {
+            if i < take { out.push(inner.refill_queue[i].clone()) }
+            else { rest.push(inner.refill_queue[i].clone()) }
+        }
+        inner.refill_queue = move rest
+        out
+    })
+}
+
+/// Applies the result of one Redis lease script call.
+pub fn ThrottleHandle.apply_lease_reply(h: ThrottleHandle, key: str, granted: u32, retry_after_ms: u64, ttl_ms: u32, latency_ms: u64, now_ms: u64) {
+    std.sync.Shared.with_mutex(h.state, { mut inner =>
+        inner.redis_requests_total += 1
+        inner.redis_latency_sum_ms = inner.redis_latency_sum_ms.saturating_add(latency_ms)
+        inner.redis_latency_count += 1
+        if latency_ms > inner.redis_latency_max_ms { inner.redis_latency_max_ms = latency_ms }
+        let .Some(st) = inner.keys.get_cloned(key) else { return }
+        st.in_flight = false
+        if granted > 0 {
+            st.tokens = st.tokens.saturating_add(granted)
+            st.lease_expires_ms = now_ms.saturating_add(ttl_ms.to_u64())
+            st.retry_after_ms = 0
+            inner.leases_granted_total += 1
+            inner.tokens_leased_total = inner.tokens_leased_total.saturating_add(granted.to_u64())
+        } else {
+            let wait = std.num.max(retry_after_ms, 10u64)
+            st.retry_after_ms = now_ms.saturating_add(wait)
+        }
+        inner.keys.insert(key.clone(), st)
+    })
+    if granted > 0 { h.wake_ready.with({ f => f.store(true, .Release) }) }
+}
+
+/// Clears the in-flight flag after a Redis command failure and records the error.
+pub fn ThrottleHandle.apply_lease_error(h: ThrottleHandle, key: str, latency_ms: u64) {
+    std.sync.Shared.with_mutex(h.state, { mut inner =>
+        inner.redis_requests_total += 1
+        inner.redis_errors_total += 1
+        inner.redis_latency_sum_ms = inner.redis_latency_sum_ms.saturating_add(latency_ms)
+        inner.redis_latency_count += 1
+        if latency_ms > inner.redis_latency_max_ms { inner.redis_latency_max_ms = latency_ms }
+        if inner.keys.get_cloned(key) is .Some(st) {
+            st.in_flight = false
+            inner.keys.insert(key.clone(), st)
+        }
+    })
+}
+
+/// Updates Redis connectivity and degraded status from the background Redis pool worker.
+pub fn ThrottleHandle.set_health(h: ThrottleHandle, connected: bool, degraded: bool, pool_active: u64, reconnected: bool) {
+    let should_wake = std.sync.Shared.with_mutex(h.state, { mut inner =>
+        let recovered = (inner.degraded && !degraded) || (!inner.connected && connected)
+        inner.connected = connected
+        inner.degraded = degraded
+        inner.pool_active = pool_active
+        if reconnected { inner.redis_reconnects_total += 1 }
+        if degraded {
+            // Clear stale in-flight flags so keys recover immediately once Redis reconnects.
+            let names = Vec.with_capacity<str>(inner.keys.len())
+            for k in inner.keys.keys_view() { names.push(k.clone()) }
+            for k in names {
+                if inner.keys.get_cloned(k) is .Some(st) && st.in_flight {
+                    st.in_flight = false
+                    inner.keys.insert(k.clone(), st)
+                }
+            }
+            inner.refill_queue.clear()
+        }
+        recovered
+    })
+    h.connected_flag.with({ f => f.store(connected, .Release) })
+    h.degraded_flag.with({ f => f.store(degraded, .Release) })
+    if should_wake { h.wake_ready.with({ f => f.store(true, .Release) }) }
+}
+
+pub fn ThrottleHandle.record_redis_error(h: ThrottleHandle) {
+    std.sync.Shared.with_mutex(h.state, { mut inner => inner.redis_errors_total += 1 })
+}
+
+pub fn ThrottleHandle.metrics(h: ThrottleHandle) -> ThrottleMetrics {
+    std.sync.Shared.with_mutex(h.state, { mut inner =>
+        ThrottleMetrics {
+            redis_connected: inner.connected,
+            redis_degraded: inner.degraded,
+            degraded_mode: inner.degraded_mode,
+            pool_size: inner.pool_size,
+            pool_active: inner.pool_active,
+            active_keys: inner.keys.len(),
+            pending_refills: inner.refill_queue.len(),
+            leases_granted_total: inner.leases_granted_total,
+            tokens_leased_total: inner.tokens_leased_total,
+            local_hits_total: inner.local_hits_total,
+            throttled_total: inner.throttled_total,
+            fallback_total: inner.fallback_total,
+            strict_holds_total: inner.strict_holds_total,
+            redis_requests_total: inner.redis_requests_total,
+            redis_errors_total: inner.redis_errors_total,
+            redis_reconnects_total: inner.redis_reconnects_total,
+            evictions_total: inner.evictions_total,
+            redis_latency_sum_ms: inner.redis_latency_sum_ms,
+            redis_latency_count: inner.redis_latency_count,
+            redis_latency_max_ms: inner.redis_latency_max_ms,
+        }
+    })
+}
+
+pub fn ThrottleHandle.snapshot(h: ThrottleHandle, max_keys: u64) -> ThrottleSnapshot {
+    std.sync.Shared.with_mutex(h.state, { mut inner =>
+        let metrics = ThrottleMetrics {
+            redis_connected: inner.connected,
+            redis_degraded: inner.degraded,
+            degraded_mode: inner.degraded_mode,
+            pool_size: inner.pool_size,
+            pool_active: inner.pool_active,
+            active_keys: inner.keys.len(),
+            pending_refills: inner.refill_queue.len(),
+            leases_granted_total: inner.leases_granted_total,
+            tokens_leased_total: inner.tokens_leased_total,
+            local_hits_total: inner.local_hits_total,
+            throttled_total: inner.throttled_total,
+            fallback_total: inner.fallback_total,
+            strict_holds_total: inner.strict_holds_total,
+            redis_requests_total: inner.redis_requests_total,
+            redis_errors_total: inner.redis_errors_total,
+            redis_reconnects_total: inner.redis_reconnects_total,
+            evictions_total: inner.evictions_total,
+            redis_latency_sum_ms: inner.redis_latency_sum_ms,
+            redis_latency_count: inner.redis_latency_count,
+            redis_latency_max_ms: inner.redis_latency_max_ms,
+        }
+        let keys = Vec.new<KeySnapshot>()
+        for k in inner.keys.keys_view() {
+            if keys.len() >= max_keys { break }
+            if inner.keys.get_view(k) is .Some(st) {
+                keys.push(KeySnapshot {
+                    key: k.clone(),
+                    rate_count: st.rate.count,
+                    rate_per_ms: st.rate.per_ms,
+                    local_tokens: st.tokens,
+                    lease_expires_ms: st.lease_expires_ms,
+                    retry_after_ms: st.retry_after_ms,
+                    in_flight: st.in_flight,
+                })
+            }
+        }
+        ThrottleSnapshot { metrics, keys }
+    })
+}

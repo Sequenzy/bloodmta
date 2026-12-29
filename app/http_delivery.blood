@@ -1,0 +1,120 @@
+namespace bloodmta
+
+priv fn delivery_credential(
+    t: toml.Value,
+    env_field: str,
+    file_field: str,
+    vault_field: str,
+    default_vault_key: str,
+    get_env: |str| -> Option<str>,
+    vault_cfg: Option<vault.VaultConfig>,
+    fetch_secret: |vault.VaultConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
+) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    let has_env = t.get(env_field) is .Some(_)
+    let has_file = t.get(file_field) is .Some(_)
+    let has_vault = t.get(vault_field) is .Some(_)
+    let n = (if has_env { 1u64 } else { 0u64 }) + (if has_file { 1u64 } else { 0u64 }) + (if has_vault { 1u64 } else { 0u64 })
+    if n == 0 { return [] }
+    if n > 1 { fail bad("specify at most one of `http_delivery.$env_field`, `http_delivery.$file_field`, or `http_delivery.$vault_field`") }
+    let used_field = if has_env { env_field } else if has_file { file_field } else { vault_field }
+    let raw: Vec<u8> = if has_env {
+        let name = text(t, env_field, "")?
+        if name.is_empty() || name.contains("=") { fail bad("http_delivery.$env_field must name an environment variable") }
+        let value = get_env(name) ?? { fail bad("http_delivery.$env_field environment variable is not set") }
+        std.bytes.of_str(value)
+    } else if has_file {
+        let path = text(t, file_field, "")?
+        if path.is_empty() { fail bad("http_delivery.$file_field must name a file") }
+        let bytes = read_file(path, "http_delivery.$file_field")?
+        trim_trailing_newline(move bytes)
+    } else {
+        let vref = text(t, vault_field, "")?
+        parse_and_resolve_vault_ref(vault_cfg, vref, default_vault_key, "http_delivery.$vault_field", fetch_secret)?
+    }
+    if raw.is_empty() || raw.len() > 4096 || raw.contains('\r') || raw.contains('\n') {
+        vault.wipe_vec(mut raw)
+        fail bad("http_delivery.$used_field requires 1 to 4096 bytes without line breaks")
+    }
+    move raw
+}
+
+priv fn parse_http_delivery(
+    doc: toml.Value,
+    get_env: |str| -> Option<str>,
+    vault_cfg: Option<vault.VaultConfig>,
+    fetch_secret: |vault.VaultConfig, vault.SecretRef| -> Result<Vec<u8>, vault.Error>,
+) -> Vec<server.HttpDelivery> needs { std.sys.Fs } fails { ConfigError } {
+    let routes = Vec.new<server.HttpDelivery>()
+    errdefer wipe_http_delivery_secrets(mut routes)
+    let total = 0u64
+    for t in sections(doc, "http_delivery")? {
+        only(t, "http_delivery.", [
+            "domain", "url", "concurrency", "timeout_ms", "allow_loopback",
+            "bearer_token_env", "bearer_token_file", "bearer_token_vault",
+            "secret_env", "secret_file", "secret_vault",
+        ])?
+        let domain = dns.to_lower(text(t, "domain", "")?)
+        if !dns.is_host_name(domain) || routes.any({ r => r.domain == domain }) {
+            fail bad("each http_delivery.domain must be a distinct DNS name")
+        }
+        let url = webhook.parse_url(text(t, "url", "")?) catch { _ => fail bad("invalid http_delivery.url") }
+        let allow_loopback = if t.get("allow_loopback") is .Some(_) {
+            t.get_bool("allow_loopback") ?? { fail bad("http_delivery.allow_loopback must be true or false") }
+        } else { false }
+        if url.is_loopback && !allow_loopback { fail bad("loopback http_delivery.url requires allow_loopback = true") }
+        let bearer = delivery_credential(t, "bearer_token_env", "bearer_token_file", "bearer_token_vault", "token", get_env, vault_cfg, fetch_secret)?
+        errdefer vault.wipe_vec(mut bearer)
+        if !server.valid_delivery_bearer(bearer.view_of()) {
+            fail bad("http_delivery.bearer_token requires a valid RFC 6750 bearer token")
+        }
+        let secret = delivery_credential(t, "secret_env", "secret_file", "secret_vault", "secret", get_env, vault_cfg, fetch_secret)?
+        errdefer vault.wipe_vec(mut secret)
+        if !secret.is_empty() && secret.len() < webhook.MIN_SECRET_BYTES {
+            fail bad("http_delivery.secret requires at least ${webhook.MIN_SECRET_BYTES} bytes")
+        }
+        let concurrency = number(t, "concurrency", 1, 1, 16)?
+        total += concurrency
+        if total > 32 { fail bad("at most 32 HTTP delivery workers are supported") }
+        routes.push(server.HttpDelivery {
+            domain, url, allow_loopback, bearer, secret, concurrency: concurrency.to_u32(),
+            timeout_ms: number(t, "timeout_ms", 10_000, 100, 120_000)?,
+        })
+    }
+    routes
+}
+
+priv fn run_delivery_worker(pool: server.DeliveryWorkers, resolver: dns.ResolverConfig, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.NativeTls, dkim.Signer, policy.Policy } {
+    provide { SocketTransport(stop) } {
+        let result = try {
+            provide { ossl.ClientTls(.None) } { pool.run(resolver, stop) }
+        }
+        if result is .Err(_) {
+            provide { secure.NoTls } { pool.run(resolver, stop) }
+        }
+    }
+}
+
+priv fn run_loop_with_delivery(
+    mut s: server.Server, reserved: u64, listen: str, messages: u64, watcher: std.sys.SignalWatcher,
+    auth_on: bool, auth_w: u64, resolver: dns.ResolverConfig, psl: mailauth.Psl, stop: std.sync.Atomic<bool>,
+    config_path: str, baseline: RestartBaseline, ring: ossl.KeyRing, vault_rt: VaultRuntime,
+) -> u8 needs { spool.Hardware, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, dkim.Signer, dkim.Verifier, ossl.Native, peer.Peers, secure.Tls, ossl.NativeTls, server.Placement, server.Lookup, server.Journal, policy.Policy } {
+    let delivery = s.delivery_workers() catch { _ => { say("cannot create HTTP delivery waker"); return 1 } }
+    let .Some(pool) = move delivery else {
+        return run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver, psl, stop, config_path, baseline, ring, vault_rt)
+    }
+    defer pool.release()
+    let rc: u8 = 0
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..pool.width {
+            workers.push_linear(fork { run_delivery_worker(pool, resolver, stop) })
+        }
+        rc = run_loop_with_auth(mut s, reserved, listen, messages, watcher, auth_on, auth_w, resolver, psl, stop, config_path, baseline, ring, vault_rt)
+        stop.store(true, .Release)
+        pool.stop()
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    rc
+}

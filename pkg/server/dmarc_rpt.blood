@@ -1,0 +1,513 @@
+/// Bounded DMARC aggregate (`rua`) accumulator and forensic (`ruf`) AFRF writer.
+///
+/// Off by default (`Config.dmarc_reporting is .None`): zero allocations, zero DNS
+/// authorization queries, and zero disk writes on the default path.
+namespace server
+
+/// Configuration for `[dmarc_reporting]` (RFC 7489 aggregate & forensic reports).
+@derive(Eq, Show)
+pub struct DmarcReportingConfig {
+    pub org_name: str
+    pub email: str
+    pub extra_contact_info: str = ""
+    /// Output directory for exported XML and AFRF files (defaults to `<spool>/dmarc-reports`).
+    pub report_dir: str = ""
+    /// Aggregate accumulation window in seconds (default 86400 = daily; min 60).
+    pub window_seconds: u32 = 86_400
+    /// Bounded cap on distinct in-memory aggregate buckets per window.
+    pub max_aggregates: u64 = 10_000
+    /// Opt-in forensic (`ruf`) AFRF report generation on policy failure.
+    pub ruf_enabled: bool = false
+    /// Per-domain forensic rate limit (default 10/h).
+    pub ruf_rate_limit: queue.Rate = queue.Rate { count: 10, per_ms: 3_600_000 }
+    /// Safe mode (default true): strips body and redacts privacy-sensitive headers.
+    pub ruf_redact_headers: bool = true
+    /// Hard cap on forensic report files stored on disk.
+    pub ruf_max_reports: u64 = 1000
+}
+
+priv const MAX_RUF_RATE_DOMAINS: u64 = 4096
+priv const MAX_AGGREGATE_FILES: u64 = 10_000
+
+priv struct DmarcAggEntry {
+    priv policy_domain: str
+    priv row: mailauth.DmarcAggregateRow
+}
+
+priv struct DmarcDomainInfo {
+    priv published: mailauth.DmarcPolicyPublished
+    priv rua: Vec<str>
+}
+
+@derive(Copy)
+priv struct RufRateState {
+    priv window_ms: u64
+    priv count: u32
+}
+
+priv struct DmarcReportState {
+    priv config: DmarcReportingConfig
+    priv dir: str
+    priv agg_dir: str
+    priv ruf_dir: str
+    priv window_start: u32
+    priv seq: u64 = 0
+    priv buckets: std.SecureMap<str, DmarcAggEntry>
+    priv domains: std.SecureMap<str, DmarcDomainInfo>
+    priv group_idx: std.SecureMap<str, u64>
+    priv ruf_rates: std.SecureMap<str, RufRateState>
+    priv agg_files: u64 = 0
+    priv ruf_files: u64 = 0
+    priv agg_exported: u64 = 0
+    priv agg_overflow: u64 = 0
+    priv ruf_generated: u64 = 0
+    priv ruf_rate_limited: u64 = 0
+}
+
+priv fn open_dmarc_report_state(spool_dir: str, cfg: DmarcReportingConfig, now_s: u32) -> DmarcReportState needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = if cfg.report_dir.is_empty() { std.path.join(spool_dir, "dmarc-reports") } else { cfg.report_dir.clone() }
+    let agg_dir = std.path.join(dir, "aggregate")
+    let ruf_dir = std.path.join(dir, "forensic")
+    ensure_private_dir(dir)?
+    ensure_private_dir(agg_dir)?
+    ensure_private_dir(ruf_dir)?
+
+    let agg_files = 0u64
+    for entry in std.sys.Fs.list(agg_dir)? {
+        if entry.name.ends_with(".xml") { agg_files += 1 }
+    }
+    let ruf_files = 0u64
+    for entry in std.sys.Fs.list(ruf_dir)? {
+        if entry.name.ends_with(".eml") { ruf_files += 1 }
+    }
+    let win = std.num.max(cfg.window_seconds, 60)
+    let aligned_start = (now_s / win) * win
+    DmarcReportState {
+        config: cfg.clone(),
+        dir,
+        agg_dir,
+        ruf_dir,
+        window_start: aligned_start,
+        buckets: std.SecureMap.new<str, DmarcAggEntry>()?,
+        domains: std.SecureMap.new<str, DmarcDomainInfo>()?,
+        group_idx: std.SecureMap.new<str, u64>()?,
+        ruf_rates: std.SecureMap.new<str, RufRateState>()?,
+        agg_files,
+        ruf_files,
+    }
+}
+
+priv fn first_dkim_summary(sigs: Vec<mailauth.DkimSignatureResult>, from_domain: str, org_domain: str) -> (str, str, str) {
+    // Prefer an aligned passing signature, then any passing, then first non-testing signature.
+    for s in sigs {
+        if s.testing { continue }
+        if s.result == .Pass && (s.domain == from_domain || s.domain == org_domain || s.domain.ends_with(".$org_domain")) {
+            return (s.domain.clone(), s.selector.clone(), s.result.label())
+        }
+    }
+    for s in sigs {
+        if s.testing { continue }
+        if s.result == .Pass { return (s.domain.clone(), s.selector.clone(), s.result.label()) }
+    }
+    for s in sigs {
+        if s.testing { continue }
+        return (s.domain.clone(), s.selector.clone(), s.result.label())
+    }
+    ("", "", "none")
+}
+
+priv fn dmarc_align_char(a: mailauth.DmarcAlignment) -> str {
+    match a { .Strict => "s", .Relaxed => "r" }
+}
+
+/// Records an inbound-auth DMARC evaluation into the bounded aggregate store, emits a
+/// `dmarc_aggregate_record` JSONL event (for `tools/dmarc_rpt.py`), and optionally generates
+/// a rate-limited, redacted forensic AFRF report (`ruf`).
+priv fn record_dmarc_outcome(
+    mut s: Server,
+    auth: mailauth.MessageAuth,
+    authorized_rua: Vec<str>,
+    authorized_ruf: Vec<mailauth.DmarcReportUri>,
+    ruf_failure: str,
+    action: str,
+    raw_message: [u8],
+    now: u64,
+) needs { std.sys.Fs, Journal } {
+    let .Some(st) = std.mem.replace(mut s.dmarc_rpt, .None) else { return }
+    defer { s.dmarc_rpt = .Some(move st) }
+    if auth.dmarc.policy is .None { return }
+
+    let now_s = seconds(now)
+    let win = std.num.max(st.config.window_seconds, 60)
+    if now_s >= st.window_start.saturating_add(win) {
+        if !st.buckets.is_empty() {
+            let _ = flush_dmarc_aggregates_inner(mut st, now_s, true, mut s.extra_events, mut s.event_log_failed)
+        } else {
+            st.window_start = (now_s / win) * win
+        }
+    }
+
+    let policy_domain = if !auth.dmarc.policy_domain.is_empty() {
+        auth.dmarc.policy_domain.clone()
+    } else {
+        auth.dmarc.from_domain.clone()
+    }
+    if policy_domain.is_empty() { return }
+
+    let (dkim_dom, dkim_sel, dkim_res) = first_dkim_summary(auth.dkim, auth.dmarc.from_domain, auth.dmarc.org_domain)
+    let env_from = if auth.mail_from.is_empty() { "" } else { mailauth.normalize_domain(smtp.domain_of(auth.mail_from)) }
+    let spf_dom = if !auth.spf.domain.is_empty() { auth.spf.domain.clone() } else { env_from.clone() }
+    let spf_res = auth.spf.result.label()
+    let eff_dis = if auth.dmarc_arc_override { mailauth.DmarcPolicy.None } else { auth.dmarc.disposition }
+
+    // 1. Aggregate (`rua`) accumulation + JSONL event.
+    if !authorized_rua.is_empty() {
+        write_dmarc_agg_event(
+            auth, policy_domain, env_from, dkim_dom, dkim_sel, dkim_res, spf_dom, spf_res,
+            eff_dis, authorized_rua, now, mut s.event_log_failed,
+        )
+
+        // Update bounded domain metadata & authorized rua set.
+        if (try st.domains.get(policy_domain)) is .Ok(info) {
+            for u in authorized_rua {
+                if !info.rua.contains(u) && info.rua.len() < 4 { info.rua.push(u.clone()) }
+            }
+            st.domains.insert(policy_domain.clone(), info)
+        } else if st.domains.len() < st.config.max_aggregates {
+            let pub_pol = mailauth.DmarcPolicyPublished {
+                domain: policy_domain.clone(),
+                adkim: auth.dmarc.adkim,
+                aspf: auth.dmarc.aspf,
+                p: auth.dmarc.published_policy ?? (auth.dmarc.policy ?? .None),
+                sp: auth.dmarc.subdomain_policy,
+                pct: auth.dmarc.pct,
+            }
+            st.domains.insert(policy_domain.clone(), DmarcDomainInfo { published: pub_pol, rua: authorized_rua.clone() })
+        }
+
+        let key = "$policy_domain\n${auth.client_ip}\n${eff_dis.label()}\n${auth.dmarc.dkim_aligned}\n${auth.dmarc.spf_aligned}\n${auth.dmarc.from_domain}\n$env_from\n$dkim_dom\n$dkim_sel\n$dkim_res\n$spf_dom\n$spf_res\n${auth.dmarc_arc_override}"
+        if (try st.buckets.get(key)) is .Ok(existing) {
+            existing.row.count = existing.row.count.saturating_add(1)
+            st.buckets.insert(key, existing)
+        } else if st.buckets.len() < st.config.max_aggregates {
+            st.buckets.insert(key, DmarcAggEntry {
+                policy_domain: policy_domain.clone(),
+                row: mailauth.DmarcAggregateRow {
+                    source_ip: auth.client_ip.clone(),
+                    count: 1,
+                    disposition: eff_dis,
+                    dkim_aligned: auth.dmarc.dkim_aligned,
+                    spf_aligned: auth.dmarc.spf_aligned,
+                    header_from: auth.dmarc.from_domain.clone(),
+                    envelope_from: env_from,
+                    dkim_domain: dkim_dom,
+                    dkim_selector: dkim_sel,
+                    dkim_result: dkim_res,
+                    spf_domain: spf_dom,
+                    spf_result: spf_res,
+                    arc_override: auth.dmarc_arc_override,
+                },
+            })
+        } else {
+            st.agg_overflow = st.agg_overflow.saturating_add(1)
+        }
+    }
+
+    // 2. Forensic (`ruf`) AFRF generation when opted in, authorized, and within rate & storage limits.
+    if st.config.ruf_enabled && !ruf_failure.is_empty() && !authorized_ruf.is_empty() {
+        let delivery_result = match action {
+            "reject" => "reject"
+            "accept" => "delivered"
+            _ => "other"
+        }
+        let opts = mailauth.ForensicOptions {
+            reporter_email: st.config.email.clone(),
+            reporter_host: s.config.hostname.clone(),
+            auth_failure: ruf_failure.clone(),
+            delivery_result,
+            redact_headers: st.config.ruf_redact_headers,
+            now: now_s,
+        }
+        for target in authorized_ruf {
+            if st.ruf_files >= st.config.ruf_max_reports {
+                st.ruf_rate_limited = st.ruf_rate_limited.saturating_add(1)
+                break
+            }
+            let afrf = mailauth.build_dmarc_forensic_afrf(opts, auth, target.email, raw_message)
+            // Honor RFC 7489 section 6.2 optional `!size` ceiling on the target URI.
+            if target.max_bytes is .Some(lim) && afrf.len() > lim { continue }
+            if !allow_ruf_for_domain(mut st, policy_domain, now) {
+                st.ruf_rate_limited = st.ruf_rate_limited.saturating_add(1)
+                break
+            }
+            st.seq = st.seq.wrapping_add(1)
+            let safe_dom = safe_filename_component(policy_domain)
+            let fname = "$now_s-${st.seq}-$safe_dom.eml"
+            let path = std.path.join(st.ruf_dir, fname)
+            if write_atomic_file_ordered(path, afrf.view_of()) {
+                st.ruf_files += 1
+                st.ruf_generated = st.ruf_generated.saturating_add(1)
+                write_dmarc_forensic_event(policy_domain, target.email, ruf_failure, fname, st.config.ruf_redact_headers, now, mut s.event_log_failed)
+            }
+        }
+    }
+}
+
+priv fn allow_ruf_for_domain(mut st: DmarcReportState, domain: str, now_ms: u64) -> bool {
+    let lim = st.config.ruf_rate_limit
+    if lim.count == 0 || lim.per_ms == 0 { return true }
+    let per = lim.per_ms.to_u64()
+    if (try st.ruf_rates.get(domain)) is .Ok(cur) {
+        if now_ms < cur.window_ms.saturating_add(per) {
+            if cur.count >= lim.count { return false }
+            st.ruf_rates.insert(domain.clone(), RufRateState { window_ms: cur.window_ms, count: cur.count + 1 })
+            return true
+        }
+        st.ruf_rates.insert(domain.clone(), RufRateState { window_ms: now_ms, count: 1 })
+        return true
+    }
+    if st.ruf_rates.len() >= MAX_RUF_RATE_DOMAINS {
+        // Evict expired rate entries before deciding.
+        let keep = Vec.new<(str, RufRateState)>()
+        for k in st.ruf_rates.keys_view() {
+            if (try st.ruf_rates.get(k)) is .Ok(v) && now_ms < v.window_ms.saturating_add(per) {
+                keep.push((k.clone(), v))
+            }
+        }
+        st.ruf_rates.clear()
+        for (k, v) in keep { st.ruf_rates.insert(k.clone(), v) }
+        if st.ruf_rates.len() >= MAX_RUF_RATE_DOMAINS { return false }
+    }
+    st.ruf_rates.insert(domain.clone(), RufRateState { window_ms: now_ms, count: 1 })
+    true
+}
+
+priv fn safe_filename_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 64))
+    for c in std.bytes.of_str(raw) {
+        if out.len() >= 64 { break }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = out.into_str() ?? "unknown"
+    if s.is_empty() || s.starts_with(".") { "domain" } else { s }
+}
+
+priv fn write_atomic_file_ordered(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = try std.sys.AtomicFile.create(path, 384) else { return false }
+    if (try file.write_all(data)) is .Err(_) {
+        file.abort()
+        return false
+    }
+    (try file.commit_durable(.Ordered)) is .Ok(_)
+}
+
+/// Called from `every_second`: rolls over completed aggregate windows even when idle.
+priv fn maybe_rollover_dmarc_reports(mut s: Server, now: u64) needs { std.sys.Fs } {
+    let .Some(st) = std.mem.replace(mut s.dmarc_rpt, .None) else { return }
+    let now_s = seconds(now)
+    let win = std.num.max(st.config.window_seconds, 60)
+    if now_s >= st.window_start.saturating_add(win) {
+        if !st.buckets.is_empty() {
+            let _ = flush_dmarc_aggregates_inner(mut st, now_s, true, mut s.extra_events, mut s.event_log_failed)
+        } else {
+            st.window_start = (now_s / win) * win
+        }
+    }
+    s.dmarc_rpt = .Some(move st)
+}
+
+/// Flushes all accumulated in-memory DMARC aggregate buckets as RFC 7489 XML files
+/// into `<report_dir>/aggregate/`. Returns the list of written filenames.
+priv fn flush_dmarc_aggregates(mut s: Server, now_s: u32) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(st) = std.mem.replace(mut s.dmarc_rpt, .None) else { return [] }
+    let files = flush_dmarc_aggregates_inner(mut st, now_s, false, mut s.extra_events, mut s.event_log_failed)
+    s.dmarc_rpt = .Some(move st)
+    files
+}
+
+priv fn flush_dmarc_aggregates_inner(mut st: DmarcReportState, now_s: u32, clamp_end: bool, mut extra_events: std.bytes.Bytes, mut log_failed: bool) -> Vec<str> needs { std.sys.Fs } {
+    let written = Vec.new<str>()
+    let win = std.num.max(st.config.window_seconds, 60)
+    if st.buckets.is_empty() {
+        st.window_start = (now_s / win) * win
+        return written
+    }
+    let begin_s = st.window_start
+    let end_s = if clamp_end {
+        begin_s.saturating_add(win)
+    } else {
+        std.num.max(now_s, begin_s + 1)
+    }
+    let reporter_dom = mailauth.normalize_domain(smtp.domain_of(st.config.email))
+    let rep_label = if reporter_dom.is_empty() { "localhost" } else { reporter_dom }
+
+    // Group rows by policy_domain in a single O(B) pass using a HashDoS-safe index map
+    // and in-place Vec pushes (no per-row Vec cloning).
+    st.group_idx.clear()
+    let groups = Vec.new<Vec<mailauth.DmarcAggregateRow>>()
+    for bk in st.buckets.keys_view() {
+        let .Ok(entry) = try st.buckets.get(bk) else { continue }
+        match try st.group_idx.get(entry.policy_domain) {
+            .Ok(idx) => groups[idx].push(entry.row.clone())
+            .Err(_) => {
+                let idx = groups.len()
+                st.group_idx.insert(entry.policy_domain.clone(), idx)
+                let v = Vec.new<mailauth.DmarcAggregateRow>()
+                v.push(entry.row.clone())
+                groups.push(move v)
+            }
+        }
+    }
+
+    let domain_keys = Vec.new<str>()
+    for d in st.domains.keys_view() { domain_keys.push(d.clone()) }
+    for pol_dom in domain_keys {
+        if st.agg_files >= MAX_AGGREGATE_FILES {
+            st.agg_overflow = st.agg_overflow.saturating_add(1)
+            break
+        }
+        let .Ok(info) = try st.domains.get(pol_dom) else { continue }
+        let .Ok(gidx) = try st.group_idx.get(pol_dom) else { continue }
+        if groups[gidx].is_empty() { continue }
+        let rows = groups[gidx].view_of()
+        st.seq = st.seq.wrapping_add(1)
+        let id_hash = std.enc.hex_32(std.crypto.sha256("${st.config.email}:$pol_dom:$begin_s:$end_s:${st.seq}"))
+        let report_id = "$begin_s-${id_hash[0..24]}"
+        let meta = mailauth.DmarcReporterMeta {
+            org_name: st.config.org_name.clone(),
+            email: st.config.email.clone(),
+            extra_contact_info: st.config.extra_contact_info.clone(),
+            report_id: report_id.clone(),
+            begin: begin_s,
+            end: end_s,
+        }
+        let xml = mailauth.render_dmarc_aggregate_xml(meta, info.published, rows)
+        let fname = "${safe_filename_component(rep_label)}!${safe_filename_component(pol_dom)}!$begin_s!$end_s-${st.seq}.xml"
+        let path = std.path.join(st.agg_dir, fname)
+        if write_atomic_file_ordered(path, xml.view_of()) {
+            st.agg_files += 1
+            st.agg_exported = st.agg_exported.saturating_add(1)
+            written.push(fname.clone())
+            if extra_events.len() < 4_194_304 {
+                extra_events.push_str("{\"ms\":")
+                extra_events.push_u64(now_s.to_u64() * 1000)
+                field(mut extra_events, "event", "dmarc_aggregate_exported")
+                field(mut extra_events, "policy_domain", pol_dom)
+                field(mut extra_events, "report_id", report_id)
+                field(mut extra_events, "file", fname)
+                extra_events.push_str(",\"records\":")
+                extra_events.push_u64(rows.len)
+                push_str_array(mut extra_events, "rua", info.rua)
+                extra_events.push_str("}\n")
+            } else { log_failed = true }
+        }
+    }
+    st.group_idx.clear()
+    st.buckets.clear()
+    st.domains.clear()
+    st.window_start = (now_s / win) * win
+    written
+}
+
+priv fn write_dmarc_agg_event(
+    auth: mailauth.MessageAuth,
+    policy_domain: str,
+    env_from: str,
+    dkim_dom: str,
+    dkim_sel: str,
+    dkim_res: str,
+    spf_dom: str,
+    spf_res: str,
+    eff_dis: mailauth.DmarcPolicy,
+    authorized_rua: Vec<str>,
+    now: u64,
+    mut failed: bool,
+) needs { Journal } {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"ms\":")
+    out.push_u64(now)
+    field(mut out, "event", "dmarc_aggregate_record")
+    field(mut out, "policy_domain", policy_domain)
+    let pub_pol = auth.dmarc.published_policy ?? (auth.dmarc.policy ?? .None)
+    field(mut out, "policy", pub_pol.label())
+    if auth.dmarc.subdomain_policy is .Some(sp) { field(mut out, "subdomain_policy", sp.label()) }
+    field(mut out, "adkim", dmarc_align_char(auth.dmarc.adkim))
+    field(mut out, "aspf", dmarc_align_char(auth.dmarc.aspf))
+    out.push_str(",\"pct\":")
+    out.push_u64(auth.dmarc.pct.to_u64())
+    field(mut out, "source_ip", auth.client_ip)
+    field(mut out, "disposition", eff_dis.label())
+    out.push_str(",\"dkim_aligned\":")
+    out.push_str(if auth.dmarc.dkim_aligned { "true" } else { "false" })
+    out.push_str(",\"spf_aligned\":")
+    out.push_str(if auth.dmarc.spf_aligned { "true" } else { "false" })
+    field(mut out, "header_from", auth.dmarc.from_domain)
+    if !env_from.is_empty() { field(mut out, "envelope_from", env_from) }
+    if !dkim_dom.is_empty() { field(mut out, "dkim_domain", dkim_dom) }
+    if !dkim_sel.is_empty() { field(mut out, "dkim_selector", dkim_sel) }
+    field(mut out, "dkim_result", dkim_res)
+    if !spf_dom.is_empty() { field(mut out, "spf_domain", spf_dom) }
+    field(mut out, "spf_result", spf_res)
+    if auth.dmarc_arc_override { out.push_str(",\"arc_override\":true") }
+    push_str_array(mut out, "rua", auth.dmarc.rua)
+    push_str_array(mut out, "authorized_rua", authorized_rua)
+    out.push_str("}\n")
+    if (try Journal.write(out.view_of())) is .Err(_) { failed = true }
+}
+
+priv fn write_dmarc_forensic_event(
+    policy_domain: str,
+    target_email: str,
+    auth_failure: str,
+    file: str,
+    redacted: bool,
+    now: u64,
+    mut failed: bool,
+) needs { Journal } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ms\":")
+    out.push_u64(now)
+    field(mut out, "event", "dmarc_forensic")
+    field(mut out, "policy_domain", policy_domain)
+    field(mut out, "ruf", target_email)
+    field(mut out, "auth_failure", auth_failure)
+    field(mut out, "file", file)
+    out.push_str(",\"redacted\":")
+    out.push_str(if redacted { "true" } else { "false" })
+    out.push_str("}\n")
+    if (try Journal.write(out.view_of())) is .Err(_) { failed = true }
+}
+
+/// Admin GET /api/admin/dmarc-reports/v1
+priv fn admin_dmarc_reports_status(s: Server) -> Answer {
+    let .Some(st) = s.dmarc_rpt else {
+        return Answer { status: 200, body: "{\"enabled\":false,\"pending_buckets\":0,\"aggregate_exported\":0,\"forensic_generated\":0,\"forensic_rate_limited\":0}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"enabled\":true,\"pending_buckets\":${st.buckets.len()},\"aggregate_exported\":${st.agg_exported},\"aggregate_overflow\":${st.agg_overflow},\"forensic_enabled\":${st.config.ruf_enabled},\"forensic_generated\":${st.ruf_generated},\"forensic_rate_limited\":${st.ruf_rate_limited},\"window_start\":${st.window_start}}")
+    Answer { status: 200, body: out.into_str() ?? "{}" }
+}
+
+/// Admin POST /api/admin/dmarc-reports/flush/v1
+priv fn admin_dmarc_reports_flush(mut s: Server, body: str, at_ms: u64) -> Answer needs { std.sys.Fs } {
+    let trimmed = body.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        return problem(400, "invalid_admin_request", "request", false)
+    }
+    if s.dmarc_rpt is .None {
+        return problem(404, "dmarc_reporting_disabled", "dmarc_reporting", false)
+    }
+    let files = flush_dmarc_aggregates(mut s, seconds(at_ms))
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"flushed\":${files.len()},\"files\":[")
+    for i in 0..files.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, files[i])
+    }
+    out.push_str("]}")
+    Answer { status: 200, body: out.into_str() ?? "{}" }
+}

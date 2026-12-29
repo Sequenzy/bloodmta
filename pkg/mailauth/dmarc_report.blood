@@ -1,0 +1,453 @@
+/// RFC 7489 DMARC aggregate (`rua`) XML and forensic (`ruf`, RFC 6591 AFRF) report generation,
+/// plus RFC 7489 section 7.1 external-domain `_report._dmarc.<target>` DNS authorization.
+///
+/// Pure protocol code: no sockets, no filesystem, no ambient clock or randomness.
+namespace mailauth
+
+priv const MAX_REPORT_URIS_AUTHORIZED: u64 = 4
+priv const MAX_FORENSIC_HEADERS_BYTES: u64 = 16_384
+
+/// Parsed RFC 7489 section 6.2 `mailto:` reporting URI with optional `!size` limit.
+@derive(Eq, Show)
+pub struct DmarcReportUri {
+    pub raw: str
+    pub email: str
+    pub domain: str
+    pub max_bytes: Option<u64> = .None
+}
+
+/// Parses an RFC 7489 `rua=` / `ruf=` URI (`mailto:local@domain[!size[k|m|g|t]]`).
+/// Returns `.None` for non-mailto schemes, invalid addresses, or malformed size suffixes.
+pub fn parse_dmarc_uri(raw: str) -> Option<DmarcReportUri> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 10 || trimmed.len() > 512 { return .None }
+    if !std.text.eq_ignore_ascii_case(trimmed[0..7], "mailto:") { return .None }
+    let rest = trimmed[7..trimmed.len()].clone()
+    let max_bytes: Option<u64> = .None
+    let addr_part = rest.clone()
+    if (try rest.find("!")) is .Ok(bang) {
+        addr_part = rest[0..bang].clone()
+        let size_str = rest[bang + 1..rest.len()].trim()
+        let .Some(lim) = parse_dmarc_size_limit(size_str) else { return .None }
+        max_bytes = .Some(lim)
+    }
+    // Percent-decode `%21` / `%2C` minimal decoding or reject control/whitespace bytes.
+    let decoded = ""
+    if (try std.url.decode_component(addr_part, mut decoded)) is .Err(_) { return .None }
+    if decoded.is_empty() || !smtp.is_utf8_address(decoded) { return .None }
+    let dom = normalize_domain(smtp.domain_of(decoded))
+    if dom.is_empty() || !dns.is_host_name(dom) { return .None }
+    let local_len = decoded.len().saturating_sub(smtp.domain_of(decoded).len())
+    let norm_email = "${decoded[0..local_len]}$dom"
+    .Some(DmarcReportUri { raw: trimmed, email: norm_email, domain: dom, max_bytes })
+}
+
+priv fn parse_dmarc_size_limit(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 21 { return .None }
+    let last = s.byte(s.len() - 1)
+    let (digits, mult): (str, u64) = match last {
+        'k' | 'K' => (s[0..s.len() - 1].clone(), 1024)
+        'm' | 'M' => (s[0..s.len() - 1].clone(), 1_048_576)
+        'g' | 'G' => (s[0..s.len() - 1].clone(), 1_073_741_824)
+        't' | 'T' => (s[0..s.len() - 1].clone(), 1_099_511_627_776)
+        _ => (s.clone(), 1)
+    }
+    let n = parse_u64_strict(digits)?
+    if n == 0 { return .None }
+    .Some(n.saturating_mul(mult))
+}
+
+/// Checks RFC 7489 section 7.1 external-domain report authorization for a list of `rua` or `ruf` URIs.
+///
+/// - Same organizational domain as `policy_domain`: authorized immediately (0 DNS queries).
+/// - Different organizational domain: queries TXT `<policy_domain>._report._dmarc.<target_domain>`
+///   and authorizes ONLY if a TXT record starting with `v=DMARC1` is returned.
+/// - Bounded to at most `MAX_REPORT_URIS_AUTHORIZED` unique authorized addresses to prevent amplification.
+pub fn authorize_report_uris(
+    mut cache: dns.Cache,
+    resolver: dns.ResolverConfig,
+    psl: Psl,
+    policy_domain: str,
+    uris: [str],
+    now: u32,
+    max_lookups: u64,
+    timeout_ms: u32,
+) -> Vec<DmarcReportUri> needs { dns.Transport } {
+    let pol = normalize_domain(policy_domain)
+    if pol.is_empty() || uris.is_empty() { return [] }
+    let pol_org = psl.organizational_domain(pol)
+    if pol_org.is_empty() { return [] }
+
+    let budget = new_budget(max_lookups, timeout_ms, now)
+    let out = Vec.new<DmarcReportUri>()
+    let seen = std.Set.new<str>()
+    for raw_uri in uris {
+        if out.len() >= MAX_REPORT_URIS_AUTHORIZED { break }
+        let .Some(parsed) = parse_dmarc_uri(raw_uri) else { continue }
+        let lower_email = dns.to_lower(parsed.email)
+        if !seen.insert(lower_email) { continue }
+        let dst_org = psl.organizational_domain(parsed.domain)
+        if dst_org.is_empty() { continue }
+        if dst_org == pol_org {
+            out.push(parsed)
+            continue
+        }
+        // External domain: require explicit `<policy_domain>._report._dmarc.<target_domain>` TXT v=DMARC1.
+        let qname = "$pol._report._dmarc.${parsed.domain}"
+        if !dns.is_host_name(qname) { continue }
+        let ans = resolve_budgeted(mut cache, resolver, mut budget, qname, .Txt) catch { _ => continue }
+        if ans is .Found { data, .. } {
+            let authorized = false
+            for item in data {
+                if item is .Txt { text } && is_dmarc1_record(text) {
+                    authorized = true
+                    break
+                }
+            }
+            if authorized { out.push(parsed) }
+        }
+    }
+    out
+}
+
+/// Evaluates RFC 7489 section 6.3 `fo=` failure reporting options for `auth`.
+/// Returns `.Some("dmarc" | "dkim" | "spf")` when a forensic (`ruf`) report should be generated.
+pub fn should_generate_ruf(auth: MessageAuth) -> Option<str> {
+    if auth.dmarc.policy is .None || auth.dmarc.ruf.is_empty() { return .None }
+    let fo = if auth.dmarc.fo.is_empty() { "0" } else { auth.dmarc.fo }
+    let any_dkim_fail = auth.dkim.any({ s => !s.testing && s.result == .Fail })
+    let spf_failed = auth.spf.result == .Fail
+    for opt in fo.split(":") {
+        match dns.to_lower(opt.trim()) {
+            "0" => if auth.dmarc.result == .Fail { return .Some("dmarc") }
+            "1" => {
+                if auth.dmarc.result == .Fail { return .Some("dmarc") }
+                if !auth.dmarc.dkim_aligned || !auth.dmarc.spf_aligned {
+                    if any_dkim_fail || !auth.dmarc.dkim_aligned { return .Some("dkim") }
+                    return .Some("spf")
+                }
+            }
+            "d" => if any_dkim_fail { return .Some("dkim") }
+            "s" => if spf_failed { return .Some("spf") }
+            _ => {}
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// RFC 7489 Aggregate Report XML Generation
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DmarcReporterMeta {
+    pub org_name: str
+    pub email: str
+    pub extra_contact_info: str = ""
+    pub report_id: str
+    pub begin: u32
+    pub end: u32
+}
+
+@derive(Eq, Show)
+pub struct DmarcPolicyPublished {
+    pub domain: str
+    pub adkim: DmarcAlignment = .Relaxed
+    pub aspf: DmarcAlignment = .Relaxed
+    pub p: DmarcPolicy = .None
+    pub sp: Option<DmarcPolicy> = .None
+    pub pct: u8 = 100
+}
+
+@derive(Eq, Show)
+pub struct DmarcAggregateRow {
+    pub source_ip: str
+    pub count: u64
+    pub disposition: DmarcPolicy
+    pub dkim_aligned: bool
+    pub spf_aligned: bool
+    pub header_from: str
+    pub envelope_from: str = ""
+    pub dkim_domain: str = ""
+    pub dkim_selector: str = ""
+    pub dkim_result: str = "none"
+    pub spf_domain: str = ""
+    pub spf_result: str = "none"
+    pub arc_override: bool = false
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, text: str) {
+    for c in std.bytes.of_str(text) {
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&apos;") }
+        else if c >= 32 && c != 127 || c == '\t' || c == '\n' { out.push_byte(c) }
+    }
+}
+
+priv fn push_xml_tag(mut out: std.bytes.Bytes, indent: str, tag: str, value: str) {
+    out.push_str(indent)
+    out.push_byte('<')
+    out.push_str(tag)
+    out.push_byte('>')
+    push_xml_escaped(mut out, value)
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">\n")
+}
+
+priv fn align_char(a: DmarcAlignment) -> str {
+    match a { .Strict => "s", .Relaxed => "r" }
+}
+
+/// Renders an RFC 7489 Appendix C XML aggregate feedback report for one policy domain and window.
+pub fn render_dmarc_aggregate_xml(
+    meta: DmarcReporterMeta,
+    policy: DmarcPolicyPublished,
+    rows: [DmarcAggregateRow],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + rows.len * 320)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n")
+    out.push_str("<feedback>\n")
+    out.push_str("  <report_metadata>\n")
+    push_xml_tag(mut out, "    ", "org_name", meta.org_name)
+    push_xml_tag(mut out, "    ", "email", meta.email)
+    if !meta.extra_contact_info.is_empty() {
+        push_xml_tag(mut out, "    ", "extra_contact_info", meta.extra_contact_info)
+    }
+    push_xml_tag(mut out, "    ", "report_id", meta.report_id)
+    out.push_str("    <date_range>\n")
+    out.push_str("      <begin>${meta.begin}</begin>\n")
+    out.push_str("      <end>${meta.end}</end>\n")
+    out.push_str("    </date_range>\n")
+    out.push_str("  </report_metadata>\n")
+
+    out.push_str("  <policy_published>\n")
+    push_xml_tag(mut out, "    ", "domain", policy.domain)
+    push_xml_tag(mut out, "    ", "adkim", align_char(policy.adkim))
+    push_xml_tag(mut out, "    ", "aspf", align_char(policy.aspf))
+    push_xml_tag(mut out, "    ", "p", policy.p.label())
+    let sp_val = match policy.sp { .Some(sp) => sp.label(), .None => policy.p.label() }
+    push_xml_tag(mut out, "    ", "sp", sp_val)
+    out.push_str("    <pct>${policy.pct}</pct>\n")
+    out.push_str("  </policy_published>\n")
+
+    for row in rows {
+        out.push_str("  <record>\n")
+        out.push_str("    <row>\n")
+        push_xml_tag(mut out, "      ", "source_ip", row.source_ip)
+        out.push_str("      <count>${row.count}</count>\n")
+        out.push_str("      <policy_evaluated>\n")
+        let eff_dis = if row.arc_override { DmarcPolicy.None } else { row.disposition }
+        push_xml_tag(mut out, "        ", "disposition", eff_dis.label())
+        push_xml_tag(mut out, "        ", "dkim", if row.dkim_aligned { "pass" } else { "fail" })
+        push_xml_tag(mut out, "        ", "spf", if row.spf_aligned { "pass" } else { "fail" })
+        if row.arc_override {
+            out.push_str("        <reason>\n")
+            push_xml_tag(mut out, "          ", "type", "local_policy")
+            push_xml_tag(mut out, "          ", "comment", "arc=pass")
+            out.push_str("        </reason>\n")
+        }
+        out.push_str("      </policy_evaluated>\n")
+        out.push_str("    </row>\n")
+        out.push_str("    <identifiers>\n")
+        push_xml_tag(mut out, "      ", "header_from", row.header_from)
+        if !row.envelope_from.is_empty() {
+            push_xml_tag(mut out, "      ", "envelope_from", row.envelope_from)
+        }
+        out.push_str("    </identifiers>\n")
+        out.push_str("    <auth_results>\n")
+        if !row.dkim_domain.is_empty() {
+            out.push_str("      <dkim>\n")
+            push_xml_tag(mut out, "        ", "domain", row.dkim_domain)
+            if !row.dkim_selector.is_empty() {
+                push_xml_tag(mut out, "        ", "selector", row.dkim_selector)
+            }
+            push_xml_tag(mut out, "        ", "result", row.dkim_result)
+            out.push_str("      </dkim>\n")
+        }
+        out.push_str("      <spf>\n")
+        push_xml_tag(mut out, "        ", "domain", if row.spf_domain.is_empty() { row.header_from } else { row.spf_domain })
+        push_xml_tag(mut out, "        ", "result", row.spf_result)
+        out.push_str("      </spf>\n")
+        out.push_str("    </auth_results>\n")
+        out.push_str("  </record>\n")
+    }
+    out.push_str("</feedback>\n")
+    out
+}
+
+// ============================================================================
+// RFC 6591 / RFC 7489 Forensic AFRF (`message/feedback-report`) Generation
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ForensicOptions {
+    pub reporter_email: str
+    pub reporter_host: str
+    /// `"dmarc"`, `"dkim"`, or `"spf"`.
+    pub auth_failure: str
+    /// `"delivered"`, `"reject"`, `"policy"`, or `"other"`.
+    pub delivery_result: str = "other"
+    /// Safe mode (default true): strips body and redacts privacy-sensitive headers (Subject, To, Cc, cookies, etc.).
+    pub redact_headers: bool = true
+    pub now: u32
+}
+
+priv fn push_safe_header_line(mut out: std.bytes.Bytes, text: str, limit: u64) {
+    let n: u64 = 0
+    for c in std.bytes.of_str(text) {
+        if n >= limit { break }
+        if c >= 32 && c < 127 { out.push_byte(c) }
+        else if c == '\t' { out.push_byte(' ') }
+        n += 1
+    }
+}
+
+priv fn is_safe_forensic_header(message: [u8], f: dkim.Field) -> bool {
+    for allowed in [
+        "from", "date", "message-id", "dkim-signature", "arc-seal",
+        "arc-message-signature", "arc-authentication-results",
+        "authentication-results", "received", "return-path",
+        "mime-version", "content-type",
+    ] {
+        if dkim.has_name(message, f, allowed) { return true }
+    }
+    false
+}
+
+/// Extracts original headers for the `text/rfc822-headers` AFRF part (never includes body).
+/// When `redact` is true, retains only authentication-relevant headers and omits Subject, To, Cc, and custom headers.
+pub fn extract_forensic_headers(raw_message: [u8], redact: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let (fields, _) = dkim.split_message(raw_message) catch { _ => return out }
+    for f in fields {
+        if redact && !is_safe_forensic_header(raw_message, f) { continue }
+        let span = raw_message[f.from..f.end]
+        if out.len() + span.len > MAX_FORENSIC_HEADERS_BYTES { break }
+        out.push_bytes(span)
+    }
+    out
+}
+
+priv const RFC5322_DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+priv const RFC5322_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(48u8 + ((v / 10) % 10).to_u8())
+    out.push_byte(48u8 + (v % 10).to_u8())
+}
+
+/// Formats a Unix epoch timestamp as an RFC 5322 UTC date (`Day, DD Mon YYYY HH:MM:SS +0000`).
+priv fn push_rfc5322_utc_date(mut out: std.bytes.Bytes, epoch_secs: u32) {
+    let secs = epoch_secs.to_u64()
+    let days = secs / 86_400
+    let rem = secs % 86_400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    let dow = (days % 7)
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    out.push_str(RFC5322_DAYS[dow])
+    out.push_str(", ")
+    push_two_digits(mut out, d)
+    out.push_byte(' ')
+    out.push_str(RFC5322_MONTHS[m - 1])
+    out.push_byte(' ')
+    out.push_u64(year)
+    out.push_byte(' ')
+    push_two_digits(mut out, hour)
+    out.push_byte(':')
+    push_two_digits(mut out, min)
+    out.push_byte(':')
+    push_two_digits(mut out, sec)
+    out.push_str(" +0000")
+}
+
+/// Builds an RFC 6591 / RFC 7489 forensic AFRF (`multipart/report; report-type=feedback-report`) message.
+/// Never includes the original message body, and redacts sensitive headers when `opts.redact_headers` is true.
+pub fn build_dmarc_forensic_afrf(
+    opts: ForensicOptions,
+    auth: MessageAuth,
+    target_email: str,
+    raw_message: [u8],
+) -> std.bytes.Bytes {
+    let digest = std.crypto.sha256(raw_message)
+    let hex = std.enc.hex_32(digest)
+    let boundary = "bloodmta-afrf-${hex[0..16]}"
+    let domain = if !auth.dmarc.policy_domain.is_empty() { auth.dmarc.policy_domain } else { auth.dmarc.from_domain }
+    let ar = std.bytes.Bytes.with_capacity(256)
+    push_auth_results(mut ar, auth)
+    // Strip leading `Authentication-Results: ` and trailing CRLF for the AFRF field value.
+    let ar_val = if ar.len() > 26 {
+        unfold_bounded(ar.view_range(24, ar.len() - 2), 1024)
+    } else { "none" }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("Date: ")
+    push_rfc5322_utc_date(mut out, opts.now)
+    out.push_str("\r\nFrom: ")
+    push_safe_header_line(mut out, opts.reporter_email, 255)
+    out.push_str("\r\nTo: ")
+    push_safe_header_line(mut out, target_email, 255)
+    out.push_str("\r\nSubject: DMARC Authentication Failure Report for ")
+    push_safe_header_line(mut out, domain, 255)
+    out.push_str("\r\nMessage-ID: <ruf-${hex[0..24]}@")
+    push_safe_token(mut out, opts.reporter_host)
+    out.push_str(">\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n")
+    out.push_str("Content-Type: multipart/report; report-type=feedback-report; boundary=\"$boundary\"\r\n\r\n")
+
+    // Part 1: human-readable summary.
+    out.push_str("--$boundary\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\n")
+    out.push_str("This is an automated RFC 6591/7489 authentication failure report generated by ")
+    push_safe_token(mut out, opts.reporter_host)
+    out.push_str(".\r\nReported-Domain: ")
+    push_safe_header_line(mut out, domain, 255)
+    out.push_str("\r\nAuth-Failure: ")
+    push_safe_token(mut out, opts.auth_failure)
+    out.push_str("\r\n\r\n")
+
+    // Part 2: machine-readable AFRF `message/feedback-report`.
+    out.push_str("--$boundary\r\nContent-Type: message/feedback-report\r\n\r\n")
+    out.push_str("Feedback-Type: auth-failure\r\n")
+    out.push_str("User-Agent: BloodMTA\r\n")
+    out.push_str("Version: 1\r\n")
+    if !auth.mail_from.is_empty() {
+        out.push_str("Original-Mail-From: ")
+        push_safe_header_line(mut out, auth.mail_from, 255)
+        out.push_str("\r\n")
+    }
+    if !auth.client_ip.is_empty() {
+        out.push_str("Source-IP: ")
+        push_safe_header_line(mut out, auth.client_ip, 64)
+        out.push_str("\r\n")
+    }
+    out.push_str("Reported-Domain: ")
+    push_safe_header_line(mut out, domain, 255)
+    out.push_str("\r\nAuth-Failure: ")
+    push_safe_token(mut out, opts.auth_failure)
+    out.push_str("\r\nDelivery-Result: ")
+    push_safe_token(mut out, opts.delivery_result)
+    out.push_str("\r\nAuthentication-Results: ")
+    push_safe_header_line(mut out, ar_val, 1024)
+    out.push_str("\r\n\r\n")
+
+    // Part 3: headers-only excerpt (`text/rfc822-headers`), redacted in safe mode.
+    out.push_str("--$boundary\r\nContent-Type: text/rfc822-headers\r\n\r\n")
+    let hdrs = extract_forensic_headers(raw_message, opts.redact_headers)
+    out.push_bytes(hdrs.view_of())
+    out.push_str("\r\n--$boundary--\r\n")
+    out
+}
